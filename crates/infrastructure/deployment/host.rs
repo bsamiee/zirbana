@@ -4,11 +4,9 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::ffi::OsString;
-use std::io::Seek;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use std::{io, thread};
+use std::sync::Arc;
+use std::thread;
 
 use futures::future::{BoxFuture, OptionFuture, Shared};
 use futures::{FutureExt, StreamExt, stream};
@@ -19,27 +17,31 @@ use tokio::task;
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 use zirbana::app::App;
-use zirbana::project::Version;
 use zirbana::quantities::Duration;
 use zirbana::resource::Request;
 use zirbana::resource::postgres::Postgres;
-use zirbana_accounts::look_once;
+use zirbana_accounts::fail_fast;
 use zirbana_placement::resources::Os;
 use zirbana_postgres::{PostgresError, schema};
 use zirbana_service_manager::supervision::Signal;
 use zirbana_ssh::ConnectionGroup;
 use zirbana_state::Holder;
-use zirbana_terminal::process::wait_for_signal;
+use zirbana_terminal::signals::wait_for_signal;
 
+use self::engine::Engine;
+use self::progress::Progress;
 use crate::accounts::Secrets;
-use crate::requests::Progress;
-use crate::runs::source::Source;
+use crate::releases::runs::source::Source;
 use crate::state::Claim;
-use crate::{Cancel, DeploymentError};
+use crate::{Cancel, DeploymentError, definition};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+pub mod duty;
+pub mod engine;
+pub mod ownership;
 pub mod paths;
+pub mod progress;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -51,54 +53,6 @@ pub const SYSTEM: Os = cfg_select! {
 const STOPPING: [SignalKind; 2] = [SignalKind::interrupt(), SignalKind::terminate()];
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct Engine {
-    pub path: PathBuf,
-    pub version: String,
-    executable: Arc<fs_err::File>,
-    digest: Arc<OnceLock<[u8; 32]>>,
-}
-
-impl Engine {
-    pub fn read(path: PathBuf) -> io::Result<Self> {
-        let executable = Arc::new(fs_err::File::open(&path)?);
-        let version = match Version::VERSION {
-            source @ "0.0.0" => {
-                let file = executable.metadata()?;
-                format!("{source}+{:x}.{:x}.{:x}", file.ino(), file.mtime(), file.mtime_nsec())
-            }
-            released => released.to_owned(),
-        };
-        Ok(Self { path, version, executable, digest: Arc::default() })
-    }
-
-    pub(crate) async fn digest(&self) -> io::Result<[u8; 32]> {
-        if let Some(&digest) = self.digest.get() {
-            return Ok(digest);
-        }
-        let (file, digest) = (Arc::clone(&self.executable), Arc::clone(&self.digest));
-        task::spawn_blocking(move || {
-            digest
-                .get_or_try_init(|| {
-                    let mut source = &*file;
-                    source.rewind()?;
-                    zirbana_filesystem::digest(source)
-                })
-                .copied()
-        })
-        .await?
-    }
-
-    pub(crate) async fn release_identity(&self) -> io::Result<String> {
-        let version = Version::VERSION;
-        let separator = if version.contains('+') { '.' } else { '+' };
-        match option_env!("ENGINE_BUILD_REVISION") {
-            Some(revision) => Ok(format!("{version}{separator}rev.{revision}")),
-            None => Ok(format!("{version}{separator}{}", hex::encode(self.digest().await?))),
-        }
-    }
-}
 
 #[derive(derive_more::Debug, Serialize, Deserialize)]
 pub struct Sql(#[debug(skip)] BTreeMap<PathBuf, Result<Arc<BTreeMap<PathBuf, Vec<u8>>>, String>>);
@@ -112,7 +66,7 @@ impl Sql {
             .flat_map(|(app, database)| {
                 let schema = app.structure(database).map(|source| source.folder);
                 let queries = database.queries.as_ref().and_then(|folder| app.source.folder().map(|base| base.join(folder)));
-                schema.into_iter().chain(queries).map(|folder| folder.to_path_buf())
+                schema.into_iter().chain(queries).chain(app.sanitizer(database)).map(|folder| folder.to_path_buf())
             })
             .collect::<BTreeSet<_>>();
         let reading = stream::iter(folders).map(async |folder| {
@@ -126,6 +80,7 @@ impl Sql {
 #[derive(Debug, Clone)]
 pub struct Host {
     pub root: PathBuf,
+    pub definition: definition::Source,
     pub secret_root: Option<PathBuf>,
     pub sql: Option<Arc<Sql>>,
     pub home: PathBuf,
@@ -137,9 +92,7 @@ pub struct Host {
 impl Host {
     pub(crate) fn workspace(&self) -> &Path { self.secret_root.as_deref().unwrap_or(&self.root) }
 
-    pub(crate) fn staged(&self, root: PathBuf) -> Self {
-        Self { root, secret_root: Some(self.workspace().to_owned()), sql: None, home: self.home.clone(), path: self.path.clone(), engine: self.engine.clone(), started: self.started }
-    }
+    pub(crate) fn staged(&self, root: PathBuf) -> Self { Self { root, secret_root: Some(self.workspace().to_owned()), sql: None, ..self.clone() } }
 
     pub(crate) async fn read_sql(&self, folder: &Path) -> Result<Arc<BTreeMap<PathBuf, Vec<u8>>>, PostgresError> {
         let Some(sql) = &self.sql else { return schema::read(&self.root.join(folder)).await.map(Arc::new) };
@@ -160,7 +113,9 @@ pub struct Run {
     pub(crate) retained_source: Option<Source>,
     signals: Shared<BoxFuture<'static, Signal>>,
     #[debug(skip)]
-    progress: Option<Arc<dyn Fn(Progress) + Send + Sync>>,
+    progress: Arc<dyn Fn(Progress) + Send + Sync>,
+    #[debug(skip)]
+    terminal: Option<Arc<dyn Fn() -> Box<dyn Send> + Send + Sync>>,
     pub(crate) connections: ConnectionGroup,
 }
 
@@ -176,7 +131,8 @@ impl Run {
             cancellation: CancellationToken::new(),
             retained_source: None,
             signals: pending().boxed().shared(),
-            progress: None,
+            progress: Arc::new(|event| event.trace()),
+            terminal: None,
             connections: ConnectionGroup::default(),
         }
     }
@@ -185,7 +141,16 @@ impl Run {
     pub fn with_cancellation(self, cancellation: CancellationToken) -> Self { Self { cancellation, ..self } }
 
     #[must_use]
-    pub fn with_progress(self, progress: impl Fn(Progress) + Send + Sync + 'static) -> Self { Self { progress: Some(Arc::new(progress)), ..self } }
+    pub fn with_progress(self, progress: impl Fn(Progress) + Send + Sync + 'static) -> Self { Self { progress: Arc::new(progress), ..self } }
+
+    #[must_use]
+    pub(crate) fn watched(&self, watch: impl Fn(&Progress) + Send + Sync + 'static) -> Self {
+        let earlier = self.progress.clone();
+        self.clone().with_progress(move |event| {
+            watch(&event);
+            earlier(event);
+        })
+    }
 
     #[must_use]
     pub fn with_parallel(&self, limit: Option<NonZero<usize>>) -> Self { Self { parallel: limit.unwrap_or(self.parallel), ..self.clone() } }
@@ -225,7 +190,7 @@ impl Run {
     }
 
     pub(crate) async fn observing<T>(&self, work: impl AsyncFnOnce() -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        self.bounded(async || Secrets::during(look_once(work())).await).await
+        self.bounded(async || Secrets::during(fail_fast(work())).await).await
     }
 
     #[must_use]
@@ -234,12 +199,14 @@ impl Run {
     #[must_use]
     pub(crate) fn unlimited(&self) -> Self { Self { timeout: None, ..self.clone() } }
 
-    pub async fn held(&self, work: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
+    pub async fn serve(&self, work: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
         match self.unlimited().bounded(work).await {
             Err(DeploymentError::Ended { .. }) => Ok(()),
             done => done,
         }
     }
+
+    pub async fn held(&self, work: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> { self.serve(work).await }
 
     pub(crate) fn cancelled(&self) -> impl Future<Output = Cancel> { self.cancellation.cancelled().map(|()| Cancel::Requested) }
 
@@ -256,12 +223,7 @@ impl Run {
         }
     }
 
-    pub fn progressed(&self, event: Progress) {
-        match &self.progress {
-            Some(progress) => progress(event),
-            None => event.trace(),
-        }
-    }
+    pub fn progressed(&self, event: Progress) { (self.progress)(event); }
 
     #[must_use]
     pub const fn ended(&self, cancel: Cancel) -> DeploymentError { DeploymentError::Ended { command: self.command, cancel } }
@@ -280,8 +242,6 @@ impl Run {
 #[must_use]
 pub fn processors() -> NonZero<usize> { thread::available_parallelism().unwrap_or(NonZero::<usize>::MIN) }
 
-pub(crate) async fn digest(file: PathBuf) -> io::Result<[u8; 32]> { task::spawn_blocking(move || zirbana_filesystem::digest(fs_err::File::open(file)?)).await? }
-
 pub(crate) fn claimant(command: impl Display, started: Timestamp) -> Holder {
     Holder {
         user: rustix::process::getuid().as_raw().to_string(),
@@ -292,12 +252,4 @@ pub(crate) fn claimant(command: impl Display, started: Timestamp) -> Holder {
     }
 }
 
-pub(crate) async fn released<T>(claim: Claim, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-    match (result, claim.release().await) {
-        (Err(source), Err(unreleased)) => Err(source.cleanup(unreleased)),
-        (result, released) => {
-            released.unwrap_or_else(|error| tracing::warn!(error = %Report::new(error), "could not release the claim. Its addresses are free once this program ends"));
-            result
-        }
-    }
-}
+pub(crate) async fn released<T>(claim: Claim, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> { claim.finish(result).await }

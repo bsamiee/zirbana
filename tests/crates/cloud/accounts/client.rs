@@ -20,8 +20,8 @@ use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError};
 use tokio::time::{Instant, advance};
 use zirbana_accounts::aws_sdk::write_error;
 use zirbana_accounts::http::{Client, Grant, Issuer};
-use zirbana_accounts::{Location, Operation, Progress, Provider, ProviderError, Scope, azure, cloudflare, digitalocean, google, look_once};
-use zirbana_accounts_tests::Outcome;
+use zirbana_accounts::{Location, MutationBatch, Operation, Progress, Provider, ProviderError, Refusal, Scope, azure, cloudflare, digitalocean, fail_fast, google, uncontended};
+use zirbana_accounts_tests::{Outcome, Shelf, online};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -87,6 +87,20 @@ async fn mutation_status_distinguishes_rejection_from_uncertainty(#[case] reply:
 }
 
 #[tokio::test(start_paused = true)]
+async fn contention_retry_does_not_dispatch_after_deadline() {
+    let start = Instant::now();
+    let send = async || match start.elapsed() {
+        Duration::ZERO => {
+            advance(Duration::from_mins(4) - Duration::from_millis(1)).await;
+            Err(Provider::Azure.refuse("disk", Refusal::State("busy")))
+        }
+        _ => Ok(()),
+    };
+    let result = uncontended(|error| matches!(error.refusal(), Some(Refusal::State(_))), send).await;
+    core::assert_matches!(result, Err(ProviderError::Refused { refusal: Refusal::State(_), .. }));
+}
+
+#[tokio::test(start_paused = true)]
 async fn losing_ownership_stops_mutation_retries_but_allows_queries() -> Outcome {
     let retries = [answer("429 Too Many Requests", ""), answer("401 Unauthorized", "")];
     let permits = Semaphore::new(retries.len());
@@ -130,10 +144,10 @@ async fn cloudflare_reports_the_same_refusal_for_put_and_delete() -> Outcome {
 // --- [REACHABILITY]
 
 #[tokio::test(start_paused = true)]
-async fn look_once_caches_an_unreachable_host_until_the_scope_ends() -> Outcome {
+async fn fail_fast_caches_an_unreachable_host_until_the_scope_ends() -> Outcome {
     let (client, requests) = serve(repeat_n(String::new(), 4))?;
     let look = async || client.get::<Value>(["droplets"], &[]).await.err().ok_or("unexpected response");
-    let (first, at) = look_once(async {
+    let (first, at) = fail_fast(async {
         let (first, at) = (look().await?, Instant::now());
         let again = [look().await?, client.delete(["droplets", "1"]).await.err().ok_or("unexpected mutation success")?];
         assert_eq!(again.map(|error| (error.to_string(), error.is_rejected())), [(); 2].map(|()| (first.to_string(), true)));
@@ -146,12 +160,12 @@ async fn look_once_caches_an_unreachable_host_until_the_scope_ends() -> Outcome 
 }
 
 #[tokio::test(start_paused = true)]
-async fn look_once_retries_hosts_that_previously_responded() -> Outcome {
+async fn fail_fast_retries_hosts_that_previously_responded() -> Outcome {
     let found = answer("200 OK", r#"{"id":7}"#);
     let truncated = "HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\n{".to_owned();
     let (client, requests) = serve(repeat_n(truncated, 4).chain([found.clone()]).chain(repeat_n(String::new(), 4)).chain([found]))?;
     let read = async || client.get::<Value>(["droplets", "7"], &[]).await.ok();
-    assert_eq!(look_once(async { [read().await, read().await, read().await, read().await] }).await, [None, Some(json!({ "id": 7 })), None, Some(json!({ "id": 7 }))]);
+    assert_eq!(fail_fast(async { [read().await, read().await, read().await, read().await] }).await, [None, Some(json!({ "id": 7 })), None, Some(json!({ "id": 7 }))]);
     assert_eq!(requests()?, 10);
     Ok(())
 }
@@ -267,11 +281,11 @@ async fn credentials_refresh_on_expiry_or_rejection(#[case] answers: &'static [&
 }
 
 #[tokio::test(start_paused = true)]
-async fn look_once_isolates_an_unreachable_issuer_by_login() -> Outcome {
+async fn fail_fast_isolates_an_unreachable_issuer_by_login() -> Outcome {
     let issuer = Arc::new(TokenIssuer { endpoint: Some(client(TcpListener::bind("127.0.0.1:0")?.local_addr()?)?), ..TokenIssuer::default() });
     let (client, requests) = serve([answer("200 OK", r#"{"id":7}"#)])?;
     let signed = client.clone().issued(issuer.clone());
-    look_once(async {
+    fail_fast(async {
         let read = signed.get::<Value>(["droplets"], &[]).await.err().ok_or("unexpected credential")?;
         let removed = signed.delete(["droplets", "1"]).await.err().ok_or("unexpected mutation success")?;
         assert_eq!((read.to_string(), read.is_rejected(), removed.is_rejected()), (removed.to_string(), true, true));
@@ -301,6 +315,14 @@ async fn issuer_errors_preserve_authentication_status_only(#[case] reply: &str, 
 
 // --- [RESOURCES]
 
+#[cfg(feature = "aws")]
+#[test]
+fn regions_in_the_isolated_partitions_stay_in_their_partition() {
+    for (region, home) in [("us-iso-west-1", "us-iso-east-1"), ("us-isob-east-1", "us-isob-east-1"), ("eu-isoe-west-1", "eu-isoe-west-1"), ("us-isof-east-1", "us-isof-south-1")] {
+        assert_eq!(zirbana_accounts::aws::home_region(region), home, "{region}");
+    }
+}
+
 #[rstest]
 #[case::plain("/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Compute/disks/data")]
 #[case::not_ascii("/subscriptions/prod/resourceGroups/größe/providers/Microsoft.Compute/disks/data")]
@@ -324,6 +346,22 @@ async fn digitalocean_maps_action_status_to_progress(#[case] status: &str, #[cas
     let followed = digitalocean::Team::new(client.into(), None).status(&Operation::new(Provider::Digitalocean, 9.into())).await;
     assert_eq!(followed.ok(), want);
     requests().map(drop)
+}
+
+#[test]
+fn a_batch_reports_a_failed_action_even_when_the_last_succeeds() -> Outcome {
+    let shelf = Shelf::digitalocean(|objects| {
+        objects.stock("actions", "actions/9", &json!({ "id": 9, "status": "errored" }));
+        objects.stock("actions", "actions/10", &json!({ "id": 10, "status": "completed" }));
+    });
+    online(shelf, async |_| {
+        let team = digitalocean::Team::new(digitalocean::Client::connect("token")?, None);
+        let sent = MutationBatch::default().then([9, 10].map(|id| ready(Ok(Some(Operation::new(team.provider(), id.into())))))).await?;
+        let saved = serde_json::to_value(sent.operation.ok_or("both actions are missing")?)?;
+        let progress = team.status(&team.provider().decode(&saved)?).await?;
+        assert!(matches!(progress, Progress::Failed { .. }), "{progress:?}");
+        Ok(())
+    })
 }
 
 #[rstest]

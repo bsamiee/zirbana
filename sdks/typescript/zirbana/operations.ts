@@ -1,8 +1,54 @@
+// Inputs, results and progress of engine operations, written by `cargo xtask generate` from their Rust types.
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 export const PROGRESS_PREFIX = "\u001E";
 
 export type JsonValue = null | boolean | number | bigint | string | readonly JsonValue[] | { readonly [key: string]: JsonValue };
+
+export type Absence = AbsenceName | AbsenceUnpinned | AbsenceSuperseded | AbsenceWithheld | AbsenceUnreachable | AbsenceUnread;
+
+export type AbsenceName = "ungranted" | "withdrawn" | "unready" | "unissued";
+
+export interface AbsenceSuperseded {
+    readonly "superseded": AbsenceSupersededSuperseded;
+}
+
+export interface AbsenceSupersededSuperseded {
+    readonly "pin": string;
+}
+
+export interface AbsenceUnpinned {
+    readonly "unpinned": AbsenceUnpinnedUnpinned;
+}
+
+export interface AbsenceUnpinnedUnpinned {
+    readonly "pin": string;
+}
+
+export interface AbsenceUnreachable {
+    readonly "unreachable": AbsenceUnreachableUnreachable;
+}
+
+export interface AbsenceUnreachableUnreachable {
+    readonly "reason": string;
+}
+
+export interface AbsenceUnread {
+    readonly "unread": AbsenceUnreadUnread;
+}
+
+export interface AbsenceUnreadUnread {
+    readonly "reason": string;
+}
+
+export interface AbsenceWithheld {
+    readonly "withheld": AbsenceWithheldWithheld;
+}
+
+export interface AbsenceWithheldWithheld {
+    readonly "fields": ReadonlyArray<Property>;
+}
 
 export interface Accelerators {
     readonly "assignable": number;
@@ -23,10 +69,11 @@ export interface AcceleratorsDevicesValueHolderWorkload {
     readonly "workload": string;
 }
 
+export type Access = "read" | "write";
+
 export interface Account {
-    readonly "environment_machines": ReadonlyArray<string>;
-    readonly "evidence": ReadingOfStatement;
-    readonly "scope": BillingScope;
+    readonly "isConfirmed": boolean;
+    readonly "name": string;
 }
 
 export interface AccountBucket {
@@ -52,16 +99,15 @@ export type Action = "keep" | "check" | "create" | "read" | "adopt" | "update" |
 export type ActiveState = "active" | "activating" | "reloading" | "deactivating" | "inactive" | "failed" | "other";
 
 export interface Activity {
-    readonly "cpuSeconds": ReadingOfMapOfDouble;
-    readonly "disks": ReadingOfMapOfDiskActivity;
-    readonly "filesystems": ReadingOfArrayOfFilesystem;
-    readonly "interfaces": ReadingOfMapOfInterfaceActivity;
-    readonly "uptimeSeconds": ReadingOfDouble;
+    readonly "since": string;
+    readonly "step": string;
+    readonly "transfer": Transfer | null;
 }
 
 export interface Address {
     readonly "assigned": ReadonlyArray<Attachment>;
     readonly "ip": string | null;
+    readonly "replaces"?: string | null;
 }
 
 export type AddressFamily = "ipv4" | "ipv6";
@@ -155,6 +201,8 @@ export interface AlertSilenceReport {
     readonly "unread": ReadonlyArray<Unread>;
 }
 
+export type AlertState = "clear" | "undetermined" | "firing";
+
 export type AlertTransport = AlertTransportAlertWebhook | AlertTransportAlertSlack | AlertTransportAlertPagerDuty | AlertTransportAlertMail;
 
 export interface AlertTransportAlertMail {
@@ -201,20 +249,35 @@ export interface Allocation {
 
 export interface App {
     readonly "aliases"?: ReadonlyArray<string>;
-    readonly "env"?: Readonly<Record<string, ProgramValue>>;
+    readonly "env"?: Readonly<Record<string, Expression>>;
+    readonly "files"?: Readonly<Record<string, AppFilesValue>>;
     readonly "id": string;
     readonly "processes": Readonly<Record<string, AppProcessesProcess>>;
     readonly "protect"?: boolean;
     readonly "resources": Readonly<Record<string, Request>>;
-    readonly "settings": Readonly<Record<string, Setting>>;
+    readonly "settings": Readonly<Record<string, Expression>>;
     readonly "source": AppSource;
 }
 
+export interface AppException {
+    readonly "at": string;
+    readonly "kind": string | null;
+    readonly "message": string | null;
+    readonly "place": string | null;
+    readonly "trace": string | null;
+}
+
+export type AppFilesValue = Expression | ProgramFile;
+
 export interface AppProcessesProcess {
+    readonly "after"?: ReadonlyArray<string>;
     readonly "cpus"?: number | null;
+    readonly "develop"?: ReadonlyArray<string> | null;
     readonly "entry"?: ReadonlyArray<string> | null;
-    readonly "env"?: Readonly<Record<string, ProgramValue>>;
+    readonly "env"?: Readonly<Record<string, Expression>>;
+    readonly "files"?: Readonly<Record<string, AppProcessesProcessFilesValue>>;
     readonly "gpus"?: number | null;
+    readonly "inputs"?: ReadonlyArray<string>;
     readonly "keep": Lifecycle;
     readonly "memory"?: string | null;
     readonly "mounts"?: Readonly<Record<string, string>>;
@@ -222,6 +285,8 @@ export interface AppProcessesProcess {
     readonly "run": AppProcessesProcessRun;
     readonly "timeout"?: string | null;
 }
+
+export type AppProcessesProcessFilesValue = Expression | ProgramFile;
 
 export type AppProcessesProcessRun = AppProcessesProcessRunName | AppProcessesProcessRunSeed | AppProcessesProcessRunSchedule;
 
@@ -259,7 +324,6 @@ export interface Application {
     readonly "image"?: string | null;
     readonly "processes": Readonly<Record<string, Process>>;
     readonly "resources": Readonly<Record<string, Resource>>;
-    readonly "settings": Readonly<Record<string, SettingSource>>;
     readonly "source": string;
 }
 
@@ -270,7 +334,7 @@ export interface Applied {
     readonly "release": DeploymentIdentity | null;
     readonly "released": ReadonlyArray<string>;
     readonly "removed": ReadonlyArray<string>;
-    readonly "withheld": Readonly<Record<string, ReadonlyArray<string>>>;
+    readonly "withheld": Readonly<Record<string, Readonly<Record<string, Wait>>>>;
 }
 
 export interface ApplyInput {
@@ -283,7 +347,7 @@ export interface ApplyInput {
     readonly "recover_machine"?: string | null;
 }
 
-export type ApplyReport = ApplyReportReceipt | ApplyReportApplied | ApplyReportPartialPlan | ApplyReportRemoved | ApplyReportArchiveRemoved | ApplyReportRestored | ApplyReportServiceRestored | ApplyReportResourceRestored | ApplyReportFormerDataRemoved;
+export type ApplyReport = ApplyReportReceipt | ApplyReportApplied | ApplyReportPartialPlan | ApplyReportRemoved | ApplyReportArchiveRemoved | ApplyReportRestored | ApplyReportDataRestored | ApplyReportFormerDataRemoved;
 
 export interface ApplyReportApplied {
     readonly "kind": "applied";
@@ -293,6 +357,11 @@ export interface ApplyReportApplied {
 export interface ApplyReportArchiveRemoved {
     readonly "kind": "archiveRemoved";
     readonly "value": Removed;
+}
+
+export interface ApplyReportDataRestored {
+    readonly "kind": "dataRestored";
+    readonly "value": RestoredData;
 }
 
 export interface ApplyReportFormerDataRemoved {
@@ -317,17 +386,7 @@ export interface ApplyReportRemoved {
 
 export interface ApplyReportRemovedApplied {
     readonly "failures": ReadonlyArray<string>;
-    readonly "outcomes": ReadonlyArray<ApplyReportRemovedAppliedOutcomesOutcome>;
-}
-
-export interface ApplyReportRemovedAppliedOutcomesOutcome {
-    readonly "settlement": Settlement;
-    readonly "target": Target;
-}
-
-export interface ApplyReportResourceRestored {
-    readonly "kind": "resourceRestored";
-    readonly "value": DataRestored;
+    readonly "outcomes": ReadonlyArray<Outcome>;
 }
 
 export interface ApplyReportRestored {
@@ -335,18 +394,13 @@ export interface ApplyReportRestored {
     readonly "value": Restored;
 }
 
-export interface ApplyReportServiceRestored {
-    readonly "kind": "serviceRestored";
-    readonly "value": RestoredService;
-}
-
 export interface Archive {
     readonly "bytes": number | bigint;
     readonly "captured": string;
     readonly "description": JsonValue;
+    readonly "expiry": Expiry;
     readonly "hold": Hold | null;
     readonly "id": string;
-    readonly "isScheduled": boolean;
     readonly "sha256": string;
     readonly "subject": Subject;
     readonly "version"?: string | null;
@@ -363,6 +417,12 @@ export interface ArchiveReader {
 
 export interface ArchiveReaderPgRestoreDirectoryZstdStatistics {
     readonly "major": number;
+}
+
+export type ArchivedSource = ArchivedSourceSanitized | Selector;
+
+export interface ArchivedSourceSanitized {
+    readonly "sanitized": string;
 }
 
 export interface ArchiverActivity {
@@ -392,6 +452,7 @@ export interface AssetDetailsSnapshot {
 }
 
 export interface Attachment {
+    readonly "device"?: GuestDevice | null;
     readonly "interface": string | null;
     readonly "machine": string;
 }
@@ -404,6 +465,11 @@ export interface Attempt {
 export type Attempts = "unlimited" | number;
 
 export type Availability = "offered" | "unknown" | "unavailable";
+
+export interface AwaitedRun {
+    readonly "id": string;
+    readonly "workload": string;
+}
 
 export interface AwsEc2 {
     readonly "credential"?: string | null;
@@ -513,6 +579,7 @@ export interface Backend {
     readonly "backend": string;
     readonly "delivery"?: Delivery | null;
     readonly "environments": ReadonlyArray<Environment>;
+    readonly "exchange"?: Store | null;
     readonly "hosted": ReadonlyArray<HostedService>;
     readonly "local": Local;
     readonly "network"?: Mesh | null;
@@ -534,13 +601,6 @@ export interface Backends {
     readonly "wait_event_type": string;
 }
 
-export interface Backing {
-    readonly "archive": string | null;
-    readonly "directory": string;
-    readonly "disk": string;
-    readonly "owner": string;
-}
-
 export interface Backup {
     readonly "bytes": number | bigint | null;
     readonly "createdAt": string | null;
@@ -550,6 +610,7 @@ export interface Backup {
 
 export interface BackupCreateBackups {
     readonly "archives": ReadonlyArray<Archive>;
+    readonly "cleared"?: Readonly<Record<string, ReadonlyArray<Cleared>>>;
     readonly "excluded"?: ReadonlyArray<Exclusion>;
     readonly "failures"?: ReadonlyArray<BackupCreateBackupsFailuresFailure>;
     readonly "unread"?: ReadonlyArray<BackupCreateBackupsUnread>;
@@ -560,13 +621,13 @@ export interface BackupCreateBackupsFailuresFailure {
     readonly "subject": Subject;
 }
 
-export type BackupCreateBackupsUnread = BackupCreateBackupsUnreadField | BackupCreateBackupsUnreadUndescribed;
+export type BackupCreateBackupsUnread = BackupCreateBackupsUnreadMalformed | BackupCreateBackupsUnreadUndescribed;
 
-export interface BackupCreateBackupsUnreadField {
+export interface BackupCreateBackupsUnreadMalformed {
     readonly "bytes": number | bigint;
-    readonly "field": string;
     readonly "hold": Hold | null;
     readonly "id": string;
+    readonly "reason": string;
     readonly "subject": Subject;
     readonly "version"?: string | null;
 }
@@ -582,6 +643,7 @@ export interface BackupCreateInput {
     readonly "database"?: Database | null;
     readonly "environment": string;
     readonly "resource"?: string | null;
+    readonly "sanitized"?: boolean;
 }
 
 export interface BackupForgetInput {
@@ -594,6 +656,7 @@ export interface BackupListInput {
     readonly "database"?: Database | null;
     readonly "environment": string;
     readonly "resource"?: string | null;
+    readonly "sanitized"?: boolean;
     readonly "versions"?: boolean;
 }
 
@@ -609,6 +672,7 @@ export interface BackupRemoveInput {
     readonly "instance"?: string | null;
     readonly "out"?: string | null;
     readonly "resource"?: string | null;
+    readonly "sanitized"?: boolean;
 }
 
 export interface BackupRestoreInput {
@@ -642,6 +706,7 @@ export interface BackupTestInput {
 export interface Backups {
     readonly "deletion"?: ArchiveDeletion | null;
     readonly "lock"?: string | null;
+    readonly "sanitized"?: BackupSchedule | null;
     readonly "schedule"?: BackupSchedule | null;
     readonly "store": Store;
 }
@@ -671,6 +736,12 @@ export interface BaseRust {
     readonly "rust": Crate;
 }
 
+export interface Basis {
+    readonly "moves": Readonly<Record<string, string>>;
+    readonly "parts": Readonly<Record<string, string>>;
+    readonly "scope": ReviewedReleaseScope;
+}
+
 export type Batch = BatchMetrics | BatchLogs | BatchTraces;
 
 export interface BatchLogs {
@@ -689,9 +760,15 @@ export interface BatchTraces {
 }
 
 export interface Billing {
-    readonly "accounts": ReadonlyArray<Account>;
+    readonly "accounts": ReadonlyArray<BillingAccountsAccount>;
     readonly "dates": RangeOfString;
     readonly "unread": ReadonlyArray<string>;
+}
+
+export interface BillingAccountsAccount {
+    readonly "environment_machines": ReadonlyArray<string>;
+    readonly "evidence": ReadingOfStatement;
+    readonly "scope": BillingScope;
 }
 
 export interface BillingPeriod {
@@ -736,35 +813,32 @@ export interface BinaryFile {
     readonly "file": string;
 }
 
+export type Binding = BindingExisting | BindingAdopt | BindingGranted | BindingEndpoint;
+
+export interface BindingAdopt {
+    readonly "adopt": string;
+}
+
+export interface BindingEndpoint {
+    readonly "endpoint": ExternalEndpoint;
+}
+
+export interface BindingExisting {
+    readonly "existing": string;
+}
+
+export interface BindingGranted {
+    readonly "granted": string;
+}
+
 export interface BootDisk {
     readonly "kind"?: DiskKind | null;
     readonly "size": string;
 }
 
-export type Bound = BoundAbsent | BoundAbove | BoundBelow;
-
-export interface BoundAbove {
-    readonly "above": BoundAboveAbove;
-}
-
-export interface BoundAboveAbove {
-    readonly "fresh_for": Duration;
-    readonly "limit": number;
-}
-
-export type BoundAbsent = "absent";
-
-export interface BoundBelow {
-    readonly "below": BoundBelowBelow;
-}
-
-export interface BoundBelowBelow {
-    readonly "fresh_for": Duration;
-    readonly "limit": number;
-}
-
 export interface Bucket {
     readonly "aliases"?: ReadonlyArray<string>;
+    readonly "copies"?: Copies | null;
     readonly "expire"?: string | null;
     readonly "lock": boolean;
     readonly "name"?: string | null;
@@ -782,7 +856,7 @@ export interface BucketEvidence {
     readonly "origins": ReadonlyArray<string> | null;
     readonly "public": boolean | null;
     readonly "publicAccessBlock": PublicAccess | null;
-    readonly "standing": Standing;
+    readonly "standing": SyncStatus;
     readonly "unresolved": ReadonlyArray<string>;
     readonly "versioning": string | null;
 }
@@ -824,8 +898,6 @@ export interface BucketRestoreOperationsOperationReplaceReplaceCurrentRevision {
     readonly "version": string | null;
 }
 
-export type BucketStore = "aws" | "backblaze" | "cloudflare" | "digitalocean" | "rustfs" | "seaweedfs" | "s3Compatible";
-
 export interface BuildImages {
     readonly "builder": string;
     readonly "runtime": string;
@@ -840,19 +912,24 @@ export interface BurnRate {
 }
 
 export interface BurnRateRule {
+    readonly "condition": BurnRateRuleConditionBurnRate;
+    readonly "name": string;
+    readonly "severity": Severity;
+}
+
+export interface BurnRateRuleConditionBurnRate {
     readonly "budget": number;
     readonly "long": Duration;
-    readonly "name": string;
     readonly "short": Duration;
 }
 
 export interface BurnRateState {
     readonly "burn_rate": number;
-    readonly "firing": boolean | null;
     readonly "limit": number;
     readonly "long": BurnRateStateLongAvailability;
     readonly "rule": BurnRateRule;
     readonly "short": BurnRateStateLongAvailability;
+    readonly "state": AlertState;
 }
 
 export interface BurnRateStateLongAvailability {
@@ -886,7 +963,7 @@ export interface Change {
     readonly "basis": string | null;
     readonly "cost": ReadonlyArray<Charge> | null;
     readonly "data": DataEffect;
-    readonly "dependencies": ReadonlyArray<string>;
+    readonly "dependencies": Readonly<Record<string, ReadonlyArray<string>>>;
     readonly "inputs": Readonly<Record<string, Input>>;
     readonly "interruption": Interruption;
     readonly "observed": JsonValue;
@@ -895,6 +972,7 @@ export interface Change {
     readonly "protected": boolean;
     readonly "reason": Reason;
     readonly "recorded": boolean;
+    readonly "references": ReadonlyArray<string>;
     readonly "scope": string | null;
     readonly "within": string | null;
     readonly "work": JsonValue;
@@ -926,10 +1004,13 @@ export interface CheckFailure {
 }
 
 export interface Checkout {
+    readonly "container_ports"?: Readonly<Record<string, number>>;
     readonly "disk": OsString | null;
     readonly "docker": CheckoutDocker | null;
     readonly "folder": OsString;
     readonly "guest": LocalDocker | null;
+    readonly "paused"?: Writers;
+    readonly "ports"?: Readonly<Record<string, number>>;
 }
 
 export interface CheckoutDocker {
@@ -958,6 +1039,41 @@ export interface ClaimRemoval {
     readonly "addresses": ReadonlyArray<string>;
     readonly "environment": string;
     readonly "removed": ReadonlyArray<InspectionHoldersHolder>;
+}
+
+export type Cleared = ClearedRows | ClearedUnmatched | ClearedCronJob | ClearedQueue | ClearedSubscription | ClearedForeignServer | ClearedLargeObjects;
+
+export interface ClearedCopy {
+    readonly "database"?: ReadonlyArray<Cleared>;
+    readonly "jobs"?: Readonly<Record<string, Readonly<Record<string, number | bigint>>>>;
+}
+
+export interface ClearedCronJob {
+    readonly "cron-job": string;
+}
+
+export interface ClearedForeignServer {
+    readonly "foreign-server": string;
+}
+
+export interface ClearedLargeObjects {
+    readonly "large-objects": number | bigint;
+}
+
+export interface ClearedQueue {
+    readonly "queue": string;
+}
+
+export interface ClearedRows {
+    readonly "rows": string;
+}
+
+export interface ClearedSubscription {
+    readonly "subscription": string;
+}
+
+export interface ClearedUnmatched {
+    readonly "unmatched": string;
 }
 
 export interface CloudflareTunnel {
@@ -995,6 +1111,14 @@ export interface Committed {
     readonly "release": DeploymentIdentity;
 }
 
+export interface Component {
+    readonly "activity": Activity | null;
+    readonly "current": Current;
+    readonly "exception": AppException | null;
+    readonly "since": string;
+    readonly "update": Phase | null;
+}
+
 export type ConfigInput = Record<string, never>;
 
 export interface Configuration {
@@ -1026,13 +1150,20 @@ export interface ConnectInput {
     readonly "stdin"?: string | null;
 }
 
+export interface Connection {
+    readonly "instance": string;
+    readonly "program": Program;
+}
+
 export interface Container {
     readonly "adopt"?: string | null;
+    readonly "after"?: ReadonlyArray<string>;
     readonly "aliases"?: ReadonlyArray<string>;
     readonly "command"?: ReadonlyArray<string> | null;
     readonly "cpus"?: number | null;
-    readonly "env": Readonly<Record<string, ProgramValue>>;
+    readonly "env": Readonly<Record<string, Expression>>;
     readonly "existing"?: string | null;
+    readonly "files"?: Readonly<Record<string, ContainerFilesValue>>;
     readonly "id": string;
     readonly "image": string;
     readonly "keep": Lifecycle;
@@ -1048,58 +1179,14 @@ export interface Container {
     readonly "timeout"?: string | null;
 }
 
-export type ContainerSample = ContainerSamplePostgres | ContainerSampleRedis | ContainerSampleBase;
+export type ContainerFilesValue = Expression | ProgramFile;
 
-export interface ContainerSampleBase {
-    readonly "application"?: string | null;
-    readonly "container": ReadingOfContainerState;
-    readonly "instance"?: string | null;
-    readonly "name": string | null;
-    readonly "observed": string;
-    readonly "pooler"?: PoolerSample | null;
-    readonly "release"?: string | null;
-    readonly "sample": ReadingOfNullableMeasurements;
-    readonly "sizes"?: DatabaseSizes | null;
-}
-
-export interface ContainerSamplePostgres {
-    readonly "application"?: string | null;
-    readonly "container": ReadingOfContainerState;
-    readonly "instance"?: string | null;
-    readonly "name": string | null;
-    readonly "observed": string;
-    readonly "pooler"?: PoolerSample | null;
-    readonly "postgres": ServerSample;
-    readonly "release"?: string | null;
-    readonly "sample": ReadingOfNullableMeasurements;
-    readonly "sizes"?: DatabaseSizes | null;
-}
-
-export interface ContainerSampleRedis {
-    readonly "application"?: string | null;
-    readonly "container": ReadingOfContainerState;
-    readonly "instance"?: string | null;
-    readonly "name": string | null;
-    readonly "observed": string;
-    readonly "pooler"?: PoolerSample | null;
-    readonly "redis": ContainerSampleRedisRedisServerSample;
-    readonly "release"?: string | null;
-    readonly "sample": ReadingOfNullableMeasurements;
-    readonly "sizes"?: DatabaseSizes | null;
-}
-
-export interface ContainerSampleRedisRedisServerSample {
-    readonly "databases": Readonly<Record<string, Readonly<Record<string, number | bigint>>>>;
-    readonly "info": Readonly<Record<string, string>>;
-    readonly "time": string;
-}
-
-export interface ContainerSamples {
-    readonly "containers": Readonly<Record<string, ContainerSample>>;
-    readonly "failures": ReadonlyArray<SampleFailure>;
-    readonly "observed": string;
-    readonly "project": string;
-    readonly "unstarted": ReadonlyArray<string>;
+export interface ContainerRemoval {
+    readonly "before": ReadonlyArray<string>;
+    readonly "owner": string | null;
+    readonly "stage": Stage;
+    readonly "status": string | null;
+    readonly "volumes": ReadonlyArray<string>;
 }
 
 export interface ContainerState {
@@ -1117,6 +1204,11 @@ export interface ContainerState {
     readonly "status": string;
     readonly "task_limit": number | bigint | null;
     readonly "time": string;
+}
+
+export interface ContainerUsage {
+    readonly "container": ReadingOfContainerState;
+    readonly "sample": ReadingOfNullableMeasurements;
 }
 
 export interface ControllerInstallInput {
@@ -1142,6 +1234,46 @@ export interface ControllerUpdateInput {
     readonly "environment": string;
 }
 
+export interface Copied {
+    readonly "copy": PublishedCopy;
+    readonly "empty": ReadonlyArray<string>;
+    readonly "omitted": ReadonlyArray<string>;
+    readonly "original"?: Original | null;
+}
+
+export interface CopiedResource {
+    readonly "captured": string;
+    readonly "cleared"?: ClearedCopy | null;
+    readonly "source": CopySource;
+}
+
+export interface Copies {
+    readonly "omit": ReadonlyArray<string>;
+}
+
+export interface CopyInput {
+    readonly "expire"?: string | null;
+    readonly "replace"?: boolean;
+    readonly "resource"?: ReadonlyArray<string>;
+    readonly "schedules"?: boolean;
+    readonly "source": string;
+}
+
+export type CopySource = CopySourceCheckout | CopySourceEnvironment;
+
+export interface CopySourceCheckout {
+    readonly "checkout": string;
+}
+
+export interface CopySourceEnvironment {
+    readonly "environment": CopySourceEnvironmentEnvironment;
+}
+
+export interface CopySourceEnvironmentEnvironment {
+    readonly "archive": string;
+    readonly "name": string;
+}
+
 export interface Cores {
     readonly "since": string;
     readonly "system": number | null;
@@ -1158,27 +1290,11 @@ export interface CostReport {
     readonly "at": string;
     readonly "backend": string;
     readonly "billing": Billing | null;
-    readonly "databases": ReadonlyArray<Quote>;
-    readonly "disks": ReadonlyArray<CostReportDisksQuote>;
     readonly "environment": string;
     readonly "existing": ReadonlyArray<string>;
-    readonly "machines": ReadonlyArray<CostReportMachinesQuote>;
+    readonly "quotes": ReadonlyArray<Quote>;
     readonly "unpriced": ReadonlyArray<string>;
     readonly "unrecorded": ReadonlyArray<string>;
-}
-
-export interface CostReportDisksQuote {
-    readonly "account": string | null;
-    readonly "evidence": ReadingOfPrice;
-    readonly "product": string;
-    readonly "resources": ReadonlyArray<string>;
-}
-
-export interface CostReportMachinesQuote {
-    readonly "account": string | null;
-    readonly "evidence": ReadingOfOffering;
-    readonly "product": string;
-    readonly "resources": ReadonlyArray<string>;
 }
 
 export interface Coverage {
@@ -1191,22 +1307,63 @@ export interface Crate {
     readonly "bin"?: string | null;
     readonly "build"?: ReadonlyArray<string> | null;
     readonly "cache": ReadonlyArray<string>;
-    readonly "env": Readonly<Record<string, string>>;
+    readonly "env": Readonly<Record<string, Expression>>;
     readonly "images"?: BuildImages | null;
     readonly "packages"?: SystemPackages | null;
     readonly "path": string;
-    readonly "secrets": ReadonlyArray<string>;
+    readonly "secrets": Readonly<Record<string, Expression>>;
+}
+
+export type Current = CurrentAbsent | CurrentServing | CurrentExternal | CurrentExited | CurrentCompleted;
+
+export interface CurrentAbsent {
+    readonly "state": "absent";
+}
+
+export interface CurrentCompleted {
+    readonly "source": string | null;
+    readonly "state": "completed";
+}
+
+export interface CurrentExited {
+    readonly "at": string;
+    readonly "cause": string | null;
+    readonly "output": ReadonlyArray<string>;
+    readonly "source": string | null;
+    readonly "state": "exited";
+    readonly "status": number | null;
+}
+
+export interface CurrentExternal {
+    readonly "account": Account | null;
+    readonly "changes": ReadonlyArray<string>;
+    readonly "endpoint": string;
+    readonly "login": string | null;
+    readonly "owner": string;
+    readonly "refused": Readonly<Record<string, string>>;
+    readonly "schema": SchemaAuthority | null;
+    readonly "state": "external";
+}
+
+export interface CurrentServing {
+    readonly "container": string | null;
+    readonly "ports": ReadonlyArray<Published>;
+    readonly "restarts": number;
+    readonly "since": string;
+    readonly "source": string | null;
+    readonly "state": "serving";
 }
 
 export interface Daemon {
     readonly "adopt"?: string | null;
-    readonly "after": ReadonlyArray<string>;
+    readonly "after"?: ReadonlyArray<string>;
     readonly "aliases"?: ReadonlyArray<string>;
     readonly "binary": Binary;
     readonly "command": ReadonlyArray<string>;
     readonly "cwd"?: string | null;
-    readonly "env": Readonly<Record<string, ProgramValue>>;
+    readonly "env": Readonly<Record<string, Expression>>;
     readonly "existing"?: string | null;
+    readonly "files"?: Readonly<Record<string, DaemonFilesValue>>;
     readonly "id": string;
     readonly "keep": Supervision;
     readonly "limits": Limits;
@@ -1214,12 +1371,14 @@ export interface Daemon {
     readonly "mark"?: string | null;
     readonly "protect"?: boolean;
     readonly "schedule"?: Schedule | null;
-    readonly "scope": DaemonScope;
+    readonly "scope": Scope;
     readonly "timeout"?: string | null;
     readonly "user"?: string | null;
 }
 
 export type DaemonAction = "status" | "restart";
+
+export type DaemonFilesValue = Expression | ProgramFile;
 
 export interface DaemonRestartInput {
     readonly "environment"?: string;
@@ -1235,15 +1394,13 @@ export interface DaemonRestartReport {
     readonly "name": string;
 }
 
-export type DaemonScope = "user" | "system";
-
 export interface DaemonStatusInput {
     readonly "environment"?: string;
     readonly "machine"?: string | null;
     readonly "name": string;
 }
 
-export type Data = DataVolume | DataBucket;
+export type Data = DataDatabase | DataKeys | DataBucket | DataVolume;
 
 export interface DataBucket {
     readonly "bucket": DataBucketBucket;
@@ -1256,37 +1413,34 @@ export interface DataBucketBucket {
     readonly "writable": boolean;
 }
 
-export type DataEffect = "none" | "retained" | "copied" | "rewritten" | "deleted" | "unknown";
+export type DataCopy = DataCopyAwaited | DataCopyPublished;
 
-export interface DataRestoration {
-    readonly "archive": Archive;
-    readonly "backend": string;
-    readonly "bucket": BucketRestore | null;
-    readonly "environment": string;
-    readonly "id": string;
-    readonly "interveningArchives"?: ReadonlyArray<Preservation>;
-    readonly "keepUntil": string;
-    readonly "machine": string;
-    readonly "recovery"?: string | null;
-    readonly "store": Store;
-    readonly "target": Data;
-    readonly "volume": Retained | null;
+export interface DataCopyAwaited {
+    readonly "awaited": DataCopyAwaitedAwaited;
 }
 
-export interface DataRestored {
-    readonly "archive": Archive;
-    readonly "backend": string;
-    readonly "bucket": BucketRestore | null;
-    readonly "environment": string;
-    readonly "formerArchive": string;
-    readonly "id": string;
-    readonly "interveningArchives"?: ReadonlyArray<Preservation>;
-    readonly "keepUntil": string;
-    readonly "machine": string;
-    readonly "recovery"?: string | null;
-    readonly "store": Store;
-    readonly "target": Data;
-    readonly "volume": Retained | null;
+export interface DataCopyAwaitedAwaited {
+    readonly "former"?: PublishedCopy | null;
+    readonly "resources": ReadonlyArray<string>;
+}
+
+export interface DataCopyPublished {
+    readonly "published": PublishedCopy;
+}
+
+export interface DataDatabase {
+    readonly "database": Database;
+}
+
+export type DataEffect = "none" | "retained" | "copied" | "rewritten" | "deleted" | "unknown";
+
+export interface DataKeys {
+    readonly "keys": DataKeysKeys;
+}
+
+export interface DataKeysKeys {
+    readonly "instance": string;
+    readonly "namespace": string;
 }
 
 export interface DataVolume {
@@ -1321,6 +1475,12 @@ export interface DatabaseSizes {
     readonly "time": string;
 }
 
+export interface Dataset {
+    readonly "captured": string;
+    readonly "engine": EntryChangeKeyValueEngine;
+    readonly "image": string;
+}
+
 export interface DeadLetter {
     readonly "attempt": number;
     readonly "cause": DeadLetterCause;
@@ -1336,7 +1496,7 @@ export interface DeadLetter {
     readonly "stream"?: StreamOrigin | null;
 }
 
-export type DeadLetterCause = "cancelled" | "failed" | "attempts" | "diverged";
+export type DeadLetterCause = "cancelled" | "failed" | "attempts" | "diverged" | "invalid";
 
 export interface Decision {
     readonly "address": string;
@@ -1369,6 +1529,7 @@ export interface DeliveryInputActionPipelinePipeline {
     readonly "engineRepository"?: string | null;
     readonly "engineRun"?: number | bigint | null;
     readonly "engineVersion"?: string | null;
+    readonly "language"?: Language | null;
     readonly "noDefinition"?: boolean;
     readonly "runner"?: string | null;
     readonly "schedule"?: string | null;
@@ -1416,11 +1577,33 @@ export interface DeliveryReportRemoved {
 
 export interface DeliveryReportWorkflow {
     readonly "kind": "workflow";
-    readonly "value": Pipeline;
+    readonly "value": Readonly<Record<string, JsonValue>>;
+}
+
+export type DeliveryState = DeliveryStatePending | DeliveryStateAccepted | DeliveryStateRefused | DeliveryStateSuppressed;
+
+export interface DeliveryStateAccepted {
+    readonly "at": string;
+    readonly "kind": "accepted";
+    readonly "receipt": string;
+}
+
+export interface DeliveryStatePending {
+    readonly "kind": "pending";
+    readonly "retryAt": string;
+}
+
+export interface DeliveryStateRefused {
+    readonly "at": string;
+    readonly "kind": "refused";
+}
+
+export interface DeliveryStateSuppressed {
+    readonly "at": string;
+    readonly "kind": "suppressed";
 }
 
 export interface DeliveryStatus {
-    readonly "accepted": string | null;
     readonly "attempts": number | bigint;
     readonly "completedParts": number;
     readonly "delivery": string;
@@ -1428,12 +1611,8 @@ export interface DeliveryStatus {
     readonly "failure": string | null;
     readonly "firing": boolean;
     readonly "occurrence": string;
-    readonly "provider": string | null;
     readonly "receiver": string;
-    readonly "refused": string | null;
-    readonly "retryAt": string | null;
-    readonly "suppressed": string | null;
-    readonly "uncertain": boolean;
+    readonly "state": DeliveryState;
     readonly "uncertainPart": number | null;
 }
 
@@ -1539,6 +1718,7 @@ export interface DirectSender {
 export interface Disk {
     readonly "attached": ReadonlyArray<Attachment>;
     readonly "bytes": number | bigint | null;
+    readonly "default_interface"?: string | null;
     readonly "kind"?: DiskKind | null;
 }
 
@@ -1611,24 +1791,29 @@ export interface Docker {
     readonly "warnings"?: ReadonlyArray<string>;
 }
 
-export type DockerStanding = DockerStandingName | DockerStandingHolding;
+export type DockerCleanup = DockerCleanupName | DockerCleanupNeeded;
 
-export interface DockerStandingHolding {
-    readonly "holding": ReadonlyArray<string>;
+export type DockerCleanupName = "absent" | "foreign" | "removed";
+
+export interface DockerCleanupNeeded {
+    readonly "needed": ReadonlyArray<string>;
 }
-
-export type DockerStandingName = "absent" | "found" | "removed";
 
 export interface Dockerfile {
     readonly "context"?: string | null;
-    readonly "env": Readonly<Record<string, string>>;
+    readonly "develop"?: DockerfileDevelopment | null;
+    readonly "env": Readonly<Record<string, Expression>>;
     readonly "path": string;
-    readonly "secrets": ReadonlyArray<string>;
+    readonly "secrets": Readonly<Record<string, Expression>>;
+    readonly "target"?: string | null;
+}
+
+export interface DockerfileDevelopment {
+    readonly "sync": Readonly<Record<string, string>>;
     readonly "target"?: string | null;
 }
 
 export interface DrainingWorker {
-    readonly "cancellations": number | bigint;
     readonly "group": string | null;
     readonly "handling": ReadonlyArray<string>;
     readonly "handling_remaining": string;
@@ -1661,25 +1846,11 @@ export interface EffectAbandoned {
 }
 
 export interface EffectContainer {
-    readonly "container": EffectContainerContainer;
-}
-
-export interface EffectContainerContainer {
-    readonly "before": ReadonlyArray<string>;
-    readonly "owner": string | null;
-    readonly "stage": Stage;
-    readonly "status": string | null;
-    readonly "volumes": ReadonlyArray<string>;
+    readonly "container": ContainerRemoval;
 }
 
 export interface EffectHost {
-    readonly "host": EffectHostHost;
-}
-
-export interface EffectHostHost {
-    readonly "emptying": Emptying;
-    readonly "firewall": boolean;
-    readonly "sysctls": boolean;
+    readonly "host": HostCleanup;
 }
 
 export interface EffectMachine {
@@ -1687,11 +1858,7 @@ export interface EffectMachine {
 }
 
 export interface EffectNetwork {
-    readonly "network": EffectNetworkNetwork;
-}
-
-export interface EffectNetworkNetwork {
-    readonly "before": ReadonlyArray<string>;
+    readonly "network": NetworkRemoval;
 }
 
 export interface EffectObject {
@@ -1705,7 +1872,7 @@ export interface EffectOrder {
 export interface EffectOrderOrder {
     readonly "found": string | null;
     readonly "machine": ProviderImpact | null;
-    readonly "object": Recorded;
+    readonly "object": ObjectReference;
 }
 
 export interface EffectRecords {
@@ -1718,18 +1885,16 @@ export interface EffectStorage {
 
 export interface EffectStorageStorage {
     readonly "data": ReadonlyArray<string>;
+    readonly "identities": ReadonlyArray<readonly [string, string]>;
     readonly "volumes": ReadonlyArray<readonly [MountPoint, Retained]>;
 }
 
 export type EffectUnits = "units";
 
-export interface Emptying {
-    readonly "docker": DockerStanding;
-    readonly "paths": ReadonlyArray<string>;
-    readonly "units": ReadonlyArray<string>;
-}
+export type Encoding = "text" | "secret" | "port" | "flag" | "integer";
 
 export interface Endpoint {
+    readonly "database"?: string | null;
     readonly "host": string;
     readonly "port": number;
     readonly "private": boolean | null;
@@ -1737,16 +1902,51 @@ export interface Endpoint {
     readonly "tls": boolean | null;
 }
 
-export interface EndpointSample {
-    readonly "endpoint": string;
-    readonly "identity": ServiceIdentity;
-    readonly "observed": string;
-    readonly "outcome": ReadingOfBatch;
-    readonly "refused"?: ReadonlyArray<string>;
-    readonly "target": string;
+export type Enforcement = "supported" | "requested" | "unsupported";
+
+export interface Entry {
+    readonly "archive": Archive;
+    readonly "change": EntryChange;
+    readonly "data": Data;
+    readonly "formerArchives"?: ReadonlyArray<FormerArchive>;
+    readonly "machine": string;
+    readonly "owners": ReadonlyArray<string>;
+    readonly "recovery"?: string | null;
 }
 
-export type Enforcement = "supported" | "requested" | "unsupported";
+export type EntryChange = EntryChangePostgres | EntryChangeKeyValue | EntryChangeBucket | EntryChangeVolume;
+
+export interface EntryChangeBucket {
+    readonly "kind": "bucket";
+    readonly "restore": BucketRestore;
+}
+
+export interface EntryChangeKeyValue {
+    readonly "archivedKeys": number | bigint;
+    readonly "currentKeys": number | bigint;
+    readonly "engine": EntryChangeKeyValueEngine;
+    readonly "kind": "keyValue";
+    readonly "volume": Retained;
+}
+
+export type EntryChangeKeyValueEngine = "valkey" | "redis";
+
+export interface EntryChangePostgres {
+    readonly "bytes": number | bigint;
+    readonly "kind": "postgres";
+    readonly "limit": number;
+    readonly "objects": ReadonlyArray<ObjectDifference>;
+    readonly "oid": number;
+    readonly "reader": ArchiveReader;
+    readonly "requiredBytes": number | bigint;
+    readonly "sourceSystem": number | bigint;
+    readonly "system": number | bigint;
+}
+
+export interface EntryChangeVolume {
+    readonly "kind": "volume";
+    readonly "volume": Retained;
+}
 
 export interface Environment {
     readonly "addresses": ReadonlyArray<ReservedAddress>;
@@ -1755,9 +1955,10 @@ export interface Environment {
     readonly "backup"?: Backups | null;
     readonly "billingExports": Readonly<Record<string, string>>;
     readonly "collection"?: Collection | null;
-    readonly "containers": ReadonlyArray<Container>;
+    readonly "containers": ReadonlyArray<EnvironmentContainersContainer>;
     readonly "daemons": ReadonlyArray<EnvironmentDaemonsDaemon>;
     readonly "disks": ReadonlyArray<EnvironmentDisksDisk>;
+    readonly "grants": ReadonlyArray<Grant>;
     readonly "hosted": ReadonlyArray<HostedService>;
     readonly "id": string;
     readonly "images": ReadonlyArray<MachineImage>;
@@ -1786,15 +1987,42 @@ export interface Environment {
     readonly "zone"?: HostnameZone | null;
 }
 
+export interface EnvironmentContainersContainer {
+    readonly "adopt"?: string | null;
+    readonly "after"?: ReadonlyArray<string>;
+    readonly "aliases"?: ReadonlyArray<string>;
+    readonly "command"?: ReadonlyArray<string> | null;
+    readonly "cpus"?: number | null;
+    readonly "env": Readonly<Record<string, Expression>>;
+    readonly "existing"?: string | null;
+    readonly "files"?: Readonly<Record<string, EnvironmentContainersContainerFilesValue>>;
+    readonly "id": string;
+    readonly "image": string;
+    readonly "keep": Lifecycle;
+    readonly "keepRunning"?: boolean;
+    readonly "lifetime": Lifetime;
+    readonly "logs": Logs;
+    readonly "mark"?: string | null;
+    readonly "memory"?: string | null;
+    readonly "mounts"?: Readonly<Record<string, string>>;
+    readonly "port"?: number | null;
+    readonly "protect"?: boolean;
+    readonly "run": Run;
+    readonly "timeout"?: string | null;
+}
+
+export type EnvironmentContainersContainerFilesValue = Expression | ProgramFile;
+
 export interface EnvironmentDaemonsDaemon {
     readonly "adopt"?: string | null;
-    readonly "after": ReadonlyArray<string>;
+    readonly "after"?: ReadonlyArray<string>;
     readonly "aliases"?: ReadonlyArray<string>;
     readonly "binary": Binary;
     readonly "command": ReadonlyArray<string>;
     readonly "cwd"?: string | null;
-    readonly "env": Readonly<Record<string, ProgramValue>>;
+    readonly "env": Readonly<Record<string, Expression>>;
     readonly "existing"?: string | null;
+    readonly "files"?: Readonly<Record<string, EnvironmentDaemonsDaemonFilesValue>>;
     readonly "id": string;
     readonly "keep": EnvironmentDaemonsDaemonKeepSupervision;
     readonly "limits": Limits;
@@ -1802,14 +2030,17 @@ export interface EnvironmentDaemonsDaemon {
     readonly "mark"?: string | null;
     readonly "protect"?: boolean;
     readonly "schedule"?: Schedule | null;
-    readonly "scope": DaemonScope | null;
+    readonly "scope": Scope | null;
     readonly "timeout"?: string | null;
     readonly "user"?: string | null;
 }
 
+export type EnvironmentDaemonsDaemonFilesValue = Expression | ProgramFile;
+
 export interface EnvironmentDaemonsDaemonKeepSupervision {
     readonly "attempts": Attempts;
     readonly "ready"?: Readiness | null;
+    readonly "reload"?: ServiceReload | null;
     readonly "restart": Restart | null;
     readonly "start": Start | null;
     readonly "stop": Stop;
@@ -1903,6 +2134,9 @@ export interface EnvironmentVolumesVolume {
 }
 
 export interface ErrorGroup {
+    readonly "baseline": number | bigint | null;
+    readonly "checkout"?: string | null;
+    readonly "container"?: string | null;
     readonly "deployment"?: string | null;
     readonly "environment": string | null;
     readonly "file": string | null;
@@ -1920,11 +2154,18 @@ export interface ErrorGroup {
     readonly "message": string | null;
     readonly "name": string | null;
     readonly "namespace": string | null;
+    readonly "process"?: string | null;
     readonly "resource": Readonly<Record<string, JsonValue>>;
     readonly "service": string | null;
+    readonly "session"?: string | null;
     readonly "severity": number | null;
     readonly "span_events": number | bigint;
     readonly "version"?: string | null;
+}
+
+export interface Estimate {
+    readonly "priceWarnings"?: ReadonlyArray<string>;
+    readonly "prices": ReadonlyArray<OfferPricesPrice>;
 }
 
 export interface Exclusion {
@@ -1933,11 +2174,11 @@ export interface Exclusion {
     readonly "resource": string;
 }
 
-export type ExclusionReason = "hosted-postgres" | "object-storage" | "retained-service" | "retained-volume" | "occupied";
+export type ExclusionReason = "hosted-postgres" | "object-storage" | "retained-service" | "retained-volume" | "occupied" | "endpoint";
 
 export interface ExecInput {
-    readonly "app": string;
     readonly "command": ReadonlyArray<string>;
+    readonly "program": string;
     readonly "stdin"?: string | null;
 }
 
@@ -1968,6 +2209,14 @@ export interface Expired {
     readonly "version"?: string | null;
 }
 
+export type Expiry = ExpiryName | ExpiryAt;
+
+export interface ExpiryAt {
+    readonly "at": string;
+}
+
+export type ExpiryName = "scheduled" | "never";
+
 export interface Export {
     readonly "accepted": number | bigint;
     readonly "failures": ReadonlyArray<ExportFailure>;
@@ -1985,6 +2234,53 @@ export interface Exposure {
     readonly "machine": string;
     readonly "private": ReadonlyArray<string>;
     readonly "public": ReadonlyArray<string>;
+}
+
+export type Expression = ExpressionOutput | ExpressionSecret | ExpressionLocalValue | ExpressionJoin | ExpressionJson | ExpressionToml | ExpressionBase64 | SettingValue;
+
+export interface ExpressionBase64 {
+    readonly "base64": ExpressionBase64Base64;
+}
+
+export interface ExpressionBase64Base64 {
+    readonly "value": Expression;
+}
+
+export interface ExpressionJoin {
+    readonly "join": Join;
+}
+
+export interface ExpressionJson {
+    readonly "json": ExpressionJsonJson;
+}
+
+export interface ExpressionJsonJson {
+    readonly "value": Tree | null;
+}
+
+export interface ExpressionLocalValue {
+    readonly "localValue": LocalValue;
+}
+
+export interface ExpressionOutput {
+    readonly "output": ExpressionOutput2;
+}
+
+export interface ExpressionOutput2 {
+    readonly "field": Property;
+    readonly "from": string;
+}
+
+export interface ExpressionSecret {
+    readonly "secret": Secret;
+}
+
+export interface ExpressionToml {
+    readonly "toml": ExpressionTomlToml;
+}
+
+export interface ExpressionTomlToml {
+    readonly "value": Tree | null;
 }
 
 export type Extension = string | ExtensionVersion;
@@ -2006,6 +2302,47 @@ export interface ExtensionIndex {
 export interface ExtensionVersion {
     readonly "name": string;
     readonly "version": string;
+}
+
+export interface ExternalEndpoint {
+    readonly "account"?: string | null;
+    readonly "fields": ExternalEndpointFields;
+    readonly "owner": string;
+    readonly "schema": SchemaAuthority;
+}
+
+export interface ExternalEndpointFields {
+    readonly "accessKeyId"?: Expression;
+    readonly "app"?: Expression;
+    readonly "audience"?: Expression;
+    readonly "authority"?: Expression;
+    readonly "bucket"?: Expression;
+    readonly "callback"?: Expression;
+    readonly "clientId"?: Expression;
+    readonly "clientSecret"?: Expression;
+    readonly "database"?: Expression;
+    readonly "discoveryUrl"?: Expression;
+    readonly "endpoint"?: Expression;
+    readonly "forcePathStyle"?: Expression;
+    readonly "host"?: Expression;
+    readonly "issuer"?: Expression;
+    readonly "jwksUrl"?: Expression;
+    readonly "name"?: Expression;
+    readonly "password"?: Expression;
+    readonly "poolUrl"?: Expression;
+    readonly "port"?: Expression;
+    readonly "prefix"?: Expression;
+    readonly "publicUrl"?: Expression;
+    readonly "readUrl"?: Expression;
+    readonly "region"?: Expression;
+    readonly "requestChecksumCalculation"?: Expression;
+    readonly "scopes"?: Expression;
+    readonly "secretAccessKey"?: Expression;
+    readonly "store"?: Expression;
+    readonly "tls"?: Expression;
+    readonly "url"?: Expression;
+    readonly "user"?: Expression;
+    readonly "value"?: Expression;
 }
 
 export interface Failure<T> {
@@ -2046,7 +2383,9 @@ export interface Filesystem {
 
 export interface Firewall {
     readonly "blocked": ReadonlyArray<readonly [IngressRule, string]>;
+    readonly "exposes_machines"?: boolean;
     readonly "ingress": ReadonlyArray<IngressRule>;
+    readonly "internet_gateway"?: string | null;
     readonly "subnets": ReadonlyArray<IpNet> | null;
     readonly "undecoded": ReadonlyArray<string>;
     readonly "unmanaged": ReadonlyArray<IngressRule>;
@@ -2072,19 +2411,28 @@ export interface ForgetReportReceipt {
 export interface Forgotten {
     readonly "environment": string;
     readonly "id": string;
-    readonly "removed": ReadonlyArray<RetainedDatabase>;
+    readonly "removed": ReadonlyArray<FormerDatabase>;
+}
+
+export interface FormerArchive {
+    readonly "id": string;
+    readonly "keepUntil": string;
 }
 
 export interface FormerData {
     readonly "backend": string;
+    readonly "entries": ReadonlyArray<Entry>;
     readonly "environment": string;
     readonly "id": string;
     readonly "keepUntil": string;
-    readonly "resources"?: ReadonlyArray<DataRestoration>;
-    readonly "restores": ReadonlyArray<Restoring>;
-    readonly "retained": ReadonlyArray<RetainedDatabase>;
+    readonly "retained": ReadonlyArray<FormerDatabase>;
     readonly "scope": RestoreScope;
     readonly "store": Store;
+}
+
+export interface FormerDatabase {
+    readonly "data": Data;
+    readonly "location": string;
 }
 
 export type GenerateInput = Record<string, never>;
@@ -2107,8 +2455,10 @@ export interface GithubEngineRelease {
 
 export interface GithubPreviewPolicy {
     readonly "applicationSecrets"?: SecretSource | null;
+    readonly "data"?: string | null;
     readonly "environment": string;
     readonly "lifetime": string;
+    readonly "schedules": boolean;
 }
 
 export type Goal = "running" | "domains" | "machines";
@@ -2147,6 +2497,13 @@ export interface GoogleZone {
     readonly "protect"?: boolean;
 }
 
+export interface Grant {
+    readonly "access": Access;
+    readonly "fields": ReadonlyArray<Property>;
+    readonly "from": string;
+    readonly "to": ReadonlyArray<string>;
+}
+
 export type GroupChange = "applied" | "absent" | "busy" | "held_dead_letters";
 
 export interface GroupStatistics {
@@ -2160,6 +2517,11 @@ export interface GroupStatistics {
     readonly "paused": boolean;
     readonly "position": number | bigint;
     readonly "stream": string;
+}
+
+export interface GuestDevice {
+    readonly "links": ReadonlyArray<string>;
+    readonly "serials": ReadonlyArray<string>;
 }
 
 export interface Heartbeat {
@@ -2217,7 +2579,7 @@ export interface HoldingsDatabasesDatabasesSurvey {
 }
 
 export interface HoldingsDatabasesDatabasesSurveyResourcesSurveyed {
-    readonly "declared"?: ReadonlyArray<readonly [string, Standing]>;
+    readonly "declared"?: ReadonlyArray<readonly [string, SyncStatus]>;
     readonly "failure"?: string | null;
     readonly "holder": Holder;
     readonly "identity": Identity;
@@ -2250,7 +2612,7 @@ export interface HoldingsNetworksNetworksNetworksSurvey {
 }
 
 export interface HoldingsNetworksNetworksNetworksSurveyResourcesSurveyed {
-    readonly "declared"?: ReadonlyArray<readonly [string, Standing]>;
+    readonly "declared"?: ReadonlyArray<readonly [string, SyncStatus]>;
     readonly "failure"?: string | null;
     readonly "holder": Holder;
     readonly "identity": Identity;
@@ -2271,7 +2633,7 @@ export interface HoldingsNetworksNetworksSubnetsSurvey {
 }
 
 export interface HoldingsNetworksNetworksSubnetsSurveyResourcesSurveyed {
-    readonly "declared"?: ReadonlyArray<readonly [string, Standing]>;
+    readonly "declared"?: ReadonlyArray<readonly [string, SyncStatus]>;
     readonly "failure"?: string | null;
     readonly "holder": Holder;
     readonly "identity": Identity;
@@ -2299,7 +2661,7 @@ export interface HoldingsZonesZonesSurvey {
 }
 
 export interface HoldingsZonesZonesSurveyResourcesSurveyed {
-    readonly "declared"?: ReadonlyArray<readonly [string, Standing]>;
+    readonly "declared"?: ReadonlyArray<readonly [string, SyncStatus]>;
     readonly "failure"?: string | null;
     readonly "holder": Holder;
     readonly "identity": Identity;
@@ -2312,9 +2674,14 @@ export interface HoldingsZonesZonesSurveyResourcesSurveyed {
     readonly "revision"?: string | null;
 }
 
+export interface HostCleanup {
+    readonly "engine": Uninstall;
+    readonly "settings": ReadonlyArray<HostSetting>;
+}
+
 export interface HostFile {
     readonly "content": string;
-    readonly "mode": number;
+    readonly "mode": string;
 }
 
 export type HostIdentity = HostIdentityHostKey | HostIdentityHostAuthority;
@@ -2337,7 +2704,7 @@ export interface HostResources {
 }
 
 export interface HostSample {
-    readonly "activity": Activity;
+    readonly "activity": PlanNamedMachinesMachineHostObservationActivity;
     readonly "architecture": string;
     readonly "bootId": ReadingOfUuid;
     readonly "cpus": ReadingOfNonZeroU32;
@@ -2355,6 +2722,8 @@ export interface HostSamplePressure {
     readonly "io"?: ReadingOfPressure;
     readonly "memory"?: ReadingOfPressure;
 }
+
+export type HostSetting = "firewall" | "sysctls";
 
 export type HostedService = HostedServiceAwsRds | HostedServiceAzureFlexibleServer | HostedServiceGoogleCloudSql | HostedServiceDigitaloceanPostgres | HostedServiceAwsObjectStorage | HostedServiceDigitaloceanSpaces | HostedServiceCloudflareObjectStorage;
 
@@ -2454,6 +2823,13 @@ export interface Import {
     readonly "releases": ReadonlyArray<Deployment>;
 }
 
+export interface ImportReport {
+    readonly "access"?: Access | null;
+    readonly "fields": ReadonlyArray<Property>;
+    readonly "missing"?: MissingImport | null;
+    readonly "object"?: string | null;
+}
+
 export type IncusEndpoint = IncusEndpointUnix | IncusEndpointHttps;
 
 export interface IncusEndpointHttps {
@@ -2510,6 +2886,7 @@ export interface InitInstallation {
     readonly "backend": string;
     readonly "domain": string | null;
     readonly "environment": string | null;
+    readonly "excluded": ReadonlyArray<string>;
     readonly "file": string;
     readonly "skipped": Readonly<Record<string, string>>;
 }
@@ -2518,6 +2895,74 @@ export interface Input {
     readonly "name": string;
     readonly "output": Output;
     readonly "producer": string;
+}
+
+export type InputSource = InputSourceOutput | InputSourceSecret;
+
+export interface InputSourceOutput {
+    readonly "output": ExpressionOutput2;
+}
+
+export interface InputSourceSecret {
+    readonly "secret": string;
+}
+
+export interface Inputs {
+    readonly "files"?: Readonly<Record<string, InputsFilesInput>>;
+    readonly "variables"?: Readonly<Record<string, InputsFilesInput>>;
+}
+
+export type InputsFilesInput = InputsFilesInputKnown | InputsFilesInputPrivate | InputsFilesInputPending | InputsFilesInputNull | InputsFilesInputFailed | InputsFilesInputVaries;
+
+export interface InputsFilesInputFailed {
+    readonly "content"?: string | null;
+    readonly "declared": string;
+    readonly "reason": string;
+    readonly "sources"?: ReadonlyArray<InputSource>;
+    readonly "state": "failed";
+    readonly "type": Encoding;
+}
+
+export interface InputsFilesInputKnown {
+    readonly "content"?: string | null;
+    readonly "declared": string;
+    readonly "sources"?: ReadonlyArray<InputSource>;
+    readonly "state": "known";
+    readonly "type": Encoding;
+    readonly "value"?: SettingValue | null;
+}
+
+export interface InputsFilesInputNull {
+    readonly "content"?: string | null;
+    readonly "declared": string;
+    readonly "sources"?: ReadonlyArray<InputSource>;
+    readonly "state": "null";
+    readonly "type": Encoding;
+}
+
+export interface InputsFilesInputPending {
+    readonly "content"?: string | null;
+    readonly "declared": string;
+    readonly "needs": Readonly<Record<string, ReadonlyArray<string>>>;
+    readonly "sources"?: ReadonlyArray<InputSource>;
+    readonly "state": "pending";
+    readonly "type": Encoding;
+}
+
+export interface InputsFilesInputPrivate {
+    readonly "content"?: string | null;
+    readonly "declared": string;
+    readonly "sources"?: ReadonlyArray<InputSource>;
+    readonly "state": "private";
+    readonly "type": Encoding;
+}
+
+export interface InputsFilesInputVaries {
+    readonly "content"?: string | null;
+    readonly "declared": string;
+    readonly "sources"?: ReadonlyArray<InputSource>;
+    readonly "state": "varies";
+    readonly "type": Encoding;
 }
 
 export interface Inspection {
@@ -2538,7 +2983,7 @@ export interface InspectionHoldersHolder {
 
 export interface Installation {
     readonly "machine": string | null;
-    readonly "scope": DaemonScope;
+    readonly "scope": Scope;
     readonly "status"?: ServiceStatus | null;
     readonly "supervisor": Manager;
     readonly "unit": string;
@@ -2644,7 +3089,7 @@ export interface InventoryDisksSurvey {
 }
 
 export interface InventoryDisksSurveyResourcesSurveyed {
-    readonly "declared"?: ReadonlyArray<readonly [string, Standing]>;
+    readonly "declared"?: ReadonlyArray<readonly [string, SyncStatus]>;
     readonly "failure"?: string | null;
     readonly "holder": Holder;
     readonly "identity": Identity;
@@ -2665,7 +3110,7 @@ export interface InventoryImagesSurvey {
 }
 
 export interface InventoryImagesSurveyResourcesSurveyed {
-    readonly "declared"?: ReadonlyArray<readonly [string, Standing]>;
+    readonly "declared"?: ReadonlyArray<readonly [string, SyncStatus]>;
     readonly "failure"?: string | null;
     readonly "holder": Holder;
     readonly "identity": Identity;
@@ -2691,7 +3136,7 @@ export interface InventoryMachinesSurvey {
 }
 
 export interface InventoryMachinesSurveyResourcesSurveyed {
-    readonly "declared"?: ReadonlyArray<readonly [string, Standing]>;
+    readonly "declared"?: ReadonlyArray<readonly [string, SyncStatus]>;
     readonly "failure"?: string | null;
     readonly "holder": Holder;
     readonly "identity": Identity;
@@ -2728,7 +3173,7 @@ export interface InventorySnapshotsSurvey {
 }
 
 export interface InventorySnapshotsSurveyResourcesSurveyed {
-    readonly "declared"?: ReadonlyArray<readonly [string, Standing]>;
+    readonly "declared"?: ReadonlyArray<readonly [string, SyncStatus]>;
     readonly "failure"?: string | null;
     readonly "holder": Holder;
     readonly "identity": Identity;
@@ -2748,21 +3193,6 @@ export interface IpForwarding {
 }
 
 export type IpNet = string;
-
-export interface Job {
-    readonly "environment"?: JobEnvironment | null;
-    readonly "if": string;
-    readonly "needs"?: ReadonlyArray<string>;
-    readonly "outputs"?: Readonly<Record<string, string>>;
-    readonly "permissions": Readonly<Record<string, string>>;
-    readonly "runs-on": string;
-    readonly "steps": ReadonlyArray<JsonValue>;
-}
-
-export interface JobEnvironment {
-    readonly "deployment"?: boolean | null;
-    readonly "name": string;
-}
 
 export type JobStatus = JobStatusPending | JobStatusCompleted | JobStatusFailed | JobStatusCancelled;
 
@@ -2800,9 +3230,26 @@ export interface JobStatusPendingPending {
     readonly "leased": boolean;
 }
 
+export interface Join {
+    readonly "parts": ReadonlyArray<Expression>;
+}
+
 export type JsonType = "object" | "array" | "string" | "number" | "integer" | "boolean" | "null";
 
-export type Language = "typescript" | "python";
+export interface Keyspace {
+    readonly "avg_ttl": number | bigint;
+    readonly "expires": number | bigint;
+    readonly "hashes_with_expiring_fields": number | bigint;
+    readonly "keys": number | bigint;
+}
+
+export interface Kv {
+    readonly "aliases"?: ReadonlyArray<string>;
+    readonly "copies"?: Copies | null;
+    readonly "protect"?: boolean;
+}
+
+export type Language = "typescript" | "python" | "csharp" | "rust";
 
 export interface Latency {
     readonly "failed": number | bigint;
@@ -2820,10 +3267,10 @@ export interface LatencyChange {
 }
 
 export interface Launch {
+    readonly "endpoint": string | null;
     readonly "id": string | null;
     readonly "image": string;
     readonly "name": string;
-    readonly "outcome": Outcome;
     readonly "port": number | null;
     readonly "predecessor": string | null;
     readonly "reference": string;
@@ -2832,6 +3279,7 @@ export interface Launch {
 
 export interface Lifecycle {
     readonly "ready"?: Ready | null;
+    readonly "reload"?: Reload | null;
     readonly "stop": Stop;
 }
 
@@ -2844,6 +3292,13 @@ export interface LifetimeExpiring {
 export interface LifetimeExpiringExpiring {
     readonly "renew"?: boolean;
     readonly "time": string;
+}
+
+export interface Limit {
+    readonly "fresh_for": Duration;
+    readonly "held": Duration;
+    readonly "side": Side;
+    readonly "value": number;
 }
 
 export interface Limits {
@@ -2863,11 +3318,26 @@ export interface Listed {
     readonly "previews": ReadonlyArray<Summary>;
 }
 
+export type Listing = ListingMachine | ListingAsset | ListingDatabase;
+
+export interface ListingAsset {
+    readonly "asset": Estimate;
+}
+
+export interface ListingDatabase {
+    readonly "database": Offer;
+}
+
+export interface ListingMachine {
+    readonly "machine": Offering;
+}
+
 export interface Local {
-    readonly "containers": ReadonlyArray<Container>;
+    readonly "containers": ReadonlyArray<EnvironmentContainersContainer>;
     readonly "daemons": ReadonlyArray<EnvironmentDaemonsDaemon>;
     readonly "docker": LocalDocker;
     readonly "instances": ReadonlyArray<Instance>;
+    readonly "overrides": ReadonlyArray<Override>;
     readonly "postgres": Readonly<Record<string, SettingValue>>;
     readonly "secrets"?: SecretSource | null;
     readonly "selfHosted": ReadonlyArray<SelfHostedService>;
@@ -2880,9 +3350,9 @@ export interface LocalDocker {
     readonly "start"?: "login" | null;
 }
 
-export interface LocalVolume {
-    readonly "archive": string | null;
-    readonly "owner": string;
+export interface LocalValue {
+    readonly "local": Expression;
+    readonly "value": Expression;
 }
 
 export interface Location {
@@ -2905,22 +3375,10 @@ export interface LockActivity {
 }
 
 export interface LockWait {
-    readonly "blocker": LockWaitBlockerSession | null;
+    readonly "blocker": Session | null;
     readonly "blockers": number | bigint;
     readonly "has_prepared_blocker": boolean;
     readonly "waited": number;
-}
-
-export interface LockWaitBlockerSession {
-    readonly "application": string | null;
-    readonly "database": string | null;
-    readonly "kind": string;
-    readonly "pid": number;
-    readonly "role": string | null;
-    readonly "state": string;
-    readonly "statement": number | null;
-    readonly "transaction": number | null;
-    readonly "wait_event_type": string;
 }
 
 export type LogSeverity = "trace" | "debug" | "info" | "warn" | "error" | "fatal";
@@ -2951,8 +3409,9 @@ export interface Machine {
     readonly "private": ReadonlyArray<string>;
     readonly "public": ReadonlyArray<string>;
     readonly "removal": Removal;
-    readonly "size": string;
+    readonly "size"?: string | null;
     readonly "state": string;
+    readonly "temporary_disk"?: boolean;
     readonly "vcpus"?: number | null;
 }
 
@@ -2994,33 +3453,46 @@ export interface MachineImage {
 }
 
 export interface MachineSample {
-    readonly "attempted": string;
-    readonly "containers": ReadingOfContainerSamples;
-    readonly "host"?: ReadingOfHostSample | null;
-    readonly "readings"?: ReadonlyArray<MachineSampleReadingsReading>;
+    readonly "host": MachineSampleHostReading;
+    readonly "readings": ReadonlyArray<MachineSampleHostReading>;
 }
 
-export interface MachineSampleReadingsReading {
+export interface MachineSampleHostReading {
     readonly "attributes"?: ReadonlyArray<JsonValue>;
+    readonly "checkout"?: string | null;
+    readonly "container"?: string | null;
     readonly "deployment"?: string | null;
     readonly "environment": string | null;
     readonly "failure"?: string | null;
     readonly "host"?: string | null;
     readonly "instance"?: string | null;
-    readonly "metrics"?: ReadonlyArray<JsonValue>;
     readonly "namespace": string | null;
     readonly "observed": string;
+    readonly "process"?: string | null;
+    readonly "sample"?: Sample | null;
     readonly "service": string | null;
+    readonly "session"?: string | null;
     readonly "source": string;
     readonly "version"?: string | null;
 }
 
-export interface MachineStatus {
+export type MachineStatus = MachineStatusMoved | MachineStatusEnrolled | MachineStatusReported;
+
+export interface MachineStatusEnrolled {
+    readonly "requested": string | null;
+    readonly "state": "enrolled";
+}
+
+export interface MachineStatusMoved {
+    readonly "state": "moved";
+}
+
+export interface MachineStatusReported {
     readonly "active": boolean;
-    readonly "desiredVersion": string | null;
-    readonly "installed": boolean;
-    readonly "lastSeen": string | null;
-    readonly "version": string | null;
+    readonly "lastSeen": string;
+    readonly "requested": string | null;
+    readonly "state": "reported";
+    readonly "version": string;
 }
 
 export interface MaintainInput {
@@ -3115,16 +3587,21 @@ export interface MeshTailscaleTailnetTailscaleTailnet {
 }
 
 export interface Message {
-    readonly "anyOf"?: ReadonlyArray<Message> | null;
+    readonly "$defs": Readonly<Record<string, Subschema>>;
+    readonly "$ref"?: string | null;
+    readonly "additionalProperties"?: MessageAdditionalProperties | null;
+    readonly "anyOf"?: ReadonlyArray<Subschema> | null;
     readonly "const"?: SettingValue | null;
     readonly "description"?: string | null;
     readonly "enum"?: ReadonlyArray<SettingValue> | null;
-    readonly "items"?: Message | null;
-    readonly "oneOf"?: ReadonlyArray<Message> | null;
-    readonly "properties"?: Readonly<Record<string, Message>> | null;
+    readonly "items"?: Subschema | null;
+    readonly "oneOf"?: ReadonlyArray<Subschema> | null;
+    readonly "properties"?: Readonly<Record<string, Subschema>> | null;
     readonly "required": ReadonlyArray<string>;
     readonly "type"?: JsonType | null;
 }
+
+export type MessageAdditionalProperties = boolean | Subschema;
 
 export type MessageBinding = MessageBindingStored | MessageBindingForwarded;
 
@@ -3151,7 +3628,7 @@ export interface MetricsCollection {
     readonly "environment": string;
     readonly "machines": Readonly<Record<string, MachineSample>>;
     readonly "namespace": string;
-    readonly "prometheus": ReadonlyArray<EndpointSample>;
+    readonly "prometheus": ReadonlyArray<MachineSampleHostReading>;
 }
 
 export interface MetricsInput {
@@ -3162,6 +3639,11 @@ export interface MetricsInput {
 }
 
 export type MissedTimes = "newest" | "all" | "skip";
+
+export interface MissingImport {
+    readonly "contract": string;
+    readonly "reason": Absence;
+}
 
 export interface Monitoring {
     readonly "disabled": ReadonlyArray<DefaultAlert>;
@@ -3175,12 +3657,6 @@ export interface Monitoring {
 export interface MountPoint {
     readonly "path": string;
     readonly "replica": Replica;
-}
-
-export interface MovedPort {
-    readonly "from": number;
-    readonly "instance": string;
-    readonly "port": number;
 }
 
 export interface Nat {
@@ -3306,6 +3782,10 @@ export interface NetworkProviderGoogleVpcGoogleVpc {
     readonly "project": string;
 }
 
+export interface NetworkRemoval {
+    readonly "before": ReadonlyArray<string>;
+}
+
 export type NextHop = NextHopAddress | NextHopInterface | NextHopInternetGateway | NextHopMachine | NextHopNatGateway | NextHopPeering;
 
 export interface NextHopAddress {
@@ -3335,12 +3815,12 @@ export interface NextHopPeering {
 export interface NodePackage {
     readonly "build"?: ReadonlyArray<string> | null;
     readonly "cache": ReadonlyArray<string>;
-    readonly "env": Readonly<Record<string, string>>;
+    readonly "env": Readonly<Record<string, Expression>>;
     readonly "images"?: BuildImages | null;
     readonly "includeWorkspaceRoot": boolean;
     readonly "packages"?: SystemPackages | null;
     readonly "path": string;
-    readonly "secrets": ReadonlyArray<string>;
+    readonly "secrets": Readonly<Record<string, Expression>>;
 }
 
 export interface ObjectDifference {
@@ -3350,6 +3830,13 @@ export interface ObjectDifference {
 }
 
 export type ObjectProperty = "contentType" | "contentEncoding" | "contentDisposition" | "contentLanguage" | "cacheControl" | "expires" | "websiteRedirect" | "userMetadata" | "tags" | "versionId" | "lastModified" | "retention" | "legalHold" | "eventHold";
+
+export interface ObjectReference {
+    readonly "account"?: string | null;
+    readonly "identity": Identity;
+    readonly "owner"?: string | null;
+    readonly "scope"?: NativeScope | null;
+}
 
 export interface ObjectStorage {
     readonly "credential"?: string | null;
@@ -3372,10 +3859,10 @@ export interface ObjectiveReport {
     readonly "availability": number | null;
     readonly "budget_consumed": number;
     readonly "measured": BurnRateStateLongAvailability;
-    readonly "met": boolean | null;
     readonly "objective": ServiceLevelObjective;
     readonly "outages": ReadonlyArray<Outage>;
     readonly "probe": ProbeIdentity;
+    readonly "state": AlertState;
     readonly "through": string;
 }
 
@@ -3407,11 +3894,10 @@ export interface Occurrence {
     readonly "acknowledged": string | null;
     readonly "alert": AlertIdentity;
     readonly "evidence": JsonValue;
-    readonly "firing": boolean | null;
     readonly "occurrence": string;
     readonly "opened": string;
-    readonly "recovered": string | null;
     readonly "severity": Severity;
+    readonly "state": AlertState;
     readonly "through": string;
 }
 
@@ -3422,7 +3908,7 @@ export interface Offer {
     readonly "memoryBytes": number | bigint | null;
     readonly "notes"?: ReadonlyArray<string>;
     readonly "priceWarnings"?: ReadonlyArray<string>;
-    readonly "prices"?: ReadonlyArray<OfferPricesPrice>;
+    readonly "prices": ReadonlyArray<OfferPricesPrice>;
     readonly "replicas": boolean | null;
     readonly "restrictions"?: ReadonlyArray<Restriction>;
     readonly "storage": ReadonlyArray<string>;
@@ -3493,6 +3979,20 @@ export interface OfferingLocationsLocationZone {
     readonly "region": string | null;
 }
 
+export type Omitted = OmittedRecords | OmittedBefore;
+
+export interface OmittedBefore {
+    readonly "kind": "before";
+    readonly "value": number | bigint;
+}
+
+export interface OmittedRecords {
+    readonly "kind": "records";
+    readonly "value": number | bigint;
+}
+
+export type OnChange = "restart" | "reload" | "none";
+
 export type OperationResult<T> = OperationResultCompleted<T> | OperationResultFailed<T>;
 
 export interface OperationResultCompleted<T> {
@@ -3511,7 +4011,7 @@ export interface Order {
     readonly "offering": HostedService;
     readonly "point": Point;
     readonly "region": string | null;
-    readonly "source": Recorded;
+    readonly "source": ObjectReference;
     readonly "sources": ReadonlyArray<Source> | null;
 }
 
@@ -3525,6 +4025,13 @@ export interface Origin {
     readonly "adopt"?: string | null;
     readonly "existing"?: string | null;
     readonly "mark"?: string | null;
+}
+
+export interface Original {
+    readonly "connected": ReadonlyArray<Connection>;
+    readonly "first": string;
+    readonly "last": string;
+    readonly "waited": string;
 }
 
 export type OsString = OsStringUnix | OsStringWindows;
@@ -3558,16 +4065,9 @@ export interface OutboxStatistics {
     readonly "queue": string;
 }
 
-export type Outcome = OutcomeCompleted | OutcomeReady;
-
-export type OutcomeCompleted = "completed";
-
-export interface OutcomeReady {
-    readonly "ready": OutcomeReadyReady;
-}
-
-export interface OutcomeReadyReady {
-    readonly "endpoint": string | null;
+export interface Outcome {
+    readonly "settlement": Settlement;
+    readonly "target": Target;
 }
 
 export interface OutdatedIndexes {
@@ -3601,8 +4101,8 @@ export type Overlap = "skip" | "queue" | "allow";
 
 export interface Override {
     readonly "app": string;
-    readonly "resources": Readonly<Record<string, Origin>>;
-    readonly "settings": Readonly<Record<string, SettingValue>>;
+    readonly "resources": Readonly<Record<string, Binding>>;
+    readonly "settings": Readonly<Record<string, Expression>>;
 }
 
 export type Owner = string;
@@ -3617,51 +4117,51 @@ export interface Ownership {
 export interface Package {
     readonly "build"?: ReadonlyArray<string> | null;
     readonly "cache": ReadonlyArray<string>;
-    readonly "env": Readonly<Record<string, string>>;
+    readonly "env": Readonly<Record<string, Expression>>;
     readonly "images"?: BuildImages | null;
     readonly "packages"?: SystemPackages | null;
     readonly "path": string;
-    readonly "secrets": ReadonlyArray<string>;
+    readonly "secrets": Readonly<Record<string, Expression>>;
 }
 
-export type PackageCommand = "refresh" | "configure" | "repair-security" | "security" | "repair-docker" | "docker";
+export type PackageCommand = "refresh" | "security" | "docker";
 
 export interface PageOfErrorGroup {
-    readonly "before": number | bigint | null;
-    readonly "omitted"?: number | bigint | null;
+    readonly "after": number | bigint;
+    readonly "omitted"?: Omitted | null;
     readonly "records": ReadonlyArray<ErrorGroup>;
     readonly "since": string;
     readonly "until": string;
 }
 
-export interface PageOfQueueStatus {
-    readonly "before": number | bigint | null;
-    readonly "omitted"?: number | bigint | null;
-    readonly "records": ReadonlyArray<QueueStatus>;
-    readonly "since": string;
-    readonly "until": string;
-}
-
 export interface PageOfRouteStatistics {
-    readonly "before": number | bigint | null;
-    readonly "omitted"?: number | bigint | null;
+    readonly "after": number | bigint;
+    readonly "omitted"?: Omitted | null;
     readonly "records": ReadonlyArray<RouteStatistics>;
     readonly "since": string;
     readonly "until": string;
 }
 
 export interface PageOfStoredBatch {
-    readonly "before": number | bigint | null;
-    readonly "omitted"?: number | bigint | null;
+    readonly "after": number | bigint;
+    readonly "omitted"?: Omitted | null;
     readonly "records": ReadonlyArray<StoredBatch>;
     readonly "since": string;
     readonly "until": string;
 }
 
 export interface PageOfStoredSeries {
-    readonly "before": number | bigint | null;
-    readonly "omitted"?: number | bigint | null;
+    readonly "after": number | bigint;
+    readonly "omitted"?: Omitted | null;
     readonly "records": ReadonlyArray<StoredSeries>;
+    readonly "since": string;
+    readonly "until": string;
+}
+
+export interface PageOfTrace {
+    readonly "after": number | bigint;
+    readonly "omitted"?: Omitted | null;
+    readonly "records": ReadonlyArray<Trace>;
     readonly "since": string;
     readonly "until": string;
 }
@@ -3777,7 +4277,7 @@ export interface PendingEffect {
 
 export type Period = "second" | "hour" | "day" | "week" | "month" | "year" | "none";
 
-export type Phase = PhaseStarted | PhaseWaiting | PhaseSubmitted | PhaseCompleted | PhaseFailed | PhaseWithheld;
+export type Phase = PhasePreparing | PhaseStarted | PhaseWaiting | PhaseSubmitted | PhaseCompleted | PhaseFailed | PhaseWithheld;
 
 export interface PhaseCompleted {
     readonly "status": "completed";
@@ -3786,6 +4286,10 @@ export interface PhaseCompleted {
 export interface PhaseFailed {
     readonly "failure": Failure<null>;
     readonly "status": "failed";
+}
+
+export interface PhasePreparing {
+    readonly "status": "preparing";
 }
 
 export interface PhaseStarted {
@@ -3800,24 +4304,14 @@ export interface PhaseSubmitted {
 }
 
 export interface PhaseWaiting {
-    readonly "needs": ReadonlyArray<string>;
+    readonly "needs": Readonly<Record<string, Wait>>;
     readonly "retryIn": Duration | null;
     readonly "status": "waiting";
 }
 
 export interface PhaseWithheld {
-    readonly "needs": ReadonlyArray<string>;
+    readonly "needs": Readonly<Record<string, Wait>>;
     readonly "status": "withheld";
-}
-
-export interface Pipeline {
-    readonly "concurrency": Readonly<Record<string, string>>;
-    readonly "defaults": Readonly<Record<string, Readonly<Record<string, string>>>>;
-    readonly "env": Readonly<Record<string, string>>;
-    readonly "jobs": Readonly<Record<string, Job>>;
-    readonly "name": string;
-    readonly "on": Readonly<Record<string, JsonValue>>;
-    readonly "permissions": Readonly<Record<string, string>>;
 }
 
 export interface Place {
@@ -3849,7 +4343,7 @@ export interface PlanInput {
 
 export interface PlanLocal {
     readonly "applications": Readonly<Record<string, Application>>;
-    readonly "awaitingRestore"?: Readonly<Record<string, ReadonlyArray<string>>>;
+    readonly "awaitingRestore"?: Readonly<Record<string, Readonly<Record<string, Wait>>>>;
     readonly "backend": string;
     readonly "changes": ReadonlyArray<Change> | null;
     readonly "containers": ReadonlyArray<Container>;
@@ -3858,6 +4352,8 @@ export interface PlanLocal {
     readonly "environment": string;
     readonly "exec": Readonly<Record<string, ReadonlyArray<string>>>;
     readonly "failures"?: ReadonlyArray<string>;
+    readonly "imports"?: Readonly<Record<string, ImportReport>>;
+    readonly "inputs"?: Readonly<Record<string, Inputs>>;
     readonly "instances": Readonly<Record<string, Service>>;
     readonly "observed": Readonly<Record<string, ObservedContainer>> | null;
     readonly "scope": "local";
@@ -3867,7 +4363,7 @@ export interface PlanLocal {
 export interface PlanNamed {
     readonly "applications": Readonly<Record<string, Application>>;
     readonly "assets"?: ReadonlyArray<readonly [string, Observation | null]>;
-    readonly "awaitingRestore"?: Readonly<Record<string, ReadonlyArray<string>>>;
+    readonly "awaitingRestore"?: Readonly<Record<string, Readonly<Record<string, Wait>>>>;
     readonly "backend": string;
     readonly "backup"?: Backups;
     readonly "backupCoverage"?: Coverage;
@@ -3877,17 +4373,20 @@ export interface PlanNamed {
     readonly "choices"?: Readonly<Record<string, Choice>>;
     readonly "connectivity"?: Readonly<Record<string, Network>>;
     readonly "containers": ReadonlyArray<Container>;
+    readonly "copies"?: Readonly<Record<string, CopiedResource>>;
     readonly "daemons": ReadonlyArray<Daemon>;
     readonly "databases": Readonly<Record<string, Offer>>;
     readonly "declaredNetworks": ReadonlyArray<Vpc>;
-    readonly "disks"?: Readonly<Record<string, OfferPricesPrice>>;
+    readonly "disks"?: Readonly<Record<string, Estimate>>;
     readonly "drift"?: Report | null;
     readonly "environment": string;
     readonly "exposure"?: Exposure | null;
     readonly "failures": ReadonlyArray<string>;
     readonly "holdings"?: ReadonlyArray<Holdings>;
     readonly "images": ReadonlyArray<string>;
+    readonly "imports"?: Readonly<Record<string, ImportReport>>;
     readonly "ingress": Ingress | null;
+    readonly "inputs"?: Readonly<Record<string, Inputs>>;
     readonly "instances": Readonly<Record<string, Service>>;
     readonly "machines": Readonly<Record<string, PlanNamedMachinesMachine>>;
     readonly "managed"?: Readonly<Record<string, PlanNamedManagedChange>>;
@@ -3911,7 +4410,7 @@ export interface PlanNamed {
 }
 
 export interface PlanNamedMachinesMachine {
-    readonly "boot_price"?: OfferPricesPrice | null;
+    readonly "boot_price"?: Estimate | null;
     readonly "capacity": string;
     readonly "catalog_error"?: string | null;
     readonly "host"?: PlanNamedMachinesMachineHostObservation | null;
@@ -3924,7 +4423,7 @@ export interface PlanNamedMachinesMachine {
 
 export interface PlanNamedMachinesMachineHostObservation {
     readonly "accelerators"?: ReadingOfAccelerators | null;
-    readonly "activity": Activity;
+    readonly "activity": PlanNamedMachinesMachineHostObservationActivity;
     readonly "architecture": string;
     readonly "bootId": ReadingOfUuid;
     readonly "bootstrap"?: boolean;
@@ -3937,6 +4436,14 @@ export interface PlanNamedMachinesMachineHostObservation {
     readonly "memory": ReadingOfMemory;
     readonly "operatingSystem": string;
     readonly "pressure": PlanNamedMachinesMachineHostObservationPressure;
+}
+
+export interface PlanNamedMachinesMachineHostObservationActivity {
+    readonly "cpuSeconds": ReadingOfMapOfDouble;
+    readonly "disks": ReadingOfMapOfDiskActivity;
+    readonly "filesystems": ReadingOfArrayOfFilesystem;
+    readonly "interfaces": ReadingOfMapOfInterfaceActivity;
+    readonly "uptimeSeconds": ReadingOfDouble;
 }
 
 export interface PlanNamedMachinesMachineHostObservationPressure {
@@ -3972,7 +4479,7 @@ export interface PlanNamedManagedChange {
     readonly "action": Action;
     readonly "admission": PlanNamedManagedChangeAdmission | null;
     readonly "configuration": Configuration;
-    readonly "held": Recorded | null;
+    readonly "held": ObjectReference | null;
     readonly "observed": PlanNamedManagedChangeObservedObservation | null;
 }
 
@@ -4014,11 +4521,13 @@ export interface PlanNamedZonesObservation {
     readonly "revision"?: string | null;
 }
 
-export type Point = PointBackup | PointTime;
+export type Point = PointLatest | PointBackup | PointTime;
 
 export interface PointBackup {
     readonly "backup": string;
 }
+
+export type PointLatest = "latest";
 
 export interface PointTime {
     readonly "time": string;
@@ -4053,12 +4562,18 @@ export interface Position {
 
 export interface Postgres {
     readonly "aliases"?: ReadonlyArray<string>;
+    readonly "copies"?: PostgresCopies | null;
     readonly "extensions": ReadonlyArray<Extension>;
     readonly "limits": PostgresLimits;
     readonly "protect"?: boolean;
     readonly "queries"?: string | null;
     readonly "settings": Readonly<Record<string, SettingValue>>;
     readonly "structure"?: PostgresStructure | null;
+}
+
+export interface PostgresCopies {
+    readonly "omit": ReadonlyArray<string>;
+    readonly "sanitize"?: string | null;
 }
 
 export interface PostgresLimits {
@@ -4081,11 +4596,6 @@ export interface PreparedTransaction {
     readonly "transaction": number;
 }
 
-export interface Preservation {
-    readonly "id": string;
-    readonly "keepUntil": string;
-}
-
 export interface Pressure {
     readonly "full"?: Readonly<Record<string, number>> | null;
     readonly "some": Readonly<Record<string, number>>;
@@ -4103,7 +4613,7 @@ export interface PreviewRemoveInput {
 export interface PreviewRemoveRemoved {
     readonly "environment": string;
     readonly "found": boolean;
-    readonly "outcomes": ReadonlyArray<ApplyReportRemovedAppliedOutcomesOutcome>;
+    readonly "outcomes": ReadonlyArray<Outcome>;
     readonly "pending": boolean;
     readonly "preview": string;
 }
@@ -4139,7 +4649,6 @@ export interface ProbeIdentity {
 export interface Process {
     readonly "cpus": number | null;
     readonly "entry": ReadonlyArray<string> | null;
-    readonly "environment"?: Readonly<Record<string, string>>;
     readonly "gpus": number | null;
     readonly "keep": Lifecycle;
     readonly "memory": string | null;
@@ -4177,62 +4686,25 @@ export interface ProcessStateRunningRunning {
     readonly "pid": number;
 }
 
-export type ProgramValue = string | ProgramValueConnectionField | ProgramValueAppSetting | ProgramValueNamedSecret | ProgramValuePublicUrl | ProgramValueMachineAddress | ProgramValueJoin;
-
-export interface ProgramValueAppSetting {
-    readonly "appSetting": ProgramValueAppSettingAppSetting;
-}
-
-export interface ProgramValueAppSettingAppSetting {
-    readonly "app"?: string | null;
-    readonly "key": string;
-}
-
-export interface ProgramValueConnectionField {
-    readonly "connectionField": ProgramValueConnectionFieldConnectionField;
-}
-
-export interface ProgramValueConnectionFieldConnectionField {
-    readonly "app"?: string | null;
-    readonly "field": Property;
-    readonly "key": string;
-}
-
-export interface ProgramValueJoin {
-    readonly "join": ProgramValueJoinJoin;
-}
-
-export interface ProgramValueJoinJoin {
-    readonly "parts": ReadonlyArray<ProgramValue>;
-}
-
-export interface ProgramValueMachineAddress {
-    readonly "machineAddress": ProgramValueMachineAddressMachineAddress;
-}
-
-export interface ProgramValueMachineAddressMachineAddress {
-    readonly "local"?: string | null;
-    readonly "machine": string;
-}
-
-export interface ProgramValueNamedSecret {
-    readonly "namedSecret": ProgramValueNamedSecretNamedSecret;
-}
-
-export interface ProgramValueNamedSecretNamedSecret {
+export interface Program {
     readonly "name": string;
+    readonly "pid": number;
 }
 
-export interface ProgramValuePublicUrl {
-    readonly "publicUrl": ProgramValuePublicUrlPublicUrl;
+export interface ProgramFile {
+    readonly "change": OnChange;
+    readonly "content": Expression;
+    readonly "mode"?: string | null;
+    readonly "owner"?: string | null;
 }
 
-export interface ProgramValuePublicUrlPublicUrl {
-    readonly "domain": string;
-    readonly "local"?: string | null;
-}
+export type Progress = ProgressRun | ProgressRunEvent | ProgressRevision | ProgressChange | ProgressCurrent | ProgressActivity | ProgressOutput | ProgressException | ProgressWritten | ProgressDashboard | ProgressFailed | ProgressSettled | ProgressResend | ProgressBucketRestore;
 
-export type Progress = ProgressSession | ProgressRun | ProgressSlackRetry | ProgressBucketRestore | ProgressRunEvent | ProgressChange;
+export interface ProgressActivity {
+    readonly "activity": Activity | null;
+    readonly "address": string;
+    readonly "kind": "activity";
+}
 
 export interface ProgressBucketRestore {
     readonly "address": string;
@@ -4244,6 +4716,47 @@ export interface ProgressChange {
     readonly "address": string;
     readonly "kind": "change";
     readonly "phase": Phase;
+}
+
+export interface ProgressCurrent {
+    readonly "address": string;
+    readonly "current": Current;
+    readonly "kind": "current";
+}
+
+export interface ProgressDashboard {
+    readonly "kind": "dashboard";
+    readonly "url": string;
+}
+
+export interface ProgressException {
+    readonly "address": string;
+    readonly "exception": AppException;
+    readonly "kind": "exception";
+}
+
+export interface ProgressFailed {
+    readonly "failure": Failure<null>;
+    readonly "kind": "failed";
+}
+
+export interface ProgressOutput {
+    readonly "address": string;
+    readonly "kind": "output";
+    readonly "text": string;
+}
+
+export interface ProgressResend {
+    readonly "delivery": string;
+    readonly "kind": "resend";
+    readonly "occurrence": string;
+    readonly "part": number;
+    readonly "receiver": string;
+}
+
+export interface ProgressRevision {
+    readonly "kind": "revision";
+    readonly "revision": string | null;
 }
 
 export interface ProgressRun {
@@ -4263,17 +4776,14 @@ export interface ProgressRunEvent {
     readonly "sequence": number | bigint;
 }
 
-export interface ProgressSession {
-    readonly "kind": "session";
-    readonly "value": Session;
+export interface ProgressSettled {
+    readonly "kind": "settled";
 }
 
-export interface ProgressSlackRetry {
-    readonly "delivery": string;
-    readonly "kind": "slackRetry";
-    readonly "occurrence": string;
-    readonly "part": number;
-    readonly "receiver": string;
+export interface ProgressWritten {
+    readonly "address": string;
+    readonly "kind": "written";
+    readonly "path": string;
 }
 
 export interface ProjectBilling {
@@ -4281,7 +4791,7 @@ export interface ProjectBilling {
     readonly "projectId": string;
 }
 
-export type Property = "host" | "port" | "user" | "password" | "database" | "url" | "poolUrl" | "endpoint" | "region" | "bucket" | "accessKeyId" | "secretAccessKey" | "forcePathStyle" | "requestChecksumCalculation" | "prefix" | "store" | "name" | "app" | "readUrl" | "tls" | "issuer" | "discoveryUrl" | "jwksUrl" | "audience" | "clientId" | "clientSecret" | "callback" | "scopes";
+export type Property = "host" | "port" | "user" | "password" | "database" | "url" | "poolUrl" | "endpoint" | "region" | "bucket" | "accessKeyId" | "secretAccessKey" | "forcePathStyle" | "requestChecksumCalculation" | "prefix" | "store" | "name" | "app" | "readUrl" | "tls" | "authority" | "issuer" | "discoveryUrl" | "jwksUrl" | "audience" | "clientId" | "clientSecret" | "callback" | "scopes" | "publicUrl" | "value";
 
 export type Protocol = ProtocolName | ProtocolTcp | ProtocolUdp;
 
@@ -4306,7 +4816,7 @@ export interface ProviderImpact {
     readonly "volumes": ReadonlyArray<string>;
 }
 
-export type ProviderName = "aws" | "azure" | "backblaze" | "cloudflare" | "digitalocean" | "doppler" | "github" | "google" | "hostinger" | "incus" | "netbird" | "open-bao" | "s3-compatible" | "tailscale";
+export type ProviderName = "aws" | "azure" | "backblaze" | "cloudflare" | "digitalocean" | "doppler" | "github" | "google" | "hostinger" | "incus" | "netbird" | "open-bao" | "rustfs" | "s3-compatible" | "seaweedfs" | "tailscale";
 
 export type Provision = "allocate" | "initialize" | "adopt" | "resize" | "start";
 
@@ -4335,6 +4845,18 @@ export interface PublicAccess {
     readonly "restrictPublicBuckets": boolean;
 }
 
+export interface Published {
+    readonly "host": string;
+    readonly "port": number;
+    readonly "url": string | null;
+}
+
+export interface PublishedCopy {
+    readonly "expires": string | null;
+    readonly "resources": Readonly<Record<string, CopiedResource>>;
+    readonly "schedules": string | null;
+}
+
 export interface PublishedService {
     readonly "endpoint": string;
     readonly "instance": string;
@@ -4356,9 +4878,9 @@ export interface PurposeSeed {
     readonly "seed": string;
 }
 
-export type QueryKind = "batches" | "errors" | "exports" | "routes" | "series" | "services";
+export type QueryKind = "batches" | "errors" | "exports" | "routes" | "series" | "services" | "traces";
 
-export type QueryReport = QueryReportBatches | QueryReportErrors | QueryReportExports | QueryReportRoutes | QueryReportSeries | QueryReportServices;
+export type QueryReport = QueryReportBatches | QueryReportErrors | QueryReportExports | QueryReportRoutes | QueryReportSeries | QueryReportServices | QueryReportTraces;
 
 export interface QueryReportBatches {
     readonly "kind": "batches";
@@ -4372,7 +4894,7 @@ export interface QueryReportErrors {
 
 export interface QueryReportExports {
     readonly "kind": "exports";
-    readonly "value": PageOfQueueStatus;
+    readonly "value": ReadonlyArray<QueueStatus>;
 }
 
 export interface QueryReportRoutes {
@@ -4388,6 +4910,11 @@ export interface QueryReportSeries {
 export interface QueryReportServices {
     readonly "kind": "services";
     readonly "value": PageOfRouteStatistics;
+}
+
+export interface QueryReportTraces {
+    readonly "kind": "traces";
+    readonly "value": PageOfTrace;
 }
 
 export interface Queue {
@@ -4533,7 +5060,7 @@ export interface Quota {
     readonly "countsReservations": boolean;
     readonly "limit": number | bigint;
     readonly "name": string;
-    readonly "observed"?: string | null;
+    readonly "observed": string;
     readonly "required": number | bigint;
     readonly "scope": QuotaScope;
     readonly "used": number | bigint;
@@ -4547,7 +5074,7 @@ export interface QuotaScope {
 
 export interface Quote {
     readonly "account": string | null;
-    readonly "evidence": ReadingOfOffer;
+    readonly "evidence": ReadingOfListing;
     readonly "product": string;
     readonly "resources": ReadonlyArray<string>;
 }
@@ -4573,10 +5100,6 @@ export type ReadingOfArrayOfInterface = ReadonlyArray<Interface> | UnavailableRe
 
 export type ReadingOfArraySize3OfFloat = ReadonlyArray<number> | UnavailableReading;
 
-export type ReadingOfBatch = Batch | UnavailableReading;
-
-export type ReadingOfContainerSamples = ContainerSamples | UnavailableReading;
-
 export type ReadingOfContainerState = ContainerState | UnavailableReading;
 
 export type ReadingOfDistribution = Distribution | UnavailableReading;
@@ -4587,7 +5110,7 @@ export type ReadingOfDouble = number | UnavailableReading;
 
 export type ReadingOfFilesystem = Filesystem | UnavailableReading;
 
-export type ReadingOfHostSample = HostSample | UnavailableReading;
+export type ReadingOfListing = Listing | UnavailableReading;
 
 export type ReadingOfMapOfContainer = Readonly<Record<string, ReadingOfMapOfContainerMeasuredContainer>> | UnavailableReading;
 
@@ -4610,13 +5133,7 @@ export type ReadingOfNonZeroU32 = number | UnavailableReading;
 
 export type ReadingOfNullableMeasurements = Measurements | UnavailableReading | null;
 
-export type ReadingOfOffer = Offer | UnavailableReading;
-
-export type ReadingOfOffering = Offering | UnavailableReading;
-
 export type ReadingOfPressure = Pressure | UnavailableReading;
-
-export type ReadingOfPrice = OfferPricesPrice | UnavailableReading;
 
 export type ReadingOfSetOfString = ReadonlyArray<string> | UnavailableReading;
 
@@ -4708,13 +5225,6 @@ export interface RecordSetFields {
     readonly "values": ReadonlyArray<string>;
 }
 
-export interface Recorded {
-    readonly "account"?: string | null;
-    readonly "identity": Identity;
-    readonly "owner"?: string | null;
-    readonly "scope"?: NativeScope | null;
-}
-
 export type Refusal = RefusalName | RefusalState | RefusalUnsupported | RefusalInvalid;
 
 export interface RefusalInvalid {
@@ -4744,6 +5254,14 @@ export interface RegistryConnectionAuthority {
     readonly "authority": string;
 }
 
+export interface Rehearsal {
+    readonly "archive"?: string | null;
+    readonly "data": Data;
+    readonly "machine"?: string | null;
+    readonly "restored": Rehearsed;
+    readonly "version"?: string | null;
+}
+
 export interface Rehearsals {
     readonly "every": string;
     readonly "freshFor": string;
@@ -4751,20 +5269,55 @@ export interface Rehearsals {
     readonly "within"?: string | null;
 }
 
+export type Rehearsed = RehearsedPostgres | RehearsedKeyValue | RehearsedFiles;
+
+export interface RehearsedFiles {
+    readonly "bytes": number | bigint;
+    readonly "kind": "files";
+}
+
+export interface RehearsedKeyValue {
+    readonly "keys": number | bigint;
+    readonly "kind": "keyValue";
+    readonly "source": Dataset;
+}
+
+export interface RehearsedPostgres {
+    readonly "kind": "postgres";
+    readonly "restored": VerifiedRestore;
+    readonly "source": RehearsedPostgresSourceSnapshot;
+}
+
+export interface RehearsedPostgresSourceSnapshot {
+    readonly "captured": string;
+    readonly "database": string;
+    readonly "image": string;
+    readonly "settings": Readonly<Record<string, string>>;
+    readonly "system": number | bigint;
+}
+
 export interface ReindexInput {
     readonly "database"?: Database | null;
     readonly "environment"?: string;
 }
 
-export type Relation = "runs" | "needs" | "configures" | "uses" | "runs-on";
+export type Relation = "runs" | "needs" | "configures" | "serves" | "uses" | "calls" | "references" | "follows" | "runs-on";
 
 export interface ReleaseResumeInput {
     readonly "environment": string;
 }
 
-export type Removal = "stopped" | "running" | "term-end";
+export type Reload = ReloadSignal | ReloadCommand;
 
-export type RemovalTarget = "archive" | "markers";
+export interface ReloadCommand {
+    readonly "command": ReadonlyArray<string>;
+}
+
+export interface ReloadSignal {
+    readonly "signal": Signal;
+}
+
+export type Removal = "stopped" | "running" | "term-end";
 
 export type RemoveReport = RemoveReportReceipt | RemoveReportPlan | RemoveReportArchiveRemoved;
 
@@ -4785,10 +5338,9 @@ export interface RemoveReportPlanRemoval {
     readonly "captured": string | null;
     readonly "digest": string | null;
     readonly "environment": string;
-    readonly "source": RemovedSource;
+    readonly "source": ArchivedSource;
     readonly "store": Store;
     readonly "subject": Subject;
-    readonly "target": RemovalTarget;
     readonly "version": string | null;
 }
 
@@ -4799,20 +5351,9 @@ export interface RemoveReportReceipt {
 
 export interface Removed {
     readonly "archive": string;
-    readonly "markerFailure"?: string | null;
-    readonly "source": RemovedSource;
+    readonly "source": ArchivedSource;
     readonly "version": string | null;
     readonly "wasAbsent": boolean;
-}
-
-export type RemovedSource = RemovedSourceDatabase | RemovedSourceResource;
-
-export interface RemovedSourceDatabase {
-    readonly "database": Database;
-}
-
-export interface RemovedSourceResource {
-    readonly "resource": string;
 }
 
 export interface RepairReport {
@@ -4906,7 +5447,7 @@ export interface RequestIdentityIdentity {
 }
 
 export interface RequestKv {
-    readonly "kv": ResourceOptions;
+    readonly "kv": Kv;
 }
 
 export interface RequestPostgres {
@@ -4952,7 +5493,25 @@ export interface ReservedAddress {
     readonly "resourceGroup"?: string | null;
 }
 
-export type Resource = ResourceService | ResourceProcess | ResourceUnresolved;
+export type Resource = ResourceService | ResourceProcess | ResourceEndpoint | ResourceGranted | ResourceUnresolved;
+
+export interface ResourceEndpoint {
+    readonly "account": string | null;
+    readonly "address": string;
+    readonly "category": ServiceKind;
+    readonly "owner": string;
+    readonly "role": string | null;
+    readonly "schema": SchemaAuthority;
+    readonly "variables": ReadonlyArray<string>;
+}
+
+export interface ResourceGranted {
+    readonly "address": string;
+    readonly "category": ServiceKind;
+    readonly "contract": string;
+    readonly "role": string | null;
+    readonly "variables": ReadonlyArray<string>;
+}
 
 export interface ResourceKey {
     readonly "network": string;
@@ -4967,6 +5526,7 @@ export interface ResourceOptions {
 }
 
 export interface ResourceProcess {
+    readonly "address": string;
     readonly "category": ServiceKind;
     readonly "process": string;
     readonly "role": string | null;
@@ -4974,6 +5534,7 @@ export interface ResourceProcess {
 }
 
 export interface ResourceService {
+    readonly "address": string;
     readonly "category": ServiceKind;
     readonly "instance": string;
     readonly "owner": string;
@@ -4982,6 +5543,7 @@ export interface ResourceService {
 }
 
 export interface ResourceUnresolved {
+    readonly "address": string;
     readonly "category": ServiceKind;
     readonly "role": string | null;
     readonly "unresolved": string;
@@ -4999,36 +5561,28 @@ export interface Restorable {
 
 export interface Restoration {
     readonly "backend": string;
+    readonly "entries": ReadonlyArray<Entry>;
     readonly "environment": string;
     readonly "id": string;
     readonly "keepUntil": string;
-    readonly "resources"?: ReadonlyArray<DataRestoration>;
-    readonly "restores": ReadonlyArray<Restoring>;
     readonly "scope": RestoreScope;
     readonly "store": Store;
 }
 
-export type RestoreCondition = RestoreConditionIfNoneMatchAny | RestoreConditionIfMatchEtag;
-
-export interface RestoreConditionIfMatchEtag {
-    readonly "enforcement": Enforcement;
-    readonly "header": "ifMatchEtag";
-}
-
-export interface RestoreConditionIfNoneMatchAny {
-    readonly "enforcement": Enforcement;
-    readonly "header": "ifNoneMatchAny";
-}
-
 export interface RestoreConditions {
-    readonly "add": UploadConditions | null;
-    readonly "deleteObject": RestoreCondition | null;
+    readonly "add": Enforcement | null;
     readonly "etagOmissions": ReadonlyArray<ObjectProperty>;
-    readonly "replace": UploadConditions | null;
-    readonly "store": BucketStore;
+    readonly "provider": Provider;
+    readonly "remove": Enforcement | null;
+    readonly "replace": Enforcement | null;
 }
 
-export type RestoreReport = RestoreReportReceipt | RestoreReportLocalPlan | RestoreReportServiceRestored | RestoreReportResourcePlan | RestoreReportResourceRestored | RestoreReportHostedPlan | RestoreReportRestored | RestoreReportHostedBackups;
+export type RestoreReport = RestoreReportReceipt | RestoreReportPlan | RestoreReportDataRestored | RestoreReportHostedPlan | RestoreReportRestored | RestoreReportHostedBackups;
+
+export interface RestoreReportDataRestored {
+    readonly "kind": "dataRestored";
+    readonly "value": RestoredData;
+}
 
 export interface RestoreReportHostedBackups {
     readonly "kind": "hostedBackups";
@@ -5050,8 +5604,8 @@ export interface RestoreReportHostedPlanRestoration {
     readonly "provider": Provider;
 }
 
-export interface RestoreReportLocalPlan {
-    readonly "kind": "localPlan";
+export interface RestoreReportPlan {
+    readonly "kind": "plan";
     readonly "value": Restoration;
 }
 
@@ -5060,98 +5614,37 @@ export interface RestoreReportReceipt {
     readonly "value": RunHandle;
 }
 
-export interface RestoreReportResourcePlan {
-    readonly "kind": "resourcePlan";
-    readonly "value": DataRestoration;
-}
-
-export interface RestoreReportResourceRestored {
-    readonly "kind": "resourceRestored";
-    readonly "value": DataRestored;
-}
-
 export interface RestoreReportRestored {
     readonly "kind": "restored";
     readonly "value": Restored;
 }
 
-export interface RestoreReportServiceRestored {
-    readonly "kind": "serviceRestored";
-    readonly "value": RestoredService;
-}
-
-export type RestoreScope = "database" | "allDatabases" | "machineRecovery";
+export type RestoreScope = "selected" | "databases" | "machineRecovery";
 
 export interface Restored {
     readonly "failures": ReadonlyArray<string>;
-    readonly "former": Recorded;
+    readonly "former": ObjectReference;
     readonly "instance": string;
     readonly "machines": Readonly<Record<string, MachineApplied>>;
     readonly "plan": Plan;
     readonly "release": DeploymentIdentity | null;
     readonly "released": ReadonlyArray<string>;
     readonly "removed": ReadonlyArray<string>;
-    readonly "server": Recorded;
-    readonly "withheld": Readonly<Record<string, ReadonlyArray<string>>>;
+    readonly "server": ObjectReference;
+    readonly "withheld": Readonly<Record<string, Readonly<Record<string, Wait>>>>;
 }
 
-export interface RestoredService {
+export interface RestoredData {
     readonly "applied"?: Applied | null;
     readonly "backend": string;
+    readonly "entries": ReadonlyArray<Entry>;
     readonly "environment": string;
     readonly "id": string;
     readonly "keepUntil": string;
-    readonly "resources"?: ReadonlyArray<DataRestoration>;
-    readonly "restores": ReadonlyArray<Restoring>;
-    readonly "retained": ReadonlyArray<RetainedDatabase>;
+    readonly "retained": ReadonlyArray<FormerDatabase>;
     readonly "scope": RestoreScope;
     readonly "store": Store;
     readonly "verified"?: Readonly<Record<string, VerifiedRestore>>;
-}
-
-export interface Restoring {
-    readonly "archive": Archive;
-    readonly "database": Database;
-    readonly "difference": RestoringDifference;
-    readonly "machine": string;
-    readonly "recovery"?: string | null;
-    readonly "resources": ReadonlyArray<string>;
-    readonly "target": RestoringTarget;
-}
-
-export type RestoringDifference = RestoringDifferencePostgres | RestoringDifferenceKeyValue;
-
-export interface RestoringDifferenceKeyValue {
-    readonly "archivedKeys": number | bigint;
-    readonly "currentKeys": number | bigint;
-    readonly "kind": "keyValue";
-}
-
-export interface RestoringDifferencePostgres {
-    readonly "bytes": number | bigint;
-    readonly "kind": "postgres";
-    readonly "objects": ReadonlyArray<ObjectDifference>;
-    readonly "reader": ArchiveReader;
-    readonly "requiredBytes": number | bigint;
-    readonly "sourceSystem": number | bigint;
-}
-
-export type RestoringTarget = RestoringTargetPostgres | RestoringTargetKeyValue;
-
-export interface RestoringTargetKeyValue {
-    readonly "container": string;
-    readonly "engine": RestoringTargetKeyValueEngine;
-    readonly "kind": "keyValue";
-    readonly "volume": Retained;
-}
-
-export type RestoringTargetKeyValueEngine = "valkey" | "redis";
-
-export interface RestoringTargetPostgres {
-    readonly "kind": "postgres";
-    readonly "limit": number;
-    readonly "oid": number;
-    readonly "system": number | bigint;
 }
 
 export type Restriction = RestrictionUnversioned | RestrictionUnlisted | RestrictionRestricted;
@@ -5200,16 +5693,18 @@ export interface Resumed {
 }
 
 export interface Retained {
-    readonly "backing"?: Backing | null;
     readonly "created": string | null;
-    readonly "local"?: LocalVolume | null;
+    readonly "storage": VolumeStorage;
     readonly "volume": string;
 }
 
-export interface RetainedDatabase {
-    readonly "database": Database;
-    readonly "location": string;
+export type Retention = RetentionName | RetentionFormer;
+
+export interface RetentionFormer {
+    readonly "former": string;
 }
+
+export type RetentionName = "source" | "lost";
 
 export interface RetireMachine {
     readonly "capacity": EnvironmentMachinesMachineCapacity;
@@ -5221,18 +5716,23 @@ export interface RetireMachine {
 export interface Retirement {
     readonly "actions": ReadonlyArray<readonly [Target, Effect]>;
     readonly "backend": string;
-    readonly "basis": Readonly<Record<string, string>>;
+    readonly "basis": Basis;
     readonly "engines": Readonly<Record<string, string>>;
     readonly "environment": string;
     readonly "graph": ReadonlyArray<Change>;
-    readonly "moves": Readonly<Record<string, string>>;
-    readonly "outcomes": ReadonlyArray<ApplyReportRemovedAppliedOutcomesOutcome>;
+    readonly "outcomes": ReadonlyArray<Outcome>;
     readonly "selection": Selection;
+    readonly "withdrawals": Readonly<Record<string, ReadonlyArray<string>>>;
 }
 
 export interface ReviewedRelease {
     readonly "fingerprint": string;
-    readonly "scope": Scope;
+    readonly "scope": ReviewedReleaseScope;
+}
+
+export interface ReviewedReleaseScope {
+    readonly "read": ReadonlyArray<string>;
+    readonly "write": ReadonlyArray<string>;
 }
 
 export interface Revision {
@@ -5304,8 +5804,38 @@ export interface RollbackReportReceipt {
 
 export interface RotateInput {
     readonly "addresses"?: ReadonlyArray<string>;
+    readonly "apply"?: boolean;
     readonly "environment": string;
     readonly "id"?: string | null;
+    readonly "interrupt"?: boolean;
+    readonly "withdraw"?: boolean;
+}
+
+export type RotateReport = RotateReportPlan | RotateReportRotated;
+
+export interface RotateReportPlan {
+    readonly "kind": "plan";
+    readonly "value": RotateReportPlan2;
+}
+
+export interface RotateReportPlan2 {
+    readonly "addresses": ReadonlyArray<string>;
+    readonly "backups": ReadonlyArray<string>;
+    readonly "environment": string;
+    readonly "id": string | null;
+    readonly "machines": ReadonlyArray<string>;
+    readonly "phase": RotateReportPlan2Phase;
+    readonly "programs": Readonly<Record<string, Interruption>>;
+    readonly "refusals": Readonly<Record<string, string>>;
+    readonly "runs": ReadonlyArray<AwaitedRun>;
+    readonly "unsupported": Readonly<Record<string, string>>;
+}
+
+export type RotateReportPlan2Phase = "issuing" | "moving" | "retiring" | "complete" | "returning" | "withdrawing" | "withdrawn";
+
+export interface RotateReportRotated {
+    readonly "kind": "rotated";
+    readonly "value": Rotated;
 }
 
 export interface Rotated {
@@ -5313,12 +5843,10 @@ export interface Rotated {
     readonly "apps": ReadonlyArray<string>;
     readonly "environment": string;
     readonly "id": string;
-    readonly "phase": RotatedPhase;
+    readonly "phase": RotateReportPlan2Phase;
     readonly "unsupported": Readonly<Record<string, string>>;
     readonly "workloads": ReadonlyArray<string>;
 }
-
-export type RotatedPhase = "issuing" | "moving" | "retiring" | "complete";
 
 export interface Route {
     readonly "destination": IpNet;
@@ -5331,6 +5859,8 @@ export interface Route {
 export interface RouteStatistics {
     readonly "baseline": Latency | null;
     readonly "change": LatencyChange | null;
+    readonly "checkout"?: string | null;
+    readonly "container"?: string | null;
     readonly "deployment"?: string | null;
     readonly "environment": string | null;
     readonly "host"?: string | null;
@@ -5339,8 +5869,10 @@ export interface RouteStatistics {
     readonly "latency": Latency | null;
     readonly "method": string | null;
     readonly "namespace": string | null;
+    readonly "process"?: string | null;
     readonly "route": string | null;
     readonly "service": string | null;
+    readonly "session"?: string | null;
     readonly "version"?: string | null;
 }
 
@@ -5438,18 +5970,48 @@ export interface S3Compatible {
     readonly "region": string;
 }
 
-export interface Sample {
-    readonly "age": string;
-    readonly "at": string;
-    readonly "rate": number | null;
-    readonly "value": number | null;
+export type Sample = SampleHost | SampleListing | SampleContainer | SamplePostgres | SampleDatabases | SamplePooler | SampleKeyValue | SampleExposition | SampleMetrics;
+
+export interface SampleContainer {
+    readonly "container": ContainerUsage;
 }
 
-export interface SampleFailure {
-    readonly "error": string;
-    readonly "observed": string;
-    readonly "source": string;
-    readonly "subject": string;
+export interface SampleDatabases {
+    readonly "databases": DatabaseSizes;
+}
+
+export interface SampleExposition {
+    readonly "exposition": Batch;
+}
+
+export interface SampleHost {
+    readonly "host": HostSample;
+}
+
+export interface SampleKeyValue {
+    readonly "keyValue": SampleKeyValueKeyServerSample;
+}
+
+export interface SampleKeyValueKeyServerSample {
+    readonly "databases": Readonly<Record<string, Keyspace>>;
+    readonly "info": Readonly<Record<string, string>>;
+    readonly "time": string;
+}
+
+export interface SampleListing {
+    readonly "listing": number | bigint;
+}
+
+export interface SampleMetrics {
+    readonly "metrics": ReadonlyArray<JsonValue>;
+}
+
+export interface SamplePooler {
+    readonly "pooler": PoolerSample;
+}
+
+export interface SamplePostgres {
+    readonly "postgres": ServerSample;
 }
 
 export interface Schedule {
@@ -5464,12 +6026,11 @@ export interface Schema {
     readonly "owner": string;
 }
 
+export type SchemaAuthority = "read" | "reconcile";
+
 export type SchemaRisk = "drop-schema" | "drop-table" | "drop-column" | "drop-sequence" | "drop-type" | "alter-column-type" | "restart-sequence" | "expose-rows";
 
-export interface Scope {
-    readonly "read": ReadonlyArray<string>;
-    readonly "write": ReadonlyArray<string>;
-}
+export type Scope = "user" | "system";
 
 export interface Scrape {
     readonly "endpoint": string;
@@ -5483,6 +6044,10 @@ export type SealedFileIdentity = string | SealedFileIdentityFile;
 
 export interface SealedFileIdentityFile {
     readonly "file": string;
+}
+
+export interface Secret {
+    readonly "name"?: string | null;
 }
 
 export type SecretSource = SecretSourceEnvironmentSecrets | SecretSourceSealedFile | SecretSourceDopplerProject | SecretSourceAwsSecretsManager | SecretSourceGoogleSecretManager | SecretSourceAzureKeyVault | SecretSourceOpenBao;
@@ -5560,6 +6125,7 @@ export interface SecretSourceSealedFileSealedFile {
 
 export interface SecretSources {
     readonly "application"?: SecretSource | null;
+    readonly "exchange"?: SecretSource | null;
     readonly "state"?: SecretSource | null;
     readonly "suppliers"?: SecretSource | null;
 }
@@ -5576,13 +6142,26 @@ export interface SelectionObsoleteObsolete {
 
 export type SelectionWorkloads = "workloads";
 
+export type Selector = SelectorDatabase | SelectorResource;
+
+export interface SelectorDatabase {
+    readonly "database": Database;
+}
+
+export interface SelectorResource {
+    readonly "resource": string;
+}
+
 export type SelfHostedService = "redis" | "rustfs";
 
 export interface Server {
+    readonly "administrator"?: string | null;
     readonly "capacity": Capacity | null;
     readonly "connectionName"?: string | null;
+    readonly "createdAt"?: string | null;
     readonly "endpoints": ReadonlyArray<Endpoint>;
     readonly "engine": Software;
+    readonly "expiresAt"?: string | null;
     readonly "managedAdministrator": boolean;
     readonly "network": string | null;
     readonly "role": Role;
@@ -5604,8 +6183,8 @@ export interface ServerSample {
     readonly "maintenance": ReadonlyArray<string>;
     readonly "max_connections": number | bigint;
     readonly "oldest_lock_wait": LockWait | null;
-    readonly "oldest_statement": LockWaitBlockerSession | null;
-    readonly "oldest_transaction": LockWaitBlockerSession | null;
+    readonly "oldest_statement": Session | null;
+    readonly "oldest_transaction": Session | null;
     readonly "pending_restart": ReadonlyArray<string>;
     readonly "prepared": ReadonlyArray<PreparedTransaction>;
     readonly "reserved_connections": number | bigint;
@@ -5639,14 +6218,9 @@ export interface Service {
 
 export type ServiceEngine = "postgres" | "valkey" | "redis" | "seaweedfs" | "rustfs" | "traefik" | "zitadel" | "cloudflared";
 
-export interface ServiceIdentity {
-    readonly "deployment"?: string | null;
-    readonly "environment": string | null;
-    readonly "host"?: string | null;
-    readonly "instance"?: string | null;
-    readonly "namespace": string | null;
-    readonly "service": string | null;
-    readonly "version"?: string | null;
+export interface ServiceId {
+    readonly "name": string;
+    readonly "scope": Scope;
 }
 
 export type ServiceKind = ServiceKindName | ResourceKind;
@@ -5659,6 +6233,8 @@ export interface ServiceLevelObjective {
     readonly "target": number;
     readonly "window": Duration;
 }
+
+export type ServiceReload = "notify" | Reload;
 
 export interface ServiceStatus {
     readonly "active": ActiveState | null;
@@ -5678,20 +6254,16 @@ export interface ServiceStatus {
 }
 
 export interface Session {
-    readonly "earlier": ReadonlyArray<Launch>;
-    readonly "failures": ReadonlyArray<string>;
-    readonly "files": ReadonlyArray<string>;
-    readonly "machines": Readonly<Record<string, MachineApplied>>;
-    readonly "moved": ReadonlyArray<MovedPort>;
-    readonly "ports": Readonly<Record<string, Readonly<Record<string, number>>>>;
-    readonly "processes": ReadonlyArray<Launch>;
-    readonly "release": DeploymentIdentity | null;
-    readonly "released": ReadonlyArray<string>;
-    readonly "removed": ReadonlyArray<string>;
-    readonly "withheld": Readonly<Record<string, ReadonlyArray<string>>>;
+    readonly "application": string | null;
+    readonly "database": string | null;
+    readonly "kind": string;
+    readonly "pid": number;
+    readonly "role": string | null;
+    readonly "state": string;
+    readonly "statement": number | null;
+    readonly "transaction": number | null;
+    readonly "wait_event_type": string;
 }
-
-export type Setting = SettingSecret | SettingLocalSetting | SettingValue;
 
 export interface SettingChanges {
     readonly "loaded": boolean;
@@ -5699,31 +6271,6 @@ export interface SettingChanges {
     readonly "reload": ReadonlyArray<string>;
     readonly "restart": ReadonlyArray<string>;
 }
-
-export interface SettingLocalSetting {
-    readonly "localSetting": SettingLocalSettingLocalSetting;
-}
-
-export interface SettingLocalSettingLocalSetting {
-    readonly "local": SettingValue;
-    readonly "value": SettingValue;
-}
-
-export interface SettingSecret {
-    readonly "secret": SettingSecretSecret;
-}
-
-export interface SettingSecretSecret {
-    readonly "name"?: string | null;
-}
-
-export type SettingSource = SettingSourceName | SettingSourceInput;
-
-export interface SettingSourceInput {
-    readonly "input": string;
-}
-
-export type SettingSourceName = "environment" | "local" | "declaration";
 
 export type SettingValue = string | number | bigint | boolean;
 
@@ -5741,7 +6288,7 @@ export interface SettlementKept {
     readonly "kept": SettlementKeptKeptReason;
 }
 
-export type SettlementKeptKeptReason = SettlementKeptKeptReasonName | SettlementKeptKeptReasonData | SettlementKeptKeptReasonStored | SettlementKeptKeptReasonAttached | SettlementKeptKeptReasonProtected | SettlementKeptKeptReasonHolding | SettlementKeptKeptReasonMoving | SettlementKeptKeptReasonUnretired | SettlementKeptKeptReasonUnnamed | SettlementKeptKeptReasonStated;
+export type SettlementKeptKeptReason = SettlementKeptKeptReasonName | SettlementKeptKeptReasonData | SettlementKeptKeptReasonStored | SettlementKeptKeptReasonUnrecorded | SettlementKeptKeptReasonAttached | SettlementKeptKeptReasonProtected | SettlementKeptKeptReasonGranted | SettlementKeptKeptReasonRestoring | SettlementKeptKeptReasonHolding | SettlementKeptKeptReasonMoving | SettlementKeptKeptReasonUnretired | SettlementKeptKeptReasonUnnamed | SettlementKeptKeptReasonStated;
 
 export interface SettlementKeptKeptReasonAttached {
     readonly "attached": ReadonlyArray<string>;
@@ -5749,6 +6296,15 @@ export interface SettlementKeptKeptReasonAttached {
 
 export interface SettlementKeptKeptReasonData {
     readonly "data": ReadonlyArray<string>;
+}
+
+export interface SettlementKeptKeptReasonGranted {
+    readonly "granted": SettlementKeptKeptReasonGrantedGranted;
+}
+
+export interface SettlementKeptKeptReasonGrantedGranted {
+    readonly "object": string;
+    readonly "users": ReadonlyArray<string>;
 }
 
 export interface SettlementKeptKeptReasonHolding {
@@ -5765,16 +6321,24 @@ export interface SettlementKeptKeptReasonProtected {
     readonly "protected": string;
 }
 
+export interface SettlementKeptKeptReasonRestoring {
+    readonly "restoring": readonly [string, Retention];
+}
+
 export interface SettlementKeptKeptReasonStated {
     readonly "stated": string;
 }
 
 export interface SettlementKeptKeptReasonStored {
-    readonly "stored": string | null;
+    readonly "stored": string;
 }
 
 export interface SettlementKeptKeptReasonUnnamed {
     readonly "unnamed": string;
+}
+
+export interface SettlementKeptKeptReasonUnrecorded {
+    readonly "unrecorded": string | null;
 }
 
 export interface SettlementKeptKeptReasonUnretired {
@@ -5860,6 +6424,8 @@ export interface SharePrefix {
     readonly "owner": string;
     readonly "replicas": number | bigint;
 }
+
+export type Side = "above" | "below";
 
 export type Signal = "HUP" | "INT" | "QUIT" | "KILL" | "USR1" | "USR2" | "TERM" | "WINCH";
 
@@ -5972,14 +6538,6 @@ export interface Standby {
     readonly "replay_delay": number | null;
 }
 
-export type Standing = StandingName | StandingRefused;
-
-export type StandingName = "settled" | "underway" | "differs";
-
-export interface StandingRefused {
-    readonly "refused": Refusal;
-}
-
 export type Start = "boot" | "login" | "manual";
 
 export type State = "pending" | "active" | "stale" | "deleting";
@@ -6081,11 +6639,11 @@ export interface Statistics {
     readonly "draining_workers": ReadonlyArray<DrainingWorker>;
     readonly "outboxes": ReadonlyArray<OutboxStatistics>;
     readonly "queues": ReadonlyArray<QueueStatistics>;
+    readonly "runs_schedules": boolean;
     readonly "streams": ReadonlyArray<StreamStatistics>;
 }
 
 export interface Status {
-    readonly "desiredVersion": string | null;
     readonly "environment": string;
     readonly "leader": string | null;
     readonly "machines": Readonly<Record<string, MachineStatus>>;
@@ -6167,8 +6725,15 @@ export interface StoredSeries {
     readonly "instrument": Instrument;
     readonly "name": string;
     readonly "resource": Readonly<Record<string, JsonValue>>;
-    readonly "samples": ReadonlyArray<Sample>;
+    readonly "samples": ReadonlyArray<StoredSeriesSamplesSample>;
     readonly "unit": string;
+}
+
+export interface StoredSeriesSamplesSample {
+    readonly "age": string;
+    readonly "at": string;
+    readonly "rate": number | null;
+    readonly "value": number | null;
 }
 
 export interface StoredSignal {
@@ -6218,6 +6783,22 @@ export interface Subnet {
     readonly "network": string;
     readonly "prefixes": ReadonlyArray<IpNet>;
 }
+
+export interface Subschema {
+    readonly "$ref"?: string | null;
+    readonly "additionalProperties"?: SubschemaAdditionalProperties | null;
+    readonly "anyOf"?: ReadonlyArray<Subschema> | null;
+    readonly "const"?: SettingValue | null;
+    readonly "description"?: string | null;
+    readonly "enum"?: ReadonlyArray<SettingValue> | null;
+    readonly "items"?: Subschema | null;
+    readonly "oneOf"?: ReadonlyArray<Subschema> | null;
+    readonly "properties"?: Readonly<Record<string, Subschema>> | null;
+    readonly "required": ReadonlyArray<string>;
+    readonly "type"?: JsonType | null;
+}
+
+export type SubschemaAdditionalProperties = boolean | Subschema;
 
 export interface Subscription {
     readonly "billingPeriod": number | null;
@@ -6306,6 +6887,7 @@ export type SummaryPhase = "preparing" | "ready" | "removing";
 export interface Supervision {
     readonly "attempts": Attempts;
     readonly "ready"?: Readiness | null;
+    readonly "reload"?: ServiceReload | null;
     readonly "restart": Restart;
     readonly "start": Start;
     readonly "stop": Stop;
@@ -6319,7 +6901,7 @@ export interface Survey {
 }
 
 export interface Surveyed {
-    readonly "declared"?: ReadonlyArray<readonly [string, Standing]>;
+    readonly "declared"?: ReadonlyArray<readonly [string, SyncStatus]>;
     readonly "failure"?: string | null;
     readonly "holder": Holder;
     readonly "identity": Identity;
@@ -6335,6 +6917,14 @@ export interface Surveyed {
 export interface Swap {
     readonly "freeBytes": number | bigint;
     readonly "totalBytes": number | bigint;
+}
+
+export type SyncStatus = SyncStatusName | SyncStatusRefused;
+
+export type SyncStatusName = "synced" | "progressing" | "out-of-sync";
+
+export interface SyncStatusRefused {
+    readonly "refused": Refusal;
 }
 
 export interface SystemPackages {
@@ -6400,8 +6990,9 @@ export interface Telemetry {
 
 export interface TelemetryAlert {
     readonly "evidence": ThresholdState;
-    readonly "firing": boolean | null;
     readonly "rule": string;
+    readonly "severity": Severity;
+    readonly "state": AlertState;
     readonly "subject": Readonly<Record<string, string>>;
 }
 
@@ -6412,6 +7003,14 @@ export interface TelemetryAlertInput {
     readonly "until"?: string | null;
     readonly "webhook"?: string | null;
     readonly "webhookTimeout"?: string;
+}
+
+export interface TelemetryException {
+    readonly "file": string | null;
+    readonly "frame": string | null;
+    readonly "function": string | null;
+    readonly "kind": string | null;
+    readonly "message": string | null;
 }
 
 export interface TelemetryProbeInput {
@@ -6426,8 +7025,11 @@ export interface TelemetryProbeInput {
 }
 
 export interface TelemetryQueryInput {
+    readonly "after"?: number | bigint | null;
     readonly "baseline"?: string | null;
     readonly "before"?: number | bigint | null;
+    readonly "checkout"?: string | null;
+    readonly "container"?: string | null;
     readonly "contains"?: string | null;
     readonly "deployment"?: string | null;
     readonly "environment"?: string | null;
@@ -6438,8 +7040,10 @@ export interface TelemetryQueryInput {
     readonly "limit"?: number | null;
     readonly "metric"?: string | null;
     readonly "namespace"?: string | null;
+    readonly "process"?: string | null;
     readonly "route"?: string | null;
     readonly "service"?: string | null;
+    readonly "session"?: string | null;
     readonly "severity"?: LogSeverity | null;
     readonly "shared"?: string | null;
     readonly "signal"?: TelemetrySignal | null;
@@ -6477,16 +7081,24 @@ export interface TelemetrySloInput {
     readonly "window"?: string;
 }
 
-export interface ThresholdRule {
-    readonly "bound": Bound;
+export type Threshold = ThresholdLimit | ThresholdAbsent;
+
+export interface ThresholdAbsent {
+    readonly "absent": ThresholdAbsentAbsent;
+}
+
+export interface ThresholdAbsentAbsent {
     readonly "held": Duration;
-    readonly "name": string;
+}
+
+export interface ThresholdLimit {
+    readonly "limit": Limit;
 }
 
 export interface ThresholdState {
     readonly "latest": readonly [string, number] | null;
-    readonly "rule": ThresholdRule;
     readonly "since": string | null;
+    readonly "threshold": Threshold;
 }
 
 export interface TimeoutSeconds {
@@ -6495,8 +7107,82 @@ export interface TimeoutSeconds {
     readonly "udp": number | null;
 }
 
+export interface Trace {
+    readonly "duration_ns": number | bigint;
+    readonly "events": ReadonlyArray<TraceEvent>;
+    readonly "id": string;
+    readonly "spans": ReadonlyArray<TraceSpan>;
+    readonly "start": string;
+}
+
+export interface TraceEvent {
+    readonly "at": string;
+    readonly "attributes": Readonly<Record<string, JsonValue>>;
+    readonly "body": string | null;
+    readonly "checkout"?: string | null;
+    readonly "container"?: string | null;
+    readonly "deployment"?: string | null;
+    readonly "environment": string | null;
+    readonly "exception": TelemetryException | null;
+    readonly "host"?: string | null;
+    readonly "instance"?: string | null;
+    readonly "name": string | null;
+    readonly "namespace": string | null;
+    readonly "process"?: string | null;
+    readonly "service": string | null;
+    readonly "session"?: string | null;
+    readonly "severity": number | null;
+    readonly "version"?: string | null;
+}
+
+export interface TraceSpan {
+    readonly "attributes": Readonly<Record<string, JsonValue>>;
+    readonly "checkout"?: string | null;
+    readonly "container"?: string | null;
+    readonly "deployment"?: string | null;
+    readonly "depth": number;
+    readonly "duration_ns": number | bigint;
+    readonly "environment": string | null;
+    readonly "events": ReadonlyArray<TraceEvent>;
+    readonly "failed": boolean;
+    readonly "host"?: string | null;
+    readonly "id": string;
+    readonly "instance"?: string | null;
+    readonly "kind": string;
+    readonly "message": string | null;
+    readonly "name": string;
+    readonly "namespace": string | null;
+    readonly "parent": string | null;
+    readonly "process"?: string | null;
+    readonly "service": string | null;
+    readonly "session"?: string | null;
+    readonly "start": string;
+    readonly "version"?: string | null;
+}
+
+export interface Transfer {
+    readonly "doneBytes": number | bigint;
+    readonly "totalBytes": number | bigint | null;
+}
+
+export type Tree = TreeObject | TreeArray | number | Expression;
+
+export interface TreeArray {
+    readonly "array": ReadonlyArray<Tree | null>;
+}
+
+export interface TreeObject {
+    readonly "object": Readonly<Record<string, Tree | null>>;
+}
+
 export interface UnavailableReading {
     readonly "error": string;
+}
+
+export interface Uninstall {
+    readonly "docker": DockerCleanup;
+    readonly "paths": ReadonlyArray<string>;
+    readonly "units": ReadonlyArray<string>;
 }
 
 export interface Unread {
@@ -6504,7 +7190,19 @@ export interface Unread {
     readonly "reason": string;
 }
 
-export type UpInput = Record<string, never>;
+export interface UpInput {
+    readonly "names"?: ReadonlyArray<string>;
+    readonly "schedules"?: boolean;
+}
+
+export interface UpSession {
+    readonly "components": Readonly<Record<string, Component>>;
+    readonly "failure": Failure<null> | null;
+    readonly "files": ReadonlyArray<string>;
+    readonly "revision": string | null;
+    readonly "settled": boolean;
+    readonly "telemetry": string | null;
+}
 
 export interface UpgradePrice {
     readonly "itemPriceId": string | null;
@@ -6518,33 +7216,9 @@ export interface Upkeep {
     readonly "sysctls": Readonly<Record<string, string>>;
 }
 
-export interface UploadConditions {
-    readonly "completeMultipartUpload": RestoreCondition;
-    readonly "putObject": RestoreCondition;
-}
-
 export interface Usage {
     readonly "ownBytes": number | bigint;
     readonly "promisedBytes": number | bigint;
-}
-
-export type Verification = VerificationDatabase | VerificationResource;
-
-export interface VerificationDatabase {
-    readonly "archive"?: string | null;
-    readonly "database": Database;
-    readonly "kind": "database";
-    readonly "machine"?: string | null;
-    readonly "version"?: string | null;
-}
-
-export interface VerificationResource {
-    readonly "archive": string;
-    readonly "bytes": number | bigint;
-    readonly "kind": "resource";
-    readonly "machine": string | null;
-    readonly "resource": string;
-    readonly "version": string | null;
 }
 
 export interface VerifiedRestore {
@@ -6560,6 +7234,29 @@ export interface Volume {
     readonly "disk"?: string | null;
     readonly "id": string;
     readonly "on"?: string | null;
+}
+
+export interface VolumeIdentity {
+    readonly "archive": string | null;
+    readonly "owner": string;
+}
+
+export type VolumeStorage = VolumeStorageAnonymous | VolumeStorageMachine | VolumeStorageDisk;
+
+export type VolumeStorageAnonymous = "anonymous";
+
+export interface VolumeStorageDisk {
+    readonly "disk": VolumeStorageDiskDisk;
+}
+
+export interface VolumeStorageDiskDisk {
+    readonly "directory": string;
+    readonly "disk": string;
+    readonly "identity": VolumeIdentity;
+}
+
+export interface VolumeStorageMachine {
+    readonly "machine": VolumeIdentity;
 }
 
 export interface Vpc {
@@ -6591,6 +7288,14 @@ export interface VpcSubnetsSubnet {
     readonly "routes": ReadonlyArray<StaticRoute>;
 }
 
+export type Wait = WaitName | WaitValues;
+
+export type WaitName = "end" | "success" | "release" | "restore";
+
+export interface WaitValues {
+    readonly "values": ReadonlyArray<string>;
+}
+
 export interface WalActivity {
     readonly "buffers_full": number | bigint;
     readonly "bytes": number | bigint;
@@ -6620,6 +7325,7 @@ export interface WithheldSnapshot {
     readonly "archive_owners"?: Readonly<Record<string, string>>;
     readonly "changed_by"?: Readonly<Record<string, string>>;
     readonly "checkout"?: Checkout | null;
+    readonly "copy"?: DataCopy | null;
     readonly "declared"?: Environment | null;
     readonly "hosts"?: Readonly<Record<string, string>>;
     readonly "last_runs"?: Readonly<Record<string, TaskRun>>;
@@ -6634,25 +7340,30 @@ export interface WithheldSnapshot {
 }
 
 export interface WithheldSnapshotRecordsRecord {
-    readonly "latest": WithheldSnapshotRecordsRecordLatestRequest | null;
-    readonly "left": ReadonlyArray<WithheldSnapshotRecordsRecordLatestRequest>;
-    readonly "standing": WithheldSnapshotRecordsRecordLatestRequest | null;
+    readonly "abandoned": ReadonlyArray<WithheldSnapshotRecordsRecordAbandonedRequest>;
+    readonly "current": WithheldSnapshotRecordsRecordAbandonedRequest | null;
+    readonly "latest": WithheldSnapshotRecordsRecordAbandonedRequest | null;
 }
 
-export interface WithheldSnapshotRecordsRecordLatestRequest {
+export interface WithheldSnapshotRecordsRecordAbandonedRequest {
     readonly "action": Action;
     readonly "at": string;
     readonly "basis": string | null;
     readonly "dependencies": ReadonlyArray<string>;
-    readonly "ended": string | null;
     readonly "id": string;
     readonly "inputs": Outputs;
-    readonly "outcome": ResultOfOutputsOrString | null;
+    readonly "outcome": WithheldSnapshotRecordsRecordAbandonedRequestOutcome | null;
     readonly "protected": boolean;
     readonly "receipt": JsonValue;
+    readonly "references": ReadonlyArray<string>;
     readonly "release": string | null;
     readonly "scope": string | null;
     readonly "work": JsonValue;
+}
+
+export interface WithheldSnapshotRecordsRecordAbandonedRequestOutcome {
+    readonly "at": string;
+    readonly "result": ResultOfOutputsOrString;
 }
 
 export interface WithheldSnapshotServicesRecord {
@@ -6748,6 +7459,11 @@ export interface WorkloadRunsInput {
     readonly "workload": string;
 }
 
+export interface Writers {
+    readonly "containers": ReadonlyArray<string>;
+    readonly "daemons": ReadonlyArray<ServiceId>;
+}
+
 export interface Written {
     readonly "files": ReadonlyArray<string>;
     readonly "kept": ReadonlyArray<string>;
@@ -6758,6 +7474,7 @@ export interface Zone {
     readonly "account": string | null;
     readonly "domain": string;
     readonly "nameServers": ReadonlyArray<string>;
+    readonly "plan": string | null;
     readonly "provider": Provider | null;
     readonly "status": string | null;
     readonly "visibility": Visibility | null;
@@ -6774,13 +7491,14 @@ export interface Operations {
     readonly "backup prune": { readonly input: BackupPruneInput; readonly output: Pruned };
     readonly "backup remove": { readonly input: BackupRemoveInput; readonly output: RemoveReport };
     readonly "backup restore": { readonly input: BackupRestoreInput; readonly output: RestoreReport };
-    readonly "backup test": { readonly input: BackupTestInput; readonly output: Verification };
+    readonly "backup test": { readonly input: BackupTestInput; readonly output: Rehearsal };
     readonly "config": { readonly input: ConfigInput; readonly output: Backend };
     readonly "connect": { readonly input: ConnectInput; readonly output: Execution };
     readonly "controller install": { readonly input: ControllerInstallInput; readonly output: Status };
     readonly "controller remove": { readonly input: ControllerRemoveInput; readonly output: Status };
     readonly "controller status": { readonly input: ControllerStatusInput; readonly output: Status };
     readonly "controller update": { readonly input: ControllerUpdateInput; readonly output: Status };
+    readonly "copy": { readonly input: CopyInput; readonly output: Copied };
     readonly "cost": { readonly input: CostInput; readonly output: CostReport };
     readonly "daemon restart": { readonly input: DaemonRestartInput; readonly output: DaemonRestartReport };
     readonly "daemon status": { readonly input: DaemonStatusInput; readonly output: DaemonRestartReport };
@@ -6814,7 +7532,7 @@ export interface Operations {
     readonly "release resume": { readonly input: ReleaseResumeInput; readonly output: Resumed };
     readonly "repeat": { readonly input: RepeatInput; readonly output: RepeatReport };
     readonly "rollback": { readonly input: RollbackInput; readonly output: RollbackReport };
-    readonly "rotate": { readonly input: RotateInput; readonly output: Rotated };
+    readonly "rotate": { readonly input: RotateInput; readonly output: RotateReport };
     readonly "run cancel": { readonly input: RunCancelInput; readonly output: RunReport };
     readonly "run follow": { readonly input: RunFollowInput; readonly output: RunReport };
     readonly "run resume": { readonly input: RunResumeInput; readonly output: RunReport };
@@ -6832,7 +7550,7 @@ export interface Operations {
     readonly "telemetry releases": { readonly input: TelemetryReleasesInput; readonly output: Import };
     readonly "telemetry retention": { readonly input: TelemetryRetentionInput; readonly output: Readonly<Record<string, Duration>> };
     readonly "telemetry slo": { readonly input: TelemetrySloInput; readonly output: ObjectiveReport };
-    readonly "up": { readonly input: UpInput; readonly output: Session };
+    readonly "up": { readonly input: UpInput; readonly output: UpSession };
     readonly "workload run": { readonly input: WorkloadRunInput; readonly output: WorkloadReceipt };
     readonly "workload runs": { readonly input: WorkloadRunsInput; readonly output: WorkloadHistory };
 }

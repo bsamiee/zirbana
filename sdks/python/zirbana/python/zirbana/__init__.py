@@ -5,16 +5,18 @@ where the schema declares it, and the form of this file in the generator's `pyth
 """
 
 from collections.abc import Mapping
-from typing import overload
-from zirbana._values import Children, Declaration, build, copied, linked, sole
+from zirbana._values import Children, Data, Declaration, ServiceRequest, Unresolved, build, copied, linked, owned, select, sole
 import zirbana._values
 
-lazy from zirbana import aws, azure, backblaze, cloudflare, digitalocean, doppler, github, google, hostinger, incus, netbird, tailscale
-lazy from zirbana._records import ArchiveDeletion, BackupSchedule, BootDisk, BuildImages, BurnRate, DiskPlacementResourceGroup, DiskPlacementStoragePool, DiskSlotDevice, DiskSlotLun, Docker, ExtensionNameVersion, Heartbeat, HostFile, HostIdentityHostAuthority, HostIdentityHostKey, Lifecycle, Limits, Logs, MachineConnection, Maintenance, Message, Origin, PostgresLimits, Process, ProcessRunSchedule, ProcessRunSeed, ReadyExec, ReadyHttp, ReadyTcp, RegistryConnectionAuthority, Rehearsals, RequestProcess, Schedule, SealedFileIdentityFile, SecretSources, SignalLimit, SignalRetention, SshAlgorithms, Stop, Structure, Supervision, SystemPackages, Upkeep
-lazy from typing import Literal
+lazy from zirbana import aws, azure, backblaze, cloudflare, digitalocean, doppler, github, google, hostinger, incus, netbird, tailscale, connections
+lazy from zirbana._records import ArchiveDeletion, BackupSchedule, BindingAdopt, BindingEndpoint, BindingExisting, BindingGranted, BootDisk, BuildImages, BurnRate, Copies, DiskPlacementResourceGroup, DiskPlacementStoragePool, DiskSlotDevice, DiskSlotLun, Docker, DockerfileDevelopment, ExtensionNameVersion, ExternalEndpoint, ExternalEndpointFields, Heartbeat, HostFile, HostIdentityHostAuthority, HostIdentityHostKey, Lifecycle, Limits, Logs, MachineConnection, Maintenance, Message, PostgresCopies, PostgresLimits, Process, ProcessRunSchedule, ProcessRunSeed, ProgramFile, ReadyExec, ReadyHttp, ReadyTcp, RegistryConnectionAuthority, Rehearsals, ReloadCommand, ReloadSignal, RequestProcess, Schedule, SealedFileIdentityFile, SecretSources, SignalLimit, SignalRetention, SshAlgorithms, Stop, Structure, Subschema, Supervision, SystemPackages, Upkeep
+lazy from zirbana._values import Field, Setting, setting
+lazy from typing import Any, Literal
+lazy from string.templatelib import Template
 lazy from zirbana._lists import ListOf
 
 __all__ = [
+    "Access",
     "Acme",
     "Address",
     "AddressFamily",
@@ -27,15 +29,20 @@ __all__ = [
     "AlertTransport",
     "AlertWebhook",
     "App",
-    "AppSetting",
     "ArchiveDeletion",
     "Attempts",
     "Backend",
     "BackupSchedule",
     "Backups",
     "Base",
+    "Base64",
     "Binary",
     "BinaryFile",
+    "Binding",
+    "BindingAdopt",
+    "BindingEndpoint",
+    "BindingExisting",
+    "BindingGranted",
     "BootDisk",
     "Bucket",
     "BuildImages",
@@ -43,10 +50,11 @@ __all__ = [
     "Cache",
     "Capacity",
     "Collection",
-    "ConnectionField",
     "Container",
+    "Copies",
     "Cpus",
     "Daemon",
+    "DataOwner",
     "DatabaseUrl",
     "Days",
     "DefaultAlert",
@@ -64,16 +72,24 @@ __all__ = [
     "Docker",
     "DockerStart",
     "Dockerfile",
+    "DockerfileDevelopment",
     "Dotnet",
     "Duration",
     "Edge",
     "Environment",
+    "EnvironmentAddress",
     "EnvironmentSecrets",
     "Expiring",
+    "Expression",
     "Extension",
     "ExtensionNameVersion",
+    "ExternalEndpoint",
+    "ExternalEndpointFields",
     "ExternalZone",
+    "Field",
+    "FileMode",
     "Files",
+    "Grant",
     "Heartbeat",
     "HostFile",
     "HostIdentity",
@@ -90,7 +106,7 @@ __all__ = [
     "IpNet",
     "Ipv4Net",
     "Ipv6Net",
-    "Join",
+    "Json",
     "JsonType",
     "Kv",
     "Lifecycle",
@@ -98,10 +114,9 @@ __all__ = [
     "Limits",
     "ListOf",
     "Local",
-    "LocalSetting",
+    "LocalValue",
     "Logs",
     "Machine",
-    "MachineAddress",
     "MachineConnection",
     "MachineImage",
     "Maintenance",
@@ -109,20 +124,22 @@ __all__ = [
     "Message",
     "MissedTimes",
     "Monitoring",
-    "NamedSecret",
+    "MountPath",
     "Nat",
     "NetworkProvider",
     "Node",
     "Objective",
     "ObservationStore",
+    "OnChange",
     "OpenBao",
-    "Origin",
     "Otlp",
     "OtlpProtocol",
+    "Output",
     "Overlap",
     "Override",
     "Place",
     "Postgres",
+    "PostgresCopies",
     "PostgresLimits",
     "PostgresStore",
     "Process",
@@ -130,9 +147,9 @@ __all__ = [
     "ProcessReference",
     "ProcessRunSchedule",
     "ProcessRunSeed",
-    "ProgramValue",
+    "Producer",
+    "ProgramFile",
     "Property",
-    "PublicUrl",
     "Python",
     "Queue",
     "Readiness",
@@ -141,9 +158,13 @@ __all__ = [
     "ReadyHttp",
     "ReadyTcp",
     "Receive",
+    "RecordedAddress",
     "RegistryConnection",
     "RegistryConnectionAuthority",
     "Rehearsals",
+    "Reload",
+    "ReloadCommand",
+    "ReloadSignal",
     "Replicas",
     "Request",
     "RequestProcess",
@@ -156,6 +177,7 @@ __all__ = [
     "Rust",
     "S3Compatible",
     "Schedule",
+    "SchemaAuthority",
     "SchemaRisk",
     "Scope",
     "Scrape",
@@ -166,6 +188,7 @@ __all__ = [
     "SecretSource",
     "SecretSources",
     "SelfHostedService",
+    "ServiceReload",
     "Setting",
     "SettingValue",
     "Severity",
@@ -188,9 +211,12 @@ __all__ = [
     "Stream",
     "Structure",
     "Subnet",
+    "Subschema",
     "Supervision",
     "SystemPackages",
     "Telemetry",
+    "Toml",
+    "Tree",
     "Upkeep",
     "Visibility",
     "Volume",
@@ -204,18 +230,18 @@ __all__ = [
     "alert_slack",
     "alert_webhook",
     "app",
-    "app_setting",
     "aws",
     "azure",
     "backblaze",
     "backend",
     "backups",
+    "base64",
     "binary",
     "bucket",
     "cache",
     "cloudflare",
     "collection",
-    "connection_field",
+    "connections",
     "container",
     "daemon",
     "digitalocean",
@@ -232,21 +258,20 @@ __all__ = [
     "files",
     "github",
     "google",
+    "grant",
     "hostinger",
     "identity",
     "image",
     "incus",
     "ingress",
     "instance",
-    "join",
+    "json",
     "kv",
     "local",
-    "local_setting",
+    "local_value",
     "machine",
-    "machine_address",
     "machine_image",
     "monitoring",
-    "named_secret",
     "nat",
     "netbird",
     "node",
@@ -254,11 +279,11 @@ __all__ = [
     "observation_store",
     "open_bao",
     "otlp",
+    "output",
     "override",
     "place",
     "postgres",
     "postgres_store",
-    "public_url",
     "python",
     "queue",
     "receive",
@@ -270,6 +295,7 @@ __all__ = [
     "scrape",
     "sealed_file",
     "secret",
+    "setting",
     "ssh",
     "ssh_agent",
     "ssh_certificate",
@@ -278,10 +304,14 @@ __all__ = [
     "subnet",
     "tailscale",
     "telemetry",
+    "toml",
     "volume",
     "vpc",
 ]
 
+
+
+type Access = Literal["read", "write"]
 
 
 type Address = str
@@ -311,12 +341,20 @@ type Binary = Literal["present"] | BinaryFile
 """Source of the daemon executable."""
 
 
+type Binding = BindingExisting | BindingAdopt | BindingGranted | BindingEndpoint
+"""Object that satisfies a request: `existing` or `adopt` names one on the server that serves the app, `granted` one another environment grants, `endpoint` one elsewhere."""
+
+
 type Capacity = Ssh | digitalocean.Droplet | aws.Ec2 | azure.VirtualMachine | google.Compute | hostinger.Vps | incus.Machine
 """Server at a provider, or an existing machine reached over SSH."""
 
 
 type Cpus = float
 """CPUs from 0.01 up, whole or in thousandths, such as `2` or `0.5`."""
+
+
+type DataOwner = str
+"""Owner of data elsewhere: an environment as `<backend>/<environment>`, or a team by its name, such as `billing`."""
 
 
 type DatabaseUrl = str
@@ -355,8 +393,20 @@ type Duration = str
 type Edge = cloudflare.Tunnel
 
 
+type EnvironmentAddress = str
+"""Environment of a backend, such as `shop/production`."""
+
+
+type Expression = Output | Secret | LocalValue | Json | Toml | Base64 | SettingValue | Field[Any] | Setting[Any] | Template
+"""Value a program, setting or build receives: a literal, a field of a declared object, a secret, a join of values, or structured data."""
+
+
 type Extension = str | ExtensionNameVersion
 """An extension name from the server catalog, optionally pinned to one of its versions."""
+
+
+type FileMode = str
+"""POSIX permission bits in octal, such as `0640`."""
 
 
 type HostIdentity = HostIdentityHostKey | HostIdentityHostAuthority
@@ -406,8 +456,16 @@ type Mesh = tailscale.Tailnet | netbird.Network
 type MissedTimes = Literal["newest", "all", "skip"]
 
 
+type MountPath = str
+"""Absolute directory path in the container."""
+
+
 type NetworkProvider = aws.Vpc | azure.VirtualNetwork | digitalocean.Vpc | google.Vpc
 """Cloud provider, account, and location of the private network."""
+
+
+type OnChange = Literal["restart", "reload", "none"]
+"""What a program needs when this file alone changes."""
 
 
 type OtlpProtocol = Literal["grpc", "http/protobuf", "http/json"]
@@ -420,11 +478,11 @@ type ProcessReference = App | ProcessHandle
 """Address of an app's process, such as `app:shop/process:web`."""
 
 
-type ProgramValue[Owner: App | None = App | None] = ConnectionField[Owner] | AppSetting[Owner] | NamedSecret | PublicUrl | MachineAddress | Join[Owner] | str
-"""Environment value supplied to a program as text, a reference, or a join of values."""
+type Producer = str
+"""Object that supplies values: an address of this backend, or one another environment grants, written `<backend>/<environment>/<address>@<revision>`."""
 
 
-type Property = Literal["host", "port", "user", "password", "database", "url", "poolUrl", "endpoint", "region", "bucket", "accessKeyId", "secretAccessKey", "forcePathStyle", "requestChecksumCalculation", "prefix", "store", "name", "app", "readUrl", "tls", "issuer", "discoveryUrl", "jwksUrl", "audience", "clientId", "clientSecret", "callback", "scopes"]
+type Property = Literal["host", "port", "user", "password", "database", "url", "poolUrl", "endpoint", "region", "bucket", "accessKeyId", "secretAccessKey", "forcePathStyle", "requestChecksumCalculation", "prefix", "store", "name", "app", "readUrl", "tls", "authority", "issuer", "discoveryUrl", "jwksUrl", "audience", "clientId", "clientSecret", "callback", "scopes", "publicUrl", "value"]
 
 
 type Readiness = Literal["notify"] | Ready
@@ -434,8 +492,16 @@ type Ready = ReadyHttp | ReadyTcp | ReadyExec
 """The workload is ready once the probe answers."""
 
 
+type RecordedAddress = str
+"""Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. The revision after `@` names what you reviewed. A plan prints it for an address without one."""
+
+
 type RegistryConnection = Literal["http"] | RegistryConnectionAuthority
 """How the engine and the Docker of each machine connect to an image registry."""
+
+
+type Reload = ReloadSignal | ReloadCommand
+"""How a program takes up a changed file while it runs."""
 
 
 type Replicas = Literal["each"] | int
@@ -457,6 +523,9 @@ type Restart = Literal["never", "on-failure", "always"]
 type Run = Literal["continuous", "manual"]
 
 
+type SchemaAuthority = Literal["read", "reconcile"]
+
+
 type SchemaRisk = Literal["drop-schema", "drop-table", "drop-column", "drop-sequence", "drop-type", "alter-column-type", "restart-sequence", "expose-rows"]
 
 
@@ -476,8 +545,8 @@ type SelfHostedService = Literal["redis", "rustfs"]
 """Self-hosted service implementation that replaces the default for its category."""
 
 
-type Setting = Secret | LocalSetting | SettingValue
-"""Application setting supplied as a plain value or retrieved from the secret store."""
+type ServiceReload = Literal["notify"] | Reload
+"""How a daemon takes up a changed file while it runs."""
 
 
 type SettingValue = str | int | bool
@@ -518,6 +587,10 @@ type Store = aws.S3 | cloudflare.R2 | backblaze.B2 | google.Storage | azure.Blob
 """Existing store for remote state or backups."""
 
 
+type Tree = Expression | float | None | Mapping[str, Tree] | ListOf[Tree]
+"""Structured data: an object, a list, a number, `null`, or a value that keeps its type."""
+
+
 type Visibility = Literal["public", "private"]
 
 
@@ -529,13 +602,29 @@ class ProcessHandle(Declaration):
     """One of the processes of `app()`, for builders that take one."""
 
     __slots__ = ()
+    _segment = "process"
+
+    @property
+    def host(self) -> Field[Literal["text"]]:
+        return Field(self, "host")
+
+    @property
+    def port(self) -> Field[Literal["port"]]:
+        return Field(self, "port")
+
+    @property
+    def public_url(self) -> Field[Literal["text"]]:
+        return Field(self, "publicUrl")
+
+    @property
+    def url(self) -> Field[Literal["text"]]:
+        return Field(self, "url")
 
 
 class Acme(Declaration):
     """ACME account that orders the TLS certificates of public routes."""
 
     __slots__ = ()
-
 
 
 def acme(email: str, /, *, directory: str | None = None) -> Acme:
@@ -552,7 +641,6 @@ class Alert(Declaration):
     """Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric."""
 
     __slots__ = ()
-
 
 
 def alert(
@@ -582,7 +670,6 @@ class AlertReceiver(Declaration):
     __slots__ = ()
 
 
-
 def alert_receiver(
     name: str,
     transport: AlertTransport,
@@ -606,7 +693,6 @@ class AlertWebhook(Declaration):
     __slots__ = ()
 
 
-
 def alert_webhook(endpoint: str, /, *, headers: Mapping[str, str] | None = None) -> AlertWebhook:
     """POST a JSON notification to an HTTP or HTTPS receiver.
 
@@ -620,7 +706,6 @@ class AlertSlack(Declaration):
     """Post firing and recovery messages through a Slack incoming webhook."""
 
     __slots__ = ()
-
 
 
 def alert_slack(url: str, /) -> AlertSlack:
@@ -638,7 +723,6 @@ class AlertPagerDuty(Declaration):
     __slots__ = ()
 
 
-
 def alert_pager_duty(routing_key: str, /, *, endpoint: str | None = None) -> AlertPagerDuty:
     """Trigger and resolve through the PagerDuty Events API v2 integration.
 
@@ -653,7 +737,6 @@ class AlertMail(Declaration):
     """Send a message through an SMTP relay for each firing alert and its recovery."""
 
     __slots__ = ()
-
 
 
 def alert_mail(relay: str, from_: str, to: str, /) -> AlertMail:
@@ -676,6 +759,13 @@ class App(Declaration):
         """The processes by name. Without any stated, the only one is `web`."""
         return self._children
 
+    def resource[Row: Declaration](self, resource: Row, /) -> Row:
+        """Select a resource by its declaration, to read its outputs elsewhere."""
+        return select(self, resource)
+
+    def setting[Row: Declaration](self, setting: Row, /) -> Row:
+        """Select a setting by its declaration, to read its outputs elsewhere."""
+        return select(self, setting)
 
 
 def app(
@@ -684,11 +774,12 @@ def app(
     /,
     *,
     aliases: ListOf[Address] | None = None,
-    env: Mapping[str, ProgramValue] | None = None,
+    env: Mapping[str, Expression] | None = None,
+    files: Mapping[str, Expression | ProgramFile] | None = None,
     processes: Mapping[str, Process] | None = None,
     protect: bool | None = None,
     resources: Mapping[str, Request | App | ProcessHandle] | None = None,
-    settings: Mapping[str, Setting] | None = None,
+    settings: Mapping[str, Expression] | None = None,
 ) -> App:
     """Deployable application with a source, processes, resource requests, and settings.
 
@@ -697,10 +788,11 @@ def app(
         source: Application build input, static files, or prebuilt image.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         env: Environment variables for every process of this app.
+        files: Files for every process of this app, by absolute path in its container. State the contents alone, or beside an owner and a mode.
         processes: Processes by name. Reference the app for its only process or select one by name. Omit to use the implicit web process.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
         resources: Resource and process requests keyed by the names the app uses to access them.
-        settings: Application settings keyed by name. Plain values can be overridden per environment.
+        settings: Values the app reads by key, each with the type of its value. An environment can override them.
     """
     return build(
         App,
@@ -709,10 +801,11 @@ def app(
             "source": source,
             "aliases": aliases,
             "env": env,
+            "files": files,
             "processes": processes,
             "protect": protect,
             "resources": linked(resources, "process", ProcessHandle),
-            "settings": settings,
+            "settings": owned(settings),
         },
         children=Children(field="processes", kind="process", implied="web", made=ProcessHandle),
     )
@@ -724,12 +817,12 @@ class Backend(Declaration):
     __slots__ = ()
 
 
-
 def backend(
     backend: str,
     /,
     *declarations: App | Environment | Local | Telemetry,
     delivery: Delivery | None = None,
+    exchange: Store | None = None,
     hosted: ListOf[HostedService] | None = None,
     network: Mesh | None = None,
     registries: Mapping[str, RegistryConnection] | None = None,
@@ -743,6 +836,7 @@ def backend(
     Args:
         backend: Backend name used to identify its deployments and resources.
         delivery: How a code host promotes revisions and manages previews for this backend.
+        exchange: Store through which environments of other backends read what this one grants. Defaults to `state`. State the same one in each backend that grants or uses.
         hosted: Default hosted services by resource category. Named environments can override individual categories.
         network: Private connectivity shared across machines and CI.
         registries: Registries that need another connection than HTTPS with a publicly trusted certificate, by the host that images name. `apply` sets up the Docker of each machine for them.
@@ -756,6 +850,7 @@ def backend(
         {
             "backend": backend,
             "delivery": delivery,
+            "exchange": exchange,
             "hosted": hosted,
             "network": network,
             "registries": registries,
@@ -777,13 +872,13 @@ class Backups(Declaration):
     __slots__ = ()
 
 
-
 def backups(
     store: Store,
     /,
     *,
     deletion: ArchiveDeletion | None = None,
     lock: Duration | None = None,
+    sanitized: BackupSchedule | None = None,
     schedule: BackupSchedule | None = None,
 ) -> Backups:
     """Store and policy for recovery copies of durable data.
@@ -792,9 +887,13 @@ def backups(
         store: Existing bucket, separate from the backend's state.
         deletion: Distinct credential used to remove expired archives and unfinished uploads.
         lock: Duration of the object lock placed on every completed archive, starting at upload.
+        sanitized: Sanitized archives to make while the engine keeps running, from which checkouts and previews start. They hold the resources that state `copies`. Omit to make them on request.
         schedule: Copies to take while the engine keeps running. Omit to take copies on request.
     """
-    return build(Backups, {"store": store, "deletion": deletion, "lock": lock, "schedule": schedule})
+    return build(
+        Backups,
+        {"store": store, "deletion": deletion, "lock": lock, "sanitized": sanitized, "schedule": schedule},
+    )
 
 
 class Node(Declaration):
@@ -803,18 +902,17 @@ class Node(Declaration):
     __slots__ = ()
 
 
-
 def node(
     path: str,
     /,
     *,
     build: ListOf[str] | None = None,
     cache: ListOf[str] | None = None,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, Expression] | None = None,
     images: BuildImages | None = None,
     include_workspace_root: bool | None = None,
     packages: SystemPackages | None = None,
-    secrets: ListOf[str] | None = None,
+    secrets: Mapping[str, Expression] | None = None,
 ) -> Node:
     """A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an `entry` runs `npm start`.
 
@@ -822,11 +920,11 @@ def node(
         path: Path of the project relative to the repository root.
         build: Custom build command run after installing dependencies. Replaces the default build command.
         cache: Cache directories relative to the repository root, preserved between builds.
-        env: Build environment. Every environment deploys the same build, so state values that differ between them as app settings.
+        env: Build arguments, read by every step after the dependencies. They take what is known before anything starts, such as settings and public URLs. Environments whose arguments are equal share an image. Everyone who can read the image can read them, so mount a private value in `secrets`.
         images: Builder and runtime base images pinned by digest. The builder provides the project's tools.
         include_workspace_root: Install the dependencies of a pnpm workspace's root too, for a build that runs tools declared there. npm, Yarn and Bun always install them.
         packages: Debian packages installed in the builder or runtime image.
-        secrets: Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets.
+        secrets: Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A `secret` without a name reads the entry with the name of the variable.
     """
     return zirbana._values.build(
         Node,
@@ -850,17 +948,16 @@ class Python(Declaration):
     __slots__ = ()
 
 
-
 def python(
     path: str,
     /,
     *,
     build: ListOf[str] | None = None,
     cache: ListOf[str] | None = None,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, Expression] | None = None,
     images: BuildImages | None = None,
     packages: SystemPackages | None = None,
-    secrets: ListOf[str] | None = None,
+    secrets: Mapping[str, Expression] | None = None,
 ) -> Python:
     """A Python project folder locked by uv, Poetry or pip. Each process states its `entry`.
 
@@ -868,10 +965,10 @@ def python(
         path: Path of the project relative to the repository root.
         build: Custom build command run after installing dependencies. Replaces the default build command.
         cache: Cache directories relative to the repository root, preserved between builds.
-        env: Build environment. Every environment deploys the same build, so state values that differ between them as app settings.
+        env: Build arguments, read by every step after the dependencies. They take what is known before anything starts, such as settings and public URLs. Environments whose arguments are equal share an image. Everyone who can read the image can read them, so mount a private value in `secrets`.
         images: Builder and runtime base images pinned by digest. The builder provides the project's tools.
         packages: Debian packages installed in the builder or runtime image.
-        secrets: Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets.
+        secrets: Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A `secret` without a name reads the entry with the name of the variable.
     """
     return zirbana._values.build(
         Python,
@@ -894,17 +991,16 @@ class Dotnet(Declaration):
     __slots__ = ()
 
 
-
 def dotnet(
     path: str,
     /,
     *,
     build: ListOf[str] | None = None,
     cache: ListOf[str] | None = None,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, Expression] | None = None,
     images: BuildImages | None = None,
     packages: SystemPackages | None = None,
-    secrets: ListOf[str] | None = None,
+    secrets: Mapping[str, Expression] | None = None,
 ) -> Dotnet:
     """A .NET project file. A process without an `entry` runs the executable named after the file, unless `build` replaces the build.
 
@@ -912,10 +1008,10 @@ def dotnet(
         path: Path of the project relative to the repository root.
         build: Custom build command run after installing dependencies. Replaces the default build command.
         cache: Cache directories relative to the repository root, preserved between builds.
-        env: Build environment. Every environment deploys the same build, so state values that differ between them as app settings.
+        env: Build arguments, read by every step after the dependencies. They take what is known before anything starts, such as settings and public URLs. Environments whose arguments are equal share an image. Everyone who can read the image can read them, so mount a private value in `secrets`.
         images: Builder and runtime base images pinned by digest. The builder provides the project's tools.
         packages: Debian packages installed in the builder or runtime image.
-        secrets: Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets.
+        secrets: Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A `secret` without a name reads the entry with the name of the variable.
     """
     return zirbana._values.build(
         Dotnet,
@@ -938,7 +1034,6 @@ class Rust(Declaration):
     __slots__ = ()
 
 
-
 def rust(
     path: str,
     /,
@@ -946,10 +1041,10 @@ def rust(
     bin: str | None = None,
     build: ListOf[str] | None = None,
     cache: ListOf[str] | None = None,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, Expression] | None = None,
     images: BuildImages | None = None,
     packages: SystemPackages | None = None,
-    secrets: ListOf[str] | None = None,
+    secrets: Mapping[str, Expression] | None = None,
 ) -> Rust:
     """A crate folder of a Cargo workspace. A process without an `entry` runs `bin`, unless `build` replaces the build.
 
@@ -958,10 +1053,10 @@ def rust(
         bin: Cargo binary to build, and to run in a process without an `entry`. Omit to build every binary of the crate.
         build: Custom build command run after installing dependencies. Replaces the default build command.
         cache: Cache directories relative to the repository root, preserved between builds.
-        env: Build environment. Every environment deploys the same build, so state values that differ between them as app settings.
+        env: Build arguments, read by every step after the dependencies. They take what is known before anything starts, such as settings and public URLs. Environments whose arguments are equal share an image. Everyone who can read the image can read them, so mount a private value in `secrets`.
         images: Builder and runtime base images pinned by digest. The builder provides the project's tools.
         packages: Debian packages installed in the builder or runtime image.
-        secrets: Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from where it reads app secrets.
+        secrets: Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A `secret` without a name reads the entry with the name of the variable.
     """
     return zirbana._values.build(
         Rust,
@@ -985,7 +1080,6 @@ class BinaryFile(Declaration):
     __slots__ = ()
 
 
-
 def binary(file: str, /) -> BinaryFile:
     """Upload an executable from a path relative to the project. It gets the name the daemon's command starts with."""
     return build(BinaryFile, {"file": file})
@@ -995,7 +1089,6 @@ class Ssh(Declaration):
     """Existing machine reached over SSH."""
 
     __slots__ = ()
-
 
 
 def ssh(*, host: str, port: int | None = None, user: str | None = None) -> Ssh:
@@ -1013,7 +1106,6 @@ class Collection(Declaration):
     """Continuous collection on the machines of an environment."""
 
     __slots__ = ()
-
 
 
 def collection(
@@ -1034,7 +1126,23 @@ class Container(Declaration):
     """Standalone Docker container. Docker restarts continuous containers after exit and at boot. Manual containers run once per request."""
 
     __slots__ = ()
+    _segment = "container"
 
+    @property
+    def host(self) -> Field[Literal["text"]]:
+        return Field(self, "host")
+
+    @property
+    def port(self) -> Field[Literal["port"]]:
+        return Field(self, "port")
+
+    @property
+    def public_url(self) -> Field[Literal["text"]]:
+        return Field(self, "publicUrl")
+
+    @property
+    def url(self) -> Field[Literal["text"]]:
+        return Field(self, "url")
 
 
 def container(
@@ -1043,11 +1151,13 @@ def container(
     *,
     image: str,
     adopt: str | None = None,
+    after: ListOf[App | ProcessHandle | Container | Daemon] | None = None,
     aliases: ListOf[Address] | None = None,
     command: ListOf[str] | None = None,
     cpus: Cpus | None = None,
-    env: Mapping[str, ProgramValue[App]] | None = None,
+    env: Mapping[str, Expression] | None = None,
     existing: str | None = None,
+    files: Mapping[str, Expression | ProgramFile] | None = None,
     keep: Lifecycle | None = None,
     keep_running: bool | None = None,
     lifetime: Lifetime | None = None,
@@ -1066,11 +1176,13 @@ def container(
         name: Unique container name within its environment. The document writes it as `container:<name>`.
         image: Container image by tag or digest, such as `busybox:1.37.0`. Each deployment resolves a tag to the digest it names at that time.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
+        after: Processes, containers and daemons that must be ready before this one starts. An app stands for its only process.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         command: Command arguments replacing the image's default command. The image entry point still runs.
         cpus: CPUs requested and limited for this container. Omit for no limit.
         env: Environment variables passed to the container.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        files: Files for the container, by absolute path. State the contents alone, or beside an owner and a mode.
         keep: Readiness and shutdown settings.
         keep_running: Refuse a routed replacement that would have to stop the running container before its successor is ready.
         lifetime: Container removal policy. Defaults to `stable`.
@@ -1089,11 +1201,13 @@ def container(
             "id": f"container:{name}",
             "image": image,
             "adopt": adopt,
+            "after": after,
             "aliases": aliases,
             "command": command,
             "cpus": cpus,
             "env": env,
             "existing": existing,
+            "files": files,
             "keep": keep,
             "keepRunning": keep_running,
             "lifetime": lifetime,
@@ -1115,19 +1229,19 @@ class Daemon(Declaration):
     __slots__ = ()
 
 
-
 def daemon(
     name: str,
     /,
     *,
     command: ListOf[str],
     adopt: str | None = None,
-    after: ListOf[Daemon] | None = None,
+    after: ListOf[App | ProcessHandle | Container | Daemon] | None = None,
     aliases: ListOf[Address] | None = None,
     binary: Binary | None = None,
     cwd: str | None = None,
-    env: Mapping[str, ProgramValue[App]] | None = None,
+    env: Mapping[str, Expression] | None = None,
     existing: str | None = None,
+    files: Mapping[str, Expression | ProgramFile] | None = None,
     keep: Supervision | None = None,
     limits: Limits | None = None,
     logs: Logs | None = None,
@@ -1144,12 +1258,13 @@ def daemon(
         name: Unique daemon name within its environment. The document writes it as `daemon:<name>`.
         command: Program and its arguments. The program is a name on the search path of the host, a path from `/`, or the name an uploaded `binary` gets there.
         adopt: Native ID of an existing object to take over. The engine then manages it as one it created.
-        after: Daemons that must start before this one.
+        after: Processes, containers and daemons that must be ready first. An app stands for its only process. systemd orders daemons so at boot too, and `apply` waits for the rest.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
         binary: Executable source. Defaults to a program already installed on the host.
         cwd: Working directory. Defaults to the engine directory for the service's scope.
         env: Process environment. The default `PATH` is used unless overridden here.
         existing: Native ID of an object to read. The engine uses it and never changes or removes it.
+        files: Files for the daemon, by absolute path on its host or by a path from `~/` in user scope. State the contents alone, or beside an owner, a mode and a change.
         keep: Startup, restart, readiness, and shutdown settings.
         limits: Resource limits for the daemon.
         logs: File limits for launchd on macOS. Omit on Linux, where the journal controls retention.
@@ -1172,6 +1287,7 @@ def daemon(
             "cwd": cwd,
             "env": env,
             "existing": existing,
+            "files": files,
             "keep": keep,
             "limits": limits,
             "logs": logs,
@@ -1189,7 +1305,6 @@ class Disk(Declaration):
     """Block storage that outlives its machine."""
 
     __slots__ = ()
-
 
 
 def disk(
@@ -1255,7 +1370,6 @@ class DiskKind(Declaration):
     __slots__ = ()
 
 
-
 def disk_kind(name: str, /, *, iops: int | None = None, throughput: int | None = None) -> DiskKind:
     """Type and speed of a disk at AWS, Azure or Google Cloud.
 
@@ -1271,7 +1385,6 @@ class DiskSnapshot(Declaration):
     """Point-in-time copy of a disk."""
 
     __slots__ = ()
-
 
 
 def disk_snapshot(
@@ -1318,11 +1431,10 @@ class Environment(Declaration):
     __slots__ = ()
 
 
-
 def environment(
     name: str,
     /,
-    *declarations: ReservedAddress | Alert | Backups | Collection | Container | Daemon | Disk | MachineImage | Ingress | Instance | Machine | Monitoring | Vpc | Objective | Override | Place | Scrape | AlertReceiver | RetireMachine | Route | DiskSnapshot | Telemetry | Volume,
+    *declarations: ReservedAddress | Alert | Backups | Collection | Container | Daemon | Disk | Grant | MachineImage | Ingress | Instance | Machine | Monitoring | Vpc | Objective | Override | Place | Scrape | AlertReceiver | RetireMachine | Route | DiskSnapshot | Telemetry | Volume,
     apps: ListOf[App] | None = None,
     billing_exports: Mapping[str, str] | None = None,
     hosted: ListOf[HostedService] | None = None,
@@ -1381,6 +1493,7 @@ def environment(
             Container: "containers",
             Daemon: "daemons",
             Disk: "disks",
+            Grant: "grants",
             MachineImage: "images",
             Instance: "instances",
             Machine: "machines",
@@ -1398,11 +1511,127 @@ def environment(
     )
 
 
+class Output(Unresolved, Declaration):
+    """Field of a declared object, resolved for the program that reads it."""
+
+    __slots__ = ()
+
+
+def output(from_: Producer, field: Property, /) -> Output:
+    """Field of a declared object, resolved for the program that reads it.
+
+    Args:
+        from_: Object that supplies the value, such as `app:shop/database:db`, `app:shop/process:web` or `machine:web`.
+        field: Field of that object, such as `poolUrl`.
+    """
+    return build(Output, {"from": from_, "field": field}, tag="output")
+
+
+class Secret(Unresolved, Declaration):
+    """Entry of the application secret source."""
+
+    __slots__ = ()
+
+
+def secret(name: str | None = None, /) -> Secret:
+    """Entry of the application secret source.
+
+    Args:
+        name: Name of the entry. Omit it in an app setting to read the variable scoped to the app and its key, or in a build secret to read the entry with the name of that secret.
+    """
+    return build(Secret, {"name": name}, tag="secret")
+
+
+class LocalValue(Unresolved, Declaration):
+    """Value with another one of the same type on the development computer."""
+
+    __slots__ = ()
+
+
+def local_value(value: Expression, local: Expression, /) -> LocalValue:
+    """Value with another one of the same type on the development computer.
+
+    Args:
+        value: Value in named environments.
+        local: Value on the development computer.
+    """
+    return build(LocalValue, {"value": value, "local": local}, tag="localValue")
+
+
+class Json(Unresolved, Declaration):
+    """Structured data as JSON text, each value with its type. Readers of YAML take it too."""
+
+    __slots__ = ()
+
+
+def json(value: Tree, /) -> Json:
+    """Structured data as JSON text, each value with its type. Readers of YAML take it too.
+
+    Args:
+        value: Data to write.
+    """
+    return build(Json, {"value": Data(value)}, tag="json")
+
+
+class Toml(Unresolved, Declaration):
+    """Structured data as a TOML document, each value with its type."""
+
+    __slots__ = ()
+
+
+def toml(value: Tree, /) -> Toml:
+    """Structured data as a TOML document, each value with its type.
+
+    Args:
+        value: Object to write. TOML has no `null`.
+    """
+    return build(Toml, {"value": Data(value)}, tag="toml")
+
+
+class Base64(Unresolved, Declaration):
+    """Bytes that Base64 text stands for, such as a keystore from a secret store."""
+
+    __slots__ = ()
+
+
+def base64(value: Expression, /) -> Base64:
+    """Bytes that Base64 text stands for, such as a keystore from a secret store.
+
+    Args:
+        value: Base64 text. It can have line breaks and leave out its padding.
+    """
+    return build(Base64, {"value": value}, tag="base64")
+
+
+class Grant(Declaration):
+    """Object of this environment that environments of other backends can use. Each gets a login of its own."""
+
+    __slots__ = ()
+
+
+def grant(
+    from_: Postgres | Bucket | Cache | Kv | Stream | Queue | Receive | Identity | App | ProcessHandle | Container | Machine,
+    /,
+    *,
+    to: ListOf[EnvironmentAddress],
+    access: Access | None = None,
+    fields: ListOf[Property] | None = None,
+) -> Grant:
+    """Object of this environment that environments of other backends can use. Each gets a login of its own.
+
+    Args:
+        from_: Database, cache, key-value store or bucket of an app, a shared bucket, or a process, container or machine.
+        to: Environments that can use it, as `<backend>/<environment>`.
+        access: What they can do with the data. Defaults to `read`.
+        fields: Fields they can read. Omit to grant the whole connection, which a request of another backend needs. A process or container gives its `publicUrl`, a machine its `host`.
+    """
+    return build(Grant, {"from": sole(from_), "to": to, "access": access, "fields": fields})
+
+
 class Ingress(Declaration):
     """Machine that receives the requests for every route, and the addresses that DNS records lead to."""
 
     __slots__ = ()
-
 
 
 def ingress(
@@ -1431,7 +1660,6 @@ class Instance(Declaration):
     """Named service instance. Assign resources to it with `serves` and select its machine with a placement rule."""
 
     __slots__ = ()
-
 
 
 def instance(
@@ -1497,7 +1725,6 @@ class Expiring(Declaration):
     __slots__ = ()
 
 
-
 def expiring(time: Duration, /, *, renew: bool | None = None) -> Expiring:
     """Remove once the time has passed.
 
@@ -1514,9 +1741,8 @@ class Local(Declaration):
     __slots__ = ()
 
 
-
 def local(
-    *declarations: Container | Daemon | Instance | Volume,
+    *declarations: Container | Daemon | Instance | Override | Volume,
     docker: Docker | None = None,
     postgres: Mapping[str, SettingValue] | None = None,
     secrets: SecretSource | None = None,
@@ -1534,7 +1760,13 @@ def local(
         Local,
         {"docker": docker, "postgres": postgres, "secrets": secrets, "selfHosted": self_hosted},
         declarations,
-        many={Container: "containers", Daemon: "daemons", Instance: "instances", Volume: "volumes"},
+        many={
+            Container: "containers",
+            Daemon: "daemons",
+            Instance: "instances",
+            Override: "overrides",
+            Volume: "volumes",
+        },
     )
 
 
@@ -1542,7 +1774,11 @@ class Machine(Declaration):
     """Machine available for deployment in an environment."""
 
     __slots__ = ()
+    _segment = "machine"
 
+    @property
+    def host(self) -> Field[Literal["text"]]:
+        return Field(self, "host")
 
 
 def machine(
@@ -1595,7 +1831,6 @@ class MachineImage(Declaration):
     __slots__ = ()
 
 
-
 def machine_image(
     name: str,
     machine: Machine,
@@ -1638,7 +1873,6 @@ class Monitoring(Declaration):
     __slots__ = ()
 
 
-
 def monitoring(
     *,
     disabled: ListOf[DefaultAlert] | None = None,
@@ -1675,7 +1909,6 @@ class Nat(Declaration):
     """Gateway through which machines without a public address reach the internet."""
 
     __slots__ = ()
-
 
 
 def nat(
@@ -1722,7 +1955,6 @@ class Objective(Declaration):
     __slots__ = ()
 
 
-
 def objective(
     name: str,
     endpoint: str,
@@ -1764,7 +1996,6 @@ class ObservationStore(Declaration):
     __slots__ = ()
 
 
-
 def observation_store(on: Machine, listen: str, endpoint: str, /) -> ObservationStore:
     """An OTLP receiver and observation history that the team can query.
 
@@ -1782,7 +2013,6 @@ class Otlp(Declaration):
     __slots__ = ()
 
 
-
 def otlp(endpoint: str, /, *, protocol: OtlpProtocol | None = None) -> Otlp:
     """OTLP endpoint that receives one signal in place of the collector.
 
@@ -1794,25 +2024,24 @@ def otlp(endpoint: str, /, *, protocol: OtlpProtocol | None = None) -> Otlp:
 
 
 class Override(Declaration):
-    """Values of one app that differ in an environment."""
+    """What differs for one app where it runs."""
 
     __slots__ = ()
-
 
 
 def override(
     app: App,
     /,
     *,
-    resources: Mapping[str, Origin] | None = None,
-    settings: Mapping[str, SettingValue] | None = None,
+    resources: Mapping[str, Binding] | None = None,
+    settings: Mapping[str, Expression] | None = None,
 ) -> Override:
-    """Values of one app that differ in an environment.
+    """What differs for one app where it runs.
 
     Args:
         app: App receiving the overrides.
-        resources: Databases and buckets made elsewhere on the server that serves the app, by the app's resource key. `existing` gives the app a login and changes nothing else. `adopt` takes over the object and the login with its name.
-        settings: Replacement values keyed by the app's plain setting names.
+        resources: Objects this backend does not create, by the app's resource key: one on the server that serves the app, one another environment grants, or an endpoint elsewhere.
+        settings: Values that replace those of the app's settings under the same keys, each of the same type.
     """
     return build(Override, {"app": app, "resources": resources, "settings": settings})
 
@@ -1821,7 +2050,6 @@ class Place(Declaration):
     """Placement rule for a workload or service instance, including its eligible machines, replica count and process size."""
 
     __slots__ = ()
-
 
 
 def place(
@@ -1850,97 +2078,57 @@ def place(
     )
 
 
-class ConnectionField[Owner: App | None = App | None](Declaration):
-    """Declaration that `connection_field()` makes."""
-
-    __slots__ = ()
-
-
-@overload
-def connection_field(key: str,field: Property, /, *, app: App) -> ConnectionField[App]: ...
-@overload
-def connection_field(key: str, field: Property, /, *, app: App | None = None) -> ConnectionField: ...
-def connection_field(key: str, field: Property, /, *, app: App | None = None) -> ConnectionField:
-    """Declaration that `connection_field()` makes."""
-    return build(ConnectionField, {"key": key, "field": field, "app": app}, tag="connectionField")
-
-
-class AppSetting[Owner: App | None = App | None](Declaration):
-    """Declaration that `app_setting()` makes."""
-
-    __slots__ = ()
-
-
-@overload
-def app_setting(key: str, /, *, app: App) -> AppSetting[App]: ...
-@overload
-def app_setting(key: str, /, *, app: App | None = None) -> AppSetting: ...
-def app_setting(key: str, /, *, app: App | None = None) -> AppSetting:
-    """Declaration that `app_setting()` makes."""
-    return build(AppSetting, {"key": key, "app": app}, tag="appSetting")
-
-
-class NamedSecret(Declaration):
-    """Declaration that `named_secret()` makes."""
-
-    __slots__ = ()
-
-
-
-def named_secret(name: str, /) -> NamedSecret:
-    """Declaration that `named_secret()` makes."""
-    return build(NamedSecret, {"name": name}, tag="namedSecret")
-
-
-class PublicUrl(Declaration):
-    """Declaration that `public_url()` makes."""
-
-    __slots__ = ()
-
-
-
-def public_url(domain: str, /, *, local: str | None = None) -> PublicUrl:
-    """Declaration that `public_url()` makes."""
-    return build(PublicUrl, {"domain": domain, "local": local}, tag="publicUrl")
-
-
-class MachineAddress(Declaration):
-    """Declaration that `machine_address()` makes."""
-
-    __slots__ = ()
-
-
-
-def machine_address(machine: Machine, /, *, local: str | None = None) -> MachineAddress:
-    """Declaration that `machine_address()` makes."""
-    return build(MachineAddress, {"machine": machine, "local": local}, tag="machineAddress")
-
-
-class Join[Owner: App | None = App | None](Declaration):
-    """Declaration that `join()` makes."""
-
-    __slots__ = ()
-
-
-@overload
-def join(parts: ListOf[ProgramValue[App]], /) -> Join[App]: ...
-@overload
-def join(parts: ListOf[ProgramValue], /) -> Join: ...
-def join(parts: ListOf[ProgramValue], /) -> Join:
-    """Declaration that `join()` makes."""
-    return build(Join, {"parts": parts}, tag="join")
-
-
-class Postgres(Declaration):
+class Postgres(ServiceRequest["connections.RelationalDatabase"]):
     """A PostgreSQL database."""
 
     __slots__ = ()
+    _segment = "database"
 
+    @property
+    def authority(self) -> Field[Literal["text"]]:
+        return Field(self, "authority")
+
+    @property
+    def database(self) -> Field[Literal["text"]]:
+        return Field(self, "database")
+
+    @property
+    def host(self) -> Field[Literal["text"]]:
+        return Field(self, "host")
+
+    @property
+    def password(self) -> Field[Literal["secret"]]:
+        return Field(self, "password")
+
+    @property
+    def pool_url(self) -> Field[Literal["secret"]]:
+        return Field(self, "poolUrl")
+
+    @property
+    def port(self) -> Field[Literal["port"]]:
+        return Field(self, "port")
+
+    @property
+    def read_url(self) -> Field[Literal["secret"]]:
+        return Field(self, "readUrl")
+
+    @property
+    def tls(self) -> Field[Literal["flag"]]:
+        return Field(self, "tls")
+
+    @property
+    def url(self) -> Field[Literal["secret"]]:
+        return Field(self, "url")
+
+    @property
+    def user(self) -> Field[Literal["text"]]:
+        return Field(self, "user")
 
 
 def postgres(
     *,
     aliases: ListOf[Address] | None = None,
+    copies: PostgresCopies | None = None,
     extensions: ListOf[Extension] | None = None,
     limits: PostgresLimits | None = None,
     protect: bool | None = None,
@@ -1952,10 +2140,11 @@ def postgres(
 
     Args:
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
+        copies: How to make a sanitized copy of this database. State `{}` to copy it unchanged. Omit to keep its rows where they are, so a copy starts with the schema and seeds.
         extensions: PostgreSQL extensions to install. List each extension once, by its name or with one version.
         limits: Limits for this database's use of its PostgreSQL server.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
-        queries: Folder of named SQL statements relative to the Node or Python app. Generation describes them in an isolated PostgreSQL database.
+        queries: Folder of named SQL statements relative to the app. Generation describes them in an isolated PostgreSQL database and writes a typed function for each.
         settings: Database-wide connection defaults. Omitted settings inherit the PostgreSQL server configuration.
         structure: Desired schema, specified by a SQL folder path or a schema configuration with allowed changes.
     """
@@ -1963,6 +2152,7 @@ def postgres(
         Postgres,
         {
             "aliases": aliases,
+            "copies": copies,
             "extensions": extensions,
             "limits": limits,
             "protect": protect,
@@ -1974,11 +2164,47 @@ def postgres(
     )
 
 
-class Bucket(Declaration):
+class Bucket(ServiceRequest["connections.ObjectStorage"]):
     """Object storage bucket. A name lets apps in the backend request the same bucket. An unnamed bucket belongs to its app."""
 
     __slots__ = ()
+    _segment = "bucket"
 
+    @property
+    def access_key_id(self) -> Field[Literal["text"]]:
+        return Field(self, "accessKeyId")
+
+    @property
+    def authority(self) -> Field[Literal["text"]]:
+        return Field(self, "authority")
+
+    @property
+    def bucket(self) -> Field[Literal["text"]]:
+        return Field(self, "bucket")
+
+    @property
+    def endpoint(self) -> Field[Literal["text"]]:
+        return Field(self, "endpoint")
+
+    @property
+    def force_path_style(self) -> Field[Literal["flag"]]:
+        return Field(self, "forcePathStyle")
+
+    @property
+    def region(self) -> Field[Literal["text"]]:
+        return Field(self, "region")
+
+    @property
+    def request_checksum_calculation(self) -> Field[Literal["text"]]:
+        return Field(self, "requestChecksumCalculation")
+
+    @property
+    def secret_access_key(self) -> Field[Literal["secret"]]:
+        return Field(self, "secretAccessKey")
+
+    @property
+    def tls(self) -> Field[Literal["flag"]]:
+        return Field(self, "tls")
 
 
 def bucket(
@@ -1986,6 +2212,7 @@ def bucket(
     /,
     *,
     aliases: ListOf[Address] | None = None,
+    copies: Copies | None = None,
     expire: Days | None = None,
     lock: bool | None = None,
     origins: ListOf[str] | None = None,
@@ -1997,6 +2224,7 @@ def bucket(
     Args:
         name: Shared bucket name. Omit to create a bucket private to the app.
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
+        copies: What a sanitized copy of these objects leaves out. State `{}` to copy all of them. Omit to keep them where they are, so a copy starts empty.
         expire: Expire objects after this many whole days. Omit to keep objects until deleted.
         lock: Keep app credentials from deleting or replacing stored objects. Each stays held until `expire`, for 36,500 days at most, even after `lock` is turned off. Defaults to `False`.
         origins: Web origins, such as `https://shop.example.com`, whose pages can read and write objects with a signed URL. Omit to answer no page.
@@ -2008,6 +2236,7 @@ def bucket(
         {
             "name": name,
             "aliases": aliases,
+            "copies": copies,
             "expire": expire,
             "lock": lock,
             "origins": origins,
@@ -2015,14 +2244,47 @@ def bucket(
             "public": public,
         },
         tag="bucket",
+        reference=None if name is None else f"bucket:{name}",
     )
 
 
-class Cache(Declaration):
+class Cache(ServiceRequest["connections.Cache"]):
     """Cache with isolated keys and pub/sub channels. The server can evict cached keys."""
 
     __slots__ = ()
+    _segment = "cache"
 
+    @property
+    def authority(self) -> Field[Literal["text"]]:
+        return Field(self, "authority")
+
+    @property
+    def host(self) -> Field[Literal["text"]]:
+        return Field(self, "host")
+
+    @property
+    def password(self) -> Field[Literal["secret"]]:
+        return Field(self, "password")
+
+    @property
+    def port(self) -> Field[Literal["port"]]:
+        return Field(self, "port")
+
+    @property
+    def prefix(self) -> Field[Literal["text"]]:
+        return Field(self, "prefix")
+
+    @property
+    def tls(self) -> Field[Literal["flag"]]:
+        return Field(self, "tls")
+
+    @property
+    def url(self) -> Field[Literal["secret"]]:
+        return Field(self, "url")
+
+    @property
+    def user(self) -> Field[Literal["text"]]:
+        return Field(self, "user")
 
 
 def cache(*, aliases: ListOf[Address] | None = None, protect: bool | None = None) -> Cache:
@@ -2035,28 +2297,85 @@ def cache(*, aliases: ListOf[Address] | None = None, protect: bool | None = None
     return build(Cache, {"aliases": aliases, "protect": protect}, tag="cache")
 
 
-class Kv(Declaration):
+class Kv(ServiceRequest["connections.KeyValue"]):
     """Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired."""
 
     __slots__ = ()
+    _segment = "kv"
+
+    @property
+    def authority(self) -> Field[Literal["text"]]:
+        return Field(self, "authority")
+
+    @property
+    def host(self) -> Field[Literal["text"]]:
+        return Field(self, "host")
+
+    @property
+    def password(self) -> Field[Literal["secret"]]:
+        return Field(self, "password")
+
+    @property
+    def port(self) -> Field[Literal["port"]]:
+        return Field(self, "port")
+
+    @property
+    def prefix(self) -> Field[Literal["text"]]:
+        return Field(self, "prefix")
+
+    @property
+    def tls(self) -> Field[Literal["flag"]]:
+        return Field(self, "tls")
+
+    @property
+    def url(self) -> Field[Literal["secret"]]:
+        return Field(self, "url")
+
+    @property
+    def user(self) -> Field[Literal["text"]]:
+        return Field(self, "user")
 
 
-
-def kv(*, aliases: ListOf[Address] | None = None, protect: bool | None = None) -> Kv:
+def kv(*, aliases: ListOf[Address] | None = None, copies: Copies | None = None, protect: bool | None = None) -> Kv:
     """Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired.
 
     Args:
         aliases: Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data.
+        copies: What a sanitized copy of these keys leaves out. State `{}` to copy all of them. Omit to keep them where they are, so a copy starts empty.
         protect: Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `False` to release it.
     """
-    return build(Kv, {"aliases": aliases, "protect": protect}, tag="kv")
+    return build(Kv, {"aliases": aliases, "copies": copies, "protect": protect}, tag="kv")
 
 
-class Stream(Declaration):
+class Stream(ServiceRequest["connections.Stream"]):
     """Append-only event stream with configurable retention."""
 
     __slots__ = ()
+    _segment = "stream"
 
+    @property
+    def app(self) -> Field[Literal["text"]]:
+        return Field(self, "app")
+
+    @property
+    def name(self) -> Field[Literal["text"]]:
+        return Field(self, "name")
+
+    @property
+    def pool_url(self) -> Field[Literal["secret"]]:
+        return Field(self, "poolUrl")
+
+    @property
+    def store(self) -> Field[Literal["text"]]:
+        return Field(self, "store")
+
+    @property
+    def tls(self) -> Field[Literal["flag"]]:
+        return Field(self, "tls")
+
+    @property
+    def url(self) -> Field[Literal["secret"]]:
+        return Field(self, "url")
 
 
 def stream(
@@ -2095,11 +2414,31 @@ def stream(
     )
 
 
-class Queue(Declaration):
+class Queue(ServiceRequest["connections.Queue"]):
     """Job queue. A named queue is for sending jobs. An unnamed queue belongs to the app, which can send and receive jobs."""
 
     __slots__ = ()
+    _segment = "queue"
 
+    @property
+    def name(self) -> Field[Literal["text"]]:
+        return Field(self, "name")
+
+    @property
+    def pool_url(self) -> Field[Literal["secret"]]:
+        return Field(self, "poolUrl")
+
+    @property
+    def store(self) -> Field[Literal["text"]]:
+        return Field(self, "store")
+
+    @property
+    def tls(self) -> Field[Literal["flag"]]:
+        return Field(self, "tls")
+
+    @property
+    def url(self) -> Field[Literal["secret"]]:
+        return Field(self, "url")
 
 
 def queue(
@@ -2137,11 +2476,31 @@ def queue(
     )
 
 
-class Receive(Declaration):
+class Receive(ServiceRequest["connections.Queue"]):
     """Receive and process jobs from a named queue. Exactly one app can receive from each named queue."""
 
     __slots__ = ()
+    _segment = "queue"
 
+    @property
+    def name(self) -> Field[Literal["text"]]:
+        return Field(self, "name")
+
+    @property
+    def pool_url(self) -> Field[Literal["secret"]]:
+        return Field(self, "poolUrl")
+
+    @property
+    def store(self) -> Field[Literal["text"]]:
+        return Field(self, "store")
+
+    @property
+    def tls(self) -> Field[Literal["flag"]]:
+        return Field(self, "tls")
+
+    @property
+    def url(self) -> Field[Literal["secret"]]:
+        return Field(self, "url")
 
 
 def receive(queue: Queue, /, *, database: str | Postgres | None = None) -> Receive:
@@ -2158,7 +2517,43 @@ class Identity(Declaration):
     """Request sign-in for an app. Identity provider deployment is unavailable."""
 
     __slots__ = ()
+    _segment = "identity"
 
+    @property
+    def audience(self) -> Field[Literal["text"]]:
+        return Field(self, "audience")
+
+    @property
+    def callback(self) -> Field[Literal["text"]]:
+        return Field(self, "callback")
+
+    @property
+    def client_id(self) -> Field[Literal["text"]]:
+        return Field(self, "clientId")
+
+    @property
+    def client_secret(self) -> Field[Literal["secret"]]:
+        return Field(self, "clientSecret")
+
+    @property
+    def discovery_url(self) -> Field[Literal["text"]]:
+        return Field(self, "discoveryUrl")
+
+    @property
+    def issuer(self) -> Field[Literal["text"]]:
+        return Field(self, "issuer")
+
+    @property
+    def jwks_url(self) -> Field[Literal["text"]]:
+        return Field(self, "jwksUrl")
+
+    @property
+    def scopes(self) -> Field[Literal["text"]]:
+        return Field(self, "scopes")
+
+    @property
+    def tls(self) -> Field[Literal["flag"]]:
+        return Field(self, "tls")
 
 
 def identity(*, callback: str | None = None) -> Identity:
@@ -2174,7 +2569,6 @@ class ReservedAddress(Declaration):
     """Public address that outlives its machine."""
 
     __slots__ = ()
-
 
 
 def reserved_address(
@@ -2234,7 +2628,6 @@ class RetireMachine(Declaration):
     __slots__ = ()
 
 
-
 def retire_machine(
     machine: Machine,
     capacity: Capacity,
@@ -2260,7 +2653,6 @@ class Route(Declaration):
     """Map a hostname and path to an app process, container, or identity endpoint."""
 
     __slots__ = ()
-
 
 
 def route(
@@ -2311,7 +2703,6 @@ class Scrape(Declaration):
     __slots__ = ()
 
 
-
 def scrape(
     endpoint: str,
     service: str,
@@ -2342,7 +2733,6 @@ class EnvironmentSecrets(Declaration):
     __slots__ = ()
 
 
-
 def environment_secrets() -> EnvironmentSecrets:
     """Read from the engine's process environment. Supplier and state clients can also use the machine's cloud identity."""
     return build(EnvironmentSecrets, {}, tag="environmentSecrets")
@@ -2354,7 +2744,6 @@ class SealedFile(Declaration):
     __slots__ = ()
 
 
-
 def sealed_file(file: str, identity: SealedFileIdentity, /) -> SealedFile:
     """An age file relative to the project folder, holding a JSON object of string values."""
     return build(SealedFile, {"file": file, "identity": identity}, tag="sealedFile")
@@ -2364,7 +2753,6 @@ class OpenBao(Declaration):
     """An OpenBao KV v2 entry holding string values."""
 
     __slots__ = ()
-
 
 
 def open_bao(
@@ -2381,7 +2769,7 @@ def open_bao(
 
     Args:
         namespace: Namespace containing the mount.
-        token: Variable holding the OpenBao token. Omit to read BAO_TOKEN.
+        token: Variable holding the OpenBao token. Omit to read `BAO_TOKEN`.
         version: Version number. Omit to read the current entry.
     """
     return build(
@@ -2398,35 +2786,10 @@ def open_bao(
     )
 
 
-class Secret(Declaration):
-    """Value resolved from the environment's secret store, under its stated name or the scoped app variable."""
-
-    __slots__ = ()
-
-
-
-def secret(name: str | None = None, /) -> Secret:
-    """Value resolved from the environment's secret store, under its stated name or the scoped app variable."""
-    return build(Secret, {"name": name}, tag="secret")
-
-
-class LocalSetting(Declaration):
-    """Plain value with a different value of the same type on the development computer."""
-
-    __slots__ = ()
-
-
-
-def local_setting(value: SettingValue, local: SettingValue, /) -> LocalSetting:
-    """Plain value with a different value of the same type on the development computer."""
-    return build(LocalSetting, {"value": value, "local": local}, tag="localSetting")
-
-
 class Files(Declaration):
     """Static files served directly or produced by an app build."""
 
     __slots__ = ()
-
 
 
 def files(folder: str, from_: Base | None = None, /) -> Files:
@@ -2445,14 +2808,14 @@ class Dockerfile(Declaration):
     __slots__ = ()
 
 
-
 def dockerfile(
     path: str,
     /,
     *,
     context: str | None = None,
-    env: Mapping[str, str] | None = None,
-    secrets: ListOf[str] | None = None,
+    develop: DockerfileDevelopment | None = None,
+    env: Mapping[str, Expression] | None = None,
+    secrets: Mapping[str, Expression] | None = None,
     target: str | None = None,
 ) -> Dockerfile:
     """Build an existing Dockerfile. A process without an `entry` runs the image command.
@@ -2460,13 +2823,14 @@ def dockerfile(
     Args:
         path: Path of the Dockerfile relative to the repository root.
         context: Build context relative to the repository root. Defaults to the Dockerfile's folder.
-        env: Build arguments read by `ARG` instructions.
-        secrets: BuildKit secret IDs read by `RUN --mount=type=secret`. Values come from the app secret source.
+        develop: What `up` builds and which source it keeps outside the image. By default each edit builds the image.
+        env: Build arguments read by `ARG` instructions. They take what is known before anything starts, such as settings and public URLs. Everyone who can read the image can read them, so mount a private value in `secrets`.
+        secrets: Private values by the ID that `RUN --mount=type=secret` reads. The image keeps none of them. A `secret` without a name reads the entry with the name of the ID.
         target: Dockerfile stage to export. Defaults to the final stage.
     """
     return build(
         Dockerfile,
-        {"path": path, "context": context, "env": env, "secrets": secrets, "target": target},
+        {"path": path, "context": context, "develop": develop, "env": env, "secrets": secrets, "target": target},
         tag="dockerfile",
     )
 
@@ -2475,7 +2839,6 @@ class Image(Declaration):
     """Existing container image pinned by digest."""
 
     __slots__ = ()
-
 
 
 def image(reference: str, /) -> Image:
@@ -2491,7 +2854,6 @@ class SshAgent(Declaration):
     """Authenticate through a local SSH agent."""
 
     __slots__ = ()
-
 
 
 def ssh_agent(*, key: str | None = None, socket: str | None = None) -> SshAgent:
@@ -2510,7 +2872,6 @@ class SshCertificate(Declaration):
     __slots__ = ()
 
 
-
 def ssh_certificate(certificate: str, /) -> SshCertificate:
     """OpenSSH user certificate for the private key stored under the machine name.
 
@@ -2526,7 +2887,6 @@ class StaticRoute(Declaration):
     __slots__ = ()
 
 
-
 def static_route(to: IpNet, via: Machine, /) -> StaticRoute:
     """Range of addresses that a subnet reaches through a machine of its network.
 
@@ -2540,7 +2900,6 @@ class S3Compatible(Declaration):
     """Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`."""
 
     __slots__ = ()
-
 
 
 def s3_compatible(bucket: str, /, *, endpoint: str, region: str, credential: str | None = None) -> S3Compatible:
@@ -2564,7 +2923,6 @@ class PostgresStore(Declaration):
     __slots__ = ()
 
 
-
 def postgres_store(url: DatabaseUrl, /, *, credential: str | None = None) -> PostgresStore:
     """Existing PostgreSQL database for remote state. The engine keeps it in the table `state_records`.
 
@@ -2578,7 +2936,6 @@ class Subnet(Declaration):
     """Address range of a network, with the machines and routes in it."""
 
     __slots__ = ()
-
 
 
 def subnet(
@@ -2632,7 +2989,6 @@ class Telemetry(Declaration):
     __slots__ = ()
 
 
-
 def telemetry(
     endpoint: str,
     /,
@@ -2678,7 +3034,6 @@ class Volume(Declaration):
     __slots__ = ()
 
 
-
 def volume(
     name: str,
     /,
@@ -2719,7 +3074,6 @@ class Vpc(Declaration):
     """Private address space with its subnets and routes."""
 
     __slots__ = ()
-
 
 
 def vpc(
@@ -2776,7 +3130,6 @@ class ExternalZone(Declaration):
     """Domain managed outside the engine. DNS records are observed through DNS queries."""
 
     __slots__ = ()
-
 
 
 def external_zone(domain: str, /) -> ExternalZone:

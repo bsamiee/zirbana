@@ -20,18 +20,18 @@ path = "../../../tests/crates/cloud/accounts/main.rs"
 required-features = ["aws-sdk", "azure", "cloudflare", "digitalocean", "doppler", "google", "object-store"]
 
 [features]
-aws = ["aws-sdk", "dep:aws-config", "dep:aws-sdk-sts", "dep:aws-smithy-async", "dep:aws-smithy-types-convert", "dep:aws-types"]
+aws = ["aws-sdk", "dep:aws-config", "dep:aws-sdk-route53", "dep:aws-sdk-sts", "dep:aws-smithy-async", "dep:aws-smithy-types-convert", "dep:aws-types"]
 aws-pricing = ["aws", "dep:aws-sdk-pricing"]
 aws-compute = ["aws", "derive_more/deref", "dep:aws-sdk-ec2"]
 aws-dns = ["aws", "dep:aws-sdk-route53"]
 aws-secrets = ["aws", "dep:aws-sdk-secretsmanager", "dep:secrecy"]
-aws-sdk = ["dep:aws-credential-types", "dep:aws-runtime", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types"]
-azure = ["azure_core/unstable_resource_manager", "dep:azure_core", "dep:azure_identity"]
+aws-sdk = ["dep:aws-credential-types", "dep:aws-runtime", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api", "dep:aws-smithy-types", "object_store?/aws"]
+azure = ["azure_core/unstable_resource_manager", "dep:azure_core", "dep:azure_identity", "object_store?/azure"]
 azure-key-vault = ["azure", "dep:azure_security_keyvault_secrets", "dep:secrecy"]
 cloudflare = ["derive_more/deref"]
 digitalocean = ["derive_more/deref"]
 doppler = ["dep:secrecy"]
-google = ["dep:google-cloud-auth", "dep:google-cloud-gax", "dep:http"]
+google = ["dep:google-cloud-auth", "dep:google-cloud-gax", "dep:http", "object_store?/gcp"]
 google-compute = ["dep:google-cloud-compute-v1", "google", "uuid/std"]
 google-dns = ["dep:google-cloud-dns-v1", "google"]
 google-secrets = ["dep:google-cloud-secretmanager-v1", "dep:secrecy", "google"]
@@ -88,7 +88,10 @@ tokio = { workspace = true, features = ["rt", "sync", "time"] }
 uuid = { workspace = true, features = ["serde", "v4"] }
 
 [dev-dependencies]
+fs-err.workspace = true
 rstest.workspace = true
+temp-env.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 zirbana-accounts-tests.workspace = true
 

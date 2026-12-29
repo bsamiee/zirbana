@@ -15,8 +15,10 @@ use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::http::{self, Grant, Issuer};
 use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier};
 
-use super::{Bucket, BucketChange, CONCURRENT_READS, ObjectLock, RetentionState, access::Access, apply_in_order, cors, has_owned_bucket, lifecycle};
-use crate::s3::{AddressingStyle, ObjectStorage};
+use super::{Bucket, BucketChange, CONCURRENT_READS, Capabilities, Enforcement, ObjectLock, RetentionState, Versioning, access::Access, apply_in_order, cors, has_owned_bucket, lifecycle};
+use crate::endpoint::Endpoint;
+use crate::objects::ObjectProperty;
+use crate::s3::ObjectStorage;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -37,11 +39,20 @@ pub struct Buckets {
 }
 
 impl Buckets {
+    pub const CAPABILITIES: Capabilities = Capabilities {
+        versioning: Versioning::Always,
+        longest_retention_days: 3_000,
+        conditional_writes: Enforcement::Unsupported,
+        conditional_deletes: Enforcement::Unsupported,
+        missing_properties: &[ObjectProperty::Tags, ObjectProperty::EventHold],
+        ..
+    };
+
     pub async fn open(key: AccessKey<'_>) -> Result<Self, ProviderError> {
         let issuer = Authorizer { api: http::Client::hosted(PROVIDER, "https://api.backblazeb2.com/b2api/v4/")?, id: key.id.to_owned(), secret: key.secret.into() };
         let Authorization { account_id: account, token, api_info: ApiInfo { storage_api: StorageApi { native, s3, allowed } } } = issuer.authorize().await?;
         let region = s3.host_str().and_then(|host| host.strip_prefix("s3.")?.split_once('.')).ok_or_else(|| PROVIDER.refuse(&s3, "the endpoint names no region"))?.0;
-        let storage = ObjectStorage::from_endpoint(PROVIDER, s3.as_str(), region, key, AddressingStyle::Path);
+        let storage = ObjectStorage::from_endpoint(PROVIDER, Self::CAPABILITIES, &Endpoint::compatible(s3.as_str(), region), key);
         let api = http::Client::new(PROVIDER, http::client()?, native.join("b2api/v4/").map_err(ProviderError::sdk(PROVIDER, "address the API"))?)?
             .authorized("", token.expose_secret())?
             .issued(Arc::new(issuer));
@@ -320,7 +331,7 @@ impl Buckets {
         struct Listing {
             buckets: Vec<BucketRecord>,
         }
-        let body = http::stated(json!({ "accountId": self.account, "bucketTypes": ["all"], "bucketName": name, "bucketId": id }));
+        let body = http::omit_nulls(json!({ "accountId": self.account, "bucketTypes": ["all"], "bucketName": name, "bucketId": id }));
         match self.api.ask::<Listing>(["b2_list_buckets"], &body).await {
             Err(error) if has_code(&error, "bad_bucket_id") => Ok(Vec::new()),
             listing => listing.map(|listing| listing.buckets),
@@ -339,6 +350,8 @@ impl Scope for Buckets {
 
 #[async_trait]
 impl Supplier<Bucket> for Buckets {
+    fn capabilities(&self) -> Capabilities { Self::CAPABILITIES }
+
     fn list(&self) -> Discovery<'_, Bucket> {
         let listed = stream::iter(self.granted.clone()).map(async |id| self.list_buckets(None, id.as_deref()).await).buffered(CONCURRENT_READS);
         listed.map_ok(|buckets| stream::iter(buckets.into_iter().map(|native| Ok(self.observe(native))))).try_flatten().boxed()
@@ -351,7 +364,7 @@ impl Supplier<Bucket> for Buckets {
         }
     }
 
-    async fn recover(&self, (name, _): &<Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
+    async fn find_order(&self, (name, _): &<Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
 
     async fn create(&self, (name, spec): <Bucket as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         (spec.append_only || spec.versioned != Some(false)).ok_or_else(|| PROVIDER.refuse(name, Refusal::Unsupported("the store keeps the versions of every bucket")))?;
@@ -364,7 +377,7 @@ impl Supplier<Bucket> for Buckets {
     }
 
     async fn mark(&self, found: &Observation<Bucket>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let wanted = |native: BucketRecord| match Owner::among(native.marks()).filter(|held| !held.is_nobody()) {
+        let wanted = |native: BucketRecord| match Owner::among(native.marks()) {
             held if held == found.owner || held == Some(Owner::Request(owner)) => Ok(native.marked([(Owner::KEY, Some(owner.to_string()))])),
             _ => Err(PROVIDER.refuse(&found.identity.id, Refusal::Foreign)),
         };
@@ -373,7 +386,7 @@ impl Supplier<Bucket> for Buckets {
 
     async fn apply(&self, found: &Observation<Bucket>, spec: &<Bucket as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (name, id) = (&found.identity.id, &found.identity.immutable);
-        let changes = found.observed.required(name, spec, PROVIDER)?;
+        let changes = found.observed.required(name, spec, PROVIDER, Self::CAPABILITIES)?;
         let native = self.update(id, |live| changes.iter().try_fold(live, BucketRecord::merged)).await?;
         let retain = async |change: &BucketChange| match change {
             BucketChange::RetainVersions { days } => {

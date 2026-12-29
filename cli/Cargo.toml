@@ -16,13 +16,12 @@ test = false
 bench = false
 
 [[test]]
-name = "portable"
-path = "../tests/main.rs"
+name = "commands"
+path = "../tests/commands/main.rs"
 
 [[test]]
 name = "host"
 path = "../tests/host/main.rs"
-test = false
 
 [dependencies]
 clap = { workspace = true, features = ["derive", "env", "error-context", "help", "suggestions", "usage"] }
@@ -34,14 +33,15 @@ futures = { workspace = true, features = ["alloc"] }
 idna_adapter.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["std"] }
-rustix = { workspace = true, features = ["fs"] }
+rlimit.workspace = true
+rustix = { workspace = true, features = ["fs", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 shlex.workspace = true
 sysexits.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["fs", "io-util", "net", "signal"] }
+tokio = { workspace = true, features = ["fs", "io-util", "net", "signal", "sync"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 uuid.workspace = true
@@ -53,7 +53,7 @@ zirbana-machine.workspace = true
 zirbana-mcp.workspace = true
 zirbana-service-manager.workspace = true
 zirbana-telemetry = { workspace = true, features = ["export", "viewer"] }
-zirbana-terminal = { workspace = true, features = ["program"] }
+zirbana-terminal = { workspace = true, features = ["program", "status-lines"] }
 
 [dev-dependencies]
 age.workspace = true
@@ -63,23 +63,19 @@ aws-sdk-s3 = { workspace = true, features = ["behavior-version-latest"] }
 axum = { workspace = true, features = ["http1", "json", "tokio"] }
 base64.workspace = true
 bollard.workspace = true
-flate2.workspace = true
 hex.workspace = true
 http.workspace = true
 hyper.workspace = true
-nonempty-collections = { workspace = true, features = ["serde"] }
-object_store = { workspace = true, features = ["aws", "azure"] }
+object_store.workspace = true
 oci-spec = { workspace = true, features = ["distribution", "image"] }
-plist.workspace = true
-proptest.workspace = true
 rand.workspace = true
 rcgen.workspace = true
 redis.workspace = true
 reqwest = { workspace = true, features = ["json", "rustls"] }
-rmcp.workspace = true
+rmcp = { workspace = true, features = ["client"] }
 rstest.workspace = true
 russh.workspace = true
-rustix = { workspace = true, features = ["event", "fs", "process"] }
+rustix = { workspace = true, features = ["fs", "process"] }
 secrecy.workspace = true
 serde_path_to_error.workspace = true
 sqlx = { workspace = true, features = ["derive", "postgres"] }
@@ -88,7 +84,7 @@ temp-env.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = { workspace = true, features = ["codec", "rt"] }
 url.workspace = true
-uuid = { workspace = true, features = ["v4"] }
+uuid = { workspace = true, features = ["serde", "v4"] }
 walkdir.workspace = true
 zirbana-accounts.workspace = true
 zirbana-accounts-tests.workspace = true
@@ -102,18 +98,19 @@ zirbana-docker.workspace = true
 zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache"] }
+zirbana-fixtures.workspace = true
+zirbana-jobs = { workspace = true, features = ["resources"] }
 zirbana-jobs-tests.workspace = true
 zirbana-lima.workspace = true
 zirbana-machine = { workspace = true, features = ["ssh"] }
-zirbana-managed-databases.workspace = true
 zirbana-monitoring = { workspace = true, features = ["storage"] }
 zirbana-object-storage = { workspace = true, features = ["tenants"] }
 zirbana-placement.workspace = true
-zirbana-placement-tests.workspace = true
 zirbana-postgres = { workspace = true, features = ["client"] }
+zirbana-postgres-tests.workspace = true
 zirbana-project-tests.workspace = true
 zirbana-provisioning.workspace = true
-zirbana-registry.workspace = true
+zirbana-resources.workspace = true
 zirbana-service-manager = { workspace = true, features = ["manager"] }
 zirbana-ssh.workspace = true
 zirbana-ssh-tests.workspace = true

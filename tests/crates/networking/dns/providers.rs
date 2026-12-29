@@ -1,5 +1,3 @@
-#![cfg(target_os = "linux")]
-
 use core::{assert_matches, cell::Cell, net::IpAddr, ops::Range, slice::from_ref, time::Duration};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -18,7 +16,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 use uuid::Uuid;
-use zirbana_accounts::{Location, Lookup, Observation, Owner, Provider, ProviderError, Refusal, Supplier, azure, cloudflare, digitalocean, google};
+use zirbana_accounts::{Location, Lookup, Observation, Owner, Progress, Provider, ProviderError, Refusal, Supplier, azure, cloudflare, digitalocean, google};
 use zirbana_accounts_tests::{Internet, Outcome, Shelf, connected, converges, google_key, orders_once, swept};
 use zirbana_dns::changes::{Record, RecordChange, RecordPlan};
 use zirbana_dns::records::{RecordKey, RecordSet, Ttl};
@@ -74,6 +72,9 @@ fn with_provider(provider: Provider, run: impl FnOnce(&Internet, &Runtime, &Arc<
         ),
         Provider::Google => (
             Shelf::google(|objects| {
+                let quota = json!({ "rrsetAdditionsPerChange": 2, "rrsetDeletionsPerChange": 2, "totalRrdataSizePerChange": 100_000, "resourceRecordsPerRrset": 100 });
+                objects.stock("projects", "dns/v1/projects/prod", &json!({ "quota": quota }));
+                objects.stock("managedZones", "dns/v1/projects/prod/managedZones/inside", &json!({ "name": "inside", "id": "7001", "dnsName": "inside.example.", "visibility": "private" }));
                 let zone = "dns/v1/projects/prod/managedZones/other";
                 let policy = json!({ "geo": { "items": [{ "location": "europe-west1", "rrdatas": ["198.51.100.4"] }] } });
                 objects.stock("managedZones", zone, &json!({ "name": "other", "id": "7000", "dnsName": "example.org." }));
@@ -134,9 +135,7 @@ async fn open_zone(zones: &Arc<dyn ZoneProvider>) -> Outcome<ZoneClient> {
     Ok(ZoneClient::open(Arc::clone(zones), DOMAIN, id.as_deref()).await?)
 }
 
-fn publication(zone: &ZoneClient, previous: &[RecordSet], desired: &[RecordSet]) -> Publication {
-    Publication { previous: previous.to_vec(), ..Publication::new(zone.zone().clone(), SHOP, desired.to_vec()) }
-}
+fn publication(zone: &ZoneClient, previous: &[RecordSet], desired: &[RecordSet]) -> Publication { Publication::new(zone.zone().clone(), SHOP, previous.to_vec()).next(desired.to_vec()) }
 
 async fn write_records(zone: &ZoneClient, sets: &[RecordSet], owner: Option<Uuid>) -> Outcome {
     let provider = zone.managed()?;
@@ -205,6 +204,22 @@ fn a_zone_is_ordered_once(#[values(Provider::Azure, Provider::Cloudflare, Provid
 }
 
 #[test]
+fn a_private_record_can_be_written_but_never_confirmed_in_public() -> Outcome {
+    with_provider(Provider::Google, |_, runtime, zones| {
+        runtime.block_on(async {
+            let zone = ZoneClient::open(Arc::clone(zones), "inside.example", Some("inside")).await?;
+            let desired = [RecordSet::parse("host.inside.example", "A", TTL, ["192.0.2.7"])?];
+            let order = publication(&zone, &[], &desired);
+            let operations = zone.publish(&order, false).await?;
+            let error = zone.confirm(&order, &operations, Duration::from_secs(1)).await.err().ok_or("public resolvers cannot confirm private records")?;
+            assert!(!error.is_rejected(), "a failure to confirm cannot mean the write was rejected");
+            assert_eq!(zone.record_sets(&desired).await?.sets, desired);
+            Ok(())
+        })
+    })
+}
+
+#[test]
 fn a_cloudflare_zone_of_another_account_is_refused() -> Outcome {
     with_provider(Provider::Cloudflare, |_, runtime, _| {
         let read = |id: &str| -> Result<bool, ProviderError> {
@@ -244,6 +259,73 @@ fn a_zone_names_every_record_beside_ours_or_fails(#[values(Provider::Azure, Prov
 }
 
 // --- [RECORDS]
+
+#[test]
+fn a_cloud_dns_ownership_change_has_a_receipt_for_its_zone() -> Outcome {
+    with_provider(Provider::Google, |_, runtime, zones| {
+        runtime.block_on(async {
+            let zone = open_zone(zones).await?;
+            let operation = zones.mark(zone.zone(), Uuid::nil()).await?.ok_or("the zone update has no receipt")?;
+            assert_matches!(zones.status(&operation).await?, Progress::Finished);
+            Ok(())
+        })
+    })
+}
+
+#[test]
+fn cloud_dns_uses_project_quotas_without_splitting_a_name() -> Outcome {
+    with_provider(Provider::Google, |internet, runtime, zones| {
+        runtime.block_on(async {
+            let zone = open_zone(zones).await?;
+            let address = |name: &str| RecordSet::parse(name, "A", TTL, ["192.0.2.1"]);
+            let host = "z.example.com";
+            let changes = [address("a.example.com")?, address(host)?, RecordSet::parse(host, "AAAA", TTL, ["2001:db8::1"])?, RecordSet::parse(host, "TXT", TTL, ["proof"])?];
+            internet.written();
+            let oversized = zone.publish(&publication(&zone, &[], &changes), false).await;
+            assert_matches!(oversized, Err(DnsError::Refused { .. }), "a single hostname exceeds the project's change limit");
+            assert_eq!(internet.written(), 0, "the earlier name must remain unpublished too");
+            let [first, second, third, _] = changes;
+            let within_quota = [first, second, third];
+            let receipts = zone.publish(&publication(&zone, &[], &within_quota), false).await?;
+            assert_eq!(receipts.len(), 2, "one receipt for each of two transactions within quota");
+            assert_eq!(record_values(&zone.record_sets(&within_quota).await?.sets), record_values(&within_quota), "the second name has both families");
+            Ok(())
+        })
+    })
+}
+
+#[test]
+fn free_zones_refuse_short_and_long_lifetimes_before_publication() -> Outcome {
+    with_provider(Provider::Cloudflare, |_, runtime, zones| {
+        runtime.block_on(async {
+            let zone = open_zone(zones).await?;
+            for seconds in [30, 86_401] {
+                assert_matches!(zone.check_ttl(Ttl::Seconds(seconds)), Err(DnsError::Refused { .. }));
+            }
+            zone.check_ttl(Ttl::Seconds(60))?;
+            zone.check_ttl(Ttl::Seconds(86_400))?;
+            Ok(())
+        })
+    })
+}
+
+#[test]
+fn a_proxy_cannot_leave_the_other_address_family_direct() -> Outcome {
+    with_provider(Provider::Cloudflare, |internet, runtime, zones| {
+        runtime.block_on(async {
+            let zone = open_zone(zones).await?;
+            let host = "www.example.com";
+            let direct = RecordSet::parse(host, "AAAA", TTL, ["2001:db8::1"])?;
+            let proxy = RecordSet::parse(host, "A", TTL, ["192.0.2.1"])?.proxied()?;
+            write_records(&zone, from_ref(&direct), Some(STRANGER)).await?;
+            internet.written();
+            let request = publication(&zone, &[], &[proxy]);
+            assert_matches!(zone.plan(&request, false).await, Err(DnsError::Refused { .. }), "proxying IPv4 would also proxy the other owner's IPv6 address");
+            assert_eq!(internet.written(), 0, "the other owner's route remains direct");
+            Ok(())
+        })
+    })
+}
 
 #[test]
 fn an_expired_settlement_leaves_the_previous_address_serving() -> Outcome {

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::Team;
-use zirbana_accounts::{CONCURRENT_READS, Discovery, MutationBatch, Observation, Operation, Owner, ProviderError, Refusal, Resource, Standing, Submission, Supplier, present};
+use zirbana_accounts::{CONCURRENT_READS, Discovery, MutationBatch, Observation, Operation, Owner, ProviderError, Refusal, Resource, Submission, Supplier, SyncStatus, present};
 
 use super::{PROVIDER, next_hop_from_urn};
 use crate::resources::{IpForwarding, IpForwardingRequest, NextHop, Route, RouteTable, RouteTableRequest, Subnet};
@@ -36,9 +36,9 @@ impl Supplier<RouteTable> for Team {
         tables.try_buffered(CONCURRENT_READS).boxed()
     }
 
-    async fn recover(&self, wanted: &RouteTableRequest<'_>, owner: Uuid) -> Result<Option<Observation<RouteTable>>, ProviderError> {
+    async fn find_order(&self, wanted: &RouteTableRequest<'_>, owner: Uuid) -> Result<Option<Observation<RouteTable>>, ProviderError> {
         let found = table(self, wanted.network, wanted.subnet, Some((owner, wanted))).await?;
-        Ok(Some(found).filter(|found| found.owner.is_some() || RouteTable::compare(found, wanted, PROVIDER) == Standing::Settled))
+        Ok(Some(found).filter(|found| found.owner.is_some() || RouteTable::compare(found, wanted, PROVIDER, ()).status() == SyncStatus::Synced))
     }
 
     async fn create(&self, wanted: RouteTableRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -95,7 +95,7 @@ async fn table(team: &Team, network: &str, subnet: &str, asked: Option<(Uuid, &R
 impl Supplier<IpForwarding> for Team {
     fn list(&self) -> Discovery<'_, IpForwarding> { stream::empty().boxed() }
 
-    async fn recover(&self, IpForwardingRequest { network, machine, .. }: &IpForwardingRequest<'_>, _: Uuid) -> Result<Option<Observation<IpForwarding>>, ProviderError> {
+    async fn find_order(&self, IpForwardingRequest { network, machine, .. }: &IpForwardingRequest<'_>, _: Uuid) -> Result<Option<Observation<IpForwarding>>, ProviderError> {
         let id = &machine.identity.id;
         let forwarding = IpForwarding { network: (*network).to_owned(), enabled: true, next_hops: BTreeSet::from([NextHop::Machine(id.clone())]) };
         Ok(Some(Observation::new(id, &machine.identity.immutable, None, true, forwarding)))

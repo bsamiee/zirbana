@@ -1,5 +1,5 @@
 use core::{convert::identity, error::Error, future::pending, net::Ipv4Addr, time::Duration};
-use std::{io, os::fd::OwnedFd};
+use std::{env, io, os::fd::OwnedFd, process::Stdio, thread};
 
 use rstest::rstest;
 use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open};
@@ -8,9 +8,11 @@ use rustix::process::{Pid, getpgid, test_kill_process_group};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, duplex, sink, split};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::{process::Command, sync::oneshot, task::yield_now, time::timeout};
+use tokio::process::Command;
+use tokio::sync::oneshot;
+use tokio::time::{sleep, timeout};
 use zirbana_terminal::capture::Capture;
-use zirbana_terminal::process::{CommandError, ExitStatus, Group, Process, line};
+use zirbana_terminal::process::{CommandError, ExitStatus, Process, Streams, line, run};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -18,13 +20,24 @@ mod foreground;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const DEADLINE: Duration = Duration::from_secs(10);
+pub(super) const DEADLINE: Duration = Duration::from_secs(10);
 const GRACE: Duration = Duration::from_millis(200);
 
-pub(super) fn shell(script: &str) -> Command {
+fn shell(script: &str) -> Command {
     let mut command = Command::new("sh");
     command.args(["-c", script]);
     command
+}
+
+pub(super) fn caller() -> io::Result<Option<Command>> {
+    let current = thread::current();
+    let case = current.name().ok_or_else(|| io::Error::other("the test must run on its named thread"))?;
+    let launch = || {
+        let mut command = Command::new(env::current_exe()?);
+        command.args(["--exact", case, "--nocapture"]).env(case, "").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true);
+        Ok(command)
+    };
+    env::var_os(case).is_none().then(launch).transpose()
 }
 
 fn held_group() -> io::Result<(TempDir, OwnedFd)> {
@@ -47,21 +60,20 @@ fn held_group() -> io::Result<(TempDir, OwnedFd)> {
 #[tokio::test]
 async fn an_interrupted_group_ends_with_every_process_it_started(#[case] script: &str) -> Result<(), Box<dyn Error>> {
     let (folder, _release) = held_group()?;
-    let configure = |command: &mut Command| {
-        command.current_dir(&folder).arg("-c").arg(format!("exec 3<idle; {script}"));
-    };
-    let (stdout, started) = duplex(64);
+    let mut command = shell(&format!("exec 3<idle; {script}"));
+    command.current_dir(&folder);
+    let ((mut stdout, started), mut stderr) = (duplex(64), sink());
     let running = async {
         let leader = BufReader::new(started).lines().next_line().await?.ok_or("missing group leader")?;
         let pid = Pid::from_raw(leader.parse()?).ok_or("invalid group leader")?;
         getpgid(Some(pid)).map_err(Box::<dyn Error>::from)
     };
-    let capture = Group::capture("sh", configure, None, (stdout, sink()), GRACE, running);
+    let capture = run(command, Streams::Copied { input: None, stdout: &mut stdout, stderr: &mut stderr }, GRACE, running);
     let group = timeout(DEADLINE, capture).await??.err().ok_or("the interruption is the outcome")??;
     let ending = async {
         loop {
             match test_kill_process_group(group) {
-                Ok(()) => yield_now().await,
+                Ok(()) => sleep(Duration::from_millis(1)).await,
                 Err(error) => break error,
             }
         }
@@ -76,10 +88,9 @@ async fn a_command_takes_its_input_and_ends_while_a_descendant_holds_its_output(
     let (folder, _release) = held_group()?;
     let input = b"input\0\n";
     let diagnostic = "failed\n";
-    let configure = |command: &mut Command| {
-        command.current_dir(&folder).args(["-c", r#"exec 3<idle; cat; printf '%s' "$0" >&2; read -r release <&3 & exit 7"#, diagnostic]);
-    };
-    let capture = Group::capture("sh", configure, Some(input), (&mut stdout, &mut stderr), GRACE, pending::<()>());
+    let mut command = shell(r#"exec 3<idle; cat; printf '%s' "$0" >&2; read -r release <&3 & exit 7"#);
+    command.arg(diagnostic).current_dir(&folder);
+    let capture = run(command, Streams::Copied { input: Some(input), stdout: &mut stdout, stderr: &mut stderr }, GRACE, pending::<()>());
     let output = timeout(DEADLINE, capture).await??;
     let expected = (Ok(ExitStatus::Exited(7)), input.as_slice(), diagnostic.as_bytes());
     assert_eq!((output, stdout.as_slice(), stderr.as_slice()), expected, "output queued before the parent exited");

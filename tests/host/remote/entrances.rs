@@ -19,6 +19,7 @@ use rustix::process::Signal;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, Command};
 use tokio::time::{interval, sleep, timeout};
 use zirbana::daemon::LIVENESS;
@@ -26,10 +27,12 @@ use zirbana::literal;
 use zirbana::reference::{Address, Kind, Segment};
 use zirbana_accounts::cloudflare::Client;
 use zirbana_accounts_tests::{Outcome, Shelf};
-use zirbana_deployment::drift::{self, Reading};
+use zirbana_deployment::changes::comparison::{Field, Reading};
 use zirbana_deployment::machines::daemons::service_prefix;
+use zirbana_deployment::plan::drift;
 use zirbana_docker::{Label, Project, networks};
 use zirbana_faults::{Fault, Line};
+use zirbana_service_manager::supervision::Stop;
 use zirbana_state::{Holder, Scope, StateFailure};
 
 use super::reach::{interruptions, supplied, texts};
@@ -116,8 +119,9 @@ fn define(machine: &Machine, edge: &Value, ingress: &Value) -> io::Result<()> {
 
 fn with_zone(purpose: &str, run: impl AsyncFnOnce(Entrances<'_>) -> Outcome) -> Outcome {
     let shelf = Shelf::cloudflare(|objects| {
-        objects.stock("zones", "zones/shop", &json!({ "id": "shop", "name": HOST, "name_servers": ["ns.test"] }));
-        objects.stock("certificate_packs", "zones/shop/ssl/certificate_packs", &json!([{ "hosts": [HOST, "*.example.test"] }]));
+        objects.stock("zones", "zones/shop", &json!({ "id": "shop", "name": HOST, "name_servers": ["ns.test"], "plan": { "legacy_id": "enterprise" } }));
+        objects.stock("certificate_packs", "zones/shop/ssl/certificate_packs", &json!([{ "hosts": [HOST, "*.example.test"], "status": "active" }]));
+        objects.stock("custom_certificates", "zones/shop/custom_certificates", &json!([]));
     });
     let names = Names::new(HOST, shelf)?;
     let cloud = names.clone();
@@ -144,7 +148,7 @@ async fn expire(machine: &Machine, until: Timestamp) -> Result<(), Box<dyn Error
     let claim = machine.store().open(&literal!(Name, "production"), Scope::everything(), &Holder { user, host, program, command, started: Timestamp::now() }).await?;
     let route = ROUTE.parse::<Address>()?;
     let changing = claim.update(|state| {
-        let outputs = state.records.get_mut(&route).and_then(|record| record.standing.as_mut()?.outcome.as_mut()?.as_mut().ok());
+        let outputs = state.records.get_mut(&route).and_then(|record| record.outputs_mut());
         let cached = outputs.and_then(|held| held.values.get_mut("published")?.pointer_mut("/publication/cached")?.as_array_mut());
         cached.into_iter().flatten().filter_map(Value::as_object_mut).for_each(|held| drop(held.insert("until".to_owned(), json!(until))));
         Ok::<_, StateFailure>(())
@@ -217,7 +221,7 @@ async fn switched(entrances: &Entrances<'_>, edge: &Value, is_tunnelled: bool) -
 #[tokio::test]
 async fn a_truncated_success_response_keeps_the_previous_release_serving() -> Result<(), Box<dyn Error>> {
     const PARTIAL_FILE: u8 = 18;
-    let machine = Machine::start("truncated").await?;
+    let machine = Machine::with_engine("truncated").await?;
     let environment = with(machine.routed("app:web/process:serve"), &json!({ "place": [] }));
     let deploy = |serve: Value| machine.define(&json!([app("web", &json!({}), &json!({ "serve": serve }))]), &environment);
     let page = unique("original");
@@ -259,7 +263,7 @@ async fn a_truncated_success_response_keeps_the_previous_release_serving() -> Re
 #[case::fallback(StatusCode::NOT_FOUND)]
 #[tokio::test]
 async fn a_copy_that_stalls_after_accepted_headers_restarts_without_an_apply(#[case] status: StatusCode) -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("stalled").await?;
+    let machine = Machine::with_engine("stalled").await?;
     let environment = with(machine.routed("app:web/process:serve"), &json!({ "place": [] }));
     let port = 8080;
     let response = format!(
@@ -315,7 +319,7 @@ async fn a_copy_that_stalls_after_accepted_headers_restarts_without_an_apply(#[c
 // --- [ROLLBACK]
 
 #[test]
-fn a_failed_container_switch_restores_the_previous_page_at_both_public_entrances() -> Outcome {
+fn a_failed_container_switch_keeps_the_previous_page_where_visitors_arrive_and_shows_no_candidate() -> Outcome {
     with_zone("listeners", async |entrances| {
         let machine = entrances.machine;
         let unit = literal!(Name, "page");
@@ -341,9 +345,10 @@ fn a_failed_container_switch_restores_the_previous_page_at_both_public_entrances
         let report = entrances.apply().await?;
         let ingress = target.child(Segment::Ingress);
         let blocked = report.withheld.get(ROUTE).ok_or_else(|| format!("DNS publication did not wait for the switch: {report:?}"))?;
-        assert_matches!((line.met(), report.failures.as_slice()), (1.., [_]) if blocked.contains(&ingress.to_string()), "{report:?}");
+        assert_matches!((line.met(), report.failures.as_slice()), (1.., [_]) if blocked.contains_key(&ingress.to_string()), "{report:?}");
         assert_eq!(machine.running().await?.get::<str>(unit.as_ref()), Some(previous), "{report:?}");
-        assert_eq!(entrances.serving().await.each_ref().map(Option::as_deref), [page, page], "{report:?}");
+        let [tunnelled, direct] = entrances.serving().await;
+        assert_eq!((tunnelled.as_deref(), direct.is_none_or(|shown| shown == original)), (page, true), "the records still lead to the tunnel: {report:?}");
         Ok(())
     })
 }
@@ -360,7 +365,7 @@ fn a_direct_route_needs_a_ttl_the_zone_can_serve_before_the_first_apply() -> Out
             let blocked = plan.get("changes").ok_or("the plan omitted changes")?.is_null();
             Ok((failures.len(), blocked, interruptions(&plan).contains_key(ROUTE)))
         };
-        let (minimum, maximum) = (30, i32::MAX.cast_unsigned());
+        let (minimum, maximum) = (30, 86_400);
         let refused = (1, true, false);
         let publishes = (0, false, true);
         assert_eq!([planned(minimum - 1).await?, planned(minimum).await?, planned(maximum).await?, planned(maximum + 1).await?], [refused, publishes, publishes, refused]);
@@ -388,7 +393,7 @@ fn changing_one_address_lifetime_reports_only_the_affected_setting() -> Outcome 
         let changed = routes.flat_map(|route| route.fields.iter().filter(|field| field.is_drifted()).map(move |field| (&route.address, field)));
         let live = BTreeMap::from([(addresses[0], initial), (addresses[1], edited)]);
         let [declared, recorded, observed] = [json!(desired), json!(initial), json!(live)].map(Reading::Value);
-        let expected = drift::Field { name: format!("{HOST}. A.ttl"), declared, recorded, observed };
+        let expected = Field { name: format!("{HOST}. A.ttl"), declared, recorded, observed };
         assert_eq!(changed.collect::<Vec<_>>(), [(&ROUTE.parse::<Address>()?, &expected)], "{report}");
         Ok(())
     })
@@ -406,5 +411,36 @@ fn a_covered_name_that_changes_its_entrance_is_served_at_both_until_the_former_a
         assert_eq!(entrances.serving().await, [None, Some("page".to_owned())], "a direct route has one entrance");
         Box::pin(switched(&entrances, &json!({ "edge": { "cloudflare.tunnel": {} } }), true)).await?;
         Box::pin(switched(&entrances, &json!({}), false)).await
+    })
+}
+
+#[test]
+fn a_cancelled_apply_leaves_the_wait_for_its_records_to_the_next_one() -> Outcome {
+    with_zone("spreading", async |entrances| {
+        let Entrances { names, machine } = &entrances;
+        define(machine, &Value::Null, &Value::Null)?;
+        names.withhold();
+        let mut applying = entrances.engine(&["apply", "production"])?.stdout(Stdio::null()).spawn()?;
+        let mut reported = applying.stderr.take().ok_or("the apply has no error stream")?;
+        let written = async {
+            while names.records().await.iter().all(|record| text(record, "name") != HOST) {
+                sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::select! {
+            reached = timeout(WITHIN, written) => reached?,
+            ended = applying.wait() => {
+                let (status, mut reason) = (ended?, String::new());
+                reported.read_to_string(&mut reason).await?;
+                return Err(format!("the apply ended before it wrote its records, {status}: {reason}").into());
+            }
+        }
+        signal_worker(&applying, Signal::INT)?;
+        let ended = timeout(<Stop>::GRACE / 2, applying.wait()).await.map_err(|_| "the cancelled apply went on waiting for the name servers")??;
+        assert!(!ended.success(), "the records of {HOST} are not served yet, and the apply ended with {ended}");
+        names.spread().await?;
+        entrances.apply().await?.whole()?;
+        assert_eq!(entrances.serving().await, [None, Some("page".to_owned())], "the next apply goes on with the records that were written");
+        Ok(())
     })
 }

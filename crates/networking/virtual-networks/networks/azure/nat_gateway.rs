@@ -13,14 +13,14 @@ use uuid::Uuid;
 use zirbana_accounts::azure::{PUBLIC_ADDRESSES, Reference, ResourceType, Subscription};
 use zirbana_accounts::{Kind, Natives, Observation, Operation, ProviderError, Refusal, Submission, azure};
 
-use super::{NETWORKS, PROVIDER, observed, owned, parent_resource_id, rewrite, sibling_resource_id, unsettled};
+use super::{NETWORKS, PROVIDER, attached, observed, owned, parent_resource_id, rewrite, sibling_resource_id, unsettled, update_subnet_attachment};
 use crate::networks::named;
-use crate::resources::{NatGateway, NatGatewayRequest, State, TimeoutSeconds};
+use crate::resources::{NatGateway, NatGatewayCapabilities, NatGatewayRequest, Placement, State, TimeoutSeconds};
 use crate::topology::NatSpec;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-pub(super) const NAT_GATEWAYS: ResourceType = ResourceType { name: "natGateways", ..NETWORKS };
+const NAT_GATEWAYS: ResourceType = ResourceType { name: "natGateways", ..NETWORKS };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,6 +33,8 @@ struct Gateway {
     public_ip_addresses: Vec<Reference>,
     #[serde(default)]
     public_ip_prefixes: Vec<Reference>,
+    #[serde(default)]
+    subnets: Vec<Reference>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -49,14 +51,18 @@ impl Kind<Subscription> for NatGateway {
 
     const ENDPOINT: ResourceType = NAT_GATEWAYS;
 
+    fn capabilities() -> NatGatewayCapabilities { NatGatewayCapabilities { attaches_subnets: true, ..NatGatewayCapabilities::default() } }
+
     fn id(account: &Subscription, _: &NatGatewayRequest<'_>, owner: Uuid) -> Result<Option<String>, ProviderError> { sibling_resource_id(account, NAT_GATEWAYS, owner).map(Some) }
 
     async fn observe(account: &Subscription, native: azure::Resource<Value>) -> Result<Observation<Self>, ProviderError> {
-        let Gateway { provisioning_state, idle_timeout_in_minutes, public_ip_addresses, public_ip_prefixes } = native.decode()?;
+        let Gateway { provisioning_state, idle_timeout_in_minutes, public_ip_addresses, public_ip_prefixes, subnets } = native.decode()?;
+        let placements =
+            subnets.iter().filter_map(|subnet| attached(Some(subnet))).map(|subnet| Placement { network: parent_resource_id(&subnet), subnet: Some(subnet), default_gateway: false }).collect();
         let state = unsettled(provisioning_state.as_ref()).unwrap_or(if public_ip_addresses.is_empty() && public_ip_prefixes.is_empty() { State::Stale } else { State::Active });
         let tcp = idle_timeout_in_minutes.and_then(|minutes| minutes.checked_mul(NonZero::new(60)?));
         let timeouts = TimeoutSeconds { tcp, ..TimeoutSeconds::default() };
-        let found = observed(native, Self { state, size: None, placements: BTreeSet::new(), addresses: BTreeSet::new(), timeouts })?;
+        let found = observed(native, Self { state, size: None, placements, addresses: BTreeSet::new(), timeouts })?;
         let own = found.owning_request().filter(|_| state == State::Stale).map(|owner| own_address(&found.identity.id, owner));
         let held = join_all(public_ip_addresses.iter().filter_map(|held| held.id.as_deref()).chain(own.as_deref()).map(|id| account.fetch(PUBLIC_ADDRESSES, id))).await;
         let addresses = held.into_iter().filter_map(Result::transpose).filter_map_ok(|held| address(&held)).collect::<Result<_, _>>()?;
@@ -71,6 +77,7 @@ impl Kind<Subscription> for NatGateway {
     async fn apply(account: &Subscription, found: &Observation<Self>, wanted: &NatGatewayRequest<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
         let added = match (found.observed.state, wanted.addresses.is_empty()) {
+            (State::Active, _) if found.observed.placements.is_empty() => return update_subnet_attachment(account, NAT_GATEWAYS, wanted.subnet, (None, Some(id)), attempt).await,
             (State::Stale, true) => {
                 let owner = PROVIDER.owner(found)?;
                 let own = own_address(id, owner);
@@ -95,6 +102,10 @@ impl Kind<Subscription> for NatGateway {
     }
 
     async fn delete(account: &Subscription, found: &Observation<Self>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
+        if let Some(subnet) = found.observed.placements.first().and_then(|place| place.subnet.as_deref()) {
+            (found.observed.placements.len() == 1).ok_or_else(|| PROVIDER.refuse(&found.identity.id, Refusal::State("several subnets share this NAT gateway")))?;
+            return update_subnet_attachment(account, NAT_GATEWAYS, subnet, (Some(&found.identity.id), None), attempt).await;
+        }
         let owner = PROVIDER.owner(found)?;
         let bought = account.fetch(PUBLIC_ADDRESSES, &own_address(&found.identity.id, owner)).await?;
         bought.as_ref().map(|address| owned(address, owner)).transpose()?;

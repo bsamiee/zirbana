@@ -45,7 +45,6 @@ class Machine(Declaration):
     __slots__ = ()
 
 
-
 def machine(
     *,
     endpoint: Endpoint,

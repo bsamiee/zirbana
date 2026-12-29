@@ -7,6 +7,7 @@ members  = [
     "crates/*/*",
     "tests/crates/cloud/accounts",
     "tests/crates/containers/docker",
+    "tests/crates/databases/postgres",
     "tests/crates/definition/project",
     "tests/crates/hosts/ssh",
     "tests/crates/infrastructure/code-hosts",
@@ -49,6 +50,7 @@ zirbana-docker-tests      = { path = "tests/crates/containers/docker" }
 zirbana-edge              = { path = "crates/networking/edge", version = "=0.0.0" }
 zirbana-faults            = { path = "tests/faults" }
 zirbana-filesystem        = { path = "crates/hosts/filesystem", version = "=0.0.0" }
+zirbana-fixtures          = { path = "crates/definition/fixtures", version = "=0.0.0" }
 zirbana-jobs              = { path = "crates/messaging/jobs", version = "=0.0.0", default-features = false }
 zirbana-jobs-tests        = { path = "tests/crates/messaging/jobs" }
 zirbana-leases            = { path = "crates/hosts/leases", version = "=0.0.0" }
@@ -58,10 +60,11 @@ zirbana-managed-databases = { path = "crates/databases/managed-databases", versi
 zirbana-mcp               = { path = "crates/infrastructure/mcp", version = "=0.0.0" }
 zirbana-mesh-networks     = { path = "crates/networking/mesh-networks", version = "=0.0.0" }
 zirbana-monitoring        = { path = "crates/observability/monitoring", version = "=0.0.0", default-features = false }
-zirbana-object-storage    = { path = "crates/storage/object-storage", version = "=0.0.0" }
+zirbana-object-storage    = { path = "crates/storage/object-storage", version = "=0.0.0", default-features = false }
 zirbana-placement         = { path = "crates/infrastructure/placement", version = "=0.0.0" }
 zirbana-placement-tests   = { path = "tests/crates/infrastructure/placement" }
 zirbana-postgres          = { path = "crates/databases/postgres", version = "=0.0.0", default-features = false }
+zirbana-postgres-tests    = { path = "tests/crates/databases/postgres" }
 zirbana-project-tests     = { path = "tests/crates/definition/project" }
 zirbana-provisioning      = { path = "crates/infrastructure/provisioning", version = "=0.0.0" }
 zirbana-registry          = { path = "crates/containers/registry", version = "=0.0.0", default-features = false }
@@ -95,7 +98,7 @@ tokio-util       = { version = "0.7.20", default-features = false }
 
 # --- [AWS]
 
-aws-config               = { version = "1.15.0", default-features = false, features = ["credentials-process", "rt-tokio", "sso"] }
+aws-config               = { version = "1.15.0", default-features = false, features = ["credentials-login", "credentials-process", "rt-tokio", "sso"] }
 aws-credential-types     = { version = "1.4.0", default-features = false }
 aws-runtime              = { version = "1.12.0", default-features = false }
 aws-s3-transfer          = { version = "1.0.0", default-features = false, features = ["sdk-v1"] }
@@ -136,6 +139,9 @@ clap                = { version = "4.6.10", default-features = false, features =
 clap-verbosity-flag = { version = "3.0.4", default-features = false, features = ["tracing"] }
 clap_complete       = { version = "4.6.12", default-features = false, features = ["unstable-dynamic"] }
 shlex               = { version = "2.0.1", default-features = false, features = ["std"] }
+unicode-truncate    = { version = "3.0.0", default-features = false }
+unicode-width       = { version = "0.2.3", default-features = false }
+vte                 = { version = "0.15.0", default-features = false, features = ["std"] }
 
 # --- [CONTAINERS]
 
@@ -144,6 +150,7 @@ bollard-buildkit-proto = { version = "0.10.0", default-features = false }
 docker_credential      = { version = "1.4.0", default-features = false }
 oci-client             = { version = "0.20.0", default-features = false, features = ["rustls-tls"] }
 oci-spec               = { version = "0.10.0", default-features = false }
+parse-dockerfile       = { version = "0.1.9", default-features = false }
 
 # --- [DATABASES]
 
@@ -152,8 +159,8 @@ postgres-protocol = { version = "0.6.13", default-features = false }
 redis             = { version = "2.0.0-rc.6", default-features = false, features = ["tokio-comp"] }
 sqlx              = { version = "0.9.1", default-features = false }
 sqlx-core         = { version = "0.9.1", default-features = false, features = ["_rt-tokio"] }
-sqlx-postgres     = { version = "0.9.1", default-features = false }
-sqlx-sqlite       = { version = "0.9.1", default-features = false, features = ["bundled"] }
+sqlx-postgres     = { version = "0.9.1", default-features = false, features = ["offline"] }
+sqlx-sqlite       = { version = "0.9.1", default-features = false, features = ["bundled", "offline"] }
 
 # --- [DERIVES]
 
@@ -177,10 +184,8 @@ validated = { version = "1.0.0", default-features = false }
 
 # --- [FILES]
 
-atomic-write-file = { version = "0.3.1", default-features = false }
 fs-err            = { version = "3.3.3", default-features = false }
 globset           = { version = "0.4.22", default-features = false }
-ignore            = { version = "0.4.35", default-features = false }
 notify            = { version = "9.0.1", default-features = false }
 tempfile          = { version = "3.27.0", default-features = false }
 walkdir           = { version = "3.1.1", default-features = false }
@@ -192,19 +197,20 @@ gix-validate = { version = "0.13.2", default-features = false }
 
 # --- [GOOGLE_CLOUD]
 
-google-cloud-auth             = { version = "1.20.0", default-features = false, features = ["default-rustls-provider"] }
-google-cloud-bigquery-v2      = { version = "1.2.0", default-features = false, features = ["default-rustls-provider"] }
-google-cloud-billing-v1       = { version = "1.14.0", default-features = false, features = ["default-rustls-provider"] }
-google-cloud-compute-v1       = { version = "4.3.0", default-features = false, features = ["default-rustls-provider"] }
-google-cloud-dns-v1           = { version = "2.3.0", default-features = false, features = ["default-rustls-provider"] }
-google-cloud-gax              = { version = "1.16.0", default-features = false }
-google-cloud-monitoring-v3    = { version = "1.15.0", default-features = false, features = ["default-rustls-provider"] }
-google-cloud-oslogin-common   = { version = "1.7.0", default-features = false }
-google-cloud-oslogin-v1       = { version = "1.13.0", default-features = false, features = ["default-rustls-provider"] }
-google-cloud-secretmanager-v1 = { version = "2.1.0", default-features = false, features = ["default-rustls-provider"] }
-google-cloud-sql-v1           = { version = "2.14.0", default-features = false, features = ["default-rustls-provider"] }
-google-cloud-storage          = { version = "1.23.0", default-features = false, features = ["default-rustls-provider"] }
-google-cloud-wkt              = { version = "1.12.0", default-features = false }
+google-cloud-api-cloudquotas-v1 = { version = "1.14.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-auth               = { version = "1.20.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-bigquery-v2        = { version = "1.2.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-billing-v1         = { version = "1.14.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-compute-v1         = { version = "4.3.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-dns-v1             = { version = "2.3.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-gax                = { version = "1.16.0", default-features = false }
+google-cloud-monitoring-v3      = { version = "1.15.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-oslogin-common     = { version = "1.7.0", default-features = false }
+google-cloud-oslogin-v1         = { version = "1.13.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-secretmanager-v1   = { version = "2.1.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-sql-v1             = { version = "2.14.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-storage            = { version = "1.23.0", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-wkt                = { version = "1.12.0", default-features = false }
 
 # --- [HASHING]
 
@@ -289,6 +295,7 @@ secrecy          = { version = "0.10.3", default-features = false }
 ciborium            = "0.2.2"
 erased-serde        = { version = "0.4.12", default-features = false, features = ["std"] }
 jsonc-parser        = { version = "0.34.2", default-features = false }
+jsonschema          = { version = "0.68.0", default-features = false }
 plist               = { version = "1.11.0", default-features = false, features = ["serde"] }
 quick-xml           = { version = "0.42.0", default-features = false, features = ["overlapped-lists", "serialize"] }
 schemars            = { version = "1.2.3", default-features = false }
@@ -322,6 +329,7 @@ zbus_systemd = { version = "0.26201.0", default-features = false }
 proptest  = { version = "1.12.0", default-features = false, features = ["std"] }
 rstest    = { version = "0.29.1", default-features = false }
 temp-env  = { version = "0.3.6", default-features = false }
+vt100     = { version = "0.18.1", default-features = false, features = ["std"] }
 
 # --- [TEXT]
 
@@ -412,7 +420,6 @@ unnecessary_self_imports = "warn"
 error_impl_error           = "warn"
 min_ident_chars            = "warn"
 module_name_repetitions    = "warn"
-shadow_unrelated           = "warn"
 single_char_lifetime_names = "warn"
 
 # --- [NUMERICS]
@@ -491,6 +498,7 @@ or_fun_call                   = "allow"
 redundant_pub_crate           = "allow"
 semicolon_if_nothing_returned = "allow"
 significant_drop_tightening   = "allow"
+similar_names                 = "allow"
 single_match_else             = "allow"
 too_many_lines                = "allow"
 type_complexity               = "allow"
@@ -526,7 +534,7 @@ incremental = false
 trim-paths  = "all"
 
 [profile.dev.package]
-"*"                = { debug = false }
+"*"                = { debug = false, opt-level = 1 }
 libsqlite3-sys     = { opt-level = 3 }
 microlp            = { opt-level = 3 }
 sha2               = { opt-level = 3 }

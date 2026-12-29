@@ -7,16 +7,17 @@ use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::Value;
 use uuid::Uuid;
-use zirbana_provisioning::execution::{ChangeError, Fault, Outputs};
-use zirbana_provisioning::graph::{Action, Change, Charge, Graph, Input, Invalid, Output};
-use zirbana_provisioning::record::{Record, Request};
+use zirbana_provisioning::errors::{ChangeError, Fault};
+use zirbana_provisioning::graph::{Action, Change, Charge, Graph, Hold, Input, Invalid, Wait};
+use zirbana_provisioning::outputs::{Output, Outputs};
+use zirbana_provisioning::record::{Outcome, Record, Request};
 
 use crate::{Work, change, changes};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn recorded<const N: usize>(dependencies: [&'static str; N], protected: bool) -> Record<&'static str> {
-    let standing = Request {
+    let request = Request {
         id: Uuid::new_v4(),
         at: Timestamp::now(),
         action: Action::Create,
@@ -25,13 +26,19 @@ fn recorded<const N: usize>(dependencies: [&'static str; N], protected: bool) ->
         dependencies: dependencies.into(),
         protected,
         basis: None,
-        outcome: Some(Ok(Outputs::default())),
+        outcome: Some(Outcome { at: Timestamp::now(), result: Ok(Outputs::default()) }),
         ..
     };
-    Record { standing: Some(standing), latest: None, .. }
+    Record { current: Some(request), .. }
 }
 
-fn plan<const N: usize>(address: &'static str, action: Action, dependencies: [&'static str; N]) -> Change<&'static str> { Change { dependencies: dependencies.into(), ..change(address, action, ()) } }
+fn naming(address: &'static str) -> Record<&'static str> { recorded([], false).map(|request| Request { references: [address].into(), ..request }) }
+
+fn plan<const N: usize>(address: &'static str, action: Action, dependencies: [&'static str; N]) -> Change<&'static str> {
+    Change { dependencies: dependencies.map(|needed| (needed, BTreeSet::new())).into(), ..change(address, action, ()) }
+}
+
+fn referring<const N: usize>(address: &'static str, action: Action, references: [&'static str; N]) -> Change<&'static str> { Change { references: references.into(), ..change(address, action, ()) } }
 
 fn disk_input(name: &str, output: Output) -> Vec<Change<&'static str>> {
     vec![Change { outputs: [("id".to_owned(), Output::of::<String>())].into(), ..change("disk", Action::Create, ()) }, Change {
@@ -51,9 +58,13 @@ fn disk_input(name: &str, output: Output) -> Vec<Change<&'static str>> {
 #[case::output_type_mismatch(disk_input("id", Output::of::<u32>()), &[], Invalid::Undeclared { change: "server", input: "disk".to_owned() })]
 #[case::output_visibility_mismatch(disk_input("id", Output::Secret), &[], Invalid::Undeclared { change: "server", input: "disk".to_owned() })]
 #[case::unchanged_consumer(vec![plan("disk", Action::Remove, [])], &[("disk", recorded([], false)), ("server", recorded(["disk"], false))],
-    Invalid::Stranded { removed: "disk", consumer: "server" })]
+    Invalid::Stranded { removed: "disk", consumer: "server", hold: Hold::Dependency })]
 #[case::retained_dependency(vec![plan("disk", Action::Remove, []), plan("server", Action::Update, ["disk"])], &[("server", recorded(["disk"], false))],
-    Invalid::Stranded { removed: "disk", consumer: "server" })]
+    Invalid::Stranded { removed: "disk", consumer: "server", hold: Hold::Dependency })]
+#[case::unchanged_reference(vec![plan("api", Action::Remove, []), plan("web", Action::Check, [])], &[("web", naming("api"))],
+    Invalid::Stranded { removed: "api", consumer: "web", hold: Hold::Reference })]
+#[case::new_reference(vec![plan("api", Action::Remove, []), referring("web", Action::Create, ["api"])], &[],
+    Invalid::Stranded { removed: "api", consumer: "web", hold: Hold::Reference })]
 #[case::cycles(vec![plan("disk", Action::Run, ["server"]), plan("server", Action::Run, ["disk"]), plan("zone", Action::Run, ["zone"])], &[],
     Invalid::Cycles(vec![["disk", "server"].into(), ["zone"].into()]))]
 fn invalid_plans_report_the_conflicting_addresses(#[case] changes: Vec<Change<&str>>, #[case] records: &[(&str, Record<&str>)], #[case] refusal: Invalid<&str>) {
@@ -65,8 +76,24 @@ fn removal_waits_for_all_recorded_consumers_to_release_the_dependency() -> Resul
     let records = BTreeMap::from([("network", recorded([], false)), ("server", recorded(["network"], false)), ("volume", recorded(["network"], false))]);
     let changes = [plan("network", Action::Remove, []), plan("server", Action::Remove, []), plan("volume", Action::Update, [])];
     let graph = Graph::new(changes, &records)?;
-    assert_eq!(graph.waits(), BTreeMap::from([(&"network", BTreeSet::from([&"server", &"volume"])), (&"server", BTreeSet::new()), (&"volume", BTreeSet::new())]));
+    assert_eq!(graph.waits(), BTreeMap::from([(&"network", BTreeMap::from([(&"server", Wait::Release), (&"volume", Wait::Release)])), (&"server", BTreeMap::new()), (&"volume", BTreeMap::new())]));
     assert_eq!(graph.last().map(|last| last.address), Some("network"));
+    Ok(())
+}
+
+#[rstest]
+#[case::two_apps_name_each_other([referring("api", Action::Create, ["web"]), referring("web", Action::Create, ["api"])], &[], &[])]
+#[case::the_holder_is_removed_too([plan("api", Action::Remove, []), plan("web", Action::Remove, [])], &[("web", naming("api"))], &[("api", "web", Wait::Release)])]
+#[case::removed_objects_name_each_other([plan("api", Action::Remove, []), plan("web", Action::Remove, [])], &[("api", naming("web")), ("web", naming("api"))], &[])]
+#[case::one_lets_go_of_the_other([plan("api", Action::Remove, []), plan("web", Action::Update, [])], &[("api", naming("web")), ("web", naming("api"))], &[("api", "web", Wait::Release)])]
+fn a_reference_orders_only_a_removal_behind_a_holder_that_lets_go(
+    #[case] changes: [Change<&'static str>; 2],
+    #[case] records: &[(&'static str, Record<&'static str>)],
+    #[case] expected: &[(&str, &str, Wait)],
+) -> Result<(), Invalid<&'static str>> {
+    let graph = Graph::new(changes, records.iter().map(|(address, record)| (address, record)))?;
+    let waits = graph.waits().into_iter().flat_map(|(address, waits)| waits.into_iter().map(move |(on, wait)| (*address, *on, wait))).collect::<Vec<_>>();
+    assert_eq!(waits, expected);
     Ok(())
 }
 
@@ -89,11 +116,10 @@ fn a_reviewed_graph_accepts_only_progress_from_its_release() -> Result<(), Box<d
         work: Value::Null,
         inputs: Outputs::default(),
         basis: record.basis(),
-        outcome: Some(Err("no capacity".to_owned())),
-        ended: Some(Timestamp::UNIX_EPOCH),
+        outcome: Some(Outcome { at: Timestamp::UNIX_EPOCH, result: Err("no capacity".to_owned()) }),
         ..
     };
-    record.left.push(failed);
+    record.abandoned.push(failed);
     assert!(replacing.carries(release, &"disk", &record));
     assert!(!graph.carries(release, &"disk", &record));
     let later = record.intend(&"disk", Action::Update, Value::Null, Value::Null, None)?;
@@ -109,7 +135,7 @@ fn a_reviewed_graph_accepts_only_progress_from_its_release() -> Result<(), Box<d
 fn selection_includes_transitive_dependencies_and_reports_affected_consumers(#[strategy = changes()] plan: Vec<Change<usize, Work>>, chosen: [bool; 10]) {
     let dependencies = |address: usize| {
         let expand = |known: &BTreeSet<usize>| {
-            let direct = known.iter().filter_map(|index| plan.get(*index)).flat_map(|change| &change.dependencies).copied().collect();
+            let direct = known.iter().filter_map(|index| plan.get(*index)).flat_map(|change| change.dependencies.keys()).copied().collect();
             (!known.is_superset(&direct)).then(|| known | &direct)
         };
         iter::successors(Some(BTreeSet::from([address])), expand).last().unwrap_or_default()
@@ -128,7 +154,7 @@ fn review_follows_unchanged_dependencies_and_totals_costs_by_currency() -> Resul
     let image = plan("image", Action::Keep, ["disk"]);
     let server = |cost| Change { cost, ..plan("server", Action::Replace, ["image"]) };
     let priced = Graph::new([server(Some(vec![charge(Decimal::from(12), "USD"), charge(Decimal::from(3), "EUR")])), image.clone(), disk.clone()], [])?;
-    assert_eq!(priced.waits().get(&"server"), Some(&BTreeSet::from([&"disk"])));
+    assert_eq!(priced.waits().get(&"server"), Some(&BTreeMap::from([(&"disk", Wait::Success)])));
     assert_eq!(priced.cost(), Some(vec![charge(Decimal::from(3), "EUR"), charge(Decimal::new(165, 1), "USD")]));
     let excessive = server(Some(vec![charge(Decimal::MAX, "USD")]));
     assert_eq!(Graph::new([excessive, image.clone(), disk.clone()], [])?.cost(), None, "a total outside decimal range is unknown");

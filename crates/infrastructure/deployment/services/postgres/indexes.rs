@@ -14,11 +14,11 @@ use zirbana_postgres::{PostgresError, Server};
 
 use crate::DeploymentError;
 use crate::continuity::{self, Database};
+use crate::definition::target::{Target, local_resources, placement};
 use crate::host::{Host, Run};
 use crate::operator::Operator;
-use crate::plan::{Target, local_resources, placement};
 use crate::services::ServiceTarget;
-use crate::state::claimed;
+use crate::state::{Basis, claimed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -78,12 +78,11 @@ pub(crate) async fn rebuild(run: &Run, document: &Document, target: &Target, hos
         return Err(DeploymentError::Destination { name: database.to_string(), reason: "no machine runs a managed PostgreSQL database of this name for the definition".to_owned() });
     }
     let servers = databases.keys().map(|database| claimed(&state.services.address(&database.instance)));
-    let scope = zirbana_state::Scope::write(databases.values()).reading(servers);
-    let basis = state.parts(&scope)?;
+    let basis = Basis::of(&state, zirbana_state::Scope::write(databases.values()).reading(servers))?;
     let name = operator.name();
-    let rebuilding = operator.reviewed(run, scope.clone(), format!("reindex {name}"), async |review| {
+    let rebuilding = operator.reviewed(run, basis.scope.clone(), format!("reindex {name}"), async |review| {
         let held = review.state();
-        held.require_basis(&name, &scope, None, &basis, &state.moving)?;
+        basis.require(&held, &name)?;
         let claim = review.accept().await?;
         let rebuild_one = async |database: &Database| {
             let docker = operator.docker(operator.machine_of(&database.instance, &held)?, &held).await?;

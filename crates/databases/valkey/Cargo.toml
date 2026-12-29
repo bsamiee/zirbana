@@ -17,12 +17,12 @@ bench = false
 [[test]]
 name = "valkey"
 path = "../../../tests/crates/databases/valkey/main.rs"
-required-features = ["client"]
+required-features = ["client", "docker"]
 
 [features]
 default = ["client"]
-client = ["dep:derive_more", "dep:futures", "dep:hex", "dep:jiff", "dep:nonempty-collections", "dep:redis", "dep:schemars", "dep:secrecy", "dep:serde", "dep:sha2", "dep:thiserror", "dep:tokio"]
-docker = ["client", "dep:bollard", "dep:zirbana-docker", "dep:zirbana-registry", "tokio/fs"]
+client = ["dep:derive_more", "dep:futures", "dep:hex", "dep:jiff", "dep:nonempty-collections", "dep:redis", "dep:schemars", "dep:serde", "dep:sha2", "dep:thiserror", "dep:tokio", "dep:tokio-rustls"]
+docker = ["client", "dep:bollard", "dep:itertools", "dep:uuid", "dep:zirbana-docker", "dep:zirbana-registry", "tokio/fs", "tokio/net"]
 opentelemetry = ["client", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 
 [dependencies]
@@ -30,25 +30,35 @@ bollard = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["display", "from"], optional = true }
 futures = { workspace = true, features = ["alloc"], optional = true }
 hex = { workspace = true, optional = true }
+itertools = { workspace = true, optional = true }
 jiff = { workspace = true, features = ["serde", "std"], optional = true }
 nonempty-collections = { workspace = true, optional = true }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
-redis = { workspace = true, features = ["acl"], optional = true }
+percent-encoding.workspace = true
+redis = { workspace = true, features = ["acl", "tls-rustls-native-roots", "tokio-rustls-comp"], optional = true }
 schemars = { workspace = true, features = ["derive", "std"], optional = true }
-secrecy = { workspace = true, optional = true }
+secrecy.workspace = true
 serde = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-util"], optional = true }
-percent-encoding.workspace = true
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"], optional = true }
+url.workspace = true
+uuid = { workspace = true, optional = true }
 zirbana-docker = { workspace = true, optional = true }
 zirbana-registry = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, features = ["signals"], optional = true }
 
 [dev-dependencies]
+itertools = { workspace = true, features = ["use_std"] }
+rcgen.workspace = true
+rstest.workspace = true
+tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
+uuid = { workspace = true, features = ["v4"] }
+zirbana-docker-tests.workspace = true
 
 [lints]
 workspace = true

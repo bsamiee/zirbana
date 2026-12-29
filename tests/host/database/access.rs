@@ -18,32 +18,31 @@ use zirbana::decoding::read;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::literal;
 use zirbana::reference::{Kind, LOCAL};
-use zirbana_deployment::DeploymentError;
 use zirbana_deployment::continuity::Database;
-#[cfg(target_os = "linux")]
-use zirbana_deployment::host::paths::Directory;
+use zirbana_deployment::definition::target::Target;
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::host::{Host, Run};
-use zirbana_deployment::plan::Target;
 use zirbana_deployment::requests::access::{Connect, Exec};
 use zirbana_deployment::requests::queues::{DatabaseReport, QueueConflicts, QueuePause, QueueReport, QueueState, QueueStatus, QueueTarget};
 use zirbana_deployment::requests::{Command, Operation, Streams, defined, invoke};
-use zirbana_deployment::rollout;
 use zirbana_deployment::state::ClaimStore;
+use zirbana_deployment::{DeploymentError, releases};
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_jobs::{DeadLetter, NewJob, Outcome, Postgres, WorkerConfig};
 use zirbana_jobs_tests::work;
 use zirbana_placement::catalog::instance;
 use zirbana_postgres::PostgresError;
+#[cfg(target_os = "linux")]
+use zirbana_postgres_tests::login;
+use zirbana_postgres_tests::until;
 use zirbana_state::{Files, Scope, StateFailure};
 use zirbana_state_tests::holder;
 use zirbana_terminal::process::ExitStatus;
 
-use super::server::{login, until};
 use crate::support::endpoint::docker_host;
 #[cfg(target_os = "linux")]
 use crate::support::machine::{Machine, WITHIN, app, internet};
-use crate::support::services::{LocalServices, endpoints};
+use crate::support::services::{LocalServices, postgres};
 use crate::support::{ENGINE, session, succeeded};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -123,7 +122,7 @@ export default backend('{backend}', {apps}, local(instance('postgres', '{postgre
         let mut deployed = Self { services, resources: BTreeMap::new() };
         let host = deployed.host();
         let run = Run::new("apply", host.started).with_parallel(NonZero::new(2));
-        let applied = Box::pin(defined(&run, &host, async |lifetime, definition| Box::pin(rollout::apply(lifetime, definition.document(), (&Target::Local, &BTreeSet::new()), &host)).await)).await?;
+        let applied = Box::pin(defined(&run, &host, async |lifetime, definition| Box::pin(releases::apply(lifetime, definition.document(), (&Target::Local, &BTreeSet::new()), &host)).await)).await?;
         applied.outcome.failures.into_iter().next().map_or(Ok(()), Err)?;
         let _leases = session(&host.home).await?;
         for (app, _) in APPS {
@@ -140,7 +139,7 @@ export default backend('{backend}', {apps}, local(instance('postgres', '{postgre
 const entries = Object.entries(resources()).map(([key, {{ url, poolUrl, readUrl }}]) => ['{app}.' + key, {{ url, pool_url: poolUrl, read_url: readUrl }}]);
 process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
         );
-        let exec = Exec { app: format!("app:{app}").parse()?, command: ["node", "--input-type=module", "-e", &script].map(Into::into).into(), stdin: None };
+        let exec = Exec { program: format!("app:{app}").parse()?, command: ["node", "--input-type=module", "-e", &script].map(Into::into).into(), stdin: None };
         let (host, mut stdout, mut stderr) = (self.host(), Vec::new(), Vec::new());
         let ended = Box::pin(exec.execute(&Run::new(Exec::NAME, host.started), &host, Some(Streams { stdout: &mut stdout, stderr: &mut stderr }))).await?;
         match ended {
@@ -175,7 +174,7 @@ process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
         pooled.close().await?;
         events.close().await?;
         web.close().await?;
-        worker.complete(work(&worker).await?.lease.completion(Outcome::Failed { reason: None })).await?;
+        work(&worker).await?.complete(Outcome::Failed { reason: None }).await?;
         let found = queue(&["dead", "app:api/queue:outgoing", "--key", order]).await?;
         let mut response = serde_json::Deserializer::from_str(&found);
         let report: QueueReport<Vec<DeadLetter>> = serde_path_to_error::deserialize(&mut response)?;
@@ -190,14 +189,13 @@ process.stdout.write(JSON.stringify(Object.fromEntries(entries)));"
         assert_matches!(conflicts, Err((error, None)) if matches!(*error, DeploymentError::Resource { .. }), "the receiver cannot answer for the sender's outbox");
         queue(&["replay", "queue:uploads", "--job", &letter.id.to_string(), "--finished", &letter.finished.to_string()]).await?;
         let replayed = work(&worker).await?;
-        assert_eq!((replayed.lease.id, replayed.decode::<i32>()?), (id, 7), "replay keeps the dead letter's job and payload");
-        Ok(worker.complete(replayed.lease.completion(Outcome::Completed)).await?)
+        assert_eq!((replayed.envelope().lease.id, replayed.envelope().decode::<i32>()?), (id, 7), "replay keeps the dead letter's job and payload");
+        Ok(replayed.complete(Outcome::Completed).await?)
     }
 
     async fn interrupted_status(&self) -> Result<(), Box<dyn Error>> {
         let held = self.services.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
-        let address = endpoints(&held)?;
-        let mut receiver = login(address.server, "postgres", address.password, "media_store").await?;
+        let mut receiver = PgConnection::connect_with(&postgres(&held)?.options("media_store")?).await?;
         let mut locked = receiver.begin().await?;
         let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid() FROM jobs.queue WHERE name = 'uploads' FOR UPDATE").fetch_one(&mut *locked).await?;
         let pool = PgPool::connect(&self.resource("api.db")?.url).await?;
@@ -335,12 +333,12 @@ async fn a_selected_release_preserves_another_schema_and_recovery_retires_its_re
     let state = machine.state().await?;
     let stored = state.services.instances.get("rows").ok_or("missing shared database server")?;
     let (user, password) = stored.login("desk_db").ok_or("missing writer")?;
-    let mut writer = login(endpoints(stored)?.server, user, password, "desk_db").await?;
+    let mut writer = login(postgres(stored)?.administrator.port, user, password, "desk_db").await?;
     assert_eq!(sqlx::query_scalar::<_, uuid::Uuid>("SELECT id FROM items").fetch_one(&mut writer).await?, id);
     writer.close().await?;
 
     machine.define(&json!([web]), &environment(&["app:web"]))?;
-    fs_err::remove_dir_all(EngineHome::User(&machine.path("home")).path(Location::Directory(Directory::Store)))?;
+    fs_err::remove_dir_all(EngineHome::User(&machine.path("home")).path(Location::Store))?;
     machine.converge().await?;
     let enabled = sqlx::query_scalar::<_, bool>("SELECT rolcanlogin FROM pg_roles WHERE rolname IN ('desk_db', 'desk_db_read', 'desk_db_owner')");
     assert_eq!(enabled.fetch_all(&mut machine.postgres("postgres").await?).await?, [false; 3]);
@@ -356,8 +354,8 @@ async fn each_connection_of_an_app_serves_its_own_requests_and_nothing_else() ->
     let databases = LOGINS.iter().map(|&(_, _, database)| database).collect::<BTreeSet<_>>();
 
     let held = backend.services.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
-    let address = endpoints(&held)?;
-    let mut administrator = login(address.server, "postgres", address.password, "postgres").await?;
+    let server = postgres(&held)?;
+    let mut administrator = PgConnection::connect_with(&server.options("postgres")?).await?;
 
     let urls = backend.resources.values().flat_map(|resource| [Some(&resource.url), resource.read_url.as_ref()]).flatten();
     let logins = urls.map(|url| url.parse::<PgConnectOptions>().map(|options| options.get_username().to_owned())).collect::<Result<Vec<_>, _>>()?;
@@ -391,7 +389,7 @@ async fn each_connection_of_an_app_serves_its_own_requests_and_nothing_else() ->
 
     for (database, sender, queue) in [("api_db", "api.outgoing", "uploads"), ("billing_audit", "billing.charges", "invoices")] {
         let joined = "SELECT origin, queue, message->>'from' FROM upload FULL JOIN jobs.outbox ON receipt = id";
-        administrator = login(address.server, "postgres", address.password, database).await?;
+        administrator = PgConnection::connect_with(&server.options(database)?).await?;
         let kept = sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(joined).fetch_all(&mut administrator).await?;
         let from = |route| Some(format!("{sender} over {route}"));
         assert_eq!(kept.into_iter().collect::<BTreeSet<_>>(), ROUTES.map(|route| (from(route), Some(queue.to_owned()), from(route))).into(), "rows and messages {database} committed");
@@ -406,7 +404,7 @@ async fn each_connection_of_an_app_serves_its_own_requests_and_nothing_else() ->
     let mut pooled = PgConnection::connect(&db.pool_url).await?;
     let process = "SELECT pg_backend_pid()";
     let former = sqlx::query_scalar::<_, i32>(process).fetch_one(&mut pooled).await?;
-    assert!(address.reconnect_pooler(None, Duration::from_secs(30)).await?, "PgBouncer kept its connections");
+    assert!(server.reconnect_pooler(None, Duration::from_secs(30)).await?, "PgBouncer kept its connections");
     assert_ne!(sqlx::query_scalar::<_, i32>(process).fetch_one(&mut pooled).await?, former, "a pooled client outlives the connection PgBouncer had for it");
     sqlx::raw_sql("NOTIFY ready, 'from the pool'").execute(&mut pooled).await?;
     let notified = timeout(Duration::from_secs(30), listener.recv()).await.map_err(|_elapsed| "the direct session no longer listens")??;

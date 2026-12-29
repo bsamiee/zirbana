@@ -7,7 +7,7 @@ use proptest::sample::Index;
 use proptest::{bool::weighted, collection::vec};
 use serde::Serialize;
 use zirbana_accounts::ProviderError;
-use zirbana_provisioning::execution::{ChangeError, Failure};
+use zirbana_provisioning::errors::{ChangeError, Failure, StepError};
 use zirbana_provisioning::graph::{Action, Change, Invalid, Reason};
 use zirbana_state::StateFailure;
 
@@ -15,6 +15,7 @@ use zirbana_state::StateFailure;
 
 mod execution;
 mod graph;
+mod history;
 mod orders;
 mod recovery;
 mod servers;
@@ -37,6 +38,8 @@ enum TestError {
     Fixture,
 }
 
+impl StepError<String> for TestError {}
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -56,7 +59,12 @@ fn changes() -> impl Strategy<Value = Vec<Change<usize, Work>>> {
     vec(node, 1..10).prop_map(|nodes| {
         let planned = |(address, (needs, after, keep, work))| {
             let earlier = |links: Vec<Index>| links.into_iter().filter(|_| address > 0).map(|link| link.index(address)).collect::<BTreeSet<_>>();
-            Change { dependencies: earlier(needs), after: earlier(after), scope: Some(account(address).to_string()), ..change(address, if keep { Action::Keep } else { Action::Run }, work) }
+            Change {
+                dependencies: earlier(needs).into_iter().map(|need| (need, BTreeSet::new())).collect(),
+                after: earlier(after),
+                scope: Some(account(address).to_string()),
+                ..change(address, if keep { Action::Keep } else { Action::Run }, work)
+            }
         };
         nodes.into_iter().enumerate().map(planned).collect()
     })

@@ -1,28 +1,23 @@
-use core::{net::Ipv4Addr, num::NonZero};
-use std::collections::BTreeSet;
-
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
 use ipnet::IpNet;
-use itertools::Itertools;
 use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use serde_with::{NoneAsEmptyString, serde_as};
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Answer, Endpoint, Team, network_tag};
-use zirbana_accounts::http::stated;
 use zirbana_accounts::{
-    CONCURRENT_READS, Discovery, Identity, Kind, Location, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier, present, uncontended,
+    CONCURRENT_READS, Discovery, Identity, Kind, Location, MutationBatch, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission, Supplier, present, uncontended,
 };
 
-use super::{Capabilities, Claim, NAME, Networks, Reach, named};
-use crate::resources::{NatGateway, NatGatewayRequest, Network, NextHop, Occupant, Peering, PeeringRequest, Placement, Ports, Protocol, State, Subnet, SubnetRequest, TimeoutSeconds};
+use super::{Claim, NAME, Networks, named};
+use crate::resources::{Network, NetworkCapabilities, NetworkRanges, NextHop, Occupant, Peering, PeeringRequest, Ports, Protocol, Reach, State, Subnet, SubnetRequest};
 use crate::topology::{NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod firewall;
+mod nat_gateway;
 mod routes;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -49,38 +44,10 @@ struct NativePeering {
     status: String,
 }
 
-#[derive(Deserialize)]
-struct NativeGateway {
-    id: String,
-    name: String,
-    region: String,
-    state: String,
-    size: Option<NonZero<u64>>,
-    vpcs: Option<BTreeSet<Placement>>,
-    #[serde(flatten)]
-    timeouts: TimeoutSeconds,
-    egresses: Option<Egresses>,
-}
-
-#[derive(Deserialize)]
-struct Egresses {
-    public_gateways: Option<Vec<PublicGateway>>,
-}
-
-#[serde_as]
-#[derive(Deserialize)]
-struct PublicGateway {
-    #[serde(default)]
-    #[serde_as(as = "NoneAsEmptyString")]
-    ipv4: Option<Ipv4Addr>,
-}
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Networks for Team {
-    fn capabilities(&self) -> Capabilities { Capabilities { admits: Reach::Nothing, .. } }
-
     fn fault(&self, spec: &NetworkSpec, claim: Claim<'_>) -> Option<Refusal> {
         let unplaced = Refusal::Unsupported("a new network or subnet needs a private IPv4 range between /16 and /28");
         Some(match claim {
@@ -88,7 +55,7 @@ impl Networks for Team {
             Claim::Subnet(range, _) if !is_private(&range) => unplaced,
             Claim::NatGateway(_, nat) if nat.source == Source::Create && (nat.size.is_none() || nat.addresses.len() > 1) => Refusal::Invalid("a new one needs a size and takes one fixed address"),
             Claim::Route { destination, .. } if destination.addr().is_ipv6() => Refusal::Unsupported("a route leads to an IPv4 range"),
-            Claim::Ingress(rule) if matches!(rule.protocol, Protocol::Tcp(Ports { first: 0, last: 0 }) | Protocol::Udp(Ports { first: 0, last: 0 })) =>
+            Claim::Ingress(rule) if matches!(rule.protocol, Protocol::Tcp(ports) | Protocol::Udp(ports) if ports == Ports::from(0)) =>
                 Refusal::Unsupported("DigitalOcean uses port zero to select all ports"),
             _ => return None,
         })
@@ -119,6 +86,8 @@ impl Kind<Team> for Network {
     const ENDPOINT: Endpoint = Endpoint { collection: |_| "vpcs", listings: &[("vpcs", &[])], tagged_as: None };
     const MARKS: bool = false;
 
+    fn capabilities() -> NetworkCapabilities { NetworkCapabilities { ranges: NetworkRanges::Single, exempts_next_hops: true, admits: Reach::Nothing, .. } }
+
     async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
         let Vpc { id, name, region, ip_range, default } = PROVIDER.decode(native)?;
         Ok(observed(&id, name, Some(region.clone()), true, Self { prefixes: [ip_range].into(), region: Some(region), default, ..Self::default() }))
@@ -129,8 +98,9 @@ impl Kind<Team> for Network {
     }
 
     async fn delete(team: &Team, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        uncontended(is_occupied, || team.erase(<Self as Kind<Team>>::ENDPOINT, found, request)).await?;
-        team.client.delete(["tags", &network_tag(&found.identity.id)]).await.map(|()| None).map_err(ProviderError::unconfirmed)
+        let erase = uncontended(is_occupied, || team.erase(<Self as Kind<Team>>::ENDPOINT, found, request));
+        let untag = async { present(team.client.delete(["tags", &network_tag(&found.identity.id)]).await).map(|_| None) };
+        MutationBatch::default().then([erase]).await?.then([untag]).await.map(|sent| sent.operation)
     }
 }
 
@@ -148,10 +118,10 @@ impl Supplier<Subnet> for Team {
         held.try_buffered(CONCURRENT_READS).map_ok(|subnets| stream::iter(subnets.into_iter().map(Ok))).try_flatten().boxed()
     }
 
-    async fn recover(&self, wanted: &SubnetRequest<'_>, owner: Uuid) -> Result<Option<Observation<Subnet>>, ProviderError> {
+    async fn find_order(&self, wanted: &SubnetRequest<'_>, owner: Uuid) -> Result<Option<Observation<Subnet>>, ProviderError> {
         let is_asked = |found: &Observation<Subnet>| found.is_owned_by(owner) || found.observed.default && found.observed.prefixes.contains(&wanted.prefix);
         let held = subnets(self, wanted.network).await?.into_iter().filter(is_asked);
-        Ok(PROVIDER.unique(owner, held)?.map(|found| Observation { owner: Some(Owner::Request(owner)), ..found }))
+        PROVIDER.unique(owner, held)
     }
 
     async fn create(&self, wanted: SubnetRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -189,7 +159,7 @@ impl Kind<Team> for Peering {
         Ok(Observation { failure, ..observed(&id, name, None, state == State::Active, Self { network, remote, state }) })
     }
 
-    async fn recover(team: &Team, &PeeringRequest { network, remote, .. }: &PeeringRequest<'_>, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn find_order(team: &Team, &PeeringRequest { network, remote, .. }: &PeeringRequest<'_>, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         let connects = |found: &Observation<Self>| [(network, remote), (remote, network)].contains(&(&found.observed.network, &found.observed.remote));
         let found = Supplier::<Self>::list(team).try_collect::<Vec<_>>().await?.into_iter().filter(connects);
         let seen = |held: Self| Self { network: network.to_owned(), remote: remote.to_owned(), ..held };
@@ -201,52 +171,6 @@ impl Kind<Team> for Peering {
     }
 
     async fn apply(_: &Team, _: &Observation<Self>, _: &PeeringRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> { Ok(None) }
-}
-
-// --- [NAT_GATEWAYS]
-
-#[async_trait]
-impl Kind<Team> for NatGateway {
-    type Native = Value;
-
-    const ENDPOINT: Endpoint = Endpoint { collection: |_| "vpc_nat_gateways", listings: &[("vpc_nat_gateways", &[])], tagged_as: None };
-    const REPLAY: Replay = Replay::Mark;
-    const MARKS: bool = false;
-
-    async fn observe(_: &Team, native: Value) -> Result<Observation<Self>, ProviderError> {
-        let native = PROVIDER.decode::<NativeGateway>(native)?;
-        let (state, failure) = state(native.state);
-        let addresses = native.egresses.and_then(|egresses| egresses.public_gateways).into_iter().flatten().filter_map(|gateway| gateway.ipv4).collect();
-        let gateway = Self { state, size: native.size, placements: native.vpcs.unwrap_or_default(), addresses, timeouts: native.timeouts };
-        Ok(Observation { failure, ..observed(&native.id, native.name, Some(native.region), state == State::Active, gateway) })
-    }
-
-    async fn create(team: &Team, wanted: NatGatewayRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
-        let place = Placement { network: wanted.network.to_owned(), subnet: Some(wanted.subnet.to_owned()), default_gateway: false };
-        let body = gateway(Some(&named(owner)), wanted.size, wanted.timeouts, [&place], Some((team.region()?, wanted.addresses.first())));
-        team.post(&["vpc_nat_gateways"], body).await
-    }
-
-    async fn apply(team: &Team, found: &Observation<Self>, wanted: &NatGatewayRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let held = &found.observed;
-        let body = gateway(found.name.as_deref(), wanted.size.or(held.size), wanted.timeouts.or(held.timeouts), &held.placements, None);
-        team.client.submit(Method::PUT, <Self as Kind<Team>>::ENDPOINT.at(&found.identity.id), Some(&stated(body))).await.map(|()| None)
-    }
-}
-
-fn gateway<'held>(
-    name: Option<&str>,
-    size: Option<NonZero<u64>>,
-    TimeoutSeconds { tcp, udp, icmp }: TimeoutSeconds,
-    placements: impl IntoIterator<Item = &'held Placement>,
-    creation: Option<(&str, Option<&Ipv4Addr>)>,
-) -> Value {
-    let (region, address) = creation.unzip();
-    let vpcs = placements.into_iter().map(|Placement { network, subnet, default_gateway }| json!({ "vpc_uuid": network, "subnet_uuid": subnet, "default_gateway": default_gateway }));
-    json!({
-        "name": name, "size": size, "vpcs": vpcs.collect_vec(), "tcp_timeout_seconds": tcp, "udp_timeout_seconds": udp, "icmp_timeout_seconds": icmp,
-        "type": region.map(|_| "PUBLIC"), "region": region, "egresses": address.flatten().map(|address| json!({ "public_gateways": [{ "ipv4": address }] })),
-    })
 }
 
 // --- [OBSERVATIONS]

@@ -1,4 +1,5 @@
 use core::{iter, num::NonZero, ops::RangeInclusive, time::Duration};
+use std::sync::OnceLock;
 use std::{borrow::Cow, collections::BTreeMap};
 
 use http_body_util::{BodyExt, Collected, Limited};
@@ -21,8 +22,11 @@ use reqwest::{Body, Client, StatusCode, Url};
 use tokio::task::{JoinError, spawn_blocking};
 use tokio::time::Instant;
 
+use crate::Batch;
 use crate::metrics::{metric_data_points, number};
-use crate::signals::{Batch, excerpt, instrumentation_scope, text, unix_nanos};
+use crate::protocol::encoding::excerpt;
+use crate::protocol::is_loopback;
+use crate::signals::{instrumentation_scope, text, unix_nanos};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -40,6 +44,38 @@ const FORMATS: [(&str, Format); 5] = [
 pub struct Scrape {
     pub batch: Batch,
     pub refused: Vec<FamilyError>,
+}
+
+impl Scrape {
+    #[must_use]
+    pub fn attributed(mut self, target: impl IntoIterator<Item = opentelemetry::KeyValue>) -> Self {
+        let target = Attributes::from(target).0;
+        let resources = match &mut self.batch {
+            Batch::Metrics(exposed) => exposed.resource_metrics.as_mut_slice(),
+            Batch::Logs(_) | Batch::Traces(_) => &mut [],
+        };
+        resources.iter_mut().filter_map(|metrics| metrics.resource.as_mut()).for_each(|resource| {
+            resource.attributes.retain_mut(|stated| {
+                let Some(known) = target.iter().find(|known| known.key == stated.key) else { return true };
+                let label = match stated.key.as_str() {
+                    SERVICE_NAME => "prometheus.job",
+                    SERVICE_INSTANCE_ID => "prometheus.instance",
+                    _ => return false,
+                };
+                label.clone_into(&mut stated.key);
+                stated.value != known.value
+            });
+            resource.attributes.extend_from_slice(&target);
+        });
+        self
+    }
+}
+
+#[derive(Debug)]
+pub struct Scraper {
+    user_agent: &'static str,
+    direct: OnceLock<Client>,
+    proxied: OnceLock<Client>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -89,36 +125,47 @@ pub enum SeriesFault {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn scrape(client: &Client, endpoint: &Url, timeout: Duration, max_bytes: NonZero<u64>, mut resource: Resource) -> Result<Scrape, ScrapeError> {
-    let (started, [_, texts @ ..]) = (Instant::now(), &FORMATS);
-    let address = endpoint.authority().rsplit('@').next().filter(|_| resource.attributes.iter().all(|held| held.key != SERVICE_INSTANCE_ID));
-    resource.attributes.extend(attributes(address.map(|address| (SERVICE_INSTANCE_ID, address))));
-    let exposed = async |formats: &[(&str, Format)]| {
-        let (received, remaining) = (unix_nanos(Timestamp::now()), timeout.saturating_sub(started.elapsed()));
-        let weighted = formats.iter().zip((2..formats.len() + 2).rev());
-        let offered = weighted.format_with(",", |((media, _), weight), out| out(&format_args!("{media};escaping=allow-utf-8;q=0.{weight},{media};q=0.{weight}")));
-        let request = client.get(endpoint.clone()).timeout(remaining).header(ACCEPT, format!("{offered},*/*;q=0.1"));
-        let request = request.header("x-prometheus-scrape-timeout-seconds", remaining.as_secs_f64().to_string());
-        let response = request.send().await.map_err(reqwest::Error::without_url)?;
-        let (status, media) = (response.status(), response.headers().get(CONTENT_TYPE).cloned());
-        let body = Limited::new(Body::from(response), usize::try_from(max_bytes.get()).unwrap_or(usize::MAX)).collect().await.map(Collected::to_bytes);
-        let is_plain = endpoint.query().is_none() && endpoint.username().is_empty() && endpoint.password().is_none();
-        let message = || body.as_deref().ok().filter(|_| is_plain).and_then(|read| excerpt(&String::from_utf8_lossy(read))).unwrap_or_default();
-        status.is_success().ok_or_else(|| ScrapeError::Status { status, message: message() })?;
-        let format = media.map(|header| {
-            let answered = header.to_str().unwrap_or_default().split(';').next().unwrap_or_default().trim();
-            let known = FORMATS.iter().find(|(accepted, _)| accepted.split(';').next().is_some_and(|kind| kind.eq_ignore_ascii_case(answered)));
-            known.map(|(_, format)| *format).ok_or_else(|| ScrapeError::ContentType(header.clone()))
-        });
-        let format = format.transpose()?;
-        let exposition = body.map_err(|error| error.downcast::<reqwest::Error>().map_or(ScrapeError::Size(max_bytes.get()), |error| error.without_url().into()))?;
-        let described = resource.clone();
-        Ok::<_, ScrapeError>((format, spawn_blocking(move || convert_exposition(&exposition, format, received, &described)).await?))
-    };
-    Ok(match exposed(&FORMATS).await? {
-        (Some(Format::Protobuf), read) if read.refused.iter().any(|lost| matches!(lost, FamilyError::Syntax(_))) => exposed(texts).await.map_or(read, |(_, stated)| stated),
-        (_, read) => read,
-    })
+impl Scraper {
+    #[must_use]
+    pub const fn new(user_agent: &'static str) -> Self { Self { user_agent, direct: OnceLock::new(), proxied: OnceLock::new() } }
+
+    fn client(&self, endpoint: &Url) -> reqwest::Result<&Client> {
+        let client = Client::builder().user_agent(self.user_agent);
+        let (held, client) = if is_loopback(endpoint) { (&self.direct, client.no_proxy()) } else { (&self.proxied, client) };
+        held.get_or_try_init(|| client.build())
+    }
+
+    pub async fn scrape(&self, endpoint: &Url, timeout: Duration, max_bytes: NonZero<u64>, mut resource: Resource) -> Result<Scrape, ScrapeError> {
+        let (started, [_, texts @ ..]) = (Instant::now(), &FORMATS);
+        let address = endpoint.authority().rsplit('@').next().filter(|_| resource.attributes.iter().all(|held| held.key != SERVICE_INSTANCE_ID));
+        resource.attributes.extend(attributes(address.map(|address| (SERVICE_INSTANCE_ID, address))));
+        let exposed = async |formats: &[(&str, Format)]| {
+            let (received, remaining) = (unix_nanos(Timestamp::now()), timeout.saturating_sub(started.elapsed()));
+            let weighted = formats.iter().zip((2..formats.len() + 2).rev());
+            let offered = weighted.format_with(",", |((media, _), weight), out| out(&format_args!("{media};escaping=allow-utf-8;q=0.{weight},{media};q=0.{weight}")));
+            let request = self.client(endpoint)?.get(endpoint.clone()).timeout(remaining).header(ACCEPT, format!("{offered},*/*;q=0.1"));
+            let request = request.header("x-prometheus-scrape-timeout-seconds", remaining.as_secs_f64().to_string());
+            let response = request.send().await.map_err(reqwest::Error::without_url)?;
+            let (status, media) = (response.status(), response.headers().get(CONTENT_TYPE).cloned());
+            let body = Limited::new(Body::from(response), usize::try_from(max_bytes.get()).unwrap_or(usize::MAX)).collect().await.map(Collected::to_bytes);
+            let is_plain = endpoint.query().is_none() && endpoint.username().is_empty() && endpoint.password().is_none();
+            let message = || body.as_deref().ok().filter(|_| is_plain).and_then(|read| excerpt(&String::from_utf8_lossy(read))).unwrap_or_default();
+            status.is_success().ok_or_else(|| ScrapeError::Status { status, message: message() })?;
+            let format = media.map(|header| {
+                let answered = header.to_str().unwrap_or_default().split(';').next().unwrap_or_default().trim();
+                let known = FORMATS.iter().find(|(accepted, _)| accepted.split(';').next().is_some_and(|kind| kind.eq_ignore_ascii_case(answered)));
+                known.map(|(_, format)| *format).ok_or_else(|| ScrapeError::ContentType(header.clone()))
+            });
+            let format = format.transpose()?;
+            let exposition = body.map_err(|error| error.downcast::<reqwest::Error>().map_or(ScrapeError::Size(max_bytes.get()), |error| error.without_url().into()))?;
+            let described = resource.clone();
+            Ok::<_, ScrapeError>((format, spawn_blocking(move || convert_exposition(&exposition, format, received, &described)).await?))
+        };
+        Ok(match exposed(&FORMATS).await? {
+            (Some(Format::Protobuf), read) if read.refused.iter().any(|lost| matches!(lost, FamilyError::Syntax(_))) => exposed(texts).await.map_or(read, |(_, stated)| stated),
+            (_, read) => read,
+        })
+    }
 }
 
 #[must_use]

@@ -8,9 +8,9 @@ use axum::routing::get;
 use axum::{Router, body::Body};
 use tokio::net::TcpListener;
 
+use crate::content::ContentSource;
 use crate::errors::{RegistryError, digest};
 use crate::layout::{Blobs, Layout};
-use crate::manifest::ContentSource;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -35,6 +35,6 @@ async fn get_manifest(State(blobs): State<Arc<Blobs>>, Path((_, id)): Path<(Stri
 }
 
 async fn get_blob(State(blobs): State<Arc<Blobs>>, Path((_, id)): Path<(String, String)>) -> Result<Response, RegistryError> {
-    let held = blobs.locate(digest("blob", &id)?.digest())?;
-    Ok(([(CONTENT_LENGTH, held.size().to_string())], Body::from_stream(held.chunks().await?)).into_response())
+    let blob = blobs.get(&digest("blob", &id)?)?;
+    Ok(([(CONTENT_LENGTH, blob.size().to_string())], Body::from_stream(blob.chunks().await?)).into_response())
 }

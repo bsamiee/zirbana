@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use bytesize::GIB;
-use futures::future;
+use futures::{StreamExt, TryFutureExt, future, stream, stream::BoxStream};
 use jiff::Timestamp;
 use serde::Deserialize;
 use serde_with::{DisplayFromStr, PickFirst, serde_as};
@@ -10,6 +12,7 @@ use zirbana_accounts::{ProviderError, Scope};
 use super::{Allowance, Order, Quota, QuotaScope};
 use crate::addresses::AddressFamily;
 use crate::machines::digitalocean::PROVIDER;
+use crate::offers::digitalocean::sizes;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -41,19 +44,30 @@ struct Volume {
 
 #[async_trait]
 impl Allowance for Team {
-    async fn quotas(&self, order: Order<'_>, _: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
-        let (account, limits, demands) = future::join3(self.account(), self.client.list::<Limit>(["account", "resource_limits"], []), demands(&self.client, order)).await;
-        let limits = limits?;
-        let scope = QuotaScope { provider: PROVIDER, account: account?.ok_or_else(|| ProviderError::incomplete(PROVIDER, order))?, region: None };
-        let limit = |resource: &str| limits.iter().find(|row| row.resource == resource).map(|row| row.allowed);
-        Ok(demands?.into_iter().map(|(resource, used, required)| scope.quota(resource, Some(used), limit(resource), Some(required))).collect())
+    fn quotas<'order>(&'order self, order: Order<'order>, at: Timestamp) -> BoxStream<'order, Result<Quota, ProviderError>> {
+        let read = async move {
+            let (account, limits, demands) = future::join3(self.account(), limits(&self.client), demands(&self.client, order)).await;
+            let (limits, demands) = (limits?, demands?);
+            let scope = QuotaScope { provider: PROVIDER, account: account?.ok_or_else(|| ProviderError::incomplete(PROVIDER, order))?, region: None };
+            let quota = move |(resource, used, required): (&str, u64, u64)| {
+                let limit = limits.iter().find(|limit| limit.resource == resource).map(|limit| limit.allowed);
+                scope.quota(resource, Some(used), limit, Some(required), at)
+            };
+            Ok::<_, ProviderError>(stream::iter(demands).map(quota))
+        };
+        read.try_flatten_stream().boxed()
     }
 }
 
+async fn limits(client: &Client) -> Result<Arc<[Limit]>, ProviderError> { client.cache.get("limits", async || client.list::<Limit>(["account", "resource_limits"], []).await.map(Arc::from)).await }
+
 async fn demands(client: &Client, order: Order<'_>) -> Result<Vec<(&'static str, u64, u64)>, ProviderError> {
     let (resource, collection, kind) = match order {
-        Order::Machine(size) if size.name(PROVIDER)?.starts_with("gpu-") => ("droplet_gpu_count", "droplets", Some("gpus")),
-        Order::Machine(_) => ("droplet_count", "droplets", Some("droplets")),
+        Order::Machine(size) => {
+            let (name, sizes) = (size.name(PROVIDER)?, sizes(client).await?);
+            let has_gpus = sizes.iter().any(|droplet| droplet.slug == name && droplet.gpu_info.is_some());
+            if has_gpus { ("droplet_gpu_count", "droplets", Some("gpus")) } else { ("droplet_count", "droplets", Some("droplets")) }
+        }
         Order::Address(AddressFamily::Ipv4) => ("floating_ip_count", "reserved_ips", None),
         Order::Address(AddressFamily::Ipv6(_)) => ("floating_ip_reserved_ipv6_count", "reserved_ipv6", None),
         Order::Disk(disk) => {
@@ -61,8 +75,8 @@ async fn demands(client: &Client, order: Order<'_>) -> Result<Vec<(&'static str,
             let gibibytes = volumes.iter().map(|volume| volume.size_gigabytes).sum::<u64>();
             return Ok(vec![("volume_count", volumes.len() as u64, 1), ("volume_global_capacity_bytes", gibibytes.saturating_mul(GIB), disk.bytes.get())]);
         }
-        Order::Snapshot => return Ok(Vec::new()),
+        Order::Snapshot | Order::Image => return Ok(Vec::new()),
     };
     let query = kind.map(|kind| ("type", kind)).into_iter().chain([("per_page", "1")]).collect::<Vec<_>>();
-    client.get::<Counted>([collection], &query).await.map(|listed| vec![(resource, listed.meta.total, 1)])
+    client.get::<Counted>([collection], &query).await.map(|page| vec![(resource, page.meta.total, 1)])
 }

@@ -60,9 +60,15 @@ Attached disks and addresses share the machine's account. A [detached asset](mac
 
 With the environment as source, an unprefixed supplier can use the computer's login when none of its required variables is set.
 
-- AWS uses the default chain of its SDK, such as a profile or an instance role
-- Azure uses the developer tools' login by default. With `IDENTITY_ENDPOINT` it tries managed identity
-- Google Cloud uses Application Default Credentials
+| [INDEX] | [SUPPLIER]   | [LOGIN]                                                         | [SIGN_IN]                               |
+| :-----: | :----------- | :-------------------------------------------------------------- | :-------------------------------------- |
+|  [01]   | AWS          | Default chain of the SDK, such as a profile or an instance role | `aws login` or `aws sso login`          |
+|  [02]   | Azure        | Developer tools, or managed identity with `IDENTITY_ENDPOINT`   | `az login`                              |
+|  [03]   | Google Cloud | Application Default Credentials                                 | `gcloud auth application-default login` |
+
+Errors name the command when the computer has no login or its login ended. When a supplier's variables are incomplete, or an external source lacks them, the error lists every row that would complete the login, under its prefix.
+
+Machines, networks, zones and services with the same prefix share one client of their supplier. The client keeps an Azure token until five minutes before it expires, so `az` starts once per Azure service. State and backup stores at AWS, Azure and Google Cloud obtain a first credential before they open, so a refused login names the store and its variables.
 
 Set `AZURE_TOKEN_CREDENTIALS` to `prod` or `ManagedIdentityCredential` to select managed identity even without `IDENTITY_ENDPOINT`.
 
@@ -94,7 +100,7 @@ Recorded lookups and retries require the same provider and access to the recorde
 
 Suppliers store the owning request as an `owning-request` tag or label where supported. Incus uses `user.owning-request`, DigitalOcean uses `owning-request:<id>`, and Cloud SQL uses a label qualified by a hash of the server name so a clone cannot claim its source's mark. Cloudflare DNS records use their comment and Azure DNS records their metadata. Releasing a mark sets its UUID to zero. [`mark`](definition.md#032-lost_state) reclaims an object after state loss when its mark still proves the former request.
 
-DigitalOcean reserved addresses, Cloudflare and DigitalOcean zones, and Google Cloud and DigitalOcean networks have no writable ownership mark. A generated name or description can still identify some orders. Different projects can independently adopt the same unmarked object, so account for other users before deleting it.
+Objects carry no mark where their supplier has no writable tag, label, comment or metadata for them. That includes servers at Hostinger, tunnels, mesh peers, connection pools, buckets at R2 and Spaces, and the firewall rules of a network. A generated name or description can still identify some orders. Different projects can independently adopt the same unmarked object, so account for other users before deleting it. In Rust, `marks()` of a supplier answers for each kind of object.
 
 ### [03.1]-[INVENTORY]
 
@@ -141,7 +147,7 @@ zirbana apply production
 
 At Hostinger, an ordered server may still await setup in hPanel. Set it up there with the host name `vm-<uuid-without-dashes>.internal` so the next `apply` can find it.
 
-Use [`--absent`](../../cli/README.md#043-order_without_answer) in place of `--id` only after confirming the supplier has no object for that request. The next `apply` orders again, and any overlooked object stays billable.
+Use [`--absent`](../../cli/README.md#043-order_without_answer) in place of `--id` only after confirming the supplier has no object for that request. The command asks the supplier once more and closes the request where it shows none. The next `apply` orders again, and any overlooked object stays billable.
 
 ### [04.1]-[FAILED_ORDERS]
 
@@ -159,3 +165,8 @@ When `destroy` lists a separate failed order, pass its full address to [`--delet
 - Let inventory start from an account and location so a team can explore a running system before writing a definition
 - Draft declarations from native identities and dependencies, leaving unread inputs for the operator to supply before adoption
 - Report unsupported fields across an adoption draft before taking over any object, so partial management is an explicit choice
+- Order hosted [buckets](object-storage.md#03-not_built) and [Valkey](caches-and-key-value.md#05-not_built) with a deployment, which so far orders PostgreSQL alone
+- Read the bill of an account that holds hosted databases or buckets alone, as costs follow the accounts of the environment's machines
+- If a purchase at Hostinger gets no answer, the VPS can stay without the mark of its order. Nothing is ordered twice, and the [library](../../crates/cloud/compute/README.md) says how to find it by hand
+- Plans count `v5p` chips at Google against the general quota for TPU families, so they can misjudge whether an order fits
+- Azure snapshots are priced and counted as locally redundant, also where Azure keeps them in every zone. Price and quota can be wrong there

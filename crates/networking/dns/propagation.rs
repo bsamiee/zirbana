@@ -10,9 +10,8 @@ use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
 use hickory_resolver::{TokioResolver, config::ResolverOpts};
 use itertools::Itertools;
 use serde::Serialize;
-use zirbana_accounts::Provider;
 
-use crate::changes::RecordSets;
+use crate::changes::{Capabilities, RecordSets};
 use crate::delegation::{addresses, delegation, exchange};
 use crate::records::{RecordKey, RecordSet, Ttl, canonical};
 use crate::zones::{Visibility, Zone, ZoneClient};
@@ -219,21 +218,21 @@ impl NameServerQuery<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn query_servers(resolver: &TokioResolver, zone: &Zone, expected: &[Expectation]) -> Result<Responses, DnsError> {
+async fn query_servers(resolver: &TokioResolver, zone: &Zone, capabilities: Capabilities, expected: &[Expectation]) -> Result<Responses, DnsError> {
     let apex = zone.apex()?;
     expected.iter().try_for_each(|each| zone.check_record_name(each.key()))?;
     zone.require_public()?;
     let servers = delegation(resolver, &apex).await;
     let concurrent = resolver.options().max_active_requests;
-    let query = NameServerQuery { resolver, apex: &apex, flattens: zone.provider == Some(Provider::Cloudflare) };
+    let query = NameServerQuery { resolver, apex: &apex, flattens: capabilities.flattens_cnames };
     let ips = servers.iter().flatten().filter_map(|(_, addresses)| addresses.as_ref().ok()).flatten().copied().collect::<BTreeSet<_>>();
     let share = concurrent.div_ceil(ips.len().max(1));
     let answers = stream::iter(ips).map(async |ip| (ip, query.answers(ip, expected, share).await)).buffer_unordered(concurrent).collect().await;
     Ok(Responses { servers, answers })
 }
 
-pub async fn propagation(resolver: &TokioResolver, zone: &Zone, expected: Vec<Expectation>) -> Result<Vec<Propagation>, DnsError> {
-    let Responses { servers, answers } = query_servers(resolver, zone, &expected).await?;
+pub async fn propagation(resolver: &TokioResolver, zone: &Zone, capabilities: Capabilities, expected: Vec<Expectation>) -> Result<Vec<Propagation>, DnsError> {
+    let Responses { servers, answers } = query_servers(resolver, zone, capabilities, &expected).await?;
     let seen = expected.into_iter().enumerate().map(|(position, expected)| {
         let objections = match &servers {
             Err(reason) => vec![reason.clone()],
@@ -265,7 +264,7 @@ impl ZoneClient {
     pub(crate) async fn authoritative(&self, records: &[RecordSet]) -> Result<RecordSets, DnsError> {
         let zone = &self.zone.observed;
         let expected = records.iter().cloned().map(Expectation::Published).collect::<Vec<_>>();
-        let Responses { servers, answers } = query_servers(&resolver()?, zone, &expected).await?;
+        let Responses { servers, answers } = query_servers(&resolver()?, zone, self.record_capabilities(), &expected).await?;
         let servers = servers.map_err(DnsError::protocol(format_args!("find name servers of {}", zone.domain)))?;
         let sets = records.iter().enumerate().map(|(position, records)| {
             let key = records.key();

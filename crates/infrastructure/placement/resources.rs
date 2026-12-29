@@ -3,13 +3,13 @@ use std::collections::BTreeMap;
 
 use nonempty_collections::{NEBTreeMap, NEVec};
 use serde::Serialize;
-use validated::Validated;
 use zirbana::app::App;
 use zirbana::app::process::{Lifecycle, Process, Trigger};
 use zirbana::daemon::{Daemon, Supervision};
-use zirbana::errors::{Refusal, Site, Subject, repeated};
+use zirbana::errors::{Refusal, Subject};
 use zirbana::reference::{Id, Kind, ProcessReference};
-use zirbana::volume::{self, MountPath, Volume};
+use zirbana::values::View;
+use zirbana::volume::{MountPath, Volume};
 use zirbana::{app::source::Source, container::Container};
 use zirbana::{
     project::Document,
@@ -17,11 +17,9 @@ use zirbana::{
 };
 use zirbana_service_manager::supervision::{Restart, Scope, Start};
 
-use crate::PlanError;
-use crate::catalog::{Routing, ServiceEngine, interface};
 use crate::dependencies::Dependencies;
-use crate::services::{Instance, NativeNames, collisions, local_instances, reverse_proxy};
-use crate::supervision::{resolve_container, resolve_daemon};
+use crate::services::{Instance, NativeNames};
+use crate::{PlanError, catalog::ServiceEngine, placement::Intent};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -61,7 +59,7 @@ pub struct Run<Assignment = NEBTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>> {
 
 impl Resources {
     #[must_use]
-    pub fn dependencies(&self, document: &Document) -> Dependencies { Dependencies::new(&document.apps, self, true) }
+    pub fn dependencies(&self, document: &Document) -> Dependencies { Dependencies::new(View { document, environment: None }, self) }
 }
 
 impl<Assignment> Run<Assignment> {
@@ -101,15 +99,4 @@ pub fn runs<'app>(apps: impl IntoIterator<Item = &'app App>) -> impl Iterator<It
     apps.into_iter().flat_map(move |app| app.processes().map(move |(name, process)| Run::of(app, ProcessReference { app: app.id.clone(), process: name.clone() }, process)))
 }
 
-pub fn resolved(document: &Document, system: Os, native: &NativeNames) -> Result<Resources, NEVec<Refusal>> {
-    let local = &document.local;
-    let supervised = local.daemons.iter().map(|stated| resolve_daemon(stated, system, Scope::User));
-    let ports = runs(&document.apps).filter_map(|run| Some((run.published?, Site::from(&run.process).key("port"))));
-    let ports = repeated(ports, |port| format!("port {port} is stated more than once on this computer"));
-    let (mut instances, unavailable) = local_instances(document, native);
-    let fronted = instances.iter().any(|instance| instance.placed.is_runnable() && interface(instance.category).routing == Routing::Proxied);
-    instances.extend(fronted.then(|| reverse_proxy(None, |engine| engine)));
-    let refused = unavailable.into_iter().chain(ports).chain(collisions(&instances, &Subject::Local)).chain(volume::processes(&document.apps, &local.volumes));
-    let refused = refused.map(Err).collect::<Validated<(), _>>();
-    refused.map2(supervised.collect(), |(), daemons| Resources { containers: local.containers.iter().map(resolve_container).collect(), daemons, instances, volumes: local.volumes.clone() }).ok()
-}
+pub fn resolved(document: &Document, os: Os, native: &NativeNames) -> Result<Resources, NEVec<Refusal>> { Intent::local(document, os, native).map(|intent| intent.resources) }

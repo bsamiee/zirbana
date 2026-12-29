@@ -33,7 +33,6 @@ class Droplet(Declaration):
     __slots__ = ()
 
 
-
 def droplet(
     *,
     size: str,
@@ -60,7 +59,6 @@ class Postgres(Declaration):
     """DigitalOcean Managed PostgreSQL. New clusters require databases without extensions, schema files, queues or streams."""
 
     __slots__ = ()
-
 
 
 def postgres(
@@ -90,7 +88,6 @@ class Spaces(Declaration):
     __slots__ = ()
 
 
-
 def spaces(*, region: str, credential: str | None = None) -> Spaces:
     """DigitalOcean Spaces for app object storage. Provisioning is unavailable.
 
@@ -107,7 +104,6 @@ class Vpc(Declaration):
     __slots__ = ()
 
 
-
 def vpc(region: str, /, *, credential: str | None = None) -> Vpc:
     """DigitalOcean VPC network in one region."""
     return build(Vpc, {"region": region, "credential": credential}, tag="digitalocean.vpc")
@@ -117,7 +113,6 @@ class Zone(Declaration):
     """DigitalOcean DNS zone in the account selected by the credentials."""
 
     __slots__ = ()
-
 
 
 def zone(

@@ -1,0 +1,29 @@
+[package]
+name    = "shop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[[bin]]
+name = "web"
+path = "web.rs"
+
+[[bin]]
+name = "worker"
+path = "worker.rs"
+
+[dependencies]
+axum              = "0.8"
+serde             = { version = "1", features = ["derive"] }
+sqlx              = { version = "0.9", features = ["postgres", "runtime-tokio", "uuid"] }
+tokio             = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+zirbana-jobs      = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["resources"] }
+zirbana-resources = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
+
+[dev-dependencies]
+zirbana-fixtures = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
+
+[workspace]

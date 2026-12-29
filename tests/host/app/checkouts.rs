@@ -23,9 +23,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::development::cleanup;
-use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::ownership::checkout;
-use zirbana_deployment::record::Instance;
+use zirbana_deployment::host::ownership::checkout;
+use zirbana_deployment::host::paths::{EngineHome, Location};
+use zirbana_deployment::state::record::Instance;
 use zirbana_docker::expiry::Deadline;
 use zirbana_docker_tests::Object;
 use zirbana_faults::{Fault, Line, wire};
@@ -37,7 +37,7 @@ use super::up::site;
 use crate::support::checkout::Checkout;
 use crate::support::endpoint::local_docker;
 use crate::support::services::{credential, recorded_port};
-use crate::support::{BUSYBOX, own, own_project, signal_worker, succeeded, unique};
+use crate::support::{BUSYBOX, own, own_project, session_on, signal_worker, succeeded, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -146,7 +146,7 @@ async fn prune_ends_an_expired_container_of_a_checkout_while_another_engine_is_s
     trial.converge().await?;
     let id = trial.running().await?.remove("web").ok_or("the expiring container never started")?;
     let home = EngineHome::User(trial.home.path());
-    fs_err::create_dir_all(home.path(Location::Directory(Directory::Deadlines)))?;
+    fs_err::create_dir_all(home.path(Location::Deadlines))?;
     fs_err::write(home.path(Location::Deadline { id: &id }), serde_json::to_vec(&Deadline { at: Timestamp::UNIX_EPOCH, accepted: 0 })?)?;
     succeeded(pruned_by(&trial, &unique("engine"), json!({ "Volumes": [] })).await?)?;
     assert_eq!(docker.project_containers(&trial.project).await?, []);
@@ -197,7 +197,10 @@ async fn prune_takes_the_image_of_a_gone_checkout_and_leaves_the_one_another_hom
         let project = checkout(&gone.backend, &fs_err::canonicalize(trial.root.path())?);
         own_project(&docker, &project.name)?;
         trial.define(&json!({ "backend": gone.backend, "apps": [site(trial, page)?] }))?;
-        trial.up().await?.killed().await?;
+        let mut session = session_on(trial.home.path(), &docker, true).await?;
+        let up = trial.up().await?;
+        session.kill().await?;
+        up.lost().await?;
         Ok::<_, Box<dyn Error>>(format!("zirbana/{}/*", project.name))
     };
     let (first, second) = tokio::join!(built(&gone, "first"), built(&other, "second"));

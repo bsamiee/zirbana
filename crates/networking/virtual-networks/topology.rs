@@ -13,15 +13,17 @@ use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zirbana_accounts::{CONCURRENT_READS, Lookup, Observation, Owner, ProviderError, Refusal, Standing, Submission, Supplier};
-use zirbana_provisioning::execution::{Failure, Outputs, Run, Step};
-use zirbana_provisioning::graph::{Action, Change, Graph, Reason};
+use zirbana_accounts::{CONCURRENT_READS, Comparison, Difference, Holder, Lookup, Observation, Owner, ProviderError, Records, Refusal, Submission, Supplier, SyncStatus, is_same};
+use zirbana_provisioning::errors::Failure;
+use zirbana_provisioning::execution::{Run, Step};
+use zirbana_provisioning::graph::{Action, Change, Graph, Interruption, Reason};
+use zirbana_provisioning::outputs::Outputs;
 
 use crate::group::{Goal, Group, Members};
-use crate::networks::{Networks, Reach};
+use crate::networks::Networks;
 use crate::resources::{
-    Firewall, FirewallRequest, INTERNET, IngressRule, IpForwarding, IpForwardingRequest, Machine, NatGateway, NatGatewayRequest, Network, NextHop, Occupant, Peering, PeeringRequest, Protocol,
-    Resource, RouteTable, RouteTableRequest, Subnet, SubnetRequest, TimeoutSeconds, overlap,
+    Firewall, FirewallRequest, IngressRule, IpForwarding, IpForwardingRequest, Machine, NatGateway, NatGatewayRequest, Network, NetworkCapabilities, NextHop, Occupant, Peering, PeeringRequest,
+    Protocol, Reach, Resource, RouteTable, RouteTableRequest, Subnet, SubnetRequest, TimeoutSeconds, overlap,
 };
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -34,7 +36,10 @@ pub enum Source {
     #[default]
     Create,
     Read(String),
-    Adopt(String),
+    Adopt {
+        id: String,
+        mark: Option<Uuid>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,6 +99,22 @@ pub struct ResourceKey {
 impl ResourceKey {
     pub(crate) fn beside(&self, part: Part) -> Self { Self { part, network: self.network.clone() } }
 
+    #[must_use]
+    pub fn interruption(&self, provider: zirbana_accounts::Provider, action: Action, observed: &Observed) -> Interruption {
+        let interrupts = match action {
+            Action::Keep | Action::Check | Action::Read | Action::Adopt => false,
+            Action::Replace | Action::Remove => true,
+            Action::Create | Action::Update | Action::Run => match &self.part {
+                Part::Network | Part::Subnet(_) => false,
+                Part::NatGateway(prefix) | Part::RouteTable(prefix) => action != Action::Create || observed.contains_key(&self.beside(Part::Subnet(*prefix))),
+                Part::Peering(_) | Part::IpForwarding(_) => action != Action::Create,
+                Part::Firewall => !matches!(provider, zirbana_accounts::Provider::Aws | zirbana_accounts::Provider::Google) && observed.contains_key(&self.beside(Part::Network)),
+                Part::Ingress => provider != zirbana_accounts::Provider::Azure,
+            },
+        };
+        if interrupts { Interruption::Connections } else { Interruption::None }
+    }
+
     pub(crate) fn removal_keys(&self) -> impl Iterator<Item = Self> + use<> {
         let enclosed = match self.part {
             Part::Network => Some(Part::Firewall),
@@ -138,6 +159,10 @@ struct NetworkDeclaration {
     closes: bool,
 }
 
+impl NetworkDeclaration {
+    fn capabilities(&self) -> NetworkCapabilities { Supplier::<Network>::capabilities(&*self.supplier) }
+}
+
 // --- [DECLARATIONS]
 
 #[async_trait]
@@ -146,9 +171,9 @@ pub(crate) trait ResourcePlan: Send + Sync {
 
     fn needs(&self) -> BTreeSet<ResourceKey>;
 
-    async fn read(&self) -> Result<Option<Observation<Resource>>, ProviderError>;
+    async fn read(&self, known: Option<&Observation<Resource>>) -> Result<Option<Observation<Resource>>, ProviderError>;
 
-    fn action(&self, goal: Goal, found: Option<&Observation<Resource>>) -> Result<Option<Action>, ProviderError>;
+    fn compare(&self, goal: Goal, found: Option<&Observation<Resource>>) -> (Option<Action>, Comparison);
 
     async fn send(&self, action: Action, found: Option<&Observation<Resource>>, request: Uuid) -> Result<Submission, ProviderError>;
 }
@@ -184,62 +209,97 @@ where
 
     fn needs(&self) -> BTreeSet<ResourceKey> { self.needs.clone() }
 
-    async fn read(&self) -> Result<Option<Observation<Resource>>, ProviderError> {
+    async fn read(&self, known: Option<&Observation<Resource>>) -> Result<Option<Observation<Resource>>, ProviderError> {
+        let cached = Self::typed(known);
         let found = match (self.source, &self.request) {
-            (Source::Create, Some(request)) => self.supplier.recover(request, self.owner).await?,
+            (Source::Read(id) | Source::Adopt { id, .. }, _) if cached.as_ref().is_some_and(|object| is_same(self.supplier.provider(), &object.identity.id, id)) => cached,
+            (Source::Create, _) if self.key.part == Part::Network && cached.as_ref().is_some_and(|object| object.is_owned_by(self.owner)) => cached,
+            (Source::Create, Some(request)) => self.supplier.find_order(request, self.owner).await?,
             (Source::Create, None) => self.supplier.find(Lookup::Owner(self.owner)).await?,
-            (Source::Read(id) | Source::Adopt(id), _) => self.supplier.find(Lookup::Id(id)).await?,
+            (Source::Read(id) | Source::Adopt { id, .. }, _) => self.supplier.find(Lookup::Id(id)).await?,
         };
         let is_placed = self.is_located || found.as_ref().is_none_or(|found| self.supplier.location().contains(self.supplier.provider(), &found.location));
         is_placed.ok_or_else(|| self.supplier.provider().refuse(self.key, "it is outside the selected region or zone"))?;
-        let is_unmarked = matches!(self.source, Source::Adopt(_)) && !self.supplier.marks();
-        Ok(found
-            .map(Observation::without_released_mark)
-            .map(|found| Observation { owner: found.owner.clone().or_else(|| is_unmarked.then_some(Owner::Request(self.owner))), ..found.map(Resource::from) }))
+        Ok(found.map(|native| native.map(Resource::from)))
     }
 
-    fn action(&self, goal: Goal, found: Option<&Observation<Resource>>) -> Result<Option<Action>, ProviderError> {
-        let provider = self.supplier.provider();
-        let refused = |refusal: Refusal| Err(provider.refuse(self.key, refusal));
-        let found = match (goal, Self::typed(found), self.source) {
-            (Goal::Absent, found, source) => {
-                let is_held = |held: &Observation<T>| !matches!(source, Source::Read(_)) && held.is_owned_by(self.owner) && T::removal(held) != Standing::Settled;
-                return Ok(found.filter(is_held).map(|_| Action::Remove));
-            }
-            (_, None, Source::Create) => return Ok(Some(Action::Create)),
-            (_, None, Source::Read(_) | Source::Adopt(_)) => return refused(Refusal::Absent),
-            (_, Some(found), _) => found,
+    fn compare(&self, goal: Goal, found: Option<&Observation<Resource>>) -> (Option<Action>, Comparison) {
+        let Some(native) = Self::typed(found) else {
+            let status = match (goal, self.source) {
+                (Goal::Absent, _) => return (None, Comparison::default()),
+                (_, Source::Create) => SyncStatus::OutOfSync,
+                (_, Source::Read(_) | Source::Adopt { .. }) => SyncStatus::Refused(Refusal::Absent),
+            };
+            return ((status == SyncStatus::OutOfSync).then_some(Action::Create), Comparison::of(status, Difference::new("resource", true, false)));
         };
-        let standing = self.request.as_ref().map_or(Standing::Differs, |request| T::compare(&found, request, provider));
-        match (standing, self.source) {
-            _ if let Some(reason) = &found.failure => Err(ProviderError::sdk(provider, "provide a network resource")(format!("{}: {reason}", self.key))),
-            (Standing::Refused(refusal), _) => refused(refusal),
-            (_, Source::Adopt(_)) if found.owner.is_none() => Ok(Some(Action::Adopt)),
-            (_, Source::Read(_)) if self.supplier.marks() && found.is_owned_by(self.owner) => Ok(Some(Action::Read)),
-            (Standing::Differs, _) if self.key.part == Part::Firewall && found.owner.is_none() => Ok(Some(Action::Create)),
-            (_, Source::Create) if matches!(self.key.part, Part::Network | Part::Subnet(_) | Part::NatGateway(_)) && !found.is_owned_by(self.owner) => refused(Refusal::Foreign),
-            (standing, Source::Create | Source::Adopt(_)) if !(found.is_owned_by(self.owner) || standing == Standing::Settled && found.owner.is_none()) => refused(Refusal::Foreign),
-            _ if self.resolved_request().is_none() => Ok(Some(Action::Update)),
-            (Standing::Settled, _) => Ok(None),
-            (Standing::Differs, Source::Read(_)) => refused(Refusal::Foreign),
-            (Standing::Differs | Standing::Underway, _) => Ok(Some(Action::Update)),
+        let holder = || self.supplier.holder(&native, &Records { requests: [self.owner].into(), ..Records::default() }, None);
+        if goal == Goal::Absent {
+            let owned = match self.source {
+                Source::Create => holder() == Holder::Project,
+                Source::Adopt { .. } => self.supplier.owns(&native, Some(self.owner)),
+                Source::Read(_) => false,
+            };
+            let status = if owned { T::removal(&native) } else { SyncStatus::Synced };
+            return ((status != SyncStatus::Synced).then_some(Action::Remove), Comparison::of(status, Difference::new("resource", false, true)));
+        }
+        let mut comparison =
+            self.resolved_request().map_or_else(|| Comparison::of(SyncStatus::OutOfSync, Difference::new("dependencies", true, false)), |request| self.supplier.compare(&native, request));
+        if let Some(reason) = &native.failure {
+            comparison.refusal = Some(Refusal::State("the supplier reported a failure"));
+            comparison.differences.push(Difference::new("failure", None::<String>, reason));
+        }
+        let status = comparison.status();
+        if matches!(status, SyncStatus::Refused(_)) {
+            return (None, comparison);
+        }
+        if comparison.is_changing && comparison.differences.is_empty() {
+            comparison.differences.push(Difference::new("ready", true, false));
+        }
+        let update = (status != SyncStatus::Synced).then_some(Action::Update);
+        let decision = match self.source {
+            Source::Adopt { mark, .. } => match self.supplier.adoption(&native, self.owner, *mark) {
+                SyncStatus::OutOfSync => Ok(Some(Action::Adopt)),
+                SyncStatus::Refused(reason) => Err(reason),
+                SyncStatus::Synced | SyncStatus::Progressing => Ok(update),
+            },
+            Source::Read(_) if self.supplier.marks() && holder() == Holder::Project => Ok(Some(Action::Read)),
+            Source::Read(_) if status == SyncStatus::OutOfSync && self.resolved_request().is_some() => Err(Refusal::Foreign),
+            Source::Read(_) => Ok(update),
+            Source::Create => match holder() {
+                Holder::Project => Ok(update),
+                Holder::Unrecorded if !self.is_whole => Ok(Some(Action::Create)),
+                Holder::Nobody | Holder::Unrecorded if matches!(self.key.part, Part::Firewall | Part::IpForwarding(_)) => Ok(update.map(|_| Action::Create)),
+                Holder::Nobody | Holder::Unrecorded
+                    if status == SyncStatus::Synced && (!matches!(self.key.part, Part::Network | Part::Subnet(_) | Part::NatGateway(_)) || T::removal(&native) == SyncStatus::Synced) =>
+                    Ok(None),
+                _ => Err(Refusal::Foreign),
+            },
+        };
+        match decision {
+            Ok(Some(action @ (Action::Adopt | Action::Read))) => {
+                comparison.differences.push(Difference::new("owner", (action == Action::Adopt).then_some(self.owner), native.owner));
+                (Some(action), comparison)
+            }
+            Ok(action) => (action, comparison),
+            Err(reason) => {
+                comparison.differences.push(Difference::new("owner", self.owner, native.owner));
+                (None, Comparison { refusal: Some(reason), ..comparison })
+            }
         }
     }
 
     async fn send(&self, action: Action, found: Option<&Observation<Resource>>, request: Uuid) -> Result<Submission, ProviderError> {
-        let provider = self.supplier.provider();
-        let found = Self::typed(found).map(|found| Observation { owner: found.owner.or_else(|| (action == Action::Create).then_some(Owner::Request(self.owner))), ..found });
-        let operation = match (action, &found, self.resolved_request()) {
-            (Action::Create, None, Some(wanted)) => return self.supplier.create(wanted.clone(), self.owner).await,
-            (Action::Create, Some(found), Some(wanted)) => self.supplier.apply(found, wanted, request).await?,
-            (Action::Create | Action::Update, _, None) => return Err(provider.refuse(self.key, Refusal::State("a resource it refers to does not exist yet"))),
-            (Action::Adopt, Some(found), _) => self.supplier.mark(found, self.owner).await?,
-            (Action::Read, Some(found), _) => self.supplier.mark(found, Owner::NOBODY).await?,
-            (Action::Remove, Some(found), _) if T::removal(found) == Standing::Differs => self.supplier.delete(found, request).await?,
-            (Action::Update, Some(found), Some(wanted)) if T::compare(found, wanted, provider) == Standing::Differs => self.supplier.apply(found, wanted, request).await?,
+        let native = Self::typed(found);
+        let operation = match (action, &native, self.resolved_request()) {
+            (Action::Create, None, Some(order)) => return self.supplier.create(order.clone(), self.owner).await,
+            (Action::Create | Action::Update, Some(resource), Some(order)) => return self.supplier.change_observed(resource, self.owner, order, request).await,
+            (Action::Create | Action::Update, _, None) => return Err(self.supplier.provider().refuse(self.key, Refusal::State("a resource it refers to does not exist yet"))),
+            (Action::Adopt, Some(resource), _) => self.supplier.mark(resource, self.owner).await?,
+            (Action::Read, Some(resource), _) => self.supplier.mark(resource, Owner::NOBODY).await?,
+            (Action::Remove, Some(resource), _) => return self.supplier.remove_observed(resource, self.owner, request).await,
             _ => None,
         };
-        Ok(Submission { id: found.map(|found| found.identity.id), operation })
+        Ok(Submission { id: native.map(|resource| resource.identity.id), operation })
     }
 }
 
@@ -255,11 +315,12 @@ impl Topology {
     pub fn new(networks: impl IntoIterator<Item = (String, Arc<dyn Networks>, NetworkSpec)>, machines: BTreeMap<String, Machine>) -> Result<Self, ProviderError> {
         let topology = Self { declarations: networks.into_iter().map(|(name, supplier, spec)| (name, NetworkDeclaration { supplier, spec, closes: false })).collect(), machines };
         let owner_counts = topology.declarations.values().counts_by(|declaration| declaration.spec.owner);
-        for (name, NetworkDeclaration { supplier, spec, .. }) in &topology.declarations {
+        for (name, declaration) in &topology.declarations {
+            let NetworkDeclaration { supplier, spec, .. } = declaration;
             let refused = |part: Part, refusal: Refusal| supplier.provider().refuse(format_args!("{part} of {name}"), refusal);
             supplier.check(spec)?;
             (owner_counts.get(&spec.owner) == Some(&1)).ok_or_else(|| refused(Part::Network, Refusal::Invalid("each network needs an owner of its own, by which it is found again")))?;
-            (!spec.ipv6 || supplier.capabilities().assigns_ipv6).ok_or_else(|| refused(Part::Network, Refusal::Unsupported("the provider assigns no IPv6 range to a network")))?;
+            (!spec.ipv6 || declaration.capabilities().assigns_ipv6).ok_or_else(|| refused(Part::Network, Refusal::Unsupported("the provider assigns no IPv6 range to a network")))?;
             for (prefix, subnet) in &spec.subnets {
                 (!subnet.ipv6 || spec.ipv6).ok_or_else(|| refused(Part::Subnet(*prefix), Refusal::Invalid("its network needs an IPv6 range too")))?;
                 let is_inside = subnet.source != Source::Create || spec.prefixes.is_empty() || spec.prefixes.iter().any(|range| range.contains(prefix));
@@ -293,7 +354,7 @@ impl Topology {
 
     fn internal_ingress(&self, network: &str) -> impl Iterator<Item = IngressRule> + use<> {
         let place = self.declarations.get(network);
-        let is_missing = |reach: Reach| place.is_some_and(|place| place.supplier.capabilities().admits < reach);
+        let is_missing = |reach: Reach| place.is_some_and(|place| place.capabilities().admits < reach);
         let peers = self.peers(network).filter(|_| is_missing(Reach::Peers)).map(|(_, peer)| peer);
         let ranges = place.filter(|_| is_missing(Reach::Network)).into_iter().chain(peers).flat_map(|place| place.spec.ranges()).copied().collect_vec();
         IpNet::aggregate(&ranges).into_iter().map(|source| IngressRule { protocol: Protocol::Any, source })
@@ -323,15 +384,16 @@ impl Topology {
     }
 
     fn routes(&self, network: &str, prefix: IpNet) -> Vec<(IpNet, Option<Part>)> {
-        let Some((supplier, subnet)) = self.declarations.get(network).and_then(|place| Some((&place.supplier, place.spec.subnets.get(&prefix)?))) else { return Vec::new() };
-        let capabilities = supplier.capabilities();
+        let Some((place, subnet)) = self.declarations.get(network).and_then(|place| Some((place, place.spec.subnets.get(&prefix)?))) else { return Vec::new() };
+        let capabilities = place.capabilities();
         let stated = subnet.routes.iter().map(|(destination, via)| (*destination, via.clone().map(Part::IpForwarding)));
-        let translated = subnet.nat.as_ref().filter(|_| capabilities.routes_nat_gateways).map(|_| (INTERNET[0], Some(Part::NatGateway(prefix))));
-        let peered = self.peers(network).filter(|_| capabilities.routes_peerings && !subnet.machines.is_empty()).flat_map(|(peer, remote)| {
+        let gateway = subnet.nat.as_ref().map(|_| Some(Part::NatGateway(prefix)));
+        let peered = self.peers(network).filter(|_| !subnet.machines.is_empty()).flat_map(|(peer, remote)| {
             let used = remote.spec.subnets.iter().filter(|(_, neighbor)| !neighbor.machines.is_empty());
             used.map(move |(range, _)| (*range, Some(Part::Peering(peer.clone()))))
         });
-        stated.chain(translated).chain(peered).collect()
+        let public = place.spec.ingress.iter().filter(|_| subnet.nat.is_none()).flat_map(|_| capabilities.internet_routes(prefix, subnet.ipv6, subnet.routes.keys().copied()));
+        capabilities.routes(stated.chain(public.map(|at| (at, Some(Part::Firewall)))), gateway, peered).collect()
     }
 
     fn peers(&self, network: &str) -> impl Iterator<Item = (&String, &NetworkDeclaration)> {
@@ -341,13 +403,17 @@ impl Topology {
 
     // --- [OBSERVATION]
 
-    pub async fn observe(&self, keys: impl IntoIterator<Item = ResourceKey>) -> Result<Observed, ProviderError> { self.observe_with_cache(Observed::default(), keys).await }
+    pub async fn observe(&self, keys: impl IntoIterator<Item = ResourceKey>) -> Result<Observed, ProviderError> { self.observe_with(keys, &Observed::default()).await }
 
-    pub(crate) async fn observe_with_cache(&self, mut observed: Observed, keys: impl IntoIterator<Item = ResourceKey>) -> Result<Observed, ProviderError> {
+    pub async fn observe_with(&self, keys: impl IntoIterator<Item = ResourceKey>, known: &Observed) -> Result<Observed, ProviderError> {
+        self.observe_with_cache(Observed::default(), keys, known).await
+    }
+
+    pub(crate) async fn observe_with_cache(&self, mut observed: Observed, keys: impl IntoIterator<Item = ResourceKey>, survey: &Observed) -> Result<Observed, ProviderError> {
         let (mut waiting, mut asked) = (BTreeMap::new(), keys.into_iter().collect::<BTreeSet<_>>());
         while let Some(key) = asked.pop_first() {
             let needs = self.dependencies(&key);
-            let is_read = |needed: &&ResourceKey| !waiting.contains_key(*needed) && if needed.part == Part::Firewall { key.part == Part::Ingress } else { !observed.contains_key(*needed) };
+            let is_read = |needed: &&ResourceKey| !waiting.contains_key(*needed) && (key.part == Part::Ingress && needed.part == Part::Firewall || !observed.contains_key(*needed));
             asked.extend(needs.iter().filter(is_read).cloned());
             waiting.insert(key, needs);
         }
@@ -356,7 +422,7 @@ impl Topology {
             let rank = waiting.iter().filter(|(_, needs)| !needs.iter().any(|key| waiting.contains_key(key))).map(|(key, _)| key.clone()).collect_vec();
             let known = &observed;
             let reads = stream::iter(rank).map(async move |key| {
-                let found = self.read(&key, known).await?;
+                let found = self.read(&key, known, survey.get(&key)).await?;
                 Ok::<_, ProviderError>((key, found))
             });
             let found = reads.buffered(CONCURRENT_READS).try_collect::<Vec<_>>().await?;
@@ -368,12 +434,12 @@ impl Topology {
         Ok(observed)
     }
 
-    async fn read(&self, key: &ResourceKey, observed: &Observed) -> Result<Option<Observation<Resource>>, ProviderError> {
+    async fn read(&self, key: &ResourceKey, observed: &Observed, known: Option<&Observation<Resource>>) -> Result<Option<Observation<Resource>>, ProviderError> {
         let network = observed.get(&key.beside(Part::Network)).map(|network| &network.identity.id);
         let is_inside = |found: &Observation<Resource>| found.observed.try_as_subnet_ref().is_none_or(|subnet| Some(&subnet.network) == network);
         match self.plan(key, observed) {
             _ if key.part == Part::Ingress => Ok(observed.get(&key.beside(Part::Firewall)).cloned()),
-            Some(wanted) if key.part == Part::Network || network.is_some() => Ok(wanted.read().await?.filter(is_inside)),
+            Some(wanted) if key.part == Part::Network || network.is_some() => Ok(wanted.read(known).await?.filter(is_inside)),
             _ => Ok(None),
         }
     }
@@ -381,21 +447,43 @@ impl Topology {
     // --- [CHANGES]
 
     pub fn changes(&self, network: &str, observed: &Observed) -> Result<Vec<(ResourceKey, Action)>, ProviderError> {
-        self.actions(Goal::Stated, self.keys().into_iter().filter(|key| key.network == network), observed)
+        let keys = self.keys().into_iter().filter(|key| key.network == network);
+        Ok(self.actions(Goal::Stated, keys, observed)?.into_iter().map(|(key, action, _)| (key, action)).collect())
     }
 
-    pub(crate) fn actions(&self, goal: Goal, keys: impl IntoIterator<Item = ResourceKey>, observed: &Observed) -> Result<Vec<(ResourceKey, Action)>, ProviderError> {
-        let due = keys.into_iter().filter_map(|key| {
-            let found = observed.get(&key);
-            let is_closed = key.part == Part::Ingress && found.is_none_or(|found| found.owner.is_none());
-            let action = self.plan(&key, observed).filter(|_| !is_closed)?.action(goal, found);
-            action.transpose().map(|action| Ok((key, action?)))
-        });
-        due.collect()
+    pub fn compare(&self, network: &str, observed: &Observed) -> impl Iterator<Item = (ResourceKey, Option<Action>, Comparison)> {
+        let keys = self.keys().into_iter().filter(move |key| key.network == network);
+        self.comparisons(Goal::Stated, keys, observed)
+    }
+
+    fn comparisons(&self, goal: Goal, keys: impl IntoIterator<Item = ResourceKey>, observed: &Observed) -> impl Iterator<Item = (ResourceKey, Option<Action>, Comparison)> {
+        keys.into_iter().filter_map(move |key| {
+            let native = observed.get(&key);
+            let (action, comparison) = match key.part {
+                Part::Ingress if native.is_none_or(|native| native.owner.is_none()) => (None, Comparison::default()),
+                _ => self.plan(&key, observed)?.compare(goal, native),
+            };
+            Some((key, action, comparison))
+        })
+    }
+
+    pub(crate) fn actions(&self, goal: Goal, keys: impl IntoIterator<Item = ResourceKey>, observed: &Observed) -> Result<Vec<(ResourceKey, Action, Comparison)>, ProviderError> {
+        self.comparisons(goal, keys, observed)
+            .filter_map(|(key, action, comparison)| {
+                if let Some(refusal) = comparison.refusal {
+                    let provider = self.supplier(&key.network)?.provider();
+                    return Some(Err(match observed.get(&key).and_then(|native| native.failure.as_ref()) {
+                        Some(reason) => ProviderError::sdk(provider, "provide a network resource")(format!("{key}: {reason}")),
+                        None => provider.refuse(key, refusal),
+                    }));
+                }
+                Some(Ok((key, action?, comparison)))
+            })
+            .collect()
     }
 
     fn pending(&self, observed: &Observed) -> Result<BTreeSet<ResourceKey>, ProviderError> {
-        let due = self.actions(Goal::Stated, self.keys(), observed)?.into_iter().map(|(key, _)| key).collect::<BTreeSet<_>>();
+        let due = self.actions(Goal::Stated, self.keys(), observed)?.into_iter().map(|(key, ..)| key).collect::<BTreeSet<_>>();
         let is_awaited = |key: &ResourceKey| match (&key.part, self.declarations.get(&key.network)) {
             (Part::IpForwarding(machine), Some(place)) => !self.machines.contains_key(machine) || place.spec.subnet_of(machine).is_none(),
             (Part::NatGateway(prefix), Some(place)) => !place.spec.subnets.contains_key(&place.spec.uplink(*prefix)),
@@ -404,7 +492,11 @@ impl Topology {
         let is_due = |key: &ResourceKey| {
             let needed = self.dependencies(key);
             let is_outgrown = matches!(key.part, Part::Peering(_)) && !needed.is_disjoint(&due);
-            (is_outgrown || due.contains(key)) && !needed.iter().chain([key]).any(is_awaited)
+            let available = match key.part {
+                Part::RouteTable(prefix) => self.routes(&key.network, prefix).into_iter().any(|(_, hop)| hop.is_none_or(|part| !is_awaited(&key.beside(part)))),
+                _ => !needed.iter().chain([key]).any(is_awaited),
+            };
+            (is_outgrown || due.contains(key)) && available
         };
         Ok(self.keys().into_iter().filter(is_due).collect())
     }
@@ -415,13 +507,21 @@ impl Topology {
         let is_left = |key: &ResourceKey| key.part != Part::Ingress && previous.plan(key, &empty).is_none_or(|left| !claimed.contains(&left.ownership_key()));
         let left = previous.keys().into_iter().filter(is_left).flat_map(|key| key.removal_keys()).filter(is_left).collect::<BTreeSet<_>>();
         let mut leaving = previous.observe(left.iter().cloned()).await?;
-        let dropped = previous.actions(Goal::Absent, left, &leaving)?.into_iter().map(|(key, _)| key).collect::<BTreeSet<_>>();
+        let dropped = previous.actions(Goal::Absent, left, &leaving)?.into_iter().map(|(key, ..)| key).collect::<BTreeSet<_>>();
         let is_kept = |found: &Observation<Resource>| observed.values().any(|held| held.identity == found.identity && discriminant(&held.observed) == discriminant(&found.observed));
         leaving.retain(|key, found| dropped.contains(key) && !is_kept(found));
         Ok(leaving)
     }
 
     pub async fn reconcile(&self, previous: Option<&Self>, limit: Duration) -> Result<Observed, ProviderError> {
+        let deadline = zirbana_accounts::Deadline::after(limit);
+        if deadline.left().is_zero() {
+            return Err(ProviderError::TimedOut);
+        }
+        deadline.run(self.reconcile_before(previous, deadline)).await.ok_or_else(|| ProviderError::TimedOut.unconfirmed())?
+    }
+
+    async fn reconcile_before(&self, previous: Option<&Self>, deadline: zirbana_accounts::Deadline) -> Result<Observed, ProviderError> {
         let nothing = Self::default();
         let earlier = previous.unwrap_or(&nothing);
         let mut stated = self.succeeding(earlier);
@@ -464,9 +564,9 @@ impl Topology {
             place.spec.subnets.retain(|prefix, _| !obstructed.contains(&ResourceKey { part: Part::Subnet(*prefix), network: network.clone() }));
         }
         let dropped = if obstructed.is_empty() { leaving.keys().cloned().collect() } else { obstacles };
-        stated.converge(Goal::Stated, &stated.pending(&observed)?, observed, limit).await?;
-        earlier.converge(Goal::Absent, &dropped, leaving, limit).await?;
-        if dropped.is_empty() { stated.observe(stated.keys()).await } else { Box::pin(self.reconcile(previous, limit)).await }
+        stated.converge(Goal::Stated, &stated.pending(&observed)?, observed, deadline.left()).await?;
+        earlier.converge(Goal::Absent, &dropped, leaving, deadline.left()).await?;
+        if dropped.is_empty() { stated.observe(stated.keys()).await } else { Box::pin(self.reconcile_before(previous, deadline)).await }
     }
 
     async fn converge(&self, goal: Goal, keys: &BTreeSet<ResourceKey>, observed: Observed, limit: Duration) -> Result<(), ProviderError> {
@@ -475,8 +575,8 @@ impl Topology {
         let needs = listed.iter().map(|key| (key, self.dependencies(key))).collect::<BTreeMap<_, _>>();
         let changes = needs.iter().map(|(&key, needed)| {
             let dependencies = match goal {
-                Goal::Absent => needs.iter().filter(|(_, uses)| uses.contains(key)).map(|(&user, _)| user.clone()).collect(),
-                Goal::Stated | Goal::Usable => needed & &listed,
+                Goal::Absent => needs.iter().filter(|(_, uses)| uses.contains(key)).map(|(&user, _)| (user.clone(), BTreeSet::new())).collect(),
+                Goal::Stated | Goal::Usable => (needed & &listed).into_iter().map(|key| (key, BTreeSet::new())).collect(),
             };
             Change { address: key.clone(), action: Action::Update, reason: Reason::Requested, work: (), dependencies, recorded: false, within, .. }
         });
@@ -546,18 +646,23 @@ impl Topology {
                 let guarded = spec.subnets.keys().filter(|_| spec.ingress.is_some()).map(|prefix| Some((*prefix, native(Part::Subnet(*prefix))?))).collect_vec();
                 let is_whole = guarded.iter().all(Option::is_some);
                 let ranges = guarded.into_iter().flatten().flat_map(|(prefix, found)| {
-                    let mut routes = self.routes(&key.network, prefix).into_iter();
-                    let is_private = routes.any(|(destination, via)| destination.prefix_len() == 0 && destination.contains(&prefix) && via.is_some());
+                    let routes = self.routes(&key.network, prefix);
                     let assigned = found.observed.try_as_subnet_ref().into_iter().flat_map(|subnet| &subnet.prefixes).copied().filter(|range| range.addr().is_ipv6());
-                    iter::once(prefix).chain(assigned).map(move |range| (range, found.identity.id.as_str(), is_private))
+                    iter::once(prefix).chain(assigned).map(move |range| {
+                        let private = routes
+                            .iter()
+                            .any(|(destination, via)| destination.prefix_len() == 0 && (destination.contains(&range) || destination.contains(&prefix)) && !matches!(via, None | Some(Part::Firewall)));
+                        (range, found.identity.id.as_str(), private)
+                    })
                 });
                 let ranges = ranges.collect_vec();
                 let subnets = ranges.iter().map(|(range, subnet, _)| (*range, *subnet)).collect();
                 let private = ranges.iter().filter(|(.., is_private)| *is_private).map(|(range, ..)| *range).collect();
                 let held = native(Part::Firewall).and_then(|found| found.observed.try_as_firewall_ref());
                 let ingress = self.ingress(&key.network).unwrap_or_else(|| self.internal_ingress(&key.network).filter(|rule| held.is_some_and(|held| held.ingress.contains(rule))).collect());
-                let request = network.map(|network| FirewallRequest { network, subnets, private, ingress, closes });
-                Box::new(PlannedResource::<Firewall, _> { key, supplier, source, owner: derived(&Part::Firewall), needs, request, is_whole, is_located: false })
+                let owner = derived(&Part::Firewall);
+                let request = network.map(|network| FirewallRequest { owner, network, subnets, private, ingress, closes });
+                Box::new(PlannedResource::<Firewall, _> { key, supplier, source, owner, needs, request, is_whole, is_located: false })
             }
             Part::NatGateway(prefix) => {
                 let NatSpec { source: origin, size, addresses, timeouts, .. } = spec.subnets.get(prefix)?.nat.as_ref()?;
@@ -580,17 +685,21 @@ impl Topology {
             }
             Part::IpForwarding(machine) => {
                 let home = spec.subnet_of(machine).map(Part::Subnet);
-                let request = network.zip(home.clone().and_then(id)).zip(self.machines.get(machine)).map(|((network, subnet), machine)| IpForwardingRequest { network, subnet, machine });
+                let machine = self.machines.get(machine);
+                let owner = machine.and_then(|machine| machine.owner).unwrap_or(owner);
+                let request = network.zip(home.clone().and_then(id)).zip(machine).map(|((network, subnet), machine)| IpForwardingRequest { network, subnet, machine });
                 Box::new(PlannedResource::<IpForwarding, _> { key, supplier, source, owner, needs: after(home.into_iter().collect()), request, is_whole: true, is_located: false })
             }
             Part::RouteTable(prefix) => {
                 let (declared_routes, subnet) = (self.routes(&key.network, *prefix), Part::Subnet(*prefix));
                 let needs = after(firewall.chain([subnet.clone()]).chain(declared_routes.iter().filter_map(|(_, via)| via.clone())).collect());
-                let hops = declared_routes.into_iter().map(|(destination, via)| (destination, via.map(|via| next_hop(native(via)?, destination)))).collect_vec();
+                let (deferred, ordered): (Vec<_>, Vec<_>) = declared_routes.into_iter().partition(|(_, via)| matches!(via, Some(Part::IpForwarding(machine)) if !self.machines.contains_key(machine)));
+                let deferred = deferred.into_iter().map(|(destination, _)| destination).collect();
+                let hops = ordered.into_iter().map(|(destination, via)| (destination, via.map(|via| next_hop(native(via)?, destination)))).collect_vec();
                 let is_whole = hops.iter().all(|(_, hop)| *hop != Some(None));
                 let members = spec.subnets.get(prefix)?.machines.iter().filter_map(|machine| self.machines.get(machine)).collect();
                 let routes = hops.into_iter().map(|(destination, hop)| (destination, hop.flatten())).collect();
-                let request = network.zip(id(subnet)).map(|(network, subnet)| RouteTableRequest { network, subnet, routes, members });
+                let request = network.zip(id(subnet)).map(|(network, subnet)| RouteTableRequest { network, subnet, routes, deferred, members });
                 Box::new(PlannedResource::<RouteTable, _> { key, supplier, source, owner, needs, request, is_whole, is_located: false })
             }
         })
@@ -601,6 +710,7 @@ impl Topology {
 
 fn next_hop(found: &Observation<Resource>, destination: IpNet) -> Option<NextHop> {
     match &found.observed {
+        Resource::Firewall(firewall) => firewall.internet_gateway.clone().map(NextHop::InternetGateway),
         Resource::NatGateway(_) => Some(NextHop::NatGateway(found.identity.id.clone())),
         Resource::Peering(_) => Some(NextHop::Peering(found.identity.id.clone())),
         Resource::IpForwarding(forwarding) if forwarding.enabled => {

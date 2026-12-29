@@ -1,11 +1,8 @@
-#![cfg(target_os = "linux")]
-#![feature(default_field_values)]
-
 use itertools::Itertools;
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Client, Team};
-use zirbana_accounts::{Declaration, Holder, Identity, Recorded, Records, Refusal, Standing, Survey};
+use zirbana_accounts::{Declaration, Holder, Identity, ObjectReference, Records, Refusal, Survey, SyncStatus};
 use zirbana_accounts_tests::{Internet, Outcome, Shelf, online, swept};
 use zirbana_compute::disks::Attachment;
 use zirbana_compute::inventory::{AttachmentDeclaration, Compute, Declared, Inventory};
@@ -15,7 +12,7 @@ use zirbana_compute::machines::{Change, Size};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct SurveySummary {
-    resources: Vec<(String, Holder, Vec<(&'static str, Standing)>)>,
+    resources: Vec<(String, Holder, Vec<(&'static str, SyncStatus)>)>,
     absent: Vec<String>,
     unread: usize,
 }
@@ -49,8 +46,8 @@ fn account(run: impl AsyncFnOnce(&Internet, &Team) -> Outcome) -> Outcome {
 
 async fn surveyed(compute: &dyn Compute) -> [SurveySummary; 5] {
     let recorded = [("1", "1", Some(Uuid::from_u128(1))), ("192.0.2.1", "192.0.2.1", None), ("2001:db8::1", "2001:db8::1@2025-06-01T00:00:00Z", None)];
-    let objects = recorded.map(|(id, immutable, owner)| Recorded { identity: Identity { id: id.to_owned(), immutable: immutable.to_owned() }, owner, account: None, scope: None });
-    let (size, web) = (Size::Named("s-2vcpu-2gb".to_owned()), Attachment { machine: "1".to_owned(), interface: None });
+    let objects = recorded.map(|(id, immutable, owner)| ObjectReference { identity: Identity { id: id.to_owned(), immutable: immutable.to_owned() }, owner, account: None, scope: None });
+    let (size, web) = (Size::Named("s-2vcpu-2gb".to_owned()), Attachment { machine: "1".to_owned(), .. });
     let wanted = Declared {
         machines: ["4", "5"].map(|id| Declaration::new(id, [Change::Resize(&size)])).into(),
         disks: vec![(AttachmentDeclaration { id: "data", attachment: Some(&web) }, None), (AttachmentDeclaration { id: "gone", .. }, None)],
@@ -74,15 +71,15 @@ async fn surveyed(compute: &dyn Compute) -> [SurveySummary; 5] {
 fn an_inventory_names_who_holds_each_resource_and_what_a_declaration_changes_or_conflicts_with() -> Outcome {
     account(async |_, team| {
         let row = |id: &str, holder, declared: &[_]| (id.to_owned(), holder, declared.to_vec());
-        let [owner, size, attached, assigned] = ["owner", "size", "attached", "assigned"].map(|field| (field, Standing::Differs));
+        let [owner, size, attached, assigned] = ["owner", "size", "attached", "assigned"].map(|field| (field, SyncStatus::OutOfSync));
         let machines = vec![
             row("1", Holder::Project, &[]),
             row("2", Holder::Project, &[]),
             row("3", Holder::Another(Uuid::from_u128(3)), &[]),
-            row("4", Holder::Other("payments".to_owned()), &[("owner", Standing::Refused(Refusal::Foreign)), size]),
+            row("4", Holder::Other("payments".to_owned()), &[("owner", SyncStatus::Refused(Refusal::Foreign)), size]),
             row("5", Holder::Nobody, &[owner, size]),
         ];
-        let addresses = vec![row("192.0.2.1", Holder::Project, &[("owner", Standing::Settled), assigned]), row("192.0.2.2", Holder::Unrecorded, &[]), row("2001:db8::1", Holder::Unrecorded, &[])];
+        let addresses = vec![row("192.0.2.1", Holder::Project, &[("owner", SyncStatus::Synced), assigned]), row("192.0.2.2", Holder::Unrecorded, &[]), row("2001:db8::1", Holder::Unrecorded, &[])];
         let others = [row("data", Holder::Nobody, &[owner, attached]), row("nightly", Holder::Nobody, &[owner]), row("golden", Holder::Nobody, &[owner])];
         let [disks, snapshots, images] = others.map(|held| vec![held]);
         let want = [(machines, vec![]), (disks, vec!["gone".to_owned()]), (snapshots, vec![]), (images, vec![]), (addresses, vec![])];

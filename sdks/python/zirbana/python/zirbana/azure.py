@@ -73,7 +73,6 @@ class VirtualMachine(Declaration):
     __slots__ = ()
 
 
-
 def virtual_machine(
     *,
     region: str,
@@ -114,7 +113,6 @@ class FlexibleServer(Declaration):
     """Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams."""
 
     __slots__ = ()
-
 
 
 def flexible_server(
@@ -158,7 +156,6 @@ class VirtualNetwork(Declaration):
     __slots__ = ()
 
 
-
 def virtual_network(
     subscription: str,
     resource_group: str,
@@ -181,7 +178,6 @@ class KeyVault(Declaration):
     __slots__ = ()
 
 
-
 def key_vault(vault: str, secret: str, /, *, credential: str | None = None, version: str | None = None) -> KeyVault:
     """An Azure Key Vault secret holding a JSON object of string values.
 
@@ -202,7 +198,6 @@ class Blob(Declaration):
     __slots__ = ()
 
 
-
 def blob(account: str, container: str, /, *, credential: str | None = None) -> Blob:
     """Existing Azure Blob Storage container.
 
@@ -217,7 +212,6 @@ class Dns(Declaration):
     """A public Azure DNS zone in its subscription and resource group."""
 
     __slots__ = ()
-
 
 
 def dns(

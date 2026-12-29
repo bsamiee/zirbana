@@ -3,10 +3,13 @@ use core::assert_matches;
 use futures::{StreamExt, TryStreamExt};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
+use tar::Builder;
+use tempfile::TempDir;
 use tokio::time::timeout;
-use zirbana_docker::{ContainerSpec, Docker, DockerError, containers::exec::Limits, expiry::Lifetime, projects::plan::Plan};
+use zirbana_docker::{ContainerSpec, Docker, DockerError, Owner, containers::Revision, containers::exec::Limits, expiry::Lifetime, projects::plan::Plan};
+use zirbana_registry::sha256;
 
-use crate::{BOUND, ENDING, ORDERS, Outcome, STORED, changes, echoing, engine, images::imported, orders, project, refusal, shown, with_settings};
+use super::{BOUND, ENDING, ORDERS, Outcome, STORED, changes, echoing, engine, images::imported, mounted_web, orders, project, refusal, shown, with_settings};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -17,7 +20,7 @@ async fn volumes(engine: &Docker, id: &str) -> Outcome<Vec<String>> { Ok(engine.
 #[tokio::test]
 async fn image_volume_data_survives_renames_and_mount_path_changes() -> Outcome<()> {
     let (engine, project) = (engine()?, project("storage")?);
-    let storing = async |version: &str, path| Outcome::Ok(imported(&engine, &format!("{}/{version}", project.namespace), &[path]).await?.1.reference());
+    let storing = async |version: &str, path| Outcome::Ok(imported(&engine, &format!("{}/{version}", project.namespace), &[path]).await?.1);
     let first = ContainerSpec { image: storing("first", "/data").await?, started: false, ..echoing(&project, "store") };
     let id = engine.converge(&first).await.map_err(shown)?;
     engine.upload(&id, &[orders()]).await?;
@@ -73,7 +76,7 @@ async fn a_successor_starts_after_its_predecessor_releases_shared_storage() -> O
 #[tokio::test]
 async fn removal_keeps_named_volumes_and_deletes_temporary_volumes() -> Outcome<()> {
     let (engine, project) = (engine()?, project("storage")?);
-    let image = imported(&engine, &format!("{}/stores", project.namespace), &["/data/"]).await?.1.reference();
+    let image = imported(&engine, &format!("{}/stores", project.namespace), &["/data/"]).await?.1;
     let [dropped, named, ended, single] = ["dropped", "named", "ended", "single"].map(|name| ContainerSpec { image: image.clone(), started: false, ..echoing(&project, name) });
     let labels = Lifetime::new(SignedDuration::from_hours(1), false)?.labels(&project.namespace, Timestamp::now());
     let ended = with_settings(ended, json!({ "Labels": labels }))?;
@@ -102,5 +105,36 @@ async fn removal_keeps_named_volumes_and_deletes_temporary_volumes() -> Outcome<
     for (volume, _) in all {
         engine.remove_volume(volume).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_anonymous_volume_goes_with_its_container_when_the_next_version_stores_nothing() -> Outcome<()> {
+    let (engine, project) = (engine()?, project("storage")?);
+    let session = project.clone().owned_by(Owner { home: "ours".to_owned(), session: "shop".to_owned(), engine: "1.4.2".to_owned() });
+    let image = imported(&engine, &format!("{}/stores", project.namespace), &["/data"]).await?.1;
+    let storing = ContainerSpec { image, started: false, ..echoing(&session, "store") };
+    let first = engine.converge(&storing).await.map_err(shown)?;
+    let volume = volumes(&engine, &first).await?.pop().ok_or("the container stores in no volume")?;
+    engine.converge(&ContainerSpec { started: false, ..echoing(&session, "store") }).await.map_err(shown)?;
+    assert_eq!((engine.container(&first).await?, engine.volume(&volume).await?), (None, None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_revision_never_writes_into_the_volume_of_the_version_that_serves() -> Outcome<()> {
+    let (engine, project, home) = (engine()?, project("storage")?, TempDir::new_in("/tmp")?);
+    let (source, archive) = (home.path().join("orders"), home.path().join("revision.tar"));
+    fs_err::write(&source, "seed")?;
+    let mut packing = Builder::new(fs_err::File::create(&archive)?);
+    packing.append_path_with_name(&source, STORED.trim_start_matches('/'))?;
+    packing.finish()?;
+    let web = mounted_web(&project)?;
+    let id = engine.converge(&web).await.map_err(shown)?;
+    engine.upload(&id, &[orders()]).await?;
+    let revision = Revision { digest: sha256(b"seed"), archive, update: None };
+    let refused = refusal(engine.converge(&ContainerSpec { revision: Some(revision), ..web }).await)?;
+    assert_matches!(refused, DockerError::Occupied { path, .. } if path == STORED);
+    assert_eq!(engine.read_file(&project.namespace, &id, STORED, Limits { .. }).await?.as_deref(), Some(ORDERS));
     Ok(())
 }

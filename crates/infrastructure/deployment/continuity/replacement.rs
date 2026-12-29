@@ -5,23 +5,23 @@ use bollard::models::ContainerSummaryStateEnum;
 use futures::{StreamExt, TryStreamExt, future::OptionFuture, stream};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
-use zirbana::daemon::{BACKUP, LIVENESS, OUTBOX_RELAY};
+use zirbana::daemon::{BACKUP, BACKUP_SANITIZED, LIVENESS, OUTBOX_RELAY};
 use zirbana::machine::Reach;
 use zirbana::names::Name;
 use zirbana::project::{Rename, Renames};
-use zirbana::reference::{Address, Id, Kind, Segment};
-use zirbana_docker::{Docker, Label};
+use zirbana::reference::{Address, Kind, Segment};
+use zirbana_docker::Docker;
 use zirbana_machine::Machine;
 use zirbana_placement::dependencies::{Dependencies, Relation};
 use zirbana_provisioning::graph::Action;
 use zirbana_service_manager::{Control, ServiceId, ServiceManager};
 
-use super::{lost_machine, service_restore::refused};
+use super::{lost_machine, recovery, refused};
 use crate::DeploymentError;
-use crate::application::application;
+use crate::host::Run;
+use crate::host::ownership::{Component, has_same_owner};
 use crate::machines::daemons::{manager, service_prefix};
 use crate::operator::Operator;
-use crate::ownership::{WorkloadLabel, has_same_owner, labelled};
 use crate::state::{Claim, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -91,13 +91,11 @@ impl Writers {
             let managed = containers.into_iter().filter_map(|held| {
                 let labels = held.labels.as_ref();
                 has_same_owner(labels, Some(&ownership)).then_some(())?;
-                let container = || {
-                    labelled(labels, Label::Name)
-                        .filter(|_| [WorkloadLabel::ServiceEngine, WorkloadLabel::Ingress].into_iter().all(|label| labelled(labels, label).is_none()))
-                        .and_then(|name| name.parse::<Id<{ Kind::Container }>>().ok())
-                        .map(|id| Address::from(&id))
+                let declared = match Component::read(labels)? {
+                    Component::Process { process, .. } => Address::from(&process.app),
+                    Component::Container(id) => Address::from(&id),
+                    Component::Service { .. } | Component::Ingress | Component::Tunnel(_) => return None,
                 };
-                let declared = application(&held).map(|app| Address::from(Segment::App(app))).or_else(container)?;
                 let writer = self.owners.get(&renames.current(&declared))?;
                 match held.state? {
                     ContainerSummaryStateEnum::PAUSED => Some(Err(paused(writer))),
@@ -124,26 +122,20 @@ impl Writers {
         reading.buffered(bound.get()).try_collect().await
     }
 
-    pub(super) async fn participants(
-        &self,
-        runtime: &BTreeMap<Name, Runtime<'_>>,
-        operator: &Operator<'_>,
-        state: &Snapshot,
-        bound: NonZero<usize>,
-    ) -> Result<BTreeMap<Name, Paused>, DeploymentError> {
-        crate::workloads::pause(operator, state, &self.owners, bound).await?;
-        let mut selected = self.containers(runtime, operator, bound).await?;
+    pub(super) async fn participants(&self, run: &Run, runtime: &BTreeMap<Name, Runtime<'_>>, operator: &Operator<'_>, state: &Snapshot) -> Result<BTreeMap<Name, Paused>, DeploymentError> {
+        crate::application::workloads::pause(run, operator, state, &self.owners).await?;
+        let mut selected = self.containers(runtime, operator, run.parallel).await?;
         let renames = operator.document.renames(operator.environment);
         let prefix = &service_prefix(&operator.project);
         let reading = stream::iter(&mut selected).map(async |(machine, Paused { writers, services })| {
             let Runtime { manager, claim, .. } = runtime.get(machine).ok_or_else(|| refused(machine, "its writers have no reachable machine"))?;
             let affected = |id: &ServiceId| match id.name.strip_prefix(prefix)? {
                 LIVENESS if self.cutover && !writers.is_empty() => Some(Address::from(Segment::Machine(machine.clone())).child(Segment::Daemon(LIVENESS.parse().ok()?))),
-                BACKUP | OUTBOX_RELAY if self.machines.contains(machine) => Some(Address::from(Segment::Machine(machine.clone())).child(Segment::Daemons)),
+                BACKUP | BACKUP_SANITIZED | OUTBOX_RELAY if self.machines.contains(machine) => Some(Address::from(Segment::Machine(machine.clone())).child(Segment::Daemons)),
                 name => self.owners.get(&renames.current(&Segment::Daemon(name.parse().ok()?).into())).cloned(),
             };
             claim.admit().await?;
-            manager.recover_selected(prefix, bound, |id| affected(id).is_some()).await?;
+            manager.recover_selected(prefix, run.parallel, |id| affected(id).is_some()).await?;
             *services = manager
                 .observe(prefix, &[])
                 .await?
@@ -158,7 +150,7 @@ impl Writers {
                 .collect();
             Ok::<_, DeploymentError>(())
         });
-        reading.buffered(bound.get()).try_collect::<()>().await?;
+        reading.buffered(run.parallel.get()).try_collect::<()>().await?;
         Ok(selected)
     }
 }
@@ -170,9 +162,9 @@ pub(crate) fn writers(state: &Snapshot, dependencies: &Dependencies) -> Result<B
 }
 
 pub(crate) fn waiting(operator: &Operator<'_>, state: &Snapshot) -> Result<BTreeSet<Address>, DeploymentError> {
-    let data = [lost_machine::awaiting(state)?, super::service_restore::affected(state)?, super::data::affected(state)?].into_iter().flatten().collect::<BTreeSet<_>>();
+    let data = &lost_machine::awaiting(state)? | &recovery::affected(state)?;
     operator.environment.filter(|_| !data.is_empty()).map_or(Ok(BTreeSet::new()), |named| {
-        let dependencies = crate::plan::placement(operator.document, named, &state.native())?.dependencies;
+        let dependencies = crate::definition::target::placement(operator.document, named, &state.native())?.dependencies;
         Ok(writers_for(state, &dependencies, &data).into_keys().collect())
     })
 }
@@ -239,14 +231,14 @@ pub(super) async fn runtime<'claim>(
     connecting.buffered(bound.get()).try_collect().await
 }
 
-pub(crate) async fn pause(operator: &Operator<'_>, claim: &Claim, waiting: &BTreeMap<Address, BTreeSet<Address>>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+pub(crate) async fn pause(run: &Run, operator: &Operator<'_>, claim: &Claim, waiting: &BTreeMap<Address, BTreeSet<Address>>) -> Result<(), DeploymentError> {
     let state = claim.state();
     let machines = lost_machine::databases_awaiting(&state)?.into_iter().filter_map(|database| state.home(&database.instance).cloned()).collect::<BTreeSet<_>>();
     match operator.environment {
         Some(_) if !waiting.is_empty() || !machines.is_empty() => {
             let selected = Writers { owners: waiting.keys().cloned().collect(), machines, volumes: BTreeMap::new(), cutover: false };
-            let runtime = runtime(operator, &state, claim, bound, &BTreeSet::new()).await?;
-            let paused = selected.participants(&runtime, operator, &state, bound).await?;
+            let runtime = runtime(operator, &state, claim, run.parallel, &BTreeSet::new()).await?;
+            let paused = selected.participants(run, &runtime, operator, &state).await?;
             pause_writers(&runtime, &paused, claim).await
         }
         _ => Ok(()),
@@ -275,7 +267,7 @@ pub(super) async fn resume(runtime: &BTreeMap<Name, Runtime<'_>>, paused: &BTree
             match mode {
                 Some(ControlMode::Activation) => {
                     claim.admit().await?;
-                    manager.resume(service).await?;
+                    manager.control(service, Control::Resume).await?;
                 }
                 Some(ControlMode::Service) => manager.control_with(service, Control::Start, current).await?,
                 None => (),

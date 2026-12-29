@@ -63,21 +63,59 @@ impl<'home> EngineHome<'home> {
 
 #[derive(Debug, Clone, Copy)]
 pub enum Location<'name> {
-    Data,
-    MaintenanceLock,
-    InstallLock,
-    DockerReceipt,
-    Directory(Directory),
-    Engine { version: &'name str },
-    Log { name: &'name str },
-    Deadline { id: &'name str },
-    FixtureLock { instance: &'name str },
     Checkout { project: &'name str },
     CheckoutLock { project: &'name str },
+    Checkouts,
+    Controllers,
+    CurrentEngine,
+    CurrentVersion,
+    Daemons,
+    Data,
+    Deadline { id: &'name str },
+    Deadlines,
+    Directory(Directory),
+    DockerLock,
+    DockerReceipt,
+    Engine { version: &'name str },
+    Engines,
+    FixtureLock { instance: &'name str },
+    Fixtures,
     Guest,
-    GuestLock,
+    InstallLock,
+    Lima,
     LimaRelease,
     Limactl,
+    Log { name: &'name str },
+    Logs,
+    MaintenanceLock,
+    Programs,
+    Readings,
+    Revisions { project: &'name str },
+    Sessions,
+    Settings { project: &'name str },
+    Store,
+    Volumes,
+    Workloads,
+}
+
+impl From<Directory> for Location<'_> {
+    fn from(directory: Directory) -> Self {
+        match directory {
+            Directory::Engine => Self::Engines,
+            Directory::Controllers => Self::Controllers,
+            Directory::Daemons => Self::Daemons,
+            Directory::Logs => Self::Logs,
+            Directory::Deadlines => Self::Deadlines,
+            Directory::Session => Self::Sessions,
+            Directory::Fixture => Self::Fixtures,
+            Directory::Store => Self::Store,
+            Directory::Readings => Self::Readings,
+            Directory::Checkouts => Self::Checkouts,
+            Directory::Lima => Self::Lima,
+            Directory::Volumes => Self::Volumes,
+            Directory::Workloads => Self::Workloads,
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -85,30 +123,52 @@ pub enum Location<'name> {
 impl EngineHome<'_> {
     #[must_use]
     pub fn path(self, location: Location<'_>) -> PathBuf {
-        let data = match self {
-            Self::User(home) => home.join(concat!(".", product!())),
-            Self::System => PathBuf::from(concat!("/var/lib/", product!())),
+        let data = |name: &str| self.path(Location::Data).join(name);
+        let program = |name: &str| match self {
+            Self::User(_) => data(name),
+            Self::System => Path::new(concat!("/usr/local/sbin/", product!())).join(name),
         };
-        let folder = |directory: Directory| match (self, directory) {
-            (Self::System, Directory::Engine) => Path::new(concat!("/usr/local/sbin/", product!())).join(directory.to_string()),
-            _ => data.join(directory.to_string()),
+        let lock = |name: &str| match self {
+            Self::User(home) => PathBuf::from(format!("/tmp/{RESOURCE_PREFIX}{}.{name}.lock", path_digest(home))),
+            Self::System => PathBuf::from(format!("/var/run/lock/{RESOURCE_PREFIX}{name}.lock")),
         };
         match location {
-            Location::Data => data,
-            Location::MaintenanceLock => data.join("prune.lock"),
-            Location::InstallLock => data.join("install.lock"),
-            Location::DockerReceipt => data.join("docker"),
-            Location::Directory(directory) => folder(directory),
-            Location::Engine { version } => folder(Directory::Engine).join(version).join(product!()),
-            Location::Log { name } => folder(Directory::Logs).join(format!("{name}.log")),
-            Location::Deadline { id } => folder(Directory::Deadlines).join(id),
-            Location::FixtureLock { instance } => folder(Directory::Fixture).join(format!("{instance}.lock")),
-            Location::Checkout { project } => folder(Directory::Checkouts).join(project),
-            Location::CheckoutLock { project } => folder(Directory::Checkouts).with_added_extension("locks").join(project),
-            Location::Guest => folder(Directory::Lima).join(LIMA_INSTANCE),
-            Location::GuestLock => folder(Directory::Lima).join("start.lock"),
-            Location::LimaRelease => data.join("tools/lima"),
+            Location::Checkout { project } => self.path(Location::Checkouts).join(project),
+            Location::CheckoutLock { project } => data("checkouts.locks").join(project),
+            Location::Checkouts => data("checkouts"),
+            Location::Controllers => data("controllers"),
+            Location::CurrentEngine => self.path(Location::CurrentVersion).join(product!()),
+            Location::CurrentVersion => self.path(Location::Engines).join("current"),
+            Location::Daemons => data("daemons"),
+            Location::Data => match self {
+                Self::User(home) => home.join(concat!(".", product!())),
+                Self::System => PathBuf::from(concat!("/var/lib/", product!())),
+            },
+            Location::Deadline { id } => self.path(Location::Deadlines).join(id),
+            Location::Deadlines => data("deadlines"),
+            Location::Directory(directory) => self.path(directory.into()),
+            Location::DockerLock => data("docker.lock"),
+            Location::DockerReceipt => data("docker"),
+            Location::Engine { version } => self.path(Location::Engines).join(version).join(product!()),
+            Location::Engines => program("engine"),
+            Location::FixtureLock { instance } => self.path(Location::Fixtures).join(format!("{instance}.lock")),
+            Location::Fixtures => data("fixture"),
+            Location::Guest => self.path(Location::Lima).join(LIMA_INSTANCE),
+            Location::InstallLock => lock("install"),
+            Location::Lima => data("lima"),
+            Location::LimaRelease => data("tools/lima"),
             Location::Limactl => self.path(Location::LimaRelease).join(zirbana_lima::Lima::PROGRAM),
+            Location::Log { name } => self.path(Location::Logs).join(format!("{name}.log")),
+            Location::Logs => data("logs"),
+            Location::MaintenanceLock => lock("prune"),
+            Location::Programs => program("daemons"),
+            Location::Readings => data("readings"),
+            Location::Revisions { project } => self.path(Location::Checkout { project }).join(".revisions"),
+            Location::Sessions => data("session"),
+            Location::Settings { project } => self.path(Location::Checkout { project }).join(".settings"),
+            Location::Store => data("store"),
+            Location::Volumes => data("volumes"),
+            Location::Workloads => data("workloads"),
         }
     }
 }

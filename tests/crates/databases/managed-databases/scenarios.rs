@@ -1,11 +1,12 @@
-use core::num::NonZero;
+use core::{num::NonZero, time::Duration};
 use std::collections::BTreeSet;
 
 use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
-use zirbana_accounts::{ProviderError, Recorded, Supplier};
+use zirbana_accounts::{ObjectReference, ProviderError, Supplier};
 use zirbana_accounts_tests::{Internet, Outcome, bought, census, converges};
+use zirbana_managed_databases::copies::CopyOrder;
 use zirbana_managed_databases::servers::{Access, Capacity, Change, Engine, Login, Origin, Point, Request, Server, Source};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -29,7 +30,7 @@ impl Order {
             None => ("orders", Origin::Empty { version: Some("18"), administrator: self.administrator.as_ref() }),
             Some((server, point)) => ("copy", Origin::Restored { server, point }),
         };
-        Request { name, engine: Engine::Postgres, origin, capacity: &self.capacity, network: None, sources: None }
+        Request { name, engine: Engine::Postgres, origin, capacity: &self.capacity, network: None, sources: None, .. }
     }
 }
 
@@ -50,29 +51,29 @@ pub(crate) async fn resizes_and_replaces_firewall_rules(
     let adopted = async || {
         stage().await?;
         let found = census(servers).await?.into_iter().next().ok_or("the account holds no server")?;
-        let held = Recorded { identity: found.identity, owner: Some(Uuid::new_v4()), account: None, scope: None };
+        let held = ObjectReference { identity: found.identity, owner: Some(Uuid::new_v4()), account: None, scope: None };
         servers.adopt(&held, None).await?;
         Ok(held)
     };
     for (asked, want) in [(capacity(larger, None, Some(50)), capacity(larger, Some(2), Some(100))), (capacity(larger, Some(1), Some(200)), capacity(larger, Some(1), Some(200)))] {
-        let resize = async |held: &Recorded| Ok(servers.change(held, &Change::Resize(&asked), Uuid::new_v4()).await.map(drop)?);
-        let reached = async |held: &Recorded| {
+        let resize = async |held: &ObjectReference| Ok(servers.change(held, &Change { capacity: Some(&asked), .. }, Uuid::new_v4()).await.map(drop)?);
+        let reached = async |held: &ObjectReference| {
             let left = servers.require(held).await?.observed.capacity;
             assert_eq!(left.as_ref(), Some(&want), "a server on 2 nodes with 100 GiB, asked for {asked}");
             Ok(left)
         };
         converges(internet, adopted, resize, reached).await?;
     }
-    let sources = async |held: &Recorded| Ok::<_, ProviderError>(servers.require(held).await?.observed.sources.unwrap_or_default());
+    let sources = async |held: &ObjectReference| Ok::<_, ProviderError>(servers.require(held).await?.observed.sources.unwrap_or_default());
     for wanted in Vec::<BTreeSet<Source>>::deserialize(admitted)? {
-        let admit = async |held: &Recorded| {
+        let admit = async |held: &ObjectReference| {
             let former = sources(held).await?;
-            let answer = servers.change(held, &Change::Admit(&wanted), Uuid::new_v4()).await;
+            let answer = servers.change(held, &Change { sources: Some(&wanted), .. }, Uuid::new_v4()).await;
             let left = sources(held).await?;
             assert!(former.intersection(&wanted).all(|source| left.contains(source)), "{former:?} became {left:?} on the way to {wanted:?}");
             Ok(answer.map(drop)?)
         };
-        let reached = async |held: &Recorded| {
+        let reached = async |held: &ObjectReference| {
             let left = sources(held).await?;
             assert_eq!(left, wanted, "sources a change left");
             Ok(left)
@@ -83,7 +84,7 @@ pub(crate) async fn resizes_and_replaces_firewall_rules(
     let held = adopted().await?;
     for stated in Vec::<BTreeSet<Source>>::deserialize(refused)? {
         internet.written();
-        let changed = servers.change(&held, &Change::Admit(&stated), Uuid::new_v4()).await;
+        let changed = servers.change(&held, &Change { sources: Some(&stated), .. }, Uuid::new_v4()).await;
         let ordered = servers.create(Request { sources: Some(&stated), ..order.request() }, Uuid::new_v4()).await;
         let refusals = [changed, ordered].map(|answer| answer.err().and_then(|error| error.refusal()).is_some());
         assert_eq!((refusals, internet.written()), ([true; 2], 0), "a change and an order that state {stated:?}, and what was sent");
@@ -96,13 +97,30 @@ pub(crate) async fn resizes_and_replaces_firewall_rules(
 pub(crate) async fn retains_a_restorable_backup(internet: &Internet, servers: &dyn Access, order: &Order, copy: &str) -> Outcome {
     let opened = async || {
         let owner = Uuid::new_v4();
-        Ok(Recorded { identity: bought::<Server>(servers, order.request(), owner).await?.identity, owner: Some(owner), account: None, scope: None })
+        Ok(ObjectReference { identity: bought::<Server>(servers, order.request(), owner).await?.identity, owner: Some(owner), account: None, scope: None })
     };
     let supplier: &dyn Supplier<Server> = servers;
-    let left = async |_: &Recorded| {
+    let left = async |_: &ObjectReference| {
         let copies = servers.backups("orders").await?.into_iter().map(|held| held.id).collect::<Vec<_>>();
         assert_eq!(copies, [copy], "backups of a server that was removed");
         Ok(bought::<Server>(servers, order.restored("orders", Point::Backup(copy.to_owned())).request(), Uuid::new_v4()).await?.name)
     };
     converges(internet, opened, async |held| Ok(supplier.remove(held, REMOVAL).await.map(drop)?), left).await
+}
+
+// --- [COPIES]
+
+pub(crate) async fn discards_an_unfinished_copy(internet: &Internet, servers: &dyn Access, order: &Order) -> Outcome<String> {
+    internet.reset().await?;
+    let supplier: &dyn Supplier<Server> = servers;
+    let (owner, holder) = (Uuid::new_v4(), Uuid::new_v4());
+    let original = bought::<Server>(servers, order.request(), owner).await?;
+    let source = supplier.record(&original, Some(owner)).await?;
+    let copying = CopyOrder::prepare(servers, &source, Point::Latest, None, "2027-01-01T00:00:00Z".parse()?).await?;
+    let copy = bought::<Server>(servers, copying.request("copy"), holder).await?;
+    copying.discard(servers, "copy", holder, REMOVAL, Duration::from_mins(1)).await?;
+    copying.discard(servers, "copy", holder, REMOVAL, Duration::from_mins(1)).await?;
+    let left = census(supplier).await?.into_iter().find(|server| server.identity == copy.identity);
+    assert_eq!((left, supplier.require(&source).await?), (None, original), "a copy that was discarded, and its source");
+    Ok(copy.identity.id)
 }

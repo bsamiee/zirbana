@@ -13,7 +13,8 @@ use tempfile::TempDir;
 use zirbana_build::ecosystems::PackageManager;
 use zirbana_build::ecosystems::discovery::Candidate;
 use zirbana_build::ecosystems::evaluation::Evaluation;
-use zirbana_build::{Application, BuildError, BuildInputs, Content, Ecosystem, EcosystemError, VariableName, WorkingTree};
+use zirbana_build::{Application, BaseImages, BuildError, BuildInputs, Content, Ecosystem, EcosystemError, Inputs, Purpose, Reaction, VariableName, WorkingTree};
+use zirbana_registry::PinnedImage;
 
 use crate::shell;
 
@@ -95,7 +96,7 @@ enum Read {
 }
 
 async fn read(ecosystem: Ecosystem, files: &BTreeMap<String, Vec<u8>>) -> Result<BuildInputs, Read> {
-    Application { project: String::new(), ecosystem, .. }.inputs(files, async |evaluation: Evaluation<'_>| Err(Read::Asked(evaluation.image.reference.clone()))).await
+    Application { project: String::new(), ecosystem, .. }.inputs(Purpose::Release, files, async |evaluation: Evaluation<'_>| Err(Read::Asked(evaluation.image.reference.whole()))).await
 }
 
 async fn node(folder: &str, lock: (&str, &str), changed: &[(&str, &str)]) -> Result<BuildInputs, Read> {
@@ -133,7 +134,7 @@ async fn an_explicit_relative_manifest_selects_the_app_beside_a_dockerfile(#[val
     wrote(home.path(), "api/requirements.txt", b"").await?;
     wrote(home.path(), "api/Dockerfile", b"FROM scratch").await?;
     let path = Path::new("api").join(selected);
-    let found = WorkingTree::read(home.path()).await?.discover(Some(&Path::new(".").join(&path))).await?;
+    let found = WorkingTree::read(home.path(), None).await?.discover(Some(&Path::new(".").join(&path))).await?;
     let candidates = found.into_iter().map(|(file, candidate)| candidate.map(|app| (file, app))).collect::<Result<Vec<_>, _>>()?;
     let app = Application { project: "web".to_owned(), ecosystem: Ecosystem::Python { folder: "api".into() }, .. };
     let want = Candidate { content: Content::Application(app), entry: Some(nev!["serve".to_owned()]) };
@@ -235,72 +236,101 @@ name = "client"
 version = "2.0"
 source = { path = "../external/other.whl" }
 "#;
-    let files = BTreeMap::from([("uv.lock".to_owned(), lock.as_bytes().to_vec())]);
+    let files = [("uv.lock", lock), (".python-version", "3.14"), ("apps/api/.python-version", "3.15"), ("apps/tools/.python-version", "3.13")];
+    let files = files.map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec())).into();
     let inputs = read(Ecosystem::Python { folder: "apps/api".into() }, &files).await?;
     assert_eq!(inputs.sources, BTreeSet::from(["apps/api", "vendor/client.whl"].map(str::to_owned)));
+    let pins = inputs.dependencies.paths.iter().filter(|path| path.ends_with(".python-version")).map(String::as_str).collect::<Vec<_>>();
+    assert_eq!(pins, [".python-version", "apps/api/.python-version"], "the release uv reads for the member");
     assert_matches!(read(Ecosystem::Python { folder: "apps/tools".into() }, &files).await, Err(Read::Ecosystem(EcosystemError::Outside { path })) if path == Path::new("../external/other.whl"));
     Ok(())
 }
 
+#[tokio::test]
+async fn hashed_requirements_bring_the_files_they_name_and_no_folder_named_like_a_distribution() -> Result<(), Read> {
+    let files = [
+        ("shop/requirements.txt", "-r requirements/base.txt\n./vendor/geo-1.0-py3-none-any.whl --hash=sha256:00\nredis==8.0 \\\n    --hash=sha256:00\n"),
+        ("shop/requirements/base.txt", "--constraint=../constraints.txt\n-f wheels\n"),
+        ("shop/constraints.txt", ""),
+        ("shop/requirements/wheels/bar-1.0-py3-none-any.whl", ""),
+        ("shop/vendor/geo-1.0-py3-none-any.whl", ""),
+        ("shop/redis/__init__.py", ""),
+    ];
+    let inputs = read(Ecosystem::Python { folder: "shop".into() }, &files.map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec())).into()).await?;
+    let want = ["constraints.txt", "requirements.txt", "requirements/base.txt", "requirements/wheels", "vendor/geo-1.0-py3-none-any.whl"];
+    assert_eq!(inputs.dependencies.paths, want.map(|path| format!("shop/{path}")).into());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lock_file_of_pip_keeps_its_times_without_the_folders_it_names() -> Result<(), Box<dyn Error>> {
+    let lock = r#"[[packages]]
+name = "geo"
+directory = { path = "../geo" }
+
+[[packages]]
+name = "pluggy"
+wheels = [{ url = "https://files.example.com/pluggy-1.7.0-py3-none-any.whl", upload-time = 2026-10-15T09:50:56Z }]
+"#;
+    let files = [("shop/pylock.toml", lock), ("shop/pyproject.toml", ""), ("geo/pyproject.toml", "")];
+    let inputs = read(Ecosystem::Python { folder: "shop".into() }, &files.map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec())).into()).await?;
+    let installed = str::from_utf8(inputs.dependencies.texts.get("shop/pylock.toml").ok_or("the lock file of the install")?)?;
+    assert!(installed.contains("upload-time = 2026-10-15T09:50:56Z") && !installed.contains("geo"), "{installed}");
+    Ok(())
+}
+
 #[rstest]
-#[case::pnpm_9(
-    "pnpm@12.23.0",
-    V9,
-    r#""dependencies": { "@studio/ui": "workspace:*", "bar": "file:../../vendor/bar-1.0.0.tgz", "foo": "file:../../vendor/foo", "left-pad": "1.3.0" }"#,
-    &["vendor/foo"],
-    &[],
-    &[]
-)]
+#[case::pnpm_9("pnpm@12.23.0", V9, r#""dependencies": { "@studio/ui": "workspace:*", "bar": "file:../../vendor/bar-1.0.0.tgz", "foo": "file:../../vendor/foo", "left-pad": "1.3.0" }"#, "vendor/foo")]
 #[case::pnpm_13_with_an_injected_member_and_another_name(
     "pnpm@12.23.0",
     V13,
     r#""dependencies": { "@studio/unrelated": "workspace:*", "bar": "file:../../vendor/bar-1.0.0.tgz" }, "optionalDependencies": { "design": "workspace:@studio/ui@*" }"#,
-    &[],
-    &[],
-    &["packages/unrelated"]
+    "packages/unrelated"
 )]
 #[case::npm(
     "npm@12.2.3",
     ("package-lock.json", include_str!("fixtures/node/package-lock.json")),
     r#""dependencies": { "@studio/ui": "../../packages/ui", "bar": "../../vendor/bar-1.0.0.tgz", "foo": "file:../../vendor/foo", "left-pad": "1.3.0" }"#,
-    &[],
-    &["vendor/foo/package.json"],
-    &["vendor/foo"]
+    "vendor/foo"
 )]
 #[case::yarn(
     "yarn@4.19.0",
     ("yarn.lock", include_str!("fixtures/node/yarn.lock")),
     r#""dependencies": { "@studio/ui": "npm:1.0.0", "bar": "file:../../vendor/bar-1.0.0.tgz", "foo": "portal:../../vendor/foo", "left-pad": "patch:left-pad@npm%3A1.3.0#~/patches/left-pad.patch" }"#,
-    &["vendor/foo"],
-    &[],
-    &["vendor/foo"]
+    "vendor/foo"
 )]
 #[case::bun(
     "bun@1.5.0",
     ("bun.lock", include_str!("fixtures/node/bun.lock")),
     r#""dependencies": { "@studio/ui": "1.0.0", "bar": "file:../../vendor/bar-1.0.0.tgz", "foo": "file:../../vendor/foo", "left-pad": "1.3.0" }"#,
-    &["vendor/foo"],
-    &[],
-    &[]
+    "vendor/foo"
 )]
 #[tokio::test]
-async fn a_node_app_is_built_from_the_files_its_install_reads_and_the_source_it_reaches(
+async fn a_node_app_installs_from_manifests_without_scripts_and_builds_from_the_source_it_reaches(
     #[case] manager: &str,
     #[case] lock: (&str, &str),
     #[case] dependencies: &str,
-    #[case] files: &[&str],
-    #[case] manifests: &[&str],
-    #[case] sources: &[&str],
-) -> Result<(), Read> {
-    let (root, app) = (format!(r#"{{ "packageManager": "{manager}" }}"#), format!(r#"{{ "name": "portfolio", {dependencies} }}"#));
+    #[case] local: &str,
+) -> Result<(), Box<dyn Error>> {
+    let (root, app) = (format!(r#"{{ "packageManager": "{manager}" }}"#), format!(r#"{{ "name": "portfolio", "scripts": {{ "postinstall": "generate" }}, {dependencies} }}"#));
     let read = node("./web/apps/portfolio", lock, &[("package.json", &root), ("apps/portfolio/package.json", &app)]).await?;
-    let web = |shared: &[&str], own: &[&str]| shared.iter().chain(own).map(|path| format!("web/{path}")).collect::<BTreeSet<_>>();
+    let web = |paths: &[&str]| paths.iter().map(|path| format!("web/{path}")).collect::<BTreeSet<_>>();
+    let manifest = |folder: &str| Path::new(folder).join("package.json").display().to_string();
+    let folders = ["", "apps/portfolio", "packages/tokens", "packages/ui", "packages/unrelated", local].map(manifest);
+    let settings = [".npmrc", "pnpm-workspace.yaml", lock.0];
+    let reduced = read.dependencies.texts.keys().cloned().collect();
     let want = [
-        web(&[".npmrc", "package.json", "patches/left-pad.patch", "pnpm-workspace.yaml", "tsconfig.base.json", "vendor/bar-1.0.0.tgz", lock.0], files),
-        web(&["apps/portfolio/package.json", "packages/tokens/package.json", "packages/ui/package.json", "packages/unrelated/package.json"], manifests),
-        web(&["apps/portfolio", "packages/tokens", "packages/ui"], sources),
+        web(&[settings.as_slice(), &["patches/left-pad.patch", "vendor/bar-1.0.0.tgz"]].concat()),
+        web(&folders.each_ref().map(String::as_str)),
+        web(&[settings.as_slice(), &["package.json", "tsconfig.base.json"]].concat()),
+        web(&["apps/portfolio", "packages/tokens", "packages/ui", local]),
     ];
-    assert_eq!((read.root.as_str(), [read.files, read.manifests, read.sources]), ("web", want), "root, files before the install, manifests of the members, and linked sources");
+    assert_eq!([read.dependencies.paths, reduced, read.build.paths, read.sources], want, "settings and manifests of the install, configuration beside the source, and linked source");
+    let manifest = |bytes: &[u8]| serde_path_to_error::deserialize::<_, serde_json::Value>(&mut serde_json::Deserializer::from_slice(bytes));
+    let installed = manifest(read.dependencies.texts.get("web/apps/portfolio/package.json").ok_or("the manifest of the app")?)?;
+    let mut declared = manifest(app.as_bytes())?;
+    declared.as_object_mut().and_then(|manifest| manifest.remove("scripts")).ok_or("the scripts of the app")?;
+    assert_eq!(installed, declared);
     Ok(())
 }
 
@@ -329,33 +359,41 @@ async fn a_crate_is_built_from_what_cargo_links_and_its_files_load_alone_with_ev
         ("tools/testkit/src/lib.rs", String::new()),
     ];
     let home = TempDir::new()?;
-    let [whole, asked, part] = ["whole", "asked", "part"].map(|name| home.path().join(name));
+    let [whole, asked, part, image] = ["whole", "asked", "part", "image"].map(|name| home.path().join(name));
     for (path, text) in &fixture {
         wrote(&whole, path, text.as_bytes()).await?;
     }
     let resolved = async |folder: &Path, options: &[&str]| {
         let printed = shell(folder, r#"cargo metadata --format-version 1 "$@""#, options).await?;
-        Ok::<_, io::Error>(printed.replace(&folder.display().to_string(), "/repo"))
+        Ok::<_, io::Error>(printed.replace(&folder.display().to_string(), "/app"))
     };
     let want = resolved(&whole, &[]).await?;
-    let working = WorkingTree::read(&whole).await?;
+    let working = WorkingTree::read(&whole, None).await?;
     let held = working.manifests().await?;
     let run = async |Evaluation { files, command, .. }: Evaluation<'_>| {
         for (path, bytes) in files {
             wrote(&asked, path, bytes).await?;
         }
         let printed = shell(&asked, r#"exec "$@""#, &command.iter().map(String::as_str).collect::<Vec<_>>()).await?;
-        Ok::<_, BuildError>(printed.replace(&asked.display().to_string(), "/repo").into_bytes())
+        Ok::<_, BuildError>(printed.replace(&asked.display().to_string(), "/app").into_bytes())
     };
     let ecosystem = Ecosystem::Rust { folder: "./apps/tiler".into(), binary: None };
-    let read = Application { project: String::new(), ecosystem, .. }.inputs(held, &run).await?;
+    let read = Application { project: String::new(), ecosystem, .. }.inputs(Purpose::Release, held, &run).await?;
     assert_eq!(read.sources, ["apps/tiler", "crates/geo", "tools/codes"].map(str::to_owned).into(), "through workspace and build tables, without what tests alone use");
-    let is_kept = |path: &String| [&read.files, &read.manifests, &read.placeholders].iter().any(|kept| kept.contains(path)) || read.sources.iter().any(|source| Path::new(path).starts_with(source));
+    let is_kept = |path: &String| {
+        [&read.dependencies, &read.build].iter().any(|kept| kept.paths.contains(path) || kept.texts.contains_key(path)) || read.sources.iter().any(|source| Path::new(path).starts_with(source))
+    };
     for (path, bytes) in held.iter().filter(|(path, _)| is_kept(path)) {
         wrote(&part, path, bytes).await?;
     }
     assert_eq!(resolved(&part, &["--locked"]).await?, want, "the reduced tree keeps its configuration, each member and its targets under the same lockfile");
-    let root = Application { project: String::new(), ecosystem: Ecosystem::Rust { folder: ".".into(), binary: None }, .. }.inputs(held, run).await?;
+    let watched = Application { project: String::new(), ecosystem: Ecosystem::Rust { folder: "./apps/tiler".into(), binary: None }, .. };
+    let Inputs { paths, texts } = watched.inputs(Purpose::Development(Reaction::Reload), held, &run).await?.dependencies;
+    for (path, bytes) in held.iter().filter(|(path, _)| paths.contains(*path)).chain(&texts) {
+        wrote(&image, path, bytes).await?;
+    }
+    assert_eq!(resolved(&image, &["--locked"]).await?, want, "an image without a source file fetches what the lockfile names");
+    let root = Application { project: String::new(), ecosystem: Ecosystem::Rust { folder: ".".into(), binary: None }, .. }.inputs(Purpose::Release, held, run).await?;
     let sources = root.source_paths(working.paths());
     let included = |path: &str| sources.iter().any(|source| Path::new(path).starts_with(source));
     assert!(included("src/lib.rs") && !included("crates/other/asset.txt"), "the root crate excludes a nested member it does not build");
@@ -424,8 +462,7 @@ async fn a_node_app_no_build_can_install_is_refused_naming_its_cause(#[case] app
 #[tokio::test]
 async fn node_is_the_newest_pin_in_range_and_pnpm_the_release_it_switches_to_itself(#[case] root: &str, #[case] app: &str, #[case] pnpm: (u64, u64, u64)) -> Result<(), Box<dyn Error>> {
     let read = node("web/apps/portfolio", V9, &[("package.json", root), ("apps/portfolio/package.json", app)]).await?;
-    let image: Reference = read.images.builder.reference.parse()?;
-    assert_eq!((image.tag().and_then(|tag| tag.split('.').next()), read.package_manager), (Some("24"), Some(Version::from(pnpm))), "{root}\n{app}");
+    assert_eq!((read.toolchain.images.builder.reference.tag().and_then(|tag| tag.split('.').next()), read.toolchain.package_manager), (Some("24"), Some(Version::from(pnpm))), "{root}\n{app}");
     Ok(())
 }
 
@@ -452,6 +489,31 @@ async fn dotnet_sdk_is_the_pinned_band_global_json_rolls_forward_to(#[case] sdk:
         other => return Err(format!("{other:?}").into()),
     };
     assert_eq!(found, band, "the catalog pins the bands 10.0.4xx and 11.0.1xx");
+    Ok(())
+}
+
+#[rstest]
+#[case::no_requirement("", 10, 10)]
+#[case::newest_major_allowed(r#""version": "10.0.100", "rollForward": "latestMajor""#, 10, 10)]
+#[case::newer_sdk_required(r#""version": "11.0.100""#, 10, 11)]
+#[case::framework_without_a_pinned_sdk("", 9, 11)]
+#[tokio::test]
+async fn an_app_is_built_by_the_sdk_of_its_target_framework_where_global_json_allows_it(
+    #[case] sdk: &str,
+    #[case] framework: u64,
+    #[case] want: u64,
+    #[values(Purpose::Release, Purpose::Development(Reaction::Restart), Purpose::Development(Reaction::Reload))] purpose: Purpose,
+) -> Result<(), Box<dyn Error>> {
+    let files = BTreeMap::from([("Api.csproj".to_owned(), Vec::new()), ("global.json".to_owned(), format!(r#"{{ "sdk": {{ {sdk} }} }}"#).into_bytes())]);
+    let graph = serde_json::json!({
+        "projects": ["/app/Api.csproj"], "imports": [], "references": [], "extensions": ["/app/obj/"], "intermediates": ["/app/obj/Debug/"], "aot": false,
+        "runtime": { "folder": "/usr/share/dotnet", "framework": framework, "supported": false },
+    });
+    let api = Application { project: String::new(), ecosystem: Ecosystem::Dotnet { project: "Api.csproj".into() }, .. };
+    let inputs = api.inputs(purpose, &files, async |_: Evaluation<'_>| serde_json::to_vec(&graph).map_err(|failure| BuildError::Io(failure.into()))).await?;
+    let major = |image: &PinnedImage| semver::Version::parse(image.reference.tag()?).ok().map(|version| version.major);
+    let BaseImages { builder, runtime } = &inputs.toolchain.images;
+    assert_eq!([major(builder), major(runtime)], [Some(want); 2]);
     Ok(())
 }
 

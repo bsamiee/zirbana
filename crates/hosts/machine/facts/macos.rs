@@ -1,3 +1,4 @@
+use core::net::{Ipv4Addr, SocketAddr};
 use core::{num::NonZero, time::Duration};
 use std::{collections::BTreeMap, io, thread};
 
@@ -5,7 +6,10 @@ use sysctl::{Ctl, Sysctl};
 use sysinfo::{Disks, LoadAvg, MemoryRefreshKind, Networks, RefreshKind, System};
 use uuid::Uuid;
 
+use super::network::{Program, Socket};
 use super::{Activity, DiskActivity, Distribution, Fact, Host, InterfaceActivity, Memory, Swap, platform, storage::Filesystem};
+use crate::commands::{Privilege, shell};
+use crate::errors::MachineError;
 use crate::machine::Machine;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -57,7 +61,7 @@ pub(super) fn observe(machine: &Machine) -> Host {
             interfaces: read(machine, "network activity", Networks::new_with_refreshed_list())
                 .and_then(|networks| Ok(networks.iter().map(|(name, network)| (name.display().to_string(), interface(network))).collect())),
             filesystems: disks.and_then(|disks| {
-                let held = disks.iter().map(|disk| Filesystem {
+                let filesystems = disks.iter().map(|disk| Filesystem {
                     device: disk.name().display().to_string(),
                     kind: disk.file_system().display().to_string(),
                     mount: disk.mount_point().to_owned(),
@@ -68,8 +72,40 @@ pub(super) fn observe(machine: &Machine) -> Host {
                     total_inodes: 0,
                     free_inodes: 0,
                 });
-                Ok(held.collect())
+                Ok(filesystems.collect())
             }),
         },
     }
+}
+
+pub(super) async fn sockets(machine: &Machine) -> Result<Vec<Socket>, MachineError> {
+    const LIST: &str = "lsof -nP +c 0 -iTCP -sTCP:LISTEN,ESTABLISHED -Fpcn || :";
+    let printed = String::from_utf8_lossy_owned(machine.exec(shell(LIST, [""; 0]), &[], Privilege::User).await?);
+    let sockets = printed.lines().scan(Program { pid: 0, name: String::new() }, |program, line| {
+        Some(match line.split_at_checked(1).unwrap_or_default() {
+            ("p", pid) => {
+                program.pid = pid.parse().ok()?;
+                None
+            }
+            ("c", name) => {
+                name.clone_into(&mut program.name);
+                None
+            }
+            ("n", ends) => socket(ends, program),
+            _ => None,
+        })
+    });
+    Ok(sockets.flatten().collect())
+}
+
+fn socket(ends: &str, program: &Program) -> Option<Socket> {
+    let read = |end: &str| match end.strip_prefix("*:") {
+        Some(port) => Some(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port.parse().ok()?))),
+        None => end.parse().ok(),
+    };
+    let (address, peer) = match ends.split_once("->") {
+        Some((local, peer)) => (read(local)?, Some(read(peer)?)),
+        None => (read(ends)?, None),
+    };
+    Some(Socket { address, peer, program: Some(program.clone()) })
 }

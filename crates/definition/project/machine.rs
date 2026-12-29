@@ -1,15 +1,14 @@
 use core::num::NonZero;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use self::upkeep::Upkeep;
 use crate::environment::Scope;
-use crate::errors::{Refusal, Site, prefixed};
+use crate::errors::{Refusal, Site, circular, prefixed};
 use crate::names::{Host, UserName, VariableName, text};
-use crate::project::cycles;
 use crate::provider::{ProviderName, aws, azure, digitalocean, google, hostinger, incus};
 use crate::quantities::{Duration, Size};
-use crate::reference::{Id, Kind, Origin, ResourceOptions};
+use crate::reference::{Address, Id, Kind, Origin, ResourceOptions};
 use crate::schema::{builder, record, words};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -91,16 +90,11 @@ impl Machine {
             Capacity::Ssh(_) => Some("an SSH machine already has a boot disk"),
         });
 
-        let ssh = match self.reach() {
-            Reach::Direct(_, login) | Reach::Created(login) | Reach::Found(login) => Some(login),
-            Reach::Priced => None,
-        };
+        let ssh = self.reach().login();
         let networks = scope.environment.subnets_for(id).map(|(network, _)| network).collect::<Vec<_>>();
         let sources = networks.iter().copied().map(Some).chain(networks.is_empty().then_some(None)).any(|network| !scope.environment.operator_ranges(network).is_empty());
         let missing = (self.upkeep.firewall && ssh.as_ref().is_some_and(|login| login.private != Some(true) || networks.is_empty()) && !sources)
             .then(|| format!("`{id}` needs SSH source ranges in `operators` of its network or environment"));
-        let files = at.keys(&["upkeep", "files"]);
-        let modes = self.upkeep.files.iter().filter(|(_, file)| file.mode > 0o777).map(move |(path, _)| files.keys(&[path.as_ref(), "mode"]).refuse("state the file mode from 0 to 511"));
         at.faults([
             (&["capacity"], issued),
             (&["capacity"], relaunched),
@@ -113,7 +107,6 @@ impl Machine {
             (&["boot"], boot.map(|reason| format!("`{id}`: {reason}"))),
             (&["upkeep", "firewall"], missing),
         ])
-        .chain(modes)
     }
 }
 
@@ -125,7 +118,17 @@ pub enum Reach<'machine> {
     Priced,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl Reach<'_> {
+    #[must_use]
+    pub fn login(self) -> Option<ServerConnection> {
+        match self {
+            Self::Direct(_, login) | Self::Created(login) | Self::Found(login) => Some(login),
+            Self::Priced => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ServerConnection {
     pub user: UserName,
     pub port: NonZero<u16>,
@@ -432,11 +435,9 @@ pub enum StorageDisposition {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn check_jumps(scope: &Scope<'_>) -> impl Iterator<Item = Refusal> {
-    let jumps = || scope.environment.machines.iter().filter_map(|machine| Some((&machine.id, machine.connection.jump.as_ref()?)));
-    let looped = cycles(jumps());
-    jumps().filter_map(move |(id, jump)| {
-        let circular = || looped.contains_key(id).then(|| format!("`{id}` is reached through itself, over the machines its `jump` leads to"));
-        Some(Site::from(id).keys(&["connection", "jump"]).refuse(scope.absent(jump).or_else(circular)?))
-    })
+pub(crate) fn check_jumps(scope: &Scope<'_>) -> Vec<Refusal> {
+    let jumps = scope.environment.machines.iter().filter_map(|machine| Some((&machine.id, machine.connection.jump.as_ref()?, Site::from(&machine.id).keys(&["connection", "jump"]))));
+    let absent = jumps.clone().filter_map(|(_, jump, at)| Some(at.refuse(scope.absent(jump)?)));
+    let references = jumps.map(|(id, jump, at)| (Address::from(id), Address::from(jump), Some(at))).collect::<Vec<_>>();
+    absent.chain(circular(&references, "is reached through")).collect()
 }

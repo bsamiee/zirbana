@@ -5,7 +5,8 @@ use core::{num::NonZero, time::Duration};
 use futures::future::{FutureExt, OptionFuture};
 use rstest::rstest;
 use tokio::{sync::Notify, time::timeout};
-use zirbana_jobs::{DeadLetterCause, Delivery, JobsError, Outcome, SignalResult, StepError};
+use uuid::Uuid;
+use zirbana_jobs::{CancellationReason, DeadLetterCause, Delivery, EffectOutcome, JobsError, Outcome, SignalResult, StepError, WorkerConfig};
 use zirbana_jobs_tests::Failed;
 
 use crate::{ONE_SLOT, queued_job, seconds, worker_config};
@@ -18,7 +19,7 @@ use crate::{ONE_SLOT, queued_job, seconds, worker_config};
 async fn retries_and_suspensions_reuse_step_results_and_keys() -> Result<(), Failed> {
     let (queue, _) = queued_job()?;
     let (stop, effects, keys, paid) = (Notify::new(), Cell::new(0), RefCell::new(Vec::new()), RefCell::new(None));
-    let workflow = async |delivery: &Delivery<'_>| -> Result<Outcome, JobsError> {
+    let workflow = async |delivery: &Delivery| -> Result<Outcome, JobsError> {
         keys.borrow_mut().push(delivery.idempotency_key("charge"));
         let charge = async || Ok::<_, JobsError>(effects.replace(effects.get() + 1) + 41);
         let receipt = delivery.step("charge", charge).await?;
@@ -46,10 +47,26 @@ async fn retries_and_suspensions_reuse_step_results_and_keys() -> Result<(), Fai
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_job_that_sleeps_while_its_worker_drains_lets_the_worker_go() -> Result<(), Failed> {
+    let (queue, id) = queued_job()?;
+    let (started, slept, opened) = (Notify::new(), Cell::new(None), tokio::time::Instant::now());
+    let run = queue.worker(worker_config()).run(ONE_SLOT, started.notified(), async |delivery| {
+        started.notify_one();
+        let ending = delivery.cancelled().await;
+        slept.set(Some((ending, delivery.sleep(Duration::from_hours(1)).await.ok())));
+        Outcome::Completed
+    });
+    run.await?;
+    assert_eq!((slept.get(), opened.elapsed()), (Some((CancellationReason::Shutdown, Some(false))), Duration::ZERO), "the sleep, and the time until the worker ended");
+    assert_eq!(queue.status(id), Some(zirbana_jobs::JobStatus::Pending { leased: false }), "the job the worker left");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn parallel_and_nested_steps_replay_their_own_results() -> Result<(), Failed> {
     let (queue, _) = queued_job()?;
     let (stop, effects, read) = (Notify::new(), RefCell::new(Vec::new()), RefCell::new(Vec::new()));
-    let workflow = async |delivery: &Delivery<'_>| -> Result<(), JobsError> {
+    let workflow = async |delivery: &Delivery| -> Result<(), JobsError> {
         let (attempt, packed) = (delivery.envelope().lease.attempt.get(), Notify::new());
         let mail = async |to: u64| {
             let effect = async || {
@@ -89,7 +106,7 @@ async fn parallel_and_nested_steps_replay_their_own_results() -> Result<(), Fail
 async fn skipping_a_recorded_step_causes_divergence(#[case] nested_attempts: u32) -> Result<(), Failed> {
     let (queue, id) = queued_job()?;
     let (stop, receipt) = (Notify::new(), Cell::new(None));
-    let process = async |delivery: &Delivery<'_>| -> Result<(), JobsError> {
+    let process = async |delivery: &Delivery| -> Result<(), JobsError> {
         let record = async |name: &str| delivery.step(name, async || Ok::<_, JobsError>(1)).await;
         record("quote").await?;
         let attempt = delivery.envelope().lease.attempt.get();
@@ -109,6 +126,92 @@ async fn skipping_a_recorded_step_causes_divergence(#[case] nested_attempts: u32
     timeout(Duration::from_secs(60), run).await??;
     assert_eq!(receipt.get(), Some(1));
     assert_eq!(queue.dead_letters(NonZero::<u16>::MAX).iter().map(|letter| (letter.id, letter.cause)).collect::<Vec<_>>(), [(id, DeadLetterCause::Diverged)]);
+    Ok(())
+}
+
+// --- [EFFECTS]
+
+#[rstest]
+#[tokio::test(start_paused = true)]
+async fn an_ending_attempt_dispatches_no_effect(#[values(CancellationReason::Shutdown, CancellationReason::Timeout)] ending: CancellationReason) -> Result<(), Failed> {
+    let (queue, _) = queued_job()?;
+    let (stop, observed, dispatched) = (Notify::new(), RefCell::new(None), Cell::new(0));
+    let config = WorkerConfig { timeout: (ending == CancellationReason::Timeout).then_some(seconds(1)), ..worker_config() };
+    let run = queue.worker(config).run(ONE_SLOT, stop.notified(), async |delivery| {
+        (ending == CancellationReason::Shutdown).then(|| stop.notify_one());
+        delivery.cancelled().await;
+        let dispatch = async |_| {
+            dispatched.update(|count| count + 1);
+            Ok::<_, JobsError>(EffectOutcome::<()>::Unknown { receipt: None })
+        };
+        observed.replace(Some(delivery.step_external("charge", async |_, _: Option<&str>| Ok(EffectOutcome::Absent), dispatch).await));
+        stop.notify_one();
+        Outcome::Retry { delay: None, reason: None }
+    });
+    timeout(Duration::from_secs(60), run).await??;
+    assert_matches!(observed.into_inner(), Some(Err(StepError::Worker(JobsError::Undispatched { reason, .. }))) if reason == ending);
+    assert_eq!(dispatched.get(), 0, "charges sent by an attempt that ends");
+    Ok(())
+}
+
+#[rstest]
+#[case::never_accepted(false, || Err(JobsError::UnsupportedOperation { operation: "reach the supplier" }), &[None])]
+#[case::accepted_without_an_answer(true, || Err(JobsError::UnsupportedOperation { operation: "read the answer" }), &[None])]
+#[case::accepted_with_a_receipt(true, || Ok(EffectOutcome::Unknown { receipt: Some("r-41".to_owned()) }), &[Some("r-41")])]
+#[case::recorded(true, || Ok(EffectOutcome::Applied { result: 41, receipt: None }), &[])]
+#[tokio::test(start_paused = true)]
+async fn a_retry_looks_a_charge_up_before_it_sends_another(
+    #[case] is_accepted: bool,
+    #[case] answer: fn() -> Result<EffectOutcome<u32>, JobsError>,
+    #[case] receipts: &[Option<&str>],
+) -> Result<(), Failed> {
+    let (queue, _) = queued_job()?;
+    let (stop, charges, lookups, paid) = (Notify::new(), RefCell::new(Vec::new()), RefCell::new(Vec::new()), Cell::new(None));
+    let run = queue.worker(worker_config()).run(ONE_SLOT, stop.notified(), async |delivery| {
+        let is_retry = delivery.envelope().lease.attempt.get() > 1;
+        let lookup = async |key: Uuid, receipt: Option<&str>| {
+            lookups.borrow_mut().push((key, receipt.map(str::to_owned)));
+            Ok(if charges.borrow().contains(&key) { EffectOutcome::Applied { result: 41, receipt: None } } else { EffectOutcome::Absent })
+        };
+        let dispatch = async |key| {
+            (is_accepted || is_retry).then(|| charges.borrow_mut().push(key));
+            if is_retry { Ok(EffectOutcome::Applied { result: 41, receipt: None }) } else { answer() }
+        };
+        let charged = delivery.step_external("charge", lookup, dispatch).await;
+        is_retry.then(|| {
+            paid.set(charged.ok());
+            stop.notify_one();
+        });
+        Outcome::Retry { delay: None, reason: None }
+    });
+    timeout(Duration::from_secs(60), run).await??;
+    let charges = charges.into_inner();
+    let expected = charges.iter().flat_map(|key| receipts.iter().map(|receipt| (*key, receipt.map(str::to_owned)))).collect::<Vec<_>>();
+    assert_eq!((charges.len(), paid.get()), (1, Some(41)), "one charge, and what the retry read of it");
+    assert_eq!(lookups.into_inner(), expected, "the key and the receipt of each lookup");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_job_cancelled_during_a_lookup_sends_no_other_charge() -> Result<(), Failed> {
+    let (queue, id) = queued_job()?;
+    let (stop, dispatched) = (Notify::new(), Cell::new(0));
+    let run = queue.worker(worker_config()).run(ONE_SLOT, stop.notified(), async |delivery| {
+        let lookup = async |_, _: Option<&str>| {
+            assert!(queue.cancel(id), "the job of the lookup is open");
+            delivery.cancelled().await;
+            stop.notify_one();
+            Ok(EffectOutcome::<()>::Absent)
+        };
+        let dispatch = async |_| {
+            dispatched.update(|count| count + 1);
+            Err(JobsError::UnsupportedOperation { operation: "reach the supplier" })
+        };
+        drop(delivery.step_external("charge", lookup, dispatch).await);
+        Outcome::Retry { delay: None, reason: None }
+    });
+    timeout(Duration::from_secs(60), run).await??;
+    assert_eq!(dispatched.get(), 1, "the charge of the first attempt alone");
     Ok(())
 }
 

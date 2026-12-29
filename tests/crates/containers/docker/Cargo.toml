@@ -12,6 +12,10 @@ doctest = false
 bench   = false
 
 [dependencies]
+fs-err.workspace = true
+http.workspace = true
+object_store = { workspace = true, features = ["azure"] }
+tokio = { workspace = true, features = ["time"] }
 toml.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 

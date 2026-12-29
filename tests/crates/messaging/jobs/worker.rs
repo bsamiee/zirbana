@@ -1,18 +1,23 @@
 use core::cell::{Cell, RefCell};
-use core::{assert_matches, future::pending, num::NonZero, time::Duration};
+use core::error::Error;
+use core::net::Ipv4Addr;
+use core::{assert_matches, future::pending, num::NonZero, pin::pin, time::Duration};
 use std::panic::resume_unwind;
 
 use opentelemetry::global::set_text_map_propagator;
 use opentelemetry::trace::{TraceContextExt, TraceId, TracerProvider};
 use opentelemetry_sdk::{propagation::TraceContextPropagator, trace::SdkTracerProvider};
 use rstest::rstest;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use tokio::net::TcpListener;
 use tokio::sync::Notify;
-use tokio::time::{Instant, advance, sleep, timeout};
+use tokio::time::{Instant, advance, pause, sleep, timeout};
 use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use zirbana_faults::abandoned;
-use zirbana_jobs::{CancellationReason, DeadLetterCause, JobStatus, JobsError, MemoryQueue, NewJob, Outcome, PositiveDuration, WorkerConfig, WorkerEvent};
+use zirbana_jobs::postgres::schema::Schema;
+use zirbana_jobs::{CancellationReason, DeadLetterCause, JobStatus, JobsError, MemoryQueue, NewJob, Outcome, PositiveDuration, Postgres, WorkerConfig};
 use zirbana_jobs_tests::{Failed, work};
 
 use crate::{GRACE, LEASE, ONE_SLOT, queued_job, seconds, worker_config};
@@ -87,7 +92,7 @@ async fn renewal_keeps_a_running_job_on_one_worker() -> Result<(), Failed> {
     let [holder, other] = [(); 2].map(|()| queue.worker(worker_config()));
     let held = work(&holder).await?;
     assert!(timeout(LEASE * 20, other.poll(1)).await.is_err(), "another worker took a job whose holder is alive");
-    holder.complete(held.lease.completion(Outcome::Completed)).await?;
+    held.complete(Outcome::Completed).await?;
     Ok(())
 }
 
@@ -137,7 +142,7 @@ async fn cancellation_allows_handlers_to_finish_during_grace(#[case] reason: Can
     let begins = if reason == CancellationReason::Timeout { Duration::from_secs(2) } else { Duration::ZERO };
     assert_eq!((cancelled.get(), opened.elapsed()), (Some(reason), begins + GRACE.min(Duration::from_secs(needs))), "the reason, and the end of the worker");
     let next = queue.worker(worker_config());
-    let next_attempt = timeout(Duration::from_secs(5), work(&next)).await.ok().transpose()?.map(|envelope| envelope.lease.attempt.get());
+    let next_attempt = timeout(Duration::from_secs(5), work(&next)).await.ok().transpose()?.map(|delivery| delivery.envelope().lease.attempt.get());
     assert_eq!(next_attempt, returned, "the attempt another worker makes");
     Ok(())
 }
@@ -154,10 +159,10 @@ async fn repeated_shutdown_keeps_the_first_grace_deadline(#[case] settles: Optio
     let settling = async {
         sleep(Duration::from_secs(settles.unwrap_or(2))).await;
         worker.shutdown();
-        if settles.is_some() { worker.complete(held.lease.completion(Outcome::Completed)).await } else { Ok(()) }
+        if settles.is_some() { held.complete(Outcome::Completed).await } else { Ok(()) }
     };
     let ending = async {
-        while !matches!(worker.poll(1).await?, WorkerEvent::Shutdown) {}
+        assert!(worker.poll(1).await?.is_none(), "a draining worker handed out another job");
         Ok::<_, JobsError>(opened.elapsed().as_secs())
     };
     let (settled, ended) = tokio::join!(settling, ending);
@@ -188,9 +193,9 @@ async fn a_late_timeout_notice_cannot_restart_handler_grace() -> Result<(), Fail
     ran?;
     assert_eq!((cancelled.get(), started.elapsed()), (Some(CancellationReason::Timeout), deadline));
     let next = queue.worker(worker_config());
-    let retry = work(&next).await?.lease;
-    assert_eq!((retry.id, retry.attempt.get()), (id, 2));
-    next.complete(retry.completion(Outcome::Completed)).await?;
+    let retry = work(&next).await?;
+    assert_eq!((retry.envelope().lease.id, retry.envelope().lease.attempt.get()), (id, 2));
+    retry.complete(Outcome::Completed).await?;
     next.close().await?;
     Ok(())
 }
@@ -199,17 +204,18 @@ async fn a_late_timeout_notice_cannot_restart_handler_grace() -> Result<(), Fail
 async fn a_timeout_before_the_drain_deadline_consumes_the_attempt() -> Result<(), Failed> {
     let (queue, _) = queued_job()?;
     let worker = queue.worker(WorkerConfig { timeout: Some(seconds(1)), ..worker_config() });
-    let first = work(&worker).await?.lease;
+    let held = work(&worker).await?;
+    let first = held.envelope().lease;
     let mut draining = worker.draining();
     worker.shutdown();
     draining.changed().await.map_err(|_| JobsError::WorkerStopped { source: None })?;
-    let ((), late) = tokio::join!(biased; advance(GRACE), worker.complete(first.completion(Outcome::Completed)));
+    let ((), late) = tokio::join!(biased; advance(GRACE), held.complete(Outcome::Completed));
     assert_matches!(late, Err(JobsError::LeaseLost { id, delivery }) if (id, delivery) == (first.id, first.delivery));
     worker.close().await?;
     let next = queue.worker(worker_config());
-    let retried = work(&next).await?.lease;
-    assert_eq!((retried.id, retried.attempt), (first.id, first.attempt.saturating_add(1)));
-    next.complete(retried.completion(Outcome::Completed)).await?;
+    let retried = work(&next).await?;
+    assert_eq!((retried.envelope().lease.id, retried.envelope().lease.attempt), (first.id, first.attempt.saturating_add(1)));
+    retried.complete(Outcome::Completed).await?;
     next.close().await?;
     Ok(())
 }
@@ -219,17 +225,17 @@ async fn a_cancelled_poll_cannot_hand_out_work_after_shutdown() -> Result<(), Fa
     let (queue, id) = queued_job()?;
     let worker = queue.worker(worker_config());
     let mut polling = Box::pin(worker.poll(1));
-    assert_matches!(abandoned(0, polling.as_mut()).await, None);
+    assert!(abandoned(0, polling.as_mut()).await.is_none(), "the poll answered before the job was leased");
     while queue.status(id) == Some(JobStatus::Pending { leased: false }) {
         tokio::task::yield_now().await;
     }
     drop(polling);
     worker.shutdown();
-    assert_matches!(worker.poll(0).await?, WorkerEvent::Shutdown);
+    assert!(worker.poll(0).await?.is_none(), "a stopped worker handed out a job");
     let other = queue.worker(worker_config());
-    let returned = work(&other).await?.lease;
-    assert_eq!((returned.id, returned.attempt), (id, NonZero::<u32>::MIN));
-    other.complete(returned.completion(Outcome::Completed)).await?;
+    let returned = work(&other).await?;
+    assert_eq!((returned.envelope().lease.id, returned.envelope().lease.attempt), (id, NonZero::<u32>::MIN));
+    returned.complete(Outcome::Completed).await?;
     other.close().await?;
     Ok(())
 }
@@ -240,16 +246,15 @@ async fn dropping_a_poll_preserves_jobs_and_attempts() -> Result<(), Failed> {
         let queue = MemoryQueue::new(PositiveDuration::week());
         let mut waiting = vec![queue.send(NewJob::new(&1)?), queue.send(NewJob::new(&2)?)];
         let worker = queue.worker(worker_config());
-        let mut event = abandoned(polls, worker.poll(1)).await.transpose()?;
-        let is_answered = event.is_some();
+        let mut polled = abandoned(polls, worker.poll(1)).await.transpose()?.flatten();
+        let is_answered = polled.is_some();
         for _ in 0..waiting.len() {
-            let envelope = match event.take() {
-                Some(WorkerEvent::Work(envelope)) => envelope,
-                Some(WorkerEvent::Cancel(_) | WorkerEvent::Shutdown) => continue,
+            let delivery = match polled.take() {
+                Some(delivery) => delivery,
                 None => work(&worker).await?,
             };
-            assert_eq!(envelope.lease.attempt.get(), 1, "a dropped poll spends no attempt, after {polls} polls");
-            waiting.retain(|id| *id != envelope.lease.id);
+            assert_eq!(delivery.envelope().lease.attempt.get(), 1, "a dropped poll spends no attempt, after {polls} polls");
+            waiting.retain(|id| *id != delivery.envelope().lease.id);
         }
         assert!(waiting.is_empty(), "{waiting:?} were never handed over, after {polls} polls");
         if is_answered {
@@ -261,18 +266,11 @@ async fn dropping_a_poll_preserves_jobs_and_attempts() -> Result<(), Failed> {
 }
 
 #[tokio::test(start_paused = true)]
-async fn dropping_a_completion_preserves_exactly_one_settlement() -> Result<(), Failed> {
+async fn dropping_a_completion_still_settles_the_job() -> Result<(), Failed> {
     for polls in 0.. {
         let (queue, _) = queued_job()?;
         let worker = queue.worker(worker_config());
-        let held = work(&worker).await?;
-        let done = || worker.complete(held.lease.completion(Outcome::Completed));
-        let is_answered = abandoned(polls, done()).await.transpose()?.is_some();
-        match done().await {
-            Ok(()) => assert!(!is_answered, "an answered completion settled twice"),
-            Err(JobsError::LeaseLost { .. }) => {}
-            Err(other) => return Err(other.into()),
-        }
+        let is_answered = abandoned(polls, work(&worker).await?.complete(Outcome::Completed)).await.transpose()?.is_some();
         assert!(timeout(LEASE * 2, queue.worker(worker_config()).poll(1)).await.is_err(), "the job ran again after {polls} polls");
         if is_answered {
             break;
@@ -299,4 +297,22 @@ async fn handlers_continue_the_sender_trace() -> Result<(), Failed> {
     assert_ne!(sent, TraceId::INVALID, "the send ran inside a recorded span");
     assert_eq!(handled.get(), sent, "the trace of the handler");
     Ok(())
+}
+
+// --- [CONNECTIONS]
+
+#[tokio::test]
+async fn a_worker_told_to_stop_ends_within_its_grace_period_though_its_database_never_answers() -> Result<(), Box<dyn Error>> {
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let options = PgConnectOptions::new_without_pgpass().host("127.0.0.1").port(silent.local_addr()?.port());
+    let worker = Postgres::new(PgPoolOptions::new().connect_lazy_with(options), Schema::default()).queue("orders".to_owned(), worker_config());
+    let stop = Notify::new();
+    let mut running = pin!(worker.run(ONE_SLOT, stop.notified(), async |_| Outcome::Completed));
+    let _unanswered = tokio::select! {
+        early = &mut running => return Err(format!("{early:?} before connecting").into()),
+        opened = silent.accept() => opened?,
+    };
+    pause();
+    stop.notify_one();
+    Ok(timeout(GRACE, running).await??)
 }

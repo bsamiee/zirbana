@@ -2,56 +2,40 @@
 
 import asyncio
 from collections import UserList
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext, suppress
-from dataclasses import dataclass
+from dataclasses import replace
 from datetime import timedelta
+from functools import partial
 import json
+import math
+from multiprocessing.reduction import ForkingPickler
 import os
 from pathlib import Path
 import signal
-from typing import Any, ClassVar, Final, Literal, Never, TYPE_CHECKING
+from typing import Any, cast, Final, Literal, Never
 from unittest.mock import AsyncMock, call, DEFAULT, MagicMock
-from psycopg import AsyncConnection, AsyncTransaction, Rollback
+from psycopg import adapters, AsyncConnection, AsyncTransaction, DatabaseError, Rollback
+from psycopg.errors import AdminShutdown, UniqueViolation
 from psycopg.types.json import Jsonb
 import pytest
-from zirbana.engine import Engine
-from zirbana.jobs import CommitUnknownError, EffectApplied, EffectOutcome, EffectUnknown, EffectUnknownError, Failed, Handler, Job, PROTOCOL, Retry, Schedule, subscribe, work
+from zirbana import jobs
+from zirbana.connections import QueueReceiver, QueueSender, Secret, Stream
+from zirbana.engine import Engine, OperationError
+from zirbana.jobs import CommitUnknownError, EffectApplied, EffectOutcome, EffectUnknown, EffectUnknownError, Failed, Handler, Job, PROTOCOL, Retry, Schedule, send, subscribe, work
 from zirbana.operations import JsonValue
 
 # --- [FIXTURES] -------------------------------------------------------------------------
 
 SDKS: Final = Path(__file__).parents[2]
 CONTRACT: Final[Mapping[str, Any]] = json.loads((SDKS / "jobs.json").read_text(encoding="utf-8"))
-RAISED: Final = {"failed": f"ConnectionRefusedError: {CONTRACT['failure']}", "refused": f"RuntimeError: {CONTRACT['failure']}"}
-OUTCOMES: Final = {**CONTRACT["outcomes"], **{name: {"retry": {"delay": None, "reason": reason}} for name, reason in RAISED.items()}}
+RAISED: Final = {"failed": f"ConnectionRefusedError: {CONTRACT['failure']}", "refused": f"RuntimeError: {CONTRACT['failure']}", "uncertain": f"zirbana.jobs.EffectUnknownError: {CONTRACT['uncertain']}"}
+OUTCOMES: Final = {**CONTRACT["outcomes"], **{name: {"retry": {"reason": reason}} for name, reason in RAISED.items()}}
 DELIVERED: Final = {"work": {"id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": None}}
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Source:
-    """An untyped PostgreSQL connection."""
-
-    name: str
-    url: str
-    pool_url: str
-
-    if TYPE_CHECKING:
-
-        def _message(self, message: object, /) -> object: ...
-
-
-class Receiver(Source):
-    """A PostgreSQL queue with receiver access."""
-
-    role: ClassVar[Literal["receiver"]] = "receiver"
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Stream(Source):
-    """A stream of the app that reads it."""
-
-    app: str = "media"
+RECEIVER: Final[QueueReceiver[Any]] = QueueReceiver(store="postgres", tls=False, **CONTRACT["opening"]["source"])
+MESSAGES: Final[Sequence[Mapping[str, Any]]] = json.loads((SDKS / "messages.json").read_text(encoding="utf-8"))
 
 
 def span(text: str) -> timedelta:
@@ -71,9 +55,29 @@ def answers(folder: Path) -> list[list[Any]]:
     return [json.loads(line) for line in (folder / "answers").read_text(encoding="utf-8").splitlines()]
 
 
-def recorded(*requests: int, **result: object) -> list[object]:
-    """Open each requested step or return the stored result."""
-    return [{"recorded": {"delivery": DELIVERED["work"]["delivery"], "request": request, **(result or {"step": str(request)})}} for request in requests]
+def answered(value: object, *requests: int) -> list[object]:
+    """Answer each request with the same value."""
+    return [{"answer": {"delivery": DELIVERED["work"]["delivery"], "request": request, "value": value}} for request in requests]
+
+
+def opened(*requests: int) -> list[object]:
+    """Open each requested step under a key of its own."""
+    return [line for request in requests for line in answered({"opened": {"key": str(request), "unknown": False}}, request)]
+
+
+def called(request: int, action: object) -> object:
+    """State the action a worker sends for a request."""
+    return {"call": {"delivery": DELIVERED["work"]["delivery"], "request": request, "action": action}}
+
+
+def ended(request: int, **failure: object) -> object:
+    """State the end of a request, with the failure that ended it."""
+    return {"end": {"delivery": DELIVERED["work"]["delivery"], "request": request, **failure}}
+
+
+def completed(outcome: object) -> object:
+    """State the outcome a worker sends for the delivery."""
+    return {"complete": {"delivery": DELIVERED["work"]["delivery"], "outcome": outcome}}
 
 
 def process(folder: Path) -> int:
@@ -93,7 +97,7 @@ async def working(engine: Engine, handler: Handler, shutdown: asyncio.Event | No
     settings = opening["worker"]
     retry = settings["retry"]
     await work(
-        Receiver(**opening["source"]),
+        RECEIVER,
         handler,
         engine=engine,
         shutdown=shutdown,
@@ -102,6 +106,16 @@ async def working(engine: Engine, handler: Handler, shutdown: asyncio.Event | No
         retry={**retry, "initial": span(retry["initial"]), "cap": span(retry["cap"])},
         version=settings["version"],
     )
+
+
+def refusal(schema: Mapping[str, Any] | None, payload: object) -> str | None:
+    """Return why a send refuses a payload before its connection gets a statement."""
+    sender = QueueSender[Any](store="postgres", url=Secret("a"), pool_url=Secret("b"), name="uploads", tls=False, message=schema)
+    try:
+        send(cast("AsyncConnection[Any]", MagicMock(spec=AsyncConnection, adapters=adapters)), sender, payload).close()
+    except ValueError as error:
+        return str(error)
+    return None
 
 
 def charge() -> Never:
@@ -131,6 +145,45 @@ def connection() -> MagicMock:
 
 # --- [TESTS] ----------------------------------------------------------------------------
 
+# --- [MESSAGES]
+
+
+@pytest.mark.parametrize("table", [pytest.param(table, id=table["name"]) for table in MESSAGES])
+def test_a_send_holds_a_payload_to_the_schema_every_language_reads(table: Mapping[str, Any]) -> None:
+    """Name the path and reason of each refused payload, and admit the others."""
+    assert [refusal(table["schema"], refused["payload"]) for refused in table["refused"]] == [f"Cannot send to uploads: payload{refused['path']}: {refused['reason']}" for refused in table["refused"]]
+    assert [refusal(table["schema"], payload) for payload in table["admitted"]] == [None] * len(table["admitted"])
+
+
+def test_a_send_compares_what_its_connection_writes() -> None:
+    """Write a tuple with an absent number, which JSON holds as a list with `null`."""
+    schema = {"type": "array", "items": {"type": "integer"}}
+
+    assert refusal(schema, (1, 2)) is None
+    assert refusal(schema, (1, None)) == "Cannot send to uploads: payload/1: expected integer, found null"
+
+
+@pytest.mark.parametrize("schema", [pytest.param(None, id="undeclared"), pytest.param({"type": "array", "items": {"type": "number"}}, id="declared")])
+@pytest.mark.parametrize(("number", "name"), [(math.nan, "NaN"), (math.inf, "Infinity"), (-math.inf, "-Infinity")])
+def test_a_number_that_json_cannot_hold_never_reaches_the_transaction(schema: Mapping[str, Any] | None, number: float, name: str) -> None:
+    """Refuse what Python writes as a word, in a message and in a signal."""
+    database = cast("AsyncConnection[Any]", MagicMock(spec=AsyncConnection, adapters=adapters))
+
+    assert refusal(schema, [0.5, number]) == f"Cannot send to uploads: JSON holds no {name}"
+    assert refusal(None, name) is None
+    with pytest.raises(ValueError, match=f"JSON holds no {name}"):
+        jobs.signal(database, RECEIVER, "approved", {"score": number}).close()
+
+
+def test_a_worker_states_the_schema_of_its_queue(tmp_path: Path) -> None:
+    """Leave the check of each delivery to the engine."""
+    schema = {"type": "string"}
+
+    asyncio.run(work(replace(RECEIVER, message=schema), AsyncMock(), engine=scripted(tmp_path, turns=[{"engine": ["shutdown"], "worker": []}])))
+
+    assert answers(tmp_path)[0][0]["worker"] == {"message": schema}
+
+
 # --- [PROTOCOL]
 
 
@@ -139,7 +192,7 @@ def test_a_schedule_sequence_reaches_the_worker_in_order(tmp_path: Path) -> None
     schedules = UserList[Schedule]([{"cron": "0 4 * * *", "name": "digest"}, {"cron": "0 9 * * *", "missed": "skip"}])
     engine = scripted(tmp_path, turns=[{"engine": ["shutdown"], "worker": []}])
 
-    asyncio.run(work(Receiver(**CONTRACT["opening"]["source"]), AsyncMock(), schedules=schedules, engine=engine))
+    asyncio.run(work(RECEIVER, AsyncMock(), schedules=schedules, engine=engine))
 
     assert answers(tmp_path)[0][0]["worker"]["schedules"] == schedules
 
@@ -149,24 +202,15 @@ def test_an_unencodable_opening_leaves_no_engine_waiting_for_input() -> None:
     engine = MagicMock(spec=Engine)
 
     with pytest.raises(UnicodeEncodeError):
-        asyncio.run(work(Receiver(**CONTRACT["opening"]["source"]), AsyncMock(), version="\ud800", engine=engine))
+        asyncio.run(work(RECEIVER, AsyncMock(), version="\ud800", engine=engine))
 
     engine.start_async.assert_not_awaited()
 
 
-@pytest.mark.parametrize("method", [pytest.param(lambda writer: writer.write, id="write"), pytest.param(lambda writer: writer.drain, id="drain")])
-def test_a_broken_opening_pipe_still_reaps_the_engine(method: Callable[[MagicMock], MagicMock]) -> None:
-    """Lose the opening line either immediately or while flushing buffered bytes."""
-    engine = MagicMock(spec=Engine)
-    child = MagicMock(returncode=None, stdin=MagicMock(spec=asyncio.StreamWriter), communicate=AsyncMock())
-    engine.start_async.return_value = child
-    method(child.stdin).side_effect = BrokenPipeError
-
-    with pytest.raises(BrokenPipeError):
-        asyncio.run(work(Receiver(**CONTRACT["opening"]["source"]), AsyncMock(), engine=engine))
-
-    child.kill.assert_called_once()
-    child.communicate.assert_awaited_once()
+def test_an_engine_that_ends_before_it_reads_fails_the_worker_with_its_status(tmp_path: Path) -> None:
+    """Lose the opening line to an engine that has already gone."""
+    with pytest.raises(RuntimeError, match="exited with status 1"):
+        asyncio.run(work(RECEIVER, AsyncMock(), engine=Engine(directory=tmp_path, executable="false")))
 
 
 @pytest.mark.parametrize("factory", [pytest.param(None, id="scheduled"), pytest.param(asyncio.eager_task_factory, id="eager")])
@@ -180,7 +224,7 @@ def test_the_worker_keeps_the_contract(tmp_path: Path, caplog: pytest.LogCapture
     def fail() -> Never:
         raise ConnectionRefusedError(CONTRACT["failure"])
 
-    async def follow(word: object, job: Job) -> Retry | Failed | None:
+    async def follow(word: Any, job: Job) -> Retry | Failed | None:
         match word:
             case "stop":
                 shutdown.set()
@@ -197,13 +241,32 @@ def test_the_worker_keeps_the_contract(tmp_path: Path, caplog: pytest.LogCapture
 
                 async def run() -> object:
                     observed["effects"].append(name)
-                    for asked in asks if isinstance(asks := effect.get("asks"), list) else ():
+                    for asked in effect.get("asks", ()):
                         await follow(asked, job)
                     return fail() if "fails" in effect else effect["returns"]
 
                 observed["results"].append(await job.step(name, run))
+            case {"effect": str(name), **replies}:
+
+                async def reply(call: str, *reserved: str | None) -> Any:
+                    observed["effects"].append(" ".join(filter(None, (call, *reserved))))
+                    for asked in replies.get("asks", ()):
+                        await follow(asked, job)
+                    match replies[call]:
+                        case {"result": result, **receipt}:
+                            return EffectApplied(result, **receipt)
+                        case {"unknown": True, **receipt}:
+                            return EffectUnknown(**receipt)
+                        case word:
+                            return word
+
+                observed["results"].append(await job.step_external(name, partial(reply, "lookup"), partial(reply, "dispatch")))
             case {"sleep": str(duration)}:
-                await job.sleep(span(duration))
+                try:
+                    await job.sleep(span(duration))
+                except asyncio.CancelledError as suspended:
+                    observed["reasons"].append(str(suspended))
+                    raise
             case {"wait": str(name), "timeout": str(timeout)}:
                 try:
                     observed["results"].append({"signal": await job.wait(name, timeout=span(timeout))})
@@ -232,8 +295,8 @@ def test_the_worker_keeps_the_contract(tmp_path: Path, caplog: pytest.LogCapture
         match answer:
             case {"outcome": outcome, **lease}:
                 return {"complete": {**lease, "outcome": OUTCOMES[outcome]}}
-            case {"failed": {"reason": reason, **call}}:
-                return {"failed": {**call, "reason": RAISED.get(reason, reason)}}
+            case {"end": {"failure": {"reason": reason}, **call}}:
+                return {"end": {**call, "failure": {"reason": RAISED.get(reason, reason)}}}
             case _:
                 return answer
 
@@ -261,8 +324,8 @@ def test_a_lost_commit_reply_recovers_the_transaction_without_repeating_writes(n
     opening, reservation, *_, recovery, shutdown = exchange["turns"]
     delivery = opening["engine"][0]["work"]
     lease = delivery["id"], delivery["delivery"]
-    identity = reservation["engine"][0]["recorded"].get("step")
-    result = recovery["engine"][0]["recorded"]["result"]
+    identity = reservation["engine"][0]["answer"]["value"]["opened"]["key"] if name == "step" else None
+    result = recovery["engine"][0]["answer"]["value"]["recorded"]
     pending: dict[tuple[str, str], dict[str | None, object]] = {}
     ledger: dict[tuple[str, str], dict[str | None, object]] = {}
     write = AsyncMock(return_value=(result,))
@@ -278,13 +341,13 @@ def test_a_lost_commit_reply_recovers_the_transaction_without_repeating_writes(n
     turns = iter(exchange["turns"])
 
     def respond(line: bytes) -> None:
-        if "decoded" in json.loads(line):
+        if "end" in json.loads(line):
             return
         turn = next(turns)
         (message,) = turn["engine"]
         worker.stdin.is_closing.return_value = turn is shutdown
-        if turn is recovery:
-            message = {"recorded": {**message["recorded"], "result": ledger[lease][identity]}}
+        if turn is recovery and identity is not None:
+            message = {"answer": {**message["answer"], "value": {"recorded": ledger[lease][identity]}}}
         incoming.put_nowait(json.dumps(message).encode() + b"\n")
 
     def execute(statement: str, parameters: tuple[Any, ...]) -> object:
@@ -322,12 +385,26 @@ def test_a_lost_commit_reply_recovers_the_transaction_without_repeating_writes(n
     assert [json.loads(sent.args[0]) for sent in worker.stdin.write.call_args_list[1:]] == [reply for turn in exchange["turns"] for reply in turn["worker"]]
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(CommitUnknownError("a", "a1"), id="commit"),
+        pytest.param(EffectUnknownError("charge-1", "receipt-1"), id="effect"),
+        pytest.param(OperationError("apply", os.EX_TEMPFAIL, "no reply", {"id": "0198c0de-6f1a-7c3e-9b2d-5a4f3e2d1c0b"}), id="operation"),
+    ],
+)
+def test_a_failure_from_another_process_still_identifies_what_to_recover(error: Exception) -> None:
+    """Carry each uncertain outcome over a process boundary, as a process pool does."""
+    received = ForkingPickler.loads(ForkingPickler.dumps(error))
+
+    assert (type(received), vars(received), str(received)) == (type(error), vars(error), str(error))
+
+
 def test_a_lost_delivery_during_commit_recovery_keeps_both_causes(tmp_path: Path, connection: MagicMock) -> None:
     """Lose the lease after sending the readback for an interrupted commit."""
-    opening, check, recovery, shutdown = CONTRACT["transactions"]["completion"]["turns"]
+    opening, check, _, shutdown = CONTRACT["transactions"]["completion"]["turns"]
     delivery = opening["engine"][0]["work"]
-    cancel = {"cancel": {"delivery": delivery["delivery"], "reason": "lost"}}
-    turns = [opening, check, {**recovery, "engine": [cancel]}, shutdown]
+    turns = [opening, check, {"engine": [{"revoke": {"delivery": delivery["delivery"], "reason": "lost"}}], "worker": []}, shutdown]
     interrupted = ConnectionError()
     connection.transaction.return_value.__aexit__.side_effect = interrupted
     unknown: list[CommitUnknownError] = []
@@ -358,7 +435,7 @@ def test_a_lost_delivery_during_commit_recovery_keeps_both_causes(tmp_path: Path
 )
 def test_a_delivery_cannot_complete_without_a_commit(tmp_path: Path, savepoint: str | None, status: AsyncTransaction.Status, connection: MagicMock) -> None:
     """Reject a nested transaction and a transaction that exits without sending COMMIT."""
-    turns = [{"engine": [DELIVERED], "worker": [None]}, {"engine": [{"recorded": {"delivery": "a1", "request": 1}}], "worker": [None]}, {"engine": ["shutdown"], "worker": []}]
+    turns = [{"engine": [DELIVERED], "worker": [None]}, {"engine": opened(1), "worker": [None, None]}, {"engine": ["shutdown"], "worker": []}]
     scope = connection.transaction.return_value
     transaction = scope.__aenter__.return_value
     transaction.savepoint_name = savepoint
@@ -375,55 +452,62 @@ def test_a_delivery_cannot_complete_without_a_commit(tmp_path: Path, savepoint: 
     asyncio.run(working(scripted(tmp_path, turns=turns), handler, asyncio.Event()))
 
     assert write.await_args_list == ([call(connection)] if savepoint is None else [])
-    assert answers(tmp_path)[-1] == [{"complete": {"id": "a", "delivery": "a1", "outcome": OUTCOMES["cancelled"]}}]
+    failure, settled = answers(tmp_path)[-1]
+    assert "failure" in failure["end"]
+    assert settled == completed("completed")
+
+
+class UnreadStepsError(DatabaseError):
+    """Refusal of a run that no longer reads what it recorded."""
+
+    sqlstate = "JB004"
+
+
+def test_a_changed_workflow_is_told_by_its_state_under_the_error_of_an_orm(tmp_path: Path, connection: MagicMock) -> None:
+    """Refuse the completion with an error that the app's driver wraps in its own."""
+    turns = [{"engine": [DELIVERED], "worker": [None]}, {"engine": opened(1), "worker": [None, None]}, {"engine": ["shutdown"], "worker": []}]
+
+    def execute(statement: str, _: tuple[str, ...]) -> object:
+        if statement.startswith("SELECT jobs.complete"):
+            raise RuntimeError("flush failed") from UnreadStepsError("unread steps")
+        return DEFAULT
+
+    connection.cursor.return_value.__aenter__.return_value.execute.side_effect = execute
+
+    async def handler(job: Job) -> None:
+        with suppress(RuntimeError):
+            await job.complete_in_transaction(connection, AsyncMock())
+
+    asyncio.run(working(scripted(tmp_path, turns=turns), handler, asyncio.Event()))
+
+    assert answers(tmp_path)[-1] == [ended(1, failure={"reason": "RuntimeError: flush failed", "code": "JB004"}), completed("completed")]
+
+
+@pytest.mark.parametrize(
+    ("refusal", "lookups"),
+    [pytest.param(UniqueViolation("commit failed"), [], id="refused"), pytest.param(AdminShutdown("commit failed"), [called(1, "read")], id="server-stopped")],
+)
+def test_a_commit_is_looked_up_unless_postgresql_refused_it(tmp_path: Path, connection: MagicMock, refusal: DatabaseError, lookups: list[object]) -> None:
+    """Fail a commit with the state of a constraint or of a server that stops."""
+    looked_up = [{"engine": opened(1), "worker": lookups}] if lookups else []
+    turns = [{"engine": [DELIVERED], "worker": [None]}, *looked_up, {"engine": opened(1), "worker": [None, None]}, {"engine": ["shutdown"], "worker": []}]
+    connection.transaction.return_value.__aexit__.side_effect = refusal
+    raised: list[DatabaseError] = []
+
+    async def handler(job: Job) -> None:
+        try:
+            await job.complete_in_transaction(connection, AsyncMock())
+        except DatabaseError as failure:
+            raised.append(failure)
+
+    asyncio.run(working(scripted(tmp_path, turns=turns), handler, asyncio.Event()))
+
+    assert raised == [refusal]
+    assert answers(tmp_path)[2:-1] == [[lookup] for lookup in lookups]
+    assert answers(tmp_path)[-1][-1] == completed("completed")
 
 
 # --- [EXTERNAL_EFFECTS]
-
-
-def test_an_interrupted_charge_is_looked_up_by_its_reserved_key_and_receipt(tmp_path: Path) -> None:
-    """Read the supplier outcome without dispatching a second charge."""
-    exchange = CONTRACT["external"]["recovered"]
-    reservation = exchange["turns"][1]["engine"][0]["recorded"]["effect"]
-    lookup = AsyncMock(return_value=EffectApplied({"amount": 7}))
-    charge = AsyncMock()
-    seen: list[int] = []
-
-    async def handler(job: Job) -> None:
-        seen.append(await job.step_external("charge", lookup, charge, decode=charge_amount))
-
-    asyncio.run(working(scripted(tmp_path, **exchange), handler, asyncio.Event()))
-
-    lookup.assert_awaited_once_with(reservation["key"], reservation["receipt"])
-    charge.assert_not_awaited()
-    assert seen == [result["amount"] for result in exchange["results"]]
-    assert answers(tmp_path)[1:] == [turn["worker"] for turn in exchange["turns"] if turn["worker"]]
-
-
-@pytest.mark.parametrize("shutdown", [pytest.param(asyncio.Event(), id="event"), pytest.param(None, id="sigterm")])
-def test_a_drain_during_lookup_prevents_a_second_charge(tmp_path: Path, shutdown: asyncio.Event | None) -> None:
-    """Begin draining while the supplier is looking for a previous request."""
-    opened, reserved, _, finished = CONTRACT["external"]["recovered"]["turns"]
-    turns = [opened, {**reserved, "worker": [None, None, None]}, finished]
-    charge = AsyncMock(return_value=EffectUnknown())
-
-    def lookup(_: str, _receipt: str | None) -> Literal["absent"]:
-        if shutdown is None:
-            signal.raise_signal(signal.SIGTERM)
-        else:
-            shutdown.set()
-        return "absent"
-
-    async def handler(job: Job) -> Retry:
-        with pytest.raises(EffectUnknownError) as error:
-            await job.step_external("charge", AsyncMock(side_effect=lookup), charge)
-        assert isinstance(error.value.__cause__, asyncio.CancelledError)
-        return Retry()
-
-    asyncio.run(working(scripted(tmp_path, turns=turns), handler, shutdown))
-
-    charge.assert_not_awaited()
-    assert [reply["complete"]["outcome"] for reply in answers(tmp_path)[-1] if "complete" in reply] == [OUTCOMES["cancelled"]]
 
 
 def test_an_applied_charge_keeps_its_receipt_when_the_delivery_expires(tmp_path: Path) -> None:
@@ -431,8 +515,9 @@ def test_an_applied_charge_keeps_its_receipt_when_the_delivery_expires(tmp_path:
     reservation = {"key": "payment", "unknown": False}
     turns = [
         {"engine": [DELIVERED], "worker": [None]},
-        {"engine": [{"recorded": {"delivery": "a1", "request": 1, "step": reservation["key"], "effect": reservation}}], "worker": ["shutdown"]},
-        {"engine": [{"cancel": {"delivery": "a1", "reason": "lost"}}], "worker": [None]},
+        {"engine": answered({"opened": reservation}, 1), "worker": [None]},
+        {"engine": answered({"opened": reservation}, 1), "worker": ["shutdown"]},
+        {"engine": [{"revoke": {"delivery": "a1", "reason": "lost"}}], "worker": []},
         {"engine": ["shutdown"], "worker": []},
     ]
     shutdown = asyncio.Event()
@@ -456,18 +541,17 @@ def test_an_applied_charge_keeps_its_receipt_when_the_delivery_expires(tmp_path:
     (failure,) = failures
     assert (failure.key, failure.receipt) == (reservation["key"], applied.receipt)
     assert isinstance(failure.__cause__, asyncio.CancelledError)
-    assert answers(tmp_path)[-1] == [{"complete": {"id": "a", "delivery": "a1", "outcome": OUTCOMES["cancelled"]}}]
 
 
 @pytest.mark.parametrize("outcome", [pytest.param(EffectUnknown("ch_1"), id="unknown"), pytest.param(EffectApplied(object(), "ch_1"), id="unencodable")])
 def test_an_uncertain_nested_charge_saves_its_receipt_before_failing(tmp_path: Path, outcome: EffectOutcome[object]) -> None:
     """Keep the parent and request identity when sending a receipt without a result."""
-    reservation = {"delivery": "a1", "request": 2, "step": "payment"}
     turns = [
         {"engine": [DELIVERED], "worker": [None]},
-        {"engine": recorded(1), "worker": [None]},
-        {"engine": [{"recorded": {**reservation, "effect": {"key": "payment", "unknown": False}}}], "worker": [None]},
-        {"engine": [{"recorded": {**reservation, "effect": {"key": "payment", "unknown": True, "receipt": "ch_1"}}}], "worker": [None, None, None]},
+        {"engine": opened(1), "worker": [None]},
+        {"engine": answered({"opened": {"key": "payment", "unknown": False}}, 2), "worker": [None]},
+        {"engine": answered({"opened": {"key": "payment", "unknown": False}}, 2), "worker": [None]},
+        {"engine": answered({"opened": {"key": "payment", "unknown": True, "receipt": "ch_1"}}, 2), "worker": [None, None, None]},
         {"engine": ["shutdown"], "worker": []},
     ]
     lookup = AsyncMock()
@@ -483,10 +567,9 @@ def test_an_uncertain_nested_charge_saves_its_receipt_before_failing(tmp_path: P
 
     lookup.assert_not_awaited()
     charge.assert_awaited_once_with("payment")
-    asked = {"delivery": "a1", "request": 2, "within": 1, "operation": {"kind": "step", "name": "charge"}, "external": True}
     replies = answers(tmp_path)
-    assert replies[2:4] == [[{"ask": asked}], [{"ask": {**asked, "receipt": "ch_1"}}]]
-    assert replies[-1][-1] == {"complete": {"id": "a", "delivery": "a1", "outcome": OUTCOMES["cancelled"]}}
+    assert replies[2:5] == [[called(2, {"open": {"within": 1, "operation": {"effect": {"name": "charge"}}}})], [called(2, "prepare")], [called(2, {"record": {"receipt": "ch_1"}})]]
+    assert replies[-1][-1] == completed(OUTCOMES["cancelled"])
 
 
 # --- [CANCELLATION]
@@ -496,7 +579,7 @@ def test_an_uncertain_nested_charge_saves_its_receipt_before_failing(tmp_path: P
     ("requests", "reply", "status"),
     [
         pytest.param(2, [], None, id="same-turn"),
-        pytest.param(1, [{"cancel": {"delivery": "a1", "reason": "shutdown"}}], None, id="during-drain"),
+        pytest.param(1, [{"revoke": {"delivery": "a1", "reason": "shutdown"}}], None, id="during-drain"),
         pytest.param(1, ["shutdown"], None, id="after-acknowledgement"),
         pytest.param(1, [{"cancel": {"delivery": "a1", "reason": "timeout"}}, "shutdown"], 75, id="after-exit"),
     ],
@@ -534,7 +617,7 @@ def test_a_second_cancellation_stops_the_engine_waits_for_cleanup_and_keeps_an_e
 
 def test_the_first_sigterm_drains_and_leaves_the_second_to_the_program(tmp_path: Path) -> None:
     """Keep a late worker from reopening delivery while the first handler drains."""
-    turns = [{"engine": [DELIVERED], "worker": ["shutdown"]}, {"engine": [{"cancel": {"delivery": "a1", "reason": "shutdown"}}], "worker": [None]}, {"engine": ["shutdown"], "worker": []}]
+    turns = [{"engine": [DELIVERED], "worker": ["shutdown"]}, {"engine": [{"revoke": {"delivery": "a1", "reason": "shutdown"}}, "shutdown"], "worker": []}]
     left: list[object] = []
     late = MagicMock(spec=Engine)
     late.start_async.side_effect = FileNotFoundError
@@ -551,7 +634,7 @@ def test_the_first_sigterm_drains_and_leaves_the_second_to_the_program(tmp_path:
 
     late.start_async.assert_not_awaited()
     assert left == [signal.SIG_DFL]
-    assert answers(tmp_path)[1:] == [["shutdown"], [{"complete": {"id": "a", "delivery": "a1", "outcome": OUTCOMES["cancelled"]}}]]
+    assert answers(tmp_path)[1:] == [["shutdown"]]
     with pytest.raises(FileNotFoundError):
         asyncio.run(working(late, AsyncMock()))
 
@@ -562,7 +645,7 @@ def test_the_first_sigterm_drains_and_leaves_the_second_to_the_program(tmp_path:
 @pytest.mark.parametrize(("outcome", "sent"), [pytest.param(None, "completed", id="completes"), pytest.param(Failed(), OUTCOMES["rejected"], id="fails")])
 def test_a_handler_that_passes_over_a_failed_step_leaves_the_verdict_to_the_engine(tmp_path: Path, outcome: Failed | None, sent: object) -> None:
     """Return from a handler as if the step had passed."""
-    turns = [{"engine": [DELIVERED], "worker": [None]}, {"engine": recorded(1), "worker": [None, None]}, {"engine": ["shutdown"], "worker": []}]
+    turns = [{"engine": [DELIVERED], "worker": [None]}, {"engine": opened(1), "worker": [None, None]}, {"engine": ["shutdown"], "worker": []}]
 
     async def handler(job: Job) -> Failed | None:
         with suppress(ConnectionRefusedError):
@@ -571,7 +654,7 @@ def test_a_handler_that_passes_over_a_failed_step_leaves_the_verdict_to_the_engi
 
     asyncio.run(working(scripted(tmp_path, turns=turns), handler, asyncio.Event()))
 
-    assert answers(tmp_path)[-1] == [{"failed": {"delivery": "a1", "request": 1, "reason": RAISED["failed"]}}, {"complete": {"id": "a", "delivery": "a1", "outcome": sent}}]
+    assert answers(tmp_path)[-1] == [ended(1, failure={"reason": RAISED["failed"]}), completed(sent)]
 
 
 def test_a_call_the_handler_gives_up_is_a_failed_one(tmp_path: Path) -> None:
@@ -586,42 +669,13 @@ def test_a_call_the_handler_gives_up_is_a_failed_one(tmp_path: Path) -> None:
 
     asyncio.run(working(scripted(tmp_path, turns=turns), handler, asyncio.Event()))
 
-    assert answers(tmp_path)[-1][1:] == [{"failed": {"delivery": "a1", "request": 1}}, {"complete": {"id": "a", "delivery": "a1", "outcome": "completed"}}]
-
-
-@pytest.mark.parametrize(
-    ("envelope", "answer"),
-    [
-        pytest.param("recorded", {"result": None}, id="missing-signal"),
-        pytest.param("recorded", {"step": "approval", "result": "timeout"}, id="opening-with-result"),
-        pytest.param("refused", {"result": "timeout"}, id="refusal-with-result"),
-    ],
-)
-def test_an_unreadable_wait_result_fails_its_request_instead_of_timing_out(tmp_path: Path, envelope: str, answer: Mapping[str, object]) -> None:
-    """Keep a corrupt answer distinct from a signal timeout."""
-    request = {"delivery": DELIVERED["work"]["delivery"], "request": 1}
-    turns = [
-        {"engine": [DELIVERED], "worker": [None]},
-        {"engine": [{envelope: {**request, **answer}}], "worker": [None, None]},
-        {"engine": ["shutdown"], "worker": []},
-    ]
-
-    async def handler(job: Job) -> None:
-        with suppress(TimeoutError):
-            await job.wait("approval", timeout=timedelta(minutes=1))
-
-    asyncio.run(working(scripted(tmp_path, turns=turns), handler, asyncio.Event()))
-
-    failed, completed = answers(tmp_path)[-1]
-    reason = failed["failed"]["reason"]
-    assert failed == {"failed": {**request, "reason": reason}}
-    assert completed["complete"]["outcome"] == {"retry": {"delay": None, "reason": reason}}
+    assert answers(tmp_path)[-1][1:] == [ended(1, failure={}), completed("completed")]
 
 
 def test_a_rejected_replay_fails_the_step_without_repeating_its_effect(tmp_path: Path) -> None:
     """Reject a result from an earlier schema before acknowledging it."""
     stored = [7]
-    turns = [{"engine": [DELIVERED], "worker": [None]}, {"engine": recorded(1, result=stored), "worker": [None, None]}, {"engine": ["shutdown"], "worker": []}]
+    turns = [{"engine": [DELIVERED], "worker": [None]}, {"engine": answered({"recorded": stored}, 1), "worker": [None, None]}, {"engine": ["shutdown"], "worker": []}]
     charge = AsyncMock()
     rejected: list[object] = []
 
@@ -635,28 +689,27 @@ def test_a_rejected_replay_fails_the_step_without_repeating_its_effect(tmp_path:
     asyncio.run(working(scripted(tmp_path, turns=turns), handler, asyncio.Event()))
 
     charge.assert_not_awaited()
-    (asked,), (failed, completed) = answers(tmp_path)[1:]
-    request = asked["ask"]
+    _, (failed, settled) = answers(tmp_path)[1:]
     assert rejected == [stored]
-    assert failed == {"failed": {"delivery": request["delivery"], "request": request["request"], "reason": completed["complete"]["outcome"]["retry"]["reason"]}}
+    assert failed == ended(1, failure={"reason": settled["complete"]["outcome"]["retry"]["reason"]})
 
 
 def test_each_call_is_asked_for_as_the_handler_makes_it_and_the_end_waits_for_all(tmp_path: Path) -> None:
     """Gather an outer step with two inner ones, a step beside it, and a sleep."""
 
-    def asked(request: int, name: str, **terms: object) -> object:
-        return {"ask": {"delivery": "a1", "request": request, "operation": {"kind": "step", "name": name}, **terms}}
+    def opening(request: int, name: str, **within: int) -> object:
+        return called(request, {"open": {**within, "operation": {"step": {"name": name}}}})
 
-    def decoded(*requests: int) -> list[object]:
-        return [{"decoded": {"delivery": "a1", "request": request}} for request in requests]
+    def recording(request: int, result: object) -> object:
+        return called(request, {"record": {"result": result}})
 
     turns: list[tuple[list[object], list[object]]] = [
-        ([DELIVERED], [asked(1, "order"), asked(2, "audit"), {"ask": {"delivery": "a1", "request": 3, "operation": {"kind": "sleep", "name": "sleep"}, "delay": "1000000us"}}]),
-        (recorded(1), [asked(4, "mail", within=1), asked(5, "charge", within=1)]),
-        (recorded(5), [asked(5, "charge", within=1, result="charge")]),
-        (recorded(4, 2), [asked(4, "mail", within=1, result="mail"), asked(2, "audit", result="audit")]),
-        (recorded(5, 4, 2, result=7), [*decoded(5, 4, 2), asked(1, "order", result=[7, 7])]),
-        (recorded(1, 3, result=True), [*decoded(1, 3), {"complete": {"id": "a", "delivery": "a1", "outcome": "completed"}}]),
+        ([DELIVERED], [opening(1, "order"), opening(2, "audit"), called(3, {"open": {"operation": {"sleep": {"duration": "1000000us"}}}})]),
+        (opened(1), [opening(4, "mail", within=1), opening(5, "charge", within=1)]),
+        (opened(5), [recording(5, "charge")]),
+        (opened(4, 2), [recording(4, "mail"), recording(2, "audit")]),
+        (answered({"recorded": 7}, 5, 4, 2), [ended(5), ended(4), ended(2), recording(1, [7, 7])]),
+        (answered({"recorded": True}, 1, 3), [ended(1), ended(3), completed("completed")]),
         (["shutdown"], []),
     ]
 
@@ -676,8 +729,8 @@ def test_a_failure_leaves_the_step_beside_it_time_to_be_recorded(tmp_path: Path)
     """Fail one of two steps while the other still runs."""
     turns = [
         {"engine": [DELIVERED], "worker": [None, None]},
-        {"engine": recorded(1, 2), "worker": [None, None]},
-        {"engine": recorded(2, result=None), "worker": [None, None]},
+        {"engine": opened(1, 2), "worker": [None, None]},
+        {"engine": answered({"recorded": None}, 2), "worker": [None, None]},
         {"engine": ["shutdown"], "worker": []},
     ]
 
@@ -695,8 +748,8 @@ def test_a_failure_leaves_the_step_beside_it_time_to_be_recorded(tmp_path: Path)
     asyncio.run(working(scripted(tmp_path, turns=turns), handler, asyncio.Event()))
 
     assert answers(tmp_path)[2:] == [
-        [{"failed": {"delivery": "a1", "request": 1, "reason": RAISED["failed"]}}, {"ask": {"delivery": "a1", "request": 2, "operation": {"kind": "step", "name": "mail"}, "result": None}}],
-        [{"decoded": {"delivery": "a1", "request": 2}}, {"complete": {"id": "a", "delivery": "a1", "outcome": OUTCOMES["failed"]}}],
+        [ended(1, failure={"reason": RAISED["failed"]}), called(2, {"record": {"result": None}})],
+        [ended(2), completed(OUTCOMES["failed"])],
     ]
 
 
@@ -707,7 +760,8 @@ def test_a_consumer_reads_a_stream_with_the_group_of_its_app(tmp_path: Path, pos
     engine = scripted(tmp_path, turns=[{"engine": [record], "worker": [None]}, {"engine": ["shutdown"], "worker": []}])
     handler = AsyncMock(return_value=None)
 
-    asyncio.run(subscribe(Stream(**CONTRACT["opening"]["source"]), "thumbnails", handler, position=position, engine=engine, shutdown=asyncio.Event()))
+    stream = Stream(store="postgres", tls=False, app="media", **CONTRACT["opening"]["source"])
+    asyncio.run(subscribe(stream, "thumbnails", handler, position=position, engine=engine, shutdown=asyncio.Event()))
 
     (delivery,) = handler.await_args_list
     (job,) = delivery.args

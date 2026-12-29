@@ -1,0 +1,22 @@
+lock-version = "1.0"
+created-by = "uv"
+requires-python = ">=3.14"
+dependency-groups = ["dev"]
+default-groups = []
+
+[[packages]]
+name = "geo"
+directory = { path = "../../geo", editable = false }
+
+[[packages]]
+name = "iniconfig"
+version = "2.3.1"
+index = "https://pypi.org/simple"
+wheels = [{ url = "https://files.pythonhosted.org/packages/56/43/4ca9e49d27a1fcf6bece6f6aec0ea46bb9112489b93d4b688fb415457bdb/iniconfig-2.3.1-py3-none-any.whl", upload-time = 2026-10-06T22:48:36Z, size = 7552, hashes = { sha256 = "9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7" } }]
+
+[[packages]]
+name = "pluggy"
+version = "1.7.0"
+marker = "'dev' in dependency_groups"
+index = "https://pypi.org/simple"
+wheels = [{ url = "https://files.pythonhosted.org/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl", upload-time = 2026-10-15T09:50:56Z, size = 27082, hashes = { sha256 = "7dd7b0d8832ba3cb632c306926ded123429211b83641b35dc5c41ad2d34f9bec" } }]

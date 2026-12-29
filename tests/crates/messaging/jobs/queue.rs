@@ -50,13 +50,14 @@ async fn cancellation_keeps_the_charge_receipt_without_pinning_an_expired_signal
     let next = queue.send(NewJob::new(&8)?);
     let worker = queue.worker(worker_config());
     let job = work(&worker).await?;
-    assert_matches!(worker.wait(&job.lease, "approval", seconds(30)).await?, None);
+    let suspended = job.envelope().lease;
+    assert_matches!(job.wait("approval", seconds(30)).await?, None);
     assert_eq!(queue.signal("approval".to_owned(), &true)?, 1);
     let resumed = work(&worker).await?;
-    assert_eq!(resumed.lease.id, next);
-    assert_matches!(worker.complete(job.lease.completion(Outcome::Completed)).await, Err(JobsError::LeaseLost { id, delivery }) if id == next && delivery == job.lease.delivery);
-    assert_matches!(worker.wait(&resumed.lease, "approval", seconds(30)).await?, Some(SignalResult::Signal(payload)) if decode::<bool>(payload.get())?);
-    worker.complete(resumed.lease.completion(Outcome::Completed)).await?;
+    assert_eq!(resumed.envelope().lease.id, next);
+    assert_matches!(job.complete(Outcome::Completed).await, Err(JobsError::LeaseLost { id, delivery }) if id == next && delivery == suspended.delivery);
+    assert_matches!(resumed.wait("approval", seconds(30)).await?, Some(SignalResult::Signal(payload)) if decode::<bool>(payload.get())?);
+    resumed.complete(Outcome::Completed).await?;
     worker.close().await?;
     Ok(())
 }
@@ -69,8 +70,8 @@ async fn replay_starts_a_fresh_key_window_when_the_job_ends_again() -> Result<()
     let worker = queue.worker(worker_config());
     let finish = async |outcome| {
         let job = work(&worker).await?;
-        assert_eq!(job.lease.id, id);
-        Ok::<_, Failed>(worker.complete(job.lease.completion(outcome)).await?)
+        assert_eq!(job.envelope().lease.id, id);
+        Ok::<_, Failed>(job.complete(outcome).await?)
     };
     finish(Outcome::Failed { reason: None }).await?;
     advance(window.get() / 2).await;

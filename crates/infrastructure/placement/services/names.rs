@@ -16,13 +16,19 @@ use crate::catalog::{instance, interface};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NativeNames {
+    pub prefix: Option<Name>,
     pub instances: BTreeMap<Address, Name>,
     pub resources: BTreeMap<Address, String>,
+    pub retained: BTreeMap<Name, ServiceKind>,
 }
 
 impl NativeNames {
     #[must_use]
-    pub fn resource(&self, owner: &Address, category: ServiceKind) -> String { self.resources.get(owner).cloned().unwrap_or_else(|| resource_name(owner, category)) }
+    pub fn resource(&self, owner: &Address, category: ServiceKind) -> String { self.resources.get(owner).cloned().unwrap_or_else(|| self.derived(owner, category)) }
+
+    fn derived(&self, owner: &Address, category: ServiceKind) -> String {
+        self.prefix.iter().map(ToString::to_string).chain([resource_name(owner, category)]).join(&interface(category).separator.to_string())
+    }
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
@@ -64,8 +70,6 @@ fn invalid_identifiers<P: ServicePlacement>(instance: &Instance<P>, share: &Shar
     let own = if matches!(share.kind, ShareKind::Bucket(_)) { object } else { share.native_name.as_str() };
     let reserved = match (instance.placed.provider(), &share.kind) {
         (Some(HostedService::AwsObjectStorage(_)), _) if share.origin == Origin::Create && aws::reserves_bucket_name(own) => Some(format!("Amazon S3 reserves the bucket name `{own}`")),
-        (_, ShareKind::Database { .. }) if matches!(object, "." | "..") || object.contains(['/', '?', '#', '\t', '\n', '\r']) =>
-            Some(format!("connection URLs cannot name the database {object:?}, because clients read `/`, `?`, `#`, line breaks and lone dots there in different ways")),
         (None, ShareKind::Database { .. }) if object == POOLER => Some(format!("pool URLs cannot name the database `{object}`, because PgBouncer opens its console under that name")),
         _ => None,
     };

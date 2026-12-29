@@ -1,278 +1,280 @@
 # [PYTHON]
 
-Python 3.15 is the minimum version in the [SDK manifest](../../sdks/python/zirbana/pyproject.toml). Keep every module a client imports compatible with that version. Each app selects its own interpreter through its [build inputs](../design/builds.md#01-sources).
+CPython, `ty` and `ruff` as this repository's code meets them. The SDK, its tests and the definitions that import it run on Python 3.15. [Functional Python](../functional/Python.md) lists the older forms for modules that run on an app's own interpreter.
 
-Use [SDK architecture](../architecture/Python.md) for packages and generated files and [functional Python](../functional/Python.md) for decisions and effects.
+Use functional Python for the form to give code, and [architecture](../architecture/Python.md) for modules, exports and generated files.
 
 ## [01]-[IMPORTS]
 
-Python puts a module in `sys.modules` before running its body. During an import cycle, another module can see the partial namespace. Put shared declarations in a module that either caller can import independently.
+[`lazy`](https://docs.python.org/3.15/reference/simple_stmts.html#lazy-imports) binds a proxy and loads the module when code first reads the name. Programs without the optional packages must still import the SDK, so check what reads each lazy name while a module loads.
 
-By default, [lazy imports](https://docs.python.org/3.15/reference/simple_stmts.html#the-import-statement) defer loading until code reads an imported name. In [jobs.py][jobs], callers can import the handler types without installing Psycopg. Sending a message requires the driver.
+| [INDEX] | [LOADS_THE_MODULE]                                            | [STAYS_LAZY]                                                      |
+| :-----: | :------------------------------------------------------------ | :---------------------------------------------------------------- |
+|  [01]   | Field of a `@dataclass`, also `ClassVar`, `InitVar` or quoted | Annotation in a plain class, an `Enum` or a plain subclass        |
+|  [02]   | Field of a `NamedTuple` or `TypedDict`                        | Same field in quotes                                              |
+|  [03]   | Attribute of a `Protocol`                                     | Property or method of a `Protocol`                                |
+|  [04]   | Base class and its type arguments                             | Bound or default of a type parameter, value of a `type` statement |
+|  [05]   | Decorator, default argument, module constant                  | Annotations of a function, also under `cache` or `wraps`          |
+|  [06]   | `inspect.signature`, `get_type_hints`, `get_annotations`      | `dir` and `vars` of the module                                    |
+|  [07]   | `from <module> import <Name>` of a name lazy there            | `lazy from <module> import <Name>`                                |
 
-- Write `lazy import module` or `lazy from module import Name` at module scope, outside functions, classes and `try` statements
-- With `lazy from`, reading one name can leave the other names unresolved
-- Base classes, decorators, ordinary defaults and module constants read their inputs during import
-- Reading annotations can trigger a lazy import and raise `ImportError` for a missing dependency
-- Keep process-wide import policy with the program that owns startup
+`@dataclass` evaluates the annotations of its class to tell fields from class variables. One lazy type in a field therefore loads its module with every import of the class. Name such a type in a `type` statement and annotate the field with it (`type Follow = RunFollow | None`). The field then holds the alias, and its value loads the module when something asks for it.
 
-Use [`importlib.metadata`](https://docs.python.org/3.15/library/importlib.metadata.html) for the installed distribution. Its file list can be missing. Resolve recorded files with `PackagePath.locate()`. A distribution can put a script outside the package folder.
+- Missing packages raise `ModuleNotFoundError` at each read of the name, also from `hasattr(module, "<Name>")`
+- Python searches for the module at that read, with the `sys.path` of the moment
+- `"<package>" in sys.modules` tells whether the program already uses a package, and loads nothing
+- Import a name that annotations alone read with `lazy`. `if TYPE_CHECKING:` around the import does no more
+- `python -X importtime=2 -c "import <module>"` lists what an import loads. Workers pay for each line of it
+- `python -m <package>.<module>` runs the package's `__init__.py` first and puts the working directory on `sys.path`, unless given `-P`
+- That module is `__main__` in `sys.modules`. Importing it by its own name runs the body again and makes second copies of its classes
+- `importlib.metadata.distribution(<name>).files` is `None` when the installer kept no record. `PackagePath.locate()` gives the path of a file
 
-## [02]-[EVALUATION]
+## [02]-[PATTERNS]
 
-Python evaluates expressions from left to right. The timing of a read matters when a callback, an iterator or a second task can change the value.
+`match` tries its cases in order, by the rules of the [reference](https://docs.python.org/3.15/reference/compound_stmts.html#the-match-statement).
 
-- Defaults evaluate once per function definition. Use a dataclass `default_factory` for a fresh value at each construction
-- Chained comparisons stop at the first false comparison. In `low <= read() < high`, Python calls `read` once
-- Closures look up captured variables at call time. Bind the current value with `partial` when each callback needs its own key
-- Generator expressions evaluate the first iterable immediately. Later expressions can fail after the enclosing function returns
-- Within a class body, a comprehension can read class names in its outermost iterable. Its inner scope cannot resolve them as class attributes
-- Assignment expressions in comprehensions bind names in the enclosing scope. Empty input can leave a name unbound
-
-[Comprehension unpacking](https://docs.python.org/3.15/whatsnew/3.15.html) flattens one level. `[*rows for rows in pages]` collects the rows. `(*rows for rows in pages)` produces a generator. `{**fields for fields in layers}` keeps the last value for each key at the position of the first occurrence. Passing a key twice in a function call with `**` raises `TypeError`.
-
-### [02.1]-[CALLS]
-
-[Function tools](https://docs.python.org/3.15/library/functools.html) change which arguments reach a callable and when its body runs.
-
-- `partial` binds positional arguments from the left. A `Placeholder` leaves a positional slot for a later call
-- For an instance method, `partialmethod` binds the receiver before the supplied arguments
-- `wraps` sets `__wrapped__` for inspection. At runtime the wrapper's own signature governs argument binding
-- `singledispatch` selects an implementation by the first argument's runtime class. Register `list` for lists of any element type
-- Caches retain arguments (including the instance for a method) and results. Concurrent misses for the same key can each call the function
-- Caching an async function would reuse the coroutine itself. A coroutine object can complete only once
-
-### [02.2]-[PATTERNS]
-
-[Patterns](https://docs.python.org/3.15/reference/compound_stmts.html#the-match-statement) run in source order. A matching pattern binds names before its guard runs. Read the bindings in the selected case, since a failed match can leave some names assigned.
-
-- In `case name:`, Python binds the value to `name`. The wildcard `_` matches without binding
-- Dotted names compare by equality. Python matches `None`, `True` and `False` by identity
-- `case int()` accepts booleans. Match `bool()` first when booleans need their own case
-- Mapping patterns allow extra keys. They use `get(key, default)` so a missing key in a `defaultdict` stays absent
-- Sequence patterns exclude `str`, `bytes` and `bytearray`. In `[first, *rest]`, Python binds `rest` to a list of the remaining items
-- Class patterns use `isinstance` and attribute reads. Properties and descriptors can run during the match
-- Alternatives joined by `|` must bind the same names. A guard applies after one alternative matches
+- `case {}` accepts every mapping, and `case []` the empty sequence alone
+- `case dict()` misses a `frozendict` and a `MappingProxyType`, which `case {**rows}` accepts
+- `case int()` accepts `True`. Put `case bool()` before it where they differ
+- Sequence patterns refuse `str`, `bytes` and `bytearray`. A starred name binds a new `list`, and `**rows` a new `dict`
+- Class patterns read attributes, so properties run. Keyword-only fields have no position and match by name
 
 ## [03]-[TYPES]
 
-Type checkers use the [typing specification](https://typing.python.org/en/latest/spec/index.html) to decide which values a call or assignment accepts. Annotations alone leave runtime values unchanged.
+`ty` checks this repository with every rule as an error and stricter [settings](https://docs.astral.sh/ty/reference/configuration/), in the root `pyproject.toml`. Return types are inferred where none is stated, and a test proves this much:
 
-### [03.1]-[PARAMETERS]
+| [INDEX] | [TEST]                                               | [TYPE_AFTERWARDS]                                                 |
+| :-----: | :--------------------------------------------------- | :---------------------------------------------------------------- |
+|  [01]   | `isinstance(value, dict)`, `case dict() as rows`     | Dictionary of unknown keys, whose `rows[key]` is refused          |
+|  [02]   | `case {**rows}`, `case [*rows]`                      | `dict[object, object]`, `list[object]`                            |
+|  [03]   | `case {"id": str(name)}`                             | `name` is `str`, and a union of `TypedDict` classes narrows       |
+|  [04]   | `text == "queued"`, `text in WORDS`, `case "queued"` | `str` as before, since a subclass can compare equal               |
+|  [05]   | Same tests over a `Literal` union or an enum         | That literal or member                                            |
+|  [06]   | `TypeIs[State]` predicate over `get_args`            | `State`, and the other types of the input when it returns `False` |
 
-Use a type parameter for a relationship between inputs and outputs. In [`Engine.invoke`][engine], `Operation[Input, Output]` fixes the argument type and the type in `OperationResult[Output]`. The generated [`Operation`][models] keeps its input invariant and its output covariant. A caller can accept an operation with a more specific output while still requiring the same input type.
+`ty` keeps the narrowed type of an attribute (`self.child`) across an `await`, where another task can write it. Bind the value to a name first.
 
-| [INDEX] | [RELATION]                          | [FORM]                                                   |
-| :-----: | :---------------------------------- | :------------------------------------------------------- |
-|  [01]   | Constrain a type to listed choices  | `[T: (str, bytes)]`, subclasses promote to a listed type |
-|  [02]   | Preserve a subtype                  | `[T: Base]` with a parameter and return type of `T`      |
-|  [03]   | Callable with positional arguments  | `Callable[[Key, Value], Result]`                         |
-|  [04]   | Preserve names and parameter kinds  | `[**P, R]` with `Callable[P, R]`                         |
-|  [05]   | Preserve a positional type sequence | `[*Ts]` with `tuple[*Ts]`                                |
-|  [06]   | Callback with required keywords     | `Protocol` defining `__call__` with those keywords       |
-|  [07]   | Share keywords across functions     | `**options: Unpack[Options]` for a `TypedDict`           |
-|  [08]   | Class that creates instances        | `type[T]`                                                |
-|  [09]   | Type expression including a union   | `TypeForm[T]`                                            |
+### [03.1]-[RULES]
 
-Overloads relate arguments to return types. Both signatures of [`send`][jobs] share one implementation. It returns a receipt for a synchronous connection and a coroutine for an asynchronous connection.
+`ty` leaves these rules off by default. Each refuses a form that runs and can be wrong:
 
-Protocols describe the members a caller uses. Classes can satisfy a protocol without inheriting from it.
+| [INDEX] | [RULE]                              | [REFUSED]                                | [FORM]                                         |
+| :-----: | :---------------------------------- | :--------------------------------------- | :--------------------------------------------- |
+|  [01]   | `unsound-return`                    | `Any` returned as `int`                  | Pattern or `TypeIs` that proves it             |
+|  [02]   | `unsound-assignment`                | `count: int = json.loads(text)`          | `object`, narrowed by the first `match`        |
+|  [03]   | `truthiness-test-of-none-union`     | `if rows` over `Sequence[str] \| None`   | `if rows is not None`                          |
+|  [04]   | `non-exhaustive-match`              | `match` that can end without a case      | Every case, the last one without a guard       |
+|  [05]   | `possibly-unresolved-reference`     | Name bound in one branch, read after it  | Expression that yields the value               |
+|  [06]   | `dynamic-function-decorator-return` | Decorator that returns `Any`             | `[**P, R]` with `Callable[P, R]` in and out    |
+|  [07]   | `redundant-condition-strict`        | Test whose answer the types already give | No test, or `object` where outside data enters |
+|  [08]   | `blanket-ignore-comment`            | `# ty: ignore`                           | Correct code. Tests of misuse name the rule    |
 
-- Mark a protocol member as a property when consumers read it and never assign to it
-- With a `runtime_checkable` protocol, `isinstance` checks for members but cannot establish method signatures or type arguments
-- `Sequence[T]` and `Mapping[K, T]` allow a narrower element or value type. Writable lists and dictionaries are invariant in those types
-- `class Job[Message = object]` sets the default payload type to `object` when callers write `Job` without a type argument
+`ty` counts a guarded case toward coverage only when it can prove the guard, so `if n >= 0` beside `if n < 0` leaves a `match` open.
 
-### [03.2]-[DICTIONARIES]
+### [03.2]-[RELATIONS]
 
-[`TypedDict`](https://docs.python.org/3.15/library/typing.html#typing.TypedDict) describes ordinary dictionaries with known keys. Use class syntax for legal field names. Functional syntax also accepts a wire key such as `"class"` in [`Failure`][models].
+- Constraints (`[T: (str, bytes)]`) return the listed type, so a subclass such as a secret comes back as `str`. A bound (`[T: str]`) keeps it
+- `TypeForm[T]` takes any type expression, unions included, and `type[T]` a class
+- Checkers infer variance from the members that use a parameter. One that no member uses is covariant, also where it stands for an input
+- Give such an input a member that takes it, or state it with `TypeVar`. A member that takes and returns it makes it exact
+- `str` is a `Sequence[str]`. To refuse a lone string, take a `Protocol` whose `__contains__` accepts any `object`, as lists and tuples have it
+- `type Port = int` is `int` to a checker and an object of its own at run time, so a table of parsers can have a row for each
 
-- `total=False` makes fields declared in that body optional. `Required` and `NotRequired` override presence per field
-- `ReadOnly` limits writes through that type. The same object may have other readers and writers
-- `closed=True` excludes unlisted keys from the type. `extra_items=T` describes additional keys of a given type
-- Passing a `TypedDict` class or a parameterized type such as `list[str]` as the second argument to `isinstance` raises `TypeError`
-- `cast` returns the same object. Decode external data or inspect its fields before relying on the declared type
+### [03.3]-[DECLARATIONS]
 
-### [03.3]-[NARROWING]
+- `closed=True` promises that a `TypedDict` has no other keys, so a misspelled keyword in `**options: Unpack[Options]` is an error
+- Class syntax needs identifiers as keys. `TypedDict("Failure", {"class": str})` takes any key, and evaluates its values at once
+- `typing.get_type_hints` adds inherited annotations, and drops `Annotated` and `NotRequired` unless `include_extras=True`
+- `get_origin(Box[int])` is `Box`, the class to call and to give to `fields`. `fields` leaves out every `ClassVar`
+- `sentinel("KEEP")` makes a new object at every call. Bind it once at module level under the same name, which also lets it be pickled
 
-[`TypeIs`](https://docs.python.org/3.15/library/typing.html#typing.TypeIs) describes a predicate that recognizes every member of a narrower type and rejects every other value in the input type. The checker narrows both branches.
+## [04]-[WIRE_VALUES]
+
+Engine and SDK exchange JSON. Python's [codec](https://docs.python.org/3.15/library/json.html) accepts and writes more than JSON allows, and turns some values into others without a word.
+
+| [INDEX] | [VALUE]                        | [CODEC]                                      | [FORM]                                       |
+| :-----: | :----------------------------- | :------------------------------------------- | :------------------------------------------- |
+|  [01]   | `nan`, `inf`                   | Written as `NaN`, which other readers refuse | `allow_nan=False`                            |
+|  [02]   | `1e400`, `NaN` in a document   | Read as `inf` and `nan`                      | `parse_constant`, then `isfinite`            |
+|  [03]   | Whole number of any size       | Exact in both directions, up to 4300 digits  | Range test where the peer reads 64 bits      |
+|  [04]   | `1.0`, `1E2`                   | `float`                                      | Test for `int` refuses them                  |
+|  [05]   | `True` where a number belongs  | Passes `isinstance(value, int)`              | `type(value) is int`, or `case bool()` first |
+|  [06]   | Keys `1` and `"1"`             | Both written as `"1"`                        | Text keys                                    |
+|  [07]   | Name twice in one object       | Last value wins                              | `object_pairs_hook` where it matters         |
+|  [08]   | `tuple`                        | Read back as `list`                          | `array_hook=tuple`                           |
+|  [09]   | `UserList`, `MappingProxyType` | `TypeError`                                  | `default=`, or `list` and `dict` before it   |
+|  [10]   | Lone surrogate (`"\ud800"`)    | Read, and written as an escape others refuse | `errors="backslashreplace"`, or a refusal    |
+|  [11]   | Very deep nesting              | `RecursionError`, which is no `ValueError`   | Both named in the `except` clause            |
+
+With `ensure_ascii=False` a lone surrogate raises `UnicodeEncodeError` at `encode`, which is a `ValueError`. Encode a message before you start what depends on it.
+
+### [04.1]-[TEXT]
+
+- `str.splitlines` also splits at `\x1e`, `\x85` and `\u2028`. `bytes.splitlines` splits at `\n` and `\r`, and stream readers at `\n` alone
+- `json.dumps` without `indent` writes no line break, so one document fits one line whatever its text holds
+- `int` accepts surrounding spaces, `_`, `+` and the digits of every script, and `\d` those digits too. Check a grammar with `fullmatch` and `[0-9]`
+- `re.match(r"[0-9]+$", text)` accepts a final newline, and `fullmatch` does not
+
+### [04.2]-[TIME]
+
+- `delay // timedelta.resolution` is an exact count of microseconds. `total_seconds()` rounds long durations
+- `datetime.fromisoformat` reads `Z` and drops digits past the microsecond. Send a timestamp back as the text that came
+
+## [05]-[TASKS]
+
+[Tasks](https://docs.python.org/3.15/library/asyncio-task.html) run until their coroutine waits. `create_task` starts one at the next turn of the loop, and with `eager_start=True` inside the call, where it can already finish.
+
+- Tasks cancelled before their first turn never start, so their `finally` does not run. Start one whose cleanup must run with `eager_start=True`
+- Tasks copy the context when they are created. What a child sets stays its own, and an object that a variable refers to is shared
+- Code that is awaited without a task shares the context of its caller, so what it sets remains
+- Callbacks of a future run in a later turn, also when the future was done before
+- Generators keep their `with` blocks open at `yield`. Wrap one in `closing` or `aclosing` when its reader may stop early
+- Generators under `@contextmanager` see an exception of the block at their `yield`. Catching it there without raising hides it
+
+| [INDEX] | [WAIT]               | [FAILURE]                                       | [CANCELLED_CALLER]      |
+| :-----: | :------------------- | :---------------------------------------------- | :---------------------- |
+|  [01]   | `TaskGroup`          | Cancels the others, waits and raises a group    | Cancels all and waits   |
+|  [02]   | `await task`         | Raises it                                       | Cancels the task        |
+|  [03]   | `gather`             | Raises the first, and the others keep running   | Cancels all             |
+|  [04]   | `asyncio.wait`       | Raises nothing. Read `exception()` of each task | Leaves them running     |
+|  [05]   | `await shield(task)` | Raises it                                       | Leaves the task running |
+
+### [05.1]-[CANCELLATION]
+
+`cancel` asks. The task gets `CancelledError` at the `await` where it stands, and decides what follows.
+
+- Another `cancel` interrupts an `await` inside the cleanup of the first
+- Code that catches a cancellation and goes on breaks `timeout` and `TaskGroup` above it, which are built on it
+- `task.cancelling()` counts requests. It tells a cancelled caller apart from an awaited task that was cancelled by itself
+- `asyncio.timeout` turns its own cancellation into `TimeoutError` at the end of its block. Catch it outside
+- `to_thread` returns at once when cancelled, and its function runs on to the end
+
+### [05.2]-[SIGNALS]
+
+- Python runs a handler in the main thread of the main interpreter, and only that thread can set one. Elsewhere `signal.signal` raises `ValueError`
+- `event.set()` in such a handler or in another thread does not wake a loop that sleeps. `loop.call_soon_threadsafe(event.set)` does
+- `loop.add_signal_handler` wakes the loop and replaces the handler of the program. Look at `signal.getsignal` before you take a signal over
+- Restore `SIG_DFL` in the handler that starts a drain, so that a second signal ends the process
+- Signals have one handler per process. Workers of every loop register with it while they run, and the last one puts the earlier handler back
+
+## [06]-[PROCESSES]
+
+Pipes have a small buffer. When a child fills one, it waits until somebody reads, and a parent that waits for the child waits forever. Read every pipe you open at the same time, and write the input beside the reading.
 
 ```python
-from typing import TypeIs
-from zirbana.operations import Progress, ProgressRunEvent
+from asyncio import StreamReader, StreamWriter, TaskGroup
+from asyncio.subprocess import Process
+from collections.abc import Callable
+from contextlib import suppress
 
 
-def is_run_event(event: Progress, /) -> TypeIs[ProgressRunEvent]:
-    return event["kind"] == "runEvent"
+async def exchange(child: Process, request: bytes, note: Callable[[bytes], object], /) -> tuple[int, bytes]:
+    async def send(writer: StreamWriter) -> None:
+        with suppress(BrokenPipeError, ConnectionResetError):
+            writer.write(request)
+            await writer.drain()
+        writer.close()
+
+    async def listen(errors: StreamReader) -> None:
+        async for line in errors:
+            note(line)
+
+    match child.stdin, child.stdout, child.stderr:
+        case StreamWriter() as writer, StreamReader() as output, StreamReader() as errors:
+            try:
+                async with TaskGroup() as group:
+                    group.create_task(send(writer))
+                    group.create_task(listen(errors))
+                    reply = group.create_task(output.read())
+                return await child.wait(), reply.result()
+            except BaseException:
+                with suppress(ProcessLookupError):
+                    child.terminate()
+                raise
+            finally:
+                await child.communicate()
+        case _:
+            raise ValueError("The child was started without its three pipes")
 ```
 
-Within `Progress`, the other variants have a different `kind`. A predicate that also requires a particular run ID can reject a real `ProgressRunEvent`. Use a separate filter for the ID. Use `TypeGuard` when only a positive answer establishes the type.
+Children may answer before they read all of their input, so a broken pipe while sending decides nothing. After a failure or a cancellation the child gets time to write its record, and `communicate` drains the pipes and collects its status.
 
-### [03.4]-[ANNOTATIONS]
+- `asyncio` raises `ProcessLookupError` for `terminate` and `kill` on a child that ended. `Popen` does nothing there
+- `wait` ends with the child. End of file comes when the last descendant closes the pipe, so `communicate` can take longer
+- `Popen.communicate` can be called again after `TimeoutExpired` and returns all output from the start. The child is still running then
+- Cancelling a read or `communicate` leaves the child running
+- `Popen` as a context manager waits for the child when the block ends, also after an exception
+- Programs named without a path are searched for on the `PATH` in `env=`, and relative paths start at `cwd=`
+- Missing programs and a missing `cwd` raise the same `FileNotFoundError`. Its `filename` tells which one it was
+- Put the folder of `sys.executable` first on that `PATH` when the child starts `python3` itself, so it finds this interpreter and its packages
 
-Python defers evaluation of annotations by default. [`annotationlib.get_annotations`](https://docs.python.org/3.15/library/annotationlib.html) reads a single object's annotations. Choose the format by what the reader can accept.
+### [06.1]-[FRAMES]
 
-| [INDEX] | [FORMAT]            | [RESULT]                                                            |
-| :-----: | :------------------ | :------------------------------------------------------------------ |
-|  [01]   | `Format.VALUE`      | Evaluated objects, with a possible `NameError` for unresolved names |
-|  [02]   | `Format.FORWARDREF` | Evaluated objects and `ForwardRef` values for unresolved names      |
-|  [03]   | `Format.STRING`     | Approximate source spelling for display                             |
+- Reads return what has arrived, which can end inside a character, a line or a message. Collect bytes, and decode a whole frame
+- `readline` and `async for` raise `ValueError` for a line over `limit` (64 KiB) and lose what they had of it. The rest can come as a line of its own
+- Pass `limit=sys.maxsize` where lines have no bound
+- At the end of the stream `readline` returns the rest without a newline. The protocol says whether that is a frame or a cut one
+- Records that share a stream with diagnostics start with a prefix no text line has. Lines without it stay diagnostics
+- Keep reading after a frame you cannot decode, as the child still waits for its pipes
+- `write` queues. `drain` waits until the queue is short, so bytes can remain when it returns
 
-Use `typing.get_type_hints(cls, include_extras=True)` for inherited class annotations with metadata. Omitting `include_extras` strips qualifiers such as `Annotated`.
+### [06.2]-[SESSIONS]
 
-For a [generated connection](../architecture/Python.md#041-messages) such as `QueueReceiver[ReceiptsMessage]`, [`typing.get_origin`](https://docs.python.org/3.15/library/typing.html#typing.get_origin) returns `QueueReceiver` and `typing.get_args` returns `(ReceiptsMessage,)`. The [app decoder][reader] constructs the connection from the origin class. [`dataclasses.fields`](https://docs.python.org/3.15/library/dataclasses.html#class-variables) excludes the queue's `ClassVar` role, so the decoder needs no environment variable for it.
+Workers and the engine exchange messages in both directions for as long as the child lives. One loop owns the output and starts a task per message, and all of them write to the input.
 
-[Generated connection classes](../../crates/definition/configuration/python.rs) declare `_message` under `TYPE_CHECKING` to match the [SDK protocol][jobs]. Using the payload type for both the argument and the return value keeps the type parameter invariant. At runtime the connection has no such method.
+- `write` queues a whole frame and never waits, so frames of different tasks stay apart, and a callback or an `__exit__` can send one
+- Keep reading while handlers run, as they wait for replies that only the reader delivers
+- `write` raises nothing for a child that ended. The end of its output tells, so fail every request that still waits there
+- End in order: ask for the shutdown, let handlers send their last frames, read until the child confirms, close the input and wait for it
 
-`type Port = int` creates a type alias whose `__value__` resolves lazily. Type checkers treat a port as an integer. At runtime the decoder can use `Port` and `int` as distinct dictionary keys to select different parsers. Use `int` in `isinstance` because the alias is not a class. To distinguish values during type checking, use `NewType`. Its constructor returns the argument unchanged.
+## [07]-[SOURCE_POSITIONS]
 
-## [04]-[OBJECTS]
+Diagnostics point at the expression an author wrote, so builders keep the frame's code object and `f_lasti`, the offset of the call in it. Both are details of CPython.
 
-For ordinary instance lookup, a data descriptor with a getter takes priority over the instance dictionary. The dictionary takes priority over methods and plain class attributes. A lookup that raises `AttributeError` can call `__getattr__`. Implicit operations such as `len(value)` look up the corresponding special method on the type.
+```python
+import ast
+import linecache
+from types import FrameType
 
-- `__set_name__` receives the owner and attribute name during class creation, before the parent's `__init_subclass__` hook
-- Class decorators then apply from the bottom up. [`dataclass(slots=True)`](https://docs.python.org/3.15/library/dataclasses.html) returns a new class
-- `cached_property` needs an instance dictionary. Slotted dataclasses can support weak references with `weakref_slot=True`
-- Keyword-only dataclass fields stay out of `__match_args__`. Read them by name in class patterns
-- `field(repr=False)` omits a field from the generated representation. Serialization and explicit attribute reads still see it
-- Classes that define `__eq__` alone normally become unhashable. Keys need stable hashes and equality while a mapping holds them
 
-### [04.1]-[MAPPINGS]
+def call_of(frame: FrameType, /) -> ast.Call | None:
+    code = frame.f_code
+    _, line, _, column = (*code.co_positions(),)[frame.f_lasti // 2]
+    calls = (node for node in ast.walk(ast.parse("".join(linecache.getlines(code.co_filename)))) if isinstance(node, ast.Call))
+    return next((call for call in calls if (call.end_lineno, call.end_col_offset) == (line, column)), None)
+```
 
-Choose a [mapping](https://docs.python.org/3.15/library/stdtypes.html) according to which changes readers should see. Use `dict` for mutable data and `frozendict` to keep the current associations. Python can hash a `frozendict` when all its keys and values are hashable. Use `MappingProxyType` for a read-only view that reflects changes to the original mapping.
+[`co_positions`](https://docs.python.org/3.15/reference/datamodel.html#codeobject.co_positions) has one entry for every pair of bytes in the bytecode, with first line, last line, first column and last column. Every call ends at a place of its own, so the end finds its syntax node among all calls of a line.
 
-Each call to [`sentinel`](https://docs.python.org/3.15/library/functions.html#sentinel) creates a distinct object even when the name stays the same. Define `MISSING = sentinel("MISSING")` once and compare by identity with `is MISSING`.
+- Columns count UTF-8 bytes from zero, and lines count from one. Take text with `ast.get_source_segment`, as slicing a `str` by them cuts wrong
+- Columns are `None` under `-X no_debug_ranges`. The line remains
+- `sys._getframe(1)` is the nearest Python function. Any wrapper, `lambda` or generator expression between author and builder takes its place
+- List, set and dictionary comprehensions run in the frame around them, and `map` and `partial` add none
+- Keep the code object and the offset, never the frame, which keeps all locals of the author alive
 
-## [05]-[SOURCE_POSITIONS]
+### [07.1]-[AUTHORED_MODULES]
 
-For each builder call, the [evaluator][evaluation] uses the recorded instruction offset to find the call's position in the caller's code object. It matches the end line and column to a syntax node, even when calls share a line. This lookup depends on CPython.
+- Enter the module in `sys.modules` before `exec`, with `__file__` set, so that its classes can be pickled and its folder found
+- Compile with the real path. Tracebacks, `linecache` and positions all read it
+- Remove the evaluator's own entries from a traceback by moving `tb_next`, and pass the rest to `sys.excepthook`, which the author may have replaced
+- Let `SystemExit` pass. It is no `Exception`, and its status is the author's
+- `sys.dont_write_bytecode = True` keeps `__pycache__` out of the author's folders
+- Resolve paths before the author's code runs. It can change the working directory
+- `sys.addaudithook` sees each `open`, `os.listdir` and `import` before it happens, a missing file included, and stays until the process ends
+- Python announces no `stat`, so `exists()` on an absent path leaves no trace. What a hook raises, the author's call raises
 
-- [`co_positions()`](https://docs.python.org/3.15/reference/datamodel.html#codeobject.co_positions) yields one position per code unit
-- Each position lists the start line, end line, start column and end column. Some parts can be `None` without debug ranges
-- [Syntax nodes](https://docs.python.org/3.15/library/ast.html#ast.AST) number lines from one. Columns are zero-based UTF-8 byte offsets
-- End columns point just past the last byte. Using byte offsets to slice a `str` can select the wrong text after a non-ASCII character
-- Use `ast.get_source_segment(source, node)` to extract the text. It returns `None` when the node lacks location data
+## [08]-[LINTS]
 
-Literal dictionary keys can identify the expression that supplied each field. In a list such as `[first, *items, last]`, the index of `last` depends on how many values `items` yields. The evaluator stops assigning indices at the first starred expression.
+`ruff` runs all its rules, with the exceptions of the shared configuration and the root `pyproject.toml`. These have a better answer here than the one that comes to mind first:
 
-## [06]-[ITERATION_AND_RELEASE]
+| [INDEX] | [RULE]                                 | [REFUSED]                       | [FORM]                                       |
+| :-----: | :------------------------------------- | :------------------------------ | :------------------------------------------- |
+|  [01]   | `import-outside-top-level`             | `import` inside a function      | `lazy` at the top                            |
+|  [02]   | `asyncio-dangling-task`                | `create_task` without a reader  | Task group                                   |
+|  [03]   | `async-function-with-timeout`          | `timeout` of an `async def`     | `asyncio.timeout` in the caller              |
+|  [04]   | `blocking-path-call-in-async-function` | `Path.exists()` in a coroutine  | `asyncio.to_thread`, or the answer passed in |
+|  [05]   | `private-member-access`                | `row._record` outside its class | Public name in a private module              |
 
-Calling `iter` on an iterator returns the same object at its current position. Iterating over a generator again resumes where it stopped. [`itertools`](https://docs.python.org/3.15/library/itertools.html) documents how much each operation consumes.
-
-- `groupby` groups adjacent keys. Advancing the outer iterator also advances the source of the current group
-- `tee` can retain every item between the fastest and slowest consumers
-- `batched` allows a short final batch by default. `strict=True` raises when the final batch is short
-- `zip` and `map` stop at the shortest input by default. With `strict=True` a length mismatch raises when iteration reaches it
-- `yield from` forwards yielded values and gives the delegating generator the subgenerator's return value
-- Use `return` to finish a generator. Python turns a `StopIteration` that escapes the generator body into a `RuntimeError`
-
-### [06.1]-[SCOPES]
-
-Generators keep their active scopes open while suspended at `yield`. Use `closing` or `aclosing` from [`contextlib`](https://docs.python.org/3.15/library/contextlib.html) to release resources before the caller continues after an early exit.
-
-- Generators under `@contextmanager` yield once. Exceptions from the `with` body reach the generator at that `yield`
-- Re-raise a caught exception to propagate it. Returning normally from its handler suppresses it
-- `ExitStack` unwinds registrations in reverse. `pop_all()` transfers them to another stack without running them
-- `AsyncExitStack` can mix synchronous and asynchronous release. Await `aclose()` when managing the stack directly
-- `raise error from cause` records the underlying exception. `add_note` adds context without changing the exception's type
-- Use `except OSError, ValueError:` for a shared handler. With a binding, write `except (OSError, ValueError) as error:`
-- Python clears the name bound by `except` at the end of the handler. Return the needed facts before leaving the block
-- Control flow that leaves a `finally` block can discard an active exception
-
-## [07]-[TASKS]
-
-Each [`asyncio` task](https://docs.python.org/3.15/library/asyncio-task.html) runs its coroutine until the coroutine suspends or finishes. Awaiting a ready result can let the coroutine continue in the same turn. With `eager_start=True`, the coroutine can start and finish inside the call to `create_task`.
-
-- Keep a reference to each task until its outcome has an owner. The event loop keeps weak references
-- [Future callbacks](https://docs.python.org/3.15/library/asyncio-future.html) run through the loop even when the future is already done
-- New tasks normally copy the current context. Bindings in the copy can still refer to shared mutable objects
-- [`with variable.set(value)`](https://docs.python.org/3.15/library/contextvars.html) restores the previous binding on exit
-- `asyncio.to_thread` copies the context into a thread. Cancelling the await cannot stop a function already running there
-
-### [07.1]-[COMPLETION]
-
-Choose how to wait for tasks based on which results the caller needs and what should happen to other tasks when one fails.
-
-| [INDEX] | [OPERATION]                           | [BEHAVIOR]                                                           |
-| :-----: | :------------------------------------ | :------------------------------------------------------------------- |
-|  [01]   | `TaskGroup`                           | Waits at scope exit and cancels peers on a non-cancellation failure  |
-|  [02]   | `gather`                              | Preserves input order on success, propagates the first exception     |
-|  [03]   | `gather(..., return_exceptions=True)` | Collects failures alongside results                                  |
-|  [04]   | `wait`                                | Returns done and pending sets, leaves pending tasks alive on timeout |
-|  [05]   | `async for task in as_completed(...)` | Yields supplied tasks and futures as they finish                     |
-
-With default `gather`, another task can still finish after one raises. A task group waits for cleanup and can raise an exception group. `except*` handles matching exceptions within the group and propagates the rest. `KeyboardInterrupt` and `SystemExit` receive special treatment and can propagate directly.
-
-### [07.2]-[CANCELLATION]
-
-`Task.cancel()` requests cancellation. The coroutine can receive `CancelledError` at suspension and run cleanup. The exception derives from `BaseException`. Another cancellation can interrupt an await during cleanup.
-
-- `task.cancelling()` counts outstanding requests. `task.cancelled()` describes a finished task that propagated cancellation
-- `asyncio.timeout_at` takes a deadline on the event loop's clock. Catch its `TimeoutError` outside the context
-- `shield` protects the inner awaitable from cancellation through the caller. The caller can still receive `CancelledError`
-- `TaskGroup.cancel()` requests cancellation of the `async with` body and the group's remaining tasks
-- Keep loop objects on their owning loop. Use `loop.call_soon_threadsafe` to request work from another thread
-
-[Workers][jobs] store the current attempt and parent request in a `ContextVar`. Tasks created inside a step inherit that binding. Await those tasks before leaving the step so their requests finish while the parent is active.
-
-Only the main thread of the main interpreter can install a [signal handler](https://docs.python.org/3.15/library/signal.html). The SDK's [termination handler](../../sdks/python/zirbana/python/zirbana/_termination.py) schedules each registered worker's stop request on the loop that owns its event. When the program handles `SIGTERM` itself or runs workers outside the main thread, pass an `asyncio.Event` as `shutdown` and set it on that loop.
-
-## [08]-[PROCESSES_AND_STREAMS]
-
-[`Popen`](https://docs.python.org/3.15/library/subprocess.html) and [`asyncio.subprocess.Process`](https://docs.python.org/3.15/library/asyncio-subprocess.html) can both block a child if the parent waits while a pipe fills. `communicate()` handles both output pipes and buffers the result in memory. Read streams concurrently for live or unbounded output.
-
-- `Popen.communicate(timeout=...)` can raise `TimeoutExpired` while the child continues. Finish communication after requesting termination
-- Set a deadline for asynchronous reads with `asyncio.timeout_at`. Cancelling a reader alone leaves the child running
-- Process exit and pipe EOF can arrive separately. A descendant can keep an inherited descriptor open
-- On POSIX a negative return code identifies the signal that ended the child. Keep the signal distinct from an ordinary exit status
-
-### [08.1]-[FRAMING]
-
-[Stream readers](https://docs.python.org/3.15/library/asyncio-stream.html) return bytes. One read can end in the middle of a character or line, or span message boundaries. At EOF, `readline()` returns any remaining bytes even without a final newline.
-
-[`Engine.invoke`][engine] reads the final reply from standard output while draining standard error. With `on_progress`, it reads standard error line by line. It recognizes progress records by their protocol prefix and keeps other lines as diagnostics. At EOF, the callback can receive a complete record without a final newline.
-
-Once the SDK knows the run, each `runEvent` must identify that run and supply the next sequence number. If the SDK cannot decode a record or detects a different run or a gap, it stops calling `on_progress` for that invocation. It keeps draining both streams so the caller can still receive the final reply. See [interrupted calls](../functional/Python.md#041-interrupted_calls) for recovery.
-
-- Choose framing from the protocol. Accumulate incomplete lines as bytes, then decode each complete record
-- `readuntil` can raise `LimitOverrunError` and leave the bytes buffered. Another read with the same limit can fail again
-- `write` can queue data. `drain` waits for flow control and can return while bytes remain queued
-- Pass immutable bytes when the caller will reuse a buffer. A live `memoryview` can keep a `bytearray` from resizing
-- [`bytearray.take_bytes()`][take] returns all bytes and empties the buffer. Taking only a prefix requires a copy
-
-### [08.2]-[JSON]
-
-Python's [JSON codec](https://docs.python.org/3.15/library/json.html) writes no separators between successive documents. The [worker protocol][jobs] requires a newline after every message, including the last.
-
-- JSON object names are text. Converting integer keys to text can collapse distinct Python keys
-- By default, the decoder keeps the last value for each name. Use `object_pairs_hook` to inspect the original pairs
-- `allow_nan=False` rejects nonfinite floats on write. `parse_constant` handles the decoder's nonstandard numeric tokens
-- Tuples return as lists after a JSON round trip. A class instance needs an explicit wire representation
-- UTF-8 is the default text encoding in Python 3.15. Keep the encoding explicit where a protocol specifies it
-
-### [08.3]-[TEXT]
-
-Text equality compares code points. Apply normalization or case folding only where the identifier's contract calls for it. A source name, a document key and a database identifier can have different rules for equality.
-
-- In `text = "e\u0301"`, the letter and accent form one visible character. `len(text)` counts 2 code points and `len(text.encode())` counts 3 bytes
-- `int` accepts decimal digits from many scripts. The [app decoder][reader] uses `[0-9]` to restrict its numeric grammar to ASCII
-- F-strings format values immediately. [Template strings](https://docs.python.org/3.15/library/string.templatelib.html) keep values for a renderer
-- Each interpolation stores the expression text, conversion and format specification. Mutable inputs remain shared
-
-## [09]-[MEASUREMENT]
-
-Measure the process that owns the work. Time that Python spends waiting for an engine reply can include engine startup, an external operation and the time a callback spends handling progress.
-
-- [`profiling.sampling`](https://docs.python.org/3.15/library/profiling.sampling.html) follows await chains with `--async-aware`
-- [`asyncio.capture_call_graph`](https://docs.python.org/3.15/library/asyncio-graph.html) follows the callers waiting for a future
-- [`tracemalloc`](https://docs.python.org/3.15/library/tracemalloc.html) compares snapshots of live allocations that Python traced
-- [`dis.dis`](https://docs.python.org/3.15/library/dis.html) can show CPython's specialized bytecode with `adaptive=True`
-
-To explain retained Python memory, compare snapshots at equivalent points in a worker's lifetime. A snapshot taken while a batch is active includes the tasks, delivery payloads and outstanding replies for that batch. The child's memory belongs to a separate process.
-
-[engine]: ../../sdks/python/zirbana/python/zirbana/engine.py
-[evaluation]: ../../sdks/python/zirbana/python/zirbana/evaluation.py
-[jobs]: ../../sdks/python/zirbana/python/zirbana/jobs.py
-[models]: ../../sdks/python/zirbana/python/zirbana/operations.py
-[reader]: ../../crates/definition/configuration/python/reading.py
-[take]: https://docs.python.org/3.15/builtins/stdtypes.html#bytearray.take_bytes
+- `case Row(_record=record)` passes `private-member-access`, though it reads the same attribute
+- `timeout` stays a parameter where the operation hands it to another system, as a wait recorded in a database does
+- Exceptions stand in `per-file-ignores`, for the one file whose work is what the rule forbids, as `exec` is for the evaluator

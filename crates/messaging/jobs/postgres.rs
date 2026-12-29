@@ -18,6 +18,8 @@ use crate::{errors::JobsError, job::InitialPosition};
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod administration;
+#[cfg(feature = "opentelemetry")]
+mod metrics;
 mod queue;
 mod relay;
 pub mod restoration;
@@ -53,9 +55,9 @@ struct Subscriptions {
 impl Postgres {
     pub const CONNECTIONS: u32 = 8;
 
-    pub async fn connect_with(options: PgConnectOptions) -> Result<Self, JobsError> {
-        let pool = PgPoolOptions::new().max_connections(Self::CONNECTIONS / 2).connect_with(with_application_name(&options)).await?;
-        Ok(Self::new(pool, Schema::default()))
+    pub async fn open(direct: PgConnectOptions, pooled: PgConnectOptions) -> Result<Self, JobsError> {
+        let pool = PgPoolOptions::new().max_connections(Self::CONNECTIONS / 2).connect_with(with_application_name(&pooled)).await?;
+        Ok(Self::new(pool, Schema::default()).with_notifications(direct))
     }
 
     #[must_use]
@@ -99,9 +101,7 @@ impl Postgres {
             }))
         });
         let heard = self.0.subscriptions.subscribe(&name);
-        let mut worker = Worker::spawn(Consumer { postgres: self.clone(), name, group, heard: heard.clone() }, heard, config);
-        worker.postgres = Some(self.clone());
-        worker
+        Worker::spawn(Consumer { postgres: self.clone(), name, group, heard: heard.clone() }, heard, config)
     }
 
     fn leases(&self) -> &PgPool {

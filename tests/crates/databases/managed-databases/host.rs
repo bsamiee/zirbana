@@ -1,18 +1,12 @@
-#![cfg(target_os = "linux")]
-
 use serde_json::json;
 use zirbana_accounts::Location;
 use zirbana_accounts::aws::{Account, Credential, connect};
 use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts_tests::{Moto, Outcome, keeps_the_contract, online};
-use zirbana_docker_tests::cloud;
+use zirbana_docker_tests::Service;
 use zirbana_managed_databases::servers::Server;
 
 use crate::scenarios::{Order, REMOVAL, resizes_and_replaces_firewall_rules, retains_a_restorable_backup};
-
-// --- [MODULES] -------------------------------------------------------------------------
-
-mod scenarios;
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -20,7 +14,7 @@ mod scenarios;
 fn rds_keeps_the_contract() -> Outcome {
     const REGION: &str = "us-west-2";
     const SIZE: &str = "db.m7g.large";
-    online(Moto::enveloped(cloud()?), async |internet| {
+    online(Moto::enveloped(Service::moto()?.url()), async |internet| {
         let config = connect(Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None }), Some(REGION)).await.into_builder().endpoint_url(&internet.address).build();
         let (client, account) = (aws_sdk_rds::Client::new(&config), &Account::new(&config, Location { region: Some(REGION.to_owned()), zone: None }));
         let stage = async || {

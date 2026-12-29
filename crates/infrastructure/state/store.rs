@@ -85,7 +85,8 @@ pub async fn write_confirmed(store: &dyn Store, key: &Path, at: Option<&UpdateVe
         Err(source) => Some(source),
     };
     match store.read(key).await {
-        Ok(found) if found.as_ref().map(|found| &found.version) != at => Ok(found.filter(|found| found.bytes == *bytes).map(|found| found.version)),
+        Ok(Some(found)) if Some(&found.version) != at => Ok((found.bytes == *bytes).then_some(found.version)),
+        Ok(None) if at.is_some() && refused.is_none() => Ok(None),
         unchanged => Err(refused.or(unchanged.err()).unwrap_or_else(|| {
             let source = "the store refused this write, and nobody else changed the record. Look for a lock, a lease or a retention rule on it".into();
             Error::Precondition { path: key.to_string(), source }

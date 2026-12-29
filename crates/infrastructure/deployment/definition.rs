@@ -1,91 +1,161 @@
 use core::time::Duration;
-use std::io::{self, ErrorKind};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, nonpoison::Mutex};
 
-use futures::future::join;
+use clap::ValueEnum;
 use itertools::Itertools;
-use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use nonempty_collections::NEVec;
+use serde::Deserialize;
 use tempfile::TempDir;
 use tokio::io::stderr;
 use tokio::process::Command;
 use tokio::task::spawn_blocking;
 use tokio_util::io::InspectWriter;
-use zirbana::diagnostics::{Diagnostic, SourceMap, SourcePosition};
-use zirbana::errors::Subject;
+use zirbana::decoding;
+use zirbana::diagnostics::{Diagnostic, Position, SourceMap};
 use zirbana::names::Name;
 use zirbana::project::{Document, DocumentError, Project};
-use zirbana::reference::Segment;
+use zirbana_build::Edit;
+use zirbana_build::ecosystems::is_manifest;
+use zirbana_filesystem::existing;
 use zirbana_terminal::capture::Capture;
-use zirbana_terminal::process::{ExitStatus, Group};
+use zirbana_terminal::process::{self, ExitStatus, Streams};
 
-use crate::errors::both;
 use crate::host::{Host, Run};
 use crate::{DeploymentError, FailureClass};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub(crate) mod packages;
+pub mod configuration;
+pub mod disclosure;
+mod language;
+pub mod target;
+pub(crate) mod values;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [DOCUMENT]
+
+#[derive(derive_more::Debug, Clone, Default)]
+pub enum Source {
+    #[default]
+    Project,
+    #[debug("Document")]
+    Document(Arc<[u8]>),
+}
+
+impl Source {
+    pub(crate) async fn root(&self, folder: &Path) -> Result<Option<PathBuf>, DeploymentError> {
+        match self {
+            Self::Project => Language::project_at(folder).await.map(|(root, language)| language.map(|_| root)),
+            Self::Document(_) => Ok(Some(folder.to_owned())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Coverage {
+    Lookups,
+    Reads,
+    Partial,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reads {
+    paths: BTreeSet<PathBuf>,
+    coverage: Coverage,
+}
+
+impl Reads {
+    fn in_project(self, root: &Path) -> Self {
+        let is_repository = |folder: &&Path| [".git", ".jj"].iter().any(|store| fs_err::exists(folder.join(store)).unwrap_or(false));
+        let workspace = root.ancestors().find(is_repository).unwrap_or(root);
+        let entries = root.ancestors().take_while(|folder| folder.starts_with(workspace)).flat_map(fs_err::read_dir).flatten().flatten();
+        let manifests = entries.map(|entry| entry.path()).filter(|path| is_manifest(path));
+        let relative = |path: PathBuf| match path.strip_prefix(root) {
+            Ok(inside) => inside.to_owned(),
+            Err(_) => path,
+        };
+        Self { paths: self.paths.into_iter().chain(manifests).map(relative).collect(), ..self }
+    }
+
+    fn is_affected_by(&self, path: &Path, edit: Edit) -> bool {
+        match (self.coverage, edit) {
+            (Coverage::Partial, Edit::Created | Edit::Modified | Edit::Removed) | (Coverage::Reads, Edit::Created | Edit::Removed) => true,
+            (Coverage::Lookups | Coverage::Reads, Edit::Modified) => self.paths.contains(path),
+            (Coverage::Lookups, Edit::Created | Edit::Removed) => path.ancestors().any(|place| self.paths.contains(place)) || path.parent() == Some(Path::new("")) && is_manifest(path),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Definition {
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     project: Project,
-    source: SourceMap,
+    positions: SourceMap,
+    reads: Option<Reads>,
 }
 
 impl Definition {
+    // --- [EVALUATION]
+
     pub async fn load(run: &Run, host: &Host) -> Result<Self, DeploymentError> {
-        let (language, output) = run
-            .bounded(async || {
-                let language = Language::detect(&host.root).await?;
-                let output =
-                    spawn_blocking(TempDir::new).await.map_err(io::Error::from).flatten().map_err(|source| DeploymentError::from(source).during("create a folder for the definition's output"))?;
-                Ok::<_, DeploymentError>((language, output))
-            })
-            .await?;
-        let result = Self::evaluate(run, host, language, output.path()).await;
-        let cleanup = spawn_blocking(move || output.close()).await.map_err(io::Error::from).flatten().map_err(|source| DeploymentError::from(source).during("remove the definition's output folder"));
-        DeploymentError::cleaned(result, cleanup)
+        match &host.definition {
+            Source::Project => Self::evaluate(run, host).await,
+            Source::Document(bytes) => Ok(Self::compile(Arc::clone(bytes), SourceMap::default(), None)?),
+        }
     }
 
-    async fn evaluate(run: &Run, host: &Host, language: Language, output: &Path) -> Result<Self, DeploymentError> {
-        let Runtime { file, program, arguments, unset } = language.runtime();
-        let configure = |command: &mut Command| {
-            command.current_dir(&host.root).env("PATH", &host.path).args(arguments).arg(output).arg(file);
-            unset.iter().for_each(|variable| {
-                command.env_remove(variable);
-            });
-        };
-        let mut faults = Capture::default();
-        let shown = (stderr(), InspectWriter::new(stderr(), |bytes| faults.push(bytes)));
-        let status = Group::capture(program, configure, None, shown, Duration::ZERO, run.interrupted())
+    async fn evaluate(run: &Run, host: &Host) -> Result<Self, DeploymentError> {
+        let language = run.bounded(async || Language::detect(&host.root).await).await?;
+        let output = TempDir::new().map_err(|source| DeploymentError::from(source).during("create a folder for the definition's output"))?;
+        let ended = Self::start(run, host, language, output.path()).await;
+        let root = host.root.clone();
+        let reading = spawn_blocking(move || {
+            let definition = ended.and_then(|()| Self::read(&root, language, output.path()));
+            DeploymentError::cleaned(definition, output.close().map_err(|source| DeploymentError::from(source).during("remove the definition's output folder")))
+        });
+        reading.await.map_err(io::Error::from)?
+    }
+
+    async fn start(run: &Run, host: &Host, language: Language, output: &Path) -> Result<(), DeploymentError> {
+        let mut command = Command::new(language.runtime().program);
+        language.configure(command.current_dir(&host.root).env("PATH", &host.path), output);
+        let lock = async || (language.runtime().lock)(host.root.clone()).await.map_err(|source| DeploymentError::from(source).during("wait for another evaluation of the definition"));
+        let _evaluating = run.bounded(lock).await?;
+        let faults = Mutex::new(Capture::default());
+        let record = |bytes: &[u8]| faults.lock().push(bytes);
+        let streams = Streams::Copied { input: None, stdout: &mut InspectWriter::new(stderr(), record), stderr: &mut InspectWriter::new(stderr(), record) };
+        let status = process::run(command, streams, Duration::ZERO, run.interrupted())
             .await
             .map_err(|source| DeploymentError::foreign(FailureClass::Unavailable, source).during("evaluate the definition"))?
             .map_err(|cancel| run.ended(cancel))?;
         match status {
-            ExitStatus::Exited(0) => run.bounded(async || Self::read(language, output).await).await,
-            ExitStatus::Exited(_) | ExitStatus::Signalled(_) => Err(DefinitionError::Failed { language, status, stderr: String::from_utf8_lossy_owned(faults.finish().into()) }.into()),
+            ExitStatus::Exited(0) => Ok(()),
+            ExitStatus::Exited(_) | ExitStatus::Signalled(_) => Err(EvaluationError::Failed { language, status, stderr: String::from_utf8_lossy_owned(faults.into_inner().finish().into()) }.into()),
         }
     }
 
-    async fn read(language: Language, output: &Path) -> Result<Self, DeploymentError> {
-        let read = async |name: &str, described: &'static str| {
-            fs_err::tokio::read(output.join(name)).await.map_err(|source| match source.kind() {
-                ErrorKind::NotFound => DeploymentError::from(DefinitionError::Unwritten { language, output: described }),
-                _ => unread(source),
-            })
-        };
-        let (bytes, positions) = tokio::join!(read("document.json", "its document"), read("positions.json", "its map of source positions"));
-        let (bytes, positions) = both(bytes, positions)?;
-        let source = SourceMap::read(&positions).map_err(|source| DefinitionError::Positions { language, source })?;
-        let project = Project::from_json(&bytes).map_err(|error| match error {
-            DocumentError::Shape(failure) => DefinitionError::Malformed { position: source.shape(&failure).cloned(), source: failure },
-            DocumentError::Rules { document, refusals } => DefinitionError::Refused(source.locate(&document, None, refusals)),
-        })?;
-        Ok(Self { bytes, project, source })
+    fn read(root: &Path, language: Language, output: &Path) -> Result<Self, DeploymentError> {
+        let document = read_output(language, output, "document.json", Ok)?;
+        let positions = read_output(language, output, "positions.json", |bytes| decoding::read::<SourceMap>(&bytes))?;
+        let reads = read_output(language, output, "reads.json", |bytes| decoding::read::<Reads>(&bytes))?;
+        Ok(Self::compile(document.into(), positions, Some(reads.in_project(root)))?)
     }
+
+    fn compile(bytes: Arc<[u8]>, positions: SourceMap, reads: Option<Reads>) -> Result<Self, EvaluationError> {
+        let project = Project::from_json(&bytes).map_err(|error| match error {
+            DocumentError::Shape(source) => EvaluationError::Malformed { position: positions.shape(&source).cloned(), source },
+            DocumentError::Rules { document, refusals } => EvaluationError::Refused(positions.locate(&document, None, refusals)),
+        })?;
+        Ok(Self { bytes, project, positions, reads })
+    }
+
+    // --- [CONTENT]
 
     #[must_use]
     pub const fn document(&self) -> &Document { self.project.document() }
@@ -96,140 +166,73 @@ impl Definition {
     #[must_use]
     pub fn bytes(&self) -> &[u8] { &self.bytes }
 
-    pub fn value(&self) -> Result<serde_json::Value, DeploymentError> { Ok(zirbana::decoding::read(&self.bytes)?) }
+    pub fn value(&self) -> Result<serde_json::Value, DeploymentError> { Ok(decoding::read(&self.bytes)?) }
 
-    pub(crate) const fn source(&self) -> &SourceMap { &self.source }
+    // --- [EDITS]
+
+    pub fn reads(&self) -> impl Iterator<Item = &Path> { self.reads.iter().flat_map(|reads| &reads.paths).map(PathBuf::as_path) }
+
+    #[must_use]
+    pub fn is_affected_by<'edits>(&self, edits: &'edits BTreeMap<PathBuf, Edit>) -> Option<&'edits Path> {
+        let reads = self.reads.as_ref()?;
+        edits.iter().find(|&(path, edit)| reads.is_affected_by(path, *edit)).map(|(path, _)| path.as_path())
+    }
+
+    // --- [POSITIONS]
+
+    pub(crate) const fn positions(&self) -> &SourceMap { &self.positions }
 
     #[must_use]
     pub fn with_source(&self, error: DeploymentError) -> DeploymentError { self.with_source_in(error, None) }
 
-    pub(crate) fn with_source_in(&self, error: DeploymentError, environment: Option<&Name>) -> DeploymentError { locate_error(error, self.document(), &self.source, environment) }
+    pub(crate) fn with_source_in(&self, error: DeploymentError, environment: Option<&Name>) -> DeploymentError { locate_error(error, self.document(), &self.positions, environment) }
 }
+
+// --- [FAILURES]
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum DefinitionError {
-    #[error("no definition (`{}` or `{}`) was found for this directory", Language::TypeScript.file(), Language::Python.file())]
+pub enum EvaluationError {
+    #[error("no definition ({}) was found for this directory", Language::value_variants().iter().format(" or "))]
     Missing,
-    #[error("`{}` holds both `{}` and `{}`. Keep the definition in one file", .0.display(), Language::TypeScript.file(), Language::Python.file())]
-    Ambiguous(PathBuf),
-    #[error("definition `{}` failed: `{}` {status}", language.file(), language.runtime().program)]
+    #[error("`{}` holds both {}. Keep the definition in one file", folder.display(), languages.iter().format(" and "))]
+    Ambiguous { folder: PathBuf, languages: Vec<Language> },
+    #[error("definition {language} failed: `{}` {status}", language.runtime().program)]
     Failed { language: Language, status: ExitStatus, stderr: String },
-    #[error("definition `{}` ended before {output} was written", language.file())]
-    Unwritten { language: Language, output: &'static str },
-    #[error("definition `{}` wrote a map of source positions this engine cannot read", language.file())]
-    Positions { language: Language, source: serde_path_to_error::Error<serde_json::Error> },
-    #[error("the definition printed a document this engine refuses{}", position.iter().format_with("", |site, out| out(&format_args!(", written at {site}"))))]
-    Malformed { source: serde_path_to_error::Error<serde_json::Error>, position: Option<SourcePosition> },
+    #[error("definition {language} ended before its evaluator wrote `{file}`")]
+    Unwritten { language: Language, file: &'static str },
+    #[error("the evaluator of definition {language} wrote a `{file}` this engine cannot read")]
+    Unreadable { language: Language, file: &'static str, source: serde_path_to_error::Error<serde_json::Error> },
+    #[error("this engine refuses the document of the definition{}", position.iter().format_with("", |site, out| out(&format_args!(", written at {site}"))))]
+    Malformed { source: serde_path_to_error::Error<serde_json::Error>, position: Option<Position> },
     #[error("{}", _0.iter().format("\n"))]
     Refused(NEVec<Diagnostic>),
-}
-
-impl DefinitionError {
-    #[must_use]
-    pub fn diagnostics(&self) -> Vec<crate::requests::Diagnostic> {
-        match self {
-            Self::Malformed { source, position } => vec![crate::requests::Diagnostic { message: source.to_string(), position: position.as_ref().map(Into::into), related: Vec::new() }],
-            Self::Refused(diagnostics) => diagnostics.iter().map(Into::into).collect(),
-            Self::Missing | Self::Ambiguous(_) | Self::Failed { .. } | Self::Unwritten { .. } | Self::Positions { .. } => Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "lowercase")]
-#[value(rename_all = "lower")]
-pub enum Language {
-    TypeScript,
-    Python,
-}
-
-struct Runtime {
-    file: &'static str,
-    program: &'static str,
-    arguments: &'static [&'static str],
-    unset: &'static [&'static str],
-}
-
-impl Language {
-    const fn runtime(self) -> Runtime {
-        match self {
-            Self::TypeScript => Runtime {
-                file: "backend.ts",
-                program: "node",
-                arguments: &[
-                    "--input-type=module",
-                    "--eval",
-                    r#"import { pathToFileURL } from "node:url";
-const evaluator = process.env.ZIRBANA_EVALUATOR ?? "zirbana/evaluation";
-const file = ["/", "./", "../"].some(prefix => evaluator.startsWith(prefix));
-await import(file ? pathToFileURL(evaluator) : evaluator);"#,
-                ],
-                unset: &["NODE_OPTIONS"],
-            },
-            Self::Python => Runtime { file: "backend.py", program: "python3", arguments: &["-m", "zirbana.evaluation"], unset: &["PYTHONSAFEPATH", "PYTHONINSPECT"] },
-        }
-    }
-
-    #[must_use]
-    pub const fn file(self) -> &'static str { self.runtime().file }
-
-    pub async fn project_root(directory: &Path) -> Result<PathBuf, DeploymentError> {
-        let (root, language) = Self::project_at(directory).await?;
-        language.map(|_| root).ok_or_else(|| DefinitionError::Missing.into())
-    }
-
-    pub async fn project_at(directory: &Path) -> Result<(PathBuf, Option<Self>), DeploymentError> {
-        let directory = fs_err::tokio::canonicalize(directory).await.map_err(|source| DeploymentError::from(source).during("resolve the project directory"))?;
-        for folder in directory.ancestors() {
-            if let Some(language) = Self::in_directory(folder).await? {
-                return Ok((folder.to_owned(), Some(language)));
-            }
-        }
-        Ok((directory, None))
-    }
-
-    async fn in_directory(folder: &Path) -> Result<Option<Self>, DeploymentError> {
-        let present = async |language: Self| {
-            let file = zirbana_filesystem::existing(fs_err::tokio::metadata(folder.join(language.file())).await).map_err(unread)?;
-            Ok::<_, DeploymentError>(file.filter(std::fs::Metadata::is_file).map(|_| language))
-        };
-        let (typescript, python) = join(present(Self::TypeScript), present(Self::Python)).await;
-        match both(typescript, python)? {
-            (Some(_), Some(_)) => Err(DefinitionError::Ambiguous(folder.to_owned()).into()),
-            (typescript, python) => Ok(typescript.or(python)),
-        }
-    }
-
-    pub(crate) async fn detect(folder: &Path) -> Result<Self, DeploymentError> { Self::in_directory(folder).await?.ok_or_else(|| DefinitionError::Missing.into()) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn unread(source: io::Error) -> DeploymentError { DeploymentError::from(source).during("read the definition") }
 
+fn read_output<T>(language: Language, output: &Path, file: &'static str, decode: impl FnOnce(Vec<u8>) -> Result<T, serde_path_to_error::Error<serde_json::Error>>) -> Result<T, DeploymentError> {
+    let bytes = existing(fs_err::read(output.join(file))).map_err(unread)?.ok_or(EvaluationError::Unwritten { language, file })?;
+    Ok(decode(bytes).map_err(|source| EvaluationError::Unreadable { language, file, source })?)
+}
+
 pub(crate) fn locate_error(error: DeploymentError, document: &Document, positions: &SourceMap, within: Option<&Name>) -> DeploymentError {
-    let located = |failure| locate_error(failure, document, positions, within);
-    match error {
-        DeploymentError::Cleanup { failure, cleanup } => located(*failure).cleanup(located(*cleanup)),
-        DeploymentError::Failed(errors) => DeploymentError::Failed(errors.into_nonempty_iter().map(located).collect()),
-        DeploymentError::At { subject, source } => {
-            let scope = match &subject {
-                Subject::Declared(address) if let [Segment::Environment(name)] = address.segments() => Some(name),
-                _ => within,
-            };
-            locate_error(*source, document, positions, scope).at(subject)
+    error.map_leaves(within, &|leaf, within| match leaf {
+        DeploymentError::Refused { refusals, environment } => {
+            let environment = environment.as_ref().or(within).and_then(|name| document.environment(name));
+            EvaluationError::Refused(positions.locate(document, environment, refusals)).into()
         }
-        DeploymentError::During { operation, source } => located(*source).during(operation),
-        DeploymentError::QueryFiles { app, resource, directory, source } => DeploymentError::QueryFiles { app, resource, directory, source: Box::new(located(*source)) },
         DeploymentError::PartialPlan(mut plan) => {
             plan.map_failures(|failure, environment| locate_error(failure, document, positions, Some(environment)));
             DeploymentError::PartialPlan(plan)
         }
-        DeploymentError::Refused { refusals, environment } => {
-            let scope = environment.as_ref().or(within).and_then(|name| document.environment(name));
-            DefinitionError::Refused(positions.locate(document, scope, refusals)).into()
-        }
-        other => other,
-    }
+        leaf => leaf,
+    })
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use language::Language;
+pub(crate) use language::{Evaluator, install};

@@ -2,20 +2,18 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#values";
+import { build, type Declared } from "#values";
+
+export type ProjectOptions = {
+    /** Variable holding the Doppler token. Omit to read `DOPPLER_TOKEN`. */
+    readonly token?: string;
+};
 
 /** Secret values of an existing Doppler project and config. */
-function project(project: string, config: string, options?: {
-    /** Variable holding the Doppler token. Omit to read DOPPLER_TOKEN. */
-    readonly token?: string;
-}): {
-    readonly "doppler.project": {
-        readonly config: string;
-        readonly project: string;
-        /** Variable holding the Doppler token. Omit to read DOPPLER_TOKEN. */
-        readonly token?: string;
-    };
-};
+export interface Project extends Declared<"doppler.project"> {}
+
+/** Secret values of an existing Doppler project and config. */
+function project(project: string, config: string, options?: ProjectOptions): Project;
 function project(...stated: unknown[]): unknown {
     return build({"arguments":["project","config"],"builder":"doppler.project","kind":"SecretSource","tag":"doppler.project"}, stated);
 }

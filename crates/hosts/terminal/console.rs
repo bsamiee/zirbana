@@ -4,7 +4,7 @@ use std::{io, os::fd::AsFd};
 use rustix::termios::Winsize;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::process::is_closed;
+use crate::process::ignore_closed;
 use crate::raw_mode::{RawGuard, Terminal, TerminalError, during};
 use crate::standard_streams::{Reader, Writer};
 
@@ -64,24 +64,36 @@ impl<Stdin: AsyncRead, Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> C
 
 #[derive(Debug)]
 pub struct OutputStreams<Stdout, Stderr> {
-    stdout: Option<Stdout>,
-    stderr: Option<Stderr>,
+    pub stdout: Output<Stdout>,
+    pub stderr: Output<Stderr>,
 }
 
 impl<Stdout, Stderr> OutputStreams<Stdout, Stderr> {
     #[must_use]
-    pub const fn new(stdout: Stdout, stderr: Stderr) -> Self { Self { stdout: Some(stdout), stderr: Some(stderr) } }
+    pub const fn new(stdout: Stdout, stderr: Stderr) -> Self { Self { stdout: Output::new(stdout, "write standard output"), stderr: Output::new(stderr, "write standard error") } }
 
     #[must_use]
-    pub const fn has_closed_stream(&self) -> bool { self.stdout.is_none() || self.stderr.is_none() }
+    pub const fn has_closed_stream(&self) -> bool { self.stdout.writer.is_none() || self.stderr.writer.is_none() }
 }
 
-impl<Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> OutputStreams<Stdout, Stderr> {
-    pub fn close_stdout(&mut self) { self.stdout = None; }
+#[derive(Debug)]
+pub struct Output<Stream> {
+    writer: Option<Stream>,
+    operation: &'static str,
+}
 
-    pub async fn stdout(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { write_output(&mut self.stdout, "write standard output", bytes).await }
+impl<Stream> Output<Stream> {
+    const fn new(writer: Stream, operation: &'static str) -> Self { Self { writer: Some(writer), operation } }
 
-    pub async fn stderr(&mut self, bytes: &[u8]) -> Result<(), TerminalError> { write_output(&mut self.stderr, "write standard error", bytes).await }
+    pub fn close(&mut self) { self.writer = None; }
+}
+
+impl<Stream: AsyncWrite + Unpin> Output<Stream> {
+    pub async fn write(&mut self, bytes: &[u8]) -> Result<(), TerminalError> {
+        let Some(writer) = &mut self.writer else { return Ok(()) };
+        let written = write_and_flush(writer, bytes).await.inspect_err(|_| self.writer = None);
+        ignore_closed(written).map_err(during(self.operation))
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -98,13 +110,7 @@ pub(crate) async fn copy_input(input: impl AsyncRead, destination: impl AsyncWri
             },
         }
     };
-    sent.or_else(|source| is_closed(&source).ok_or(source)).map_err(during("send input to the attached process"))
-}
-
-pub(crate) async fn write_output(destination: &mut Option<impl AsyncWrite + Unpin>, writing: &'static str, bytes: &[u8]) -> Result<(), TerminalError> {
-    let Some(writer) = destination else { return Ok(()) };
-    let written = write_and_flush(writer, bytes).await.inspect_err(|_| *destination = None);
-    written.or_else(|source| is_closed(&source).ok_or(source)).map_err(during(writing))
+    ignore_closed(sent).map_err(during("send input to the attached process"))
 }
 
 async fn write_and_flush(output: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> io::Result<()> {

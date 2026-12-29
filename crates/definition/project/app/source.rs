@@ -1,5 +1,5 @@
-use core::{num::NonZero, str::FromStr};
-use std::{collections::BTreeMap, ffi::OsStr};
+use core::{iter, num::NonZero, str::FromStr};
+use std::{collections::BTreeMap, ffi::OsStr, path::Path};
 
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
@@ -10,8 +10,10 @@ use serde_with::{DeserializeFromStr, SerializeDisplay};
 
 use crate::decoding::variables;
 use crate::errors::{InvalidValue, Refusal, Site};
-use crate::names::{Folder, VariableName, text};
-use crate::schema::{builder, record};
+use crate::names::{Folder, text};
+use crate::schema::{Annotation, builder, record};
+use crate::values::ProgramEnvironment;
+use crate::volume::MountPath;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -85,22 +87,24 @@ impl Source {
         }
     }
 
-    #[must_use]
-    pub fn build_secrets(&self) -> &[VariableName] {
+    fn project(&self, at: &Site) -> Option<(Site, &Base)> {
+        let at = if matches!(self, Self::Files(_)) { at.keys(&["files", "from"]) } else { at.clone() };
+        self.base().map(|base| (at.key(<&str>::from(base)), base))
+    }
+
+    pub(crate) fn build_values(&self, at: &Site) -> Option<(Site, &ProgramEnvironment, &ProgramEnvironment)> {
         match self {
-            Self::Dockerfile(source) => &source.secrets,
-            source => source.base().map_or(&[], |base| base.package().secrets.as_slice()),
+            Self::Dockerfile(Dockerfile { env, secrets, .. }) => Some((at.key("dockerfile"), env, secrets)),
+            source => source.project(at).map(|(at, base)| (at, &base.package().env, &base.package().secrets)),
         }
     }
 
     pub(crate) fn check(&self, at: &Site) -> Vec<Refusal> {
-        match self {
-            Self::Dockerfile(Dockerfile { env, secrets, .. }) => build_variables(&at.key("dockerfile"), env, secrets).collect(),
-            source => {
-                let at = if matches!(source, Self::Files(_)) { at.keys(&["files", "from"]) } else { at.clone() };
-                source.base().map_or_default(|base| base.check(&at.key(<&str>::from(base))))
-            }
-        }
+        let own = match self {
+            Self::Dockerfile(source) => source.check(&at.key("dockerfile")),
+            source => source.project(at).map_or_default(|(at, base)| base.check(&at)),
+        };
+        own.into_iter().chain(self.build_values(at).map_or_default(|(at, env, secrets)| check_build_values(&at, env, secrets))).collect()
     }
 }
 
@@ -148,7 +152,7 @@ impl Base {
     }
 
     fn check(&self, root: &Site) -> Vec<Refusal> {
-        let Package { path, cache, env, secrets, .. } = self.package();
+        let Package { path, cache, .. } = self.package();
         let source = self.folder().normalized_path();
 
         let is_project = path.extension().and_then(OsStr::to_str).is_some_and(|extension| extension.ends_with("proj"));
@@ -156,7 +160,7 @@ impl Base {
         let unbuildable = unbuildable.then(|| root.key("path").refuse(format!("`{path}` is not a project file, such as `api/Api.csproj`")));
         let hiding = root.rows("cache", cache).filter(|(_, kept)| source.starts_with(kept.normalized_path()));
         let hiding = hiding.map(|(at, kept)| at.refuse(format!("a cache at `{kept}` hides the source at `{path}`. Name a folder the build writes")));
-        unbuildable.into_iter().chain(hiding).chain(build_variables(root, env, secrets)).collect()
+        unbuildable.into_iter().chain(hiding).collect()
     }
 }
 
@@ -193,11 +197,14 @@ package! {
     build: Option<NEVec<String>> = None,
     #[schemars(description = "Cache directories relative to the repository root, preserved between builds.")]
     cache: Vec<Folder> = Vec::new(),
-    #[schemars(description = "Build environment. Every environment deploys the same build, so state values that differ between them as app settings.")]
-    env: BTreeMap<VariableName, String> = BTreeMap::new() => "variables",
-    #[schemars(description = "Names of variables that hold secrets, such as the token of a private package registry. Every build step reads them, and the engine takes their values from \
-        where it reads app secrets.")]
-    secrets: Vec<VariableName> = Vec::new(),
+    #[schemars(transform = Annotation::Public)]
+    #[schemars(description = "Build arguments, read by every step after the dependencies. They take what is known before anything starts, such as settings and public URLs. Environments whose \
+        arguments are equal share an image. Everyone who can read the image can read them, so mount a private value in `secrets`.")]
+    env: ProgramEnvironment = BTreeMap::new() => "variables",
+    #[schemars(transform = Annotation::Unnamed)]
+    #[schemars(description = "Private values that every build step reads, by variable, such as the token of a package registry. The image keeps none of them. A `secret` without a name reads the \
+        entry with the name of the variable.")]
+    secrets: ProgramEnvironment = BTreeMap::new() => "variables",
     #[schemars(description = "Builder and runtime base images pinned by digest. The builder provides the project's tools.")]
     images: Option<BuildImages> = None,
     #[schemars(description = "Debian packages installed in the builder or runtime image.")]
@@ -266,7 +273,7 @@ located!(Package(path), NodePackage(package), Crate(package), Files(folder), Doc
 // --- [IMAGES]
 
 #[record]
-#[schemars(description = "A Dockerfile and its build arguments, context and secret names.")]
+#[schemars(description = "A Dockerfile and its context, build arguments and secrets.")]
 pub struct Dockerfile {
     #[schemars(description = "Path of the Dockerfile relative to the repository root.")]
     pub path: Folder,
@@ -274,11 +281,39 @@ pub struct Dockerfile {
     pub context: Option<Folder> = None,
     #[schemars(description = "Dockerfile stage to export. Defaults to the final stage.")]
     pub target: Option<String> = None,
-    #[schemars(description = "Build arguments read by `ARG` instructions.")]
+    #[schemars(transform = Annotation::Public)]
+    #[schemars(description = "Build arguments read by `ARG` instructions. They take what is known before anything starts, such as settings and public URLs. Everyone who can read the image can \
+        read them, so mount a private value in `secrets`.")]
     #[serde(deserialize_with = "variables")]
-    pub env: BTreeMap<VariableName, String> = BTreeMap::new(),
-    #[schemars(description = "BuildKit secret IDs read by `RUN --mount=type=secret`. Values come from the app secret source.")]
-    pub secrets: Vec<VariableName> = Vec::new(),
+    pub env: ProgramEnvironment = BTreeMap::new(),
+    #[schemars(transform = Annotation::Unnamed)]
+    #[schemars(description = "Private values by the ID that `RUN --mount=type=secret` reads. The image keeps none of them. A `secret` without a name reads the entry with the name of the ID.")]
+    #[serde(deserialize_with = "variables")]
+    pub secrets: ProgramEnvironment = BTreeMap::new(),
+    #[schemars(description = "What `up` builds and which source it keeps outside the image. By default each edit builds the image.")]
+    pub develop: Option<Development> = None,
+}
+
+#[record]
+#[schemars(description = "Dockerfile stage for development and the source `up` copies into its containers.", rename = "DockerfileDevelopment")]
+pub struct Development {
+    #[schemars(description = "Stage with the dependencies and tools of development. Defaults to `target` of the Dockerfile.")]
+    pub target: Option<String> = None,
+    #[schemars(
+        description = "Absolute path in the container by folder or file of the build context, relative to the repository root. The image is built without them, so an edit there leaves it alone. \
+            Manifests and lockfiles stay in the build, and an edit of one builds it again, as every other edit in the context does."
+    )]
+    pub sync: BTreeMap<Folder, MountPath>,
+}
+
+impl Dockerfile {
+    fn check(&self, at: &Site) -> Vec<Refusal> {
+        let Self { path, context, develop, .. } = self;
+        let context = context.as_ref().map(Folder::normalized_path).or_else(|| path.normalized_path().parent().map(Path::to_owned)).unwrap_or_default();
+        let sync = develop.iter().flat_map(|develop| &develop.sync);
+        let outside = sync.filter(|(source, _)| !source.normalized_path().starts_with(&context));
+        outside.map(|(source, _)| at.keys(&["develop", "sync"]).key(&source.to_string()).refuse(format!("is outside the build context `{}`", context.display()))).collect()
+    }
 }
 
 #[record(derive_more::From, derive_more::FromStr)]
@@ -339,12 +374,12 @@ pub enum RegistryConnection {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn build_variables<'source>(root: &'source Site, env: &'source BTreeMap<VariableName, String>, secrets: &'source [VariableName]) -> impl Iterator<Item = Refusal> + 'source {
+fn check_build_values(root: &Site, env: &ProgramEnvironment, secrets: &ProgramEnvironment) -> Vec<Refusal> {
     const ENGINE: [&str; 4] = ["BUILDPLATFORM", "SOURCE_DATE_EPOCH", "TARGETARCH", "TARGETPLATFORM"];
-    let owned = env.keys().map(|name| (root.key("env").key(name), name)).chain(root.rows("secrets", secrets)).filter(|(_, name)| ENGINE.contains(&name.as_ref()));
-    let owned = owned.map(|(at, name)| at.refuse(format!("the engine sets `{name}` in every build")));
-    let public = root.rows("secrets", secrets).filter(|(_, name)| env.contains_key(*name));
-    owned.chain(public.map(|(at, name)| at.refuse(format!("`env` gives `{name}` a value that every reader of the definition sees. Remove it there"))))
+    let names = iter::chain(env.keys().map(|name| ("env", name)), secrets.keys().map(|name| ("secrets", name)));
+    let owned = names.filter(|(_, name)| ENGINE.contains(&name.as_ref())).map(|(field, name)| root.key(field).key(name).refuse(format!("the engine sets `{name}` in every build")));
+    let public = secrets.keys().filter(|name| env.contains_key(*name));
+    owned.chain(public.map(|name| root.key("secrets").key(name).refuse(format!("`env` gives `{name}` a value that everyone who can read the image sees. Remove it there")))).collect()
 }
 
 pub(crate) fn parse_image_reference(text: &str) -> Result<(Reference, Option<Digest>), InvalidValue> {

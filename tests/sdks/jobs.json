@@ -5,11 +5,13 @@
     "worker": { "timeout": "90000000us", "retry": { "attempts": 3, "initial": "1000us", "cap": "2000us", "jitter": false }, "version": "v2" }
   },
   "failure": "no such upload",
+  "uncertain": "The outcome of effect 988ab592-4610-3f43-9ab2-06ae42292ad4 is unknown, receipt ch_1",
   "outcomes": {
     "completed": "completed",
-    "failed": { "retry": { "delay": null, "reason": { "failure": true } } },
-    "refused": { "retry": { "delay": null, "reason": { "failure": true } } },
-    "cancelled": { "retry": { "delay": null } },
+    "failed": { "retry": { "reason": { "failure": true } } },
+    "refused": { "retry": { "reason": { "failure": true } } },
+    "uncertain": { "retry": { "reason": { "failure": true } } },
+    "cancelled": { "retry": {} },
     "postponed": { "retry": { "delay": "1000us" } },
     "rejected": { "failed": {} },
     "explained": { "failed": { "reason": "no such upload" } }
@@ -19,21 +21,21 @@
       "turns": [
         {
           "engine": [{ "work": { "id": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77", "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": null } }],
-          "worker": [{ "ask": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "operation": { "kind": "step", "name": "reserve" } } }]
+          "worker": [{ "call": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "action": { "open": { "operation": { "step": { "name": "reserve" } } } } } }]
         },
         {
-          "engine": [{ "recorded": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "step": "a96d5891-2668-5601-8fe4-afd024c7927c" } }],
-          "worker": [{ "check": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 2, "within": 1 } }]
+          "engine": [{ "answer": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "value": { "opened": { "key": "a96d5891-2668-5601-8fe4-afd024c7927c", "unknown": false } } } }],
+          "worker": [{ "call": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "action": "prepare" } }]
         },
         {
-          "engine": [{ "recorded": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 2 } }],
-          "worker": [{ "ask": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "operation": { "kind": "step", "name": "reserve" } } }]
+          "engine": [{ "answer": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "value": { "opened": { "key": "a96d5891-2668-5601-8fe4-afd024c7927c", "unknown": false } } } }],
+          "worker": [{ "call": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "action": "read" } }]
         },
         {
-          "engine": [{ "recorded": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "result": { "reserved": 3 } } }],
+          "engine": [{ "answer": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "value": { "recorded": { "reserved": 3 } } } }],
           "worker": [
-            { "decoded": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1 } },
-            { "complete": { "id": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77", "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "outcome": "completed" } }
+            { "end": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1 } },
+            { "complete": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "outcome": "completed" } }
           ]
         },
         { "engine": ["shutdown"], "worker": [] }
@@ -43,39 +45,33 @@
       "turns": [
         {
           "engine": [{ "work": { "id": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77", "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": null } }],
-          "worker": [{ "check": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1 } }]
+          "worker": [{ "call": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "action": { "open": { "operation": "completion" } } } }]
         },
         {
-          "engine": [{ "recorded": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1 } }],
-          "worker": [{ "completed": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 2 } }]
+          "engine": [{ "answer": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "value": { "opened": { "key": "5d1c8f0a-6a0e-5b1f-9d5e-0c1f7a3b9e42", "unknown": false } } } }],
+          "worker": [{ "call": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "action": "read" } }]
         },
         {
-          "engine": [{ "recorded": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 2, "result": true } }],
-          "worker": [{ "complete": { "id": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77", "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "outcome": "completed" } }]
+          "engine": [{ "answer": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "value": { "recorded": null } } }],
+          "worker": [
+            { "end": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1 } },
+            { "complete": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "outcome": "completed" } }
+          ]
         },
         { "engine": ["shutdown"], "worker": [] }
       ]
-    }
-  },
-  "external": {
-    "recovered": {
-      "name": "an interrupted charge is looked up by its reserved key and receipt",
-      "effects": ["988ab592-4610-3f43-9ab2-06ae42292ad4 ch_1"],
-      "results": [{ "amount": 7 }],
+    },
+    "divergence": {
       "turns": [
         {
           "engine": [{ "work": { "id": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77", "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "attempt": 2, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": null } }],
-          "worker": [{ "ask": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "operation": { "kind": "step", "name": "charge" }, "external": true } }]
+          "worker": [{ "call": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "action": { "open": { "operation": "completion" } } } }]
         },
         {
-          "engine": [{ "recorded": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "step": "988ab592-4610-3f43-9ab2-06ae42292ad4", "effect": { "key": "988ab592-4610-3f43-9ab2-06ae42292ad4", "unknown": true, "receipt": "ch_1" } } }],
-          "worker": [{ "ask": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "operation": { "kind": "step", "name": "charge" }, "external": true, "receipt": "ch_1", "result": { "amount": 7 } } }]
-        },
-        {
-          "engine": [{ "recorded": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "result": { "amount": 7 } } }],
+          "engine": [{ "answer": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "value": { "opened": { "key": "5d1c8f0a-6a0e-5b1f-9d5e-0c1f7a3b9e42", "unknown": false } } } }],
           "worker": [
-            { "decoded": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1 } },
-            { "complete": { "id": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77", "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "outcome": "completed" } }
+            { "end": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "failure": { "reason": "unread steps", "code": "JB004" } } },
+            { "complete": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "outcome": "completed" } }
           ]
         },
         { "engine": ["shutdown"], "worker": [] }
@@ -88,69 +84,63 @@
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["fail"], []] } }],
-          "worker": [{ "id": "a", "delivery": "a1", "outcome": "failed" }]
+          "worker": [{ "delivery": "a1", "outcome": "failed" }]
         },
         {
           "engine": [{ "work": { "id": "a", "delivery": "a2", "attempt": 2, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["fail"], []] } }],
-          "worker": [{ "id": "a", "delivery": "a2", "outcome": "completed" }]
+          "worker": [{ "delivery": "a2", "outcome": "completed" }]
         },
         {
           "engine": [{ "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "position": 7, "headers": {}, "payload": [["stop"]] } }],
-          "worker": ["shutdown", { "id": "b", "delivery": "b1", "outcome": "completed" }]
+          "worker": ["shutdown", { "delivery": "b1", "outcome": "completed" }]
         },
         { "engine": ["shutdown"], "worker": [] }
-      ],
-      "jobs": [["done", 2], ["done", 1]]
+      ]
     },
     {
-      "name": "an attempt cut off by its timeout is tried again, whether its handler gives up or finishes, and during a shutdown too",
-      "worker": { "timeout": "1s" },
+      "name": "an attempt that its timeout breaks off is tried again, and one that finishes in its grace period counts, during a shutdown too",
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["hold"], ["stop", "absorb"]] } }],
           "worker": []
         },
         {
-          "engine": [{ "cancel": { "id": "a", "delivery": "a1", "attempt": 1, "reason": "timeout" } }],
-          "worker": [{ "id": "a", "delivery": "a1", "outcome": "cancelled" }]
+          "engine": [{ "cancel": { "delivery": "a1", "reason": "timeout" } }],
+          "worker": [{ "delivery": "a1", "outcome": "cancelled" }]
         },
         {
           "engine": [{ "work": { "id": "a", "delivery": "a2", "attempt": 2, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["hold"], ["stop", "absorb"]] } }],
           "worker": ["shutdown"]
         },
         {
-          "engine": [{ "cancel": { "id": "a", "delivery": "a2", "attempt": 2, "reason": "timeout" } }],
-          "worker": [{ "id": "a", "delivery": "a2", "outcome": "cancelled" }]
+          "engine": [{ "cancel": { "delivery": "a2", "reason": "timeout" } }],
+          "worker": [{ "delivery": "a2", "outcome": "completed" }]
         },
         { "engine": ["shutdown"], "worker": [] }
       ],
-      "reasons": ["timeout", "timeout"],
-      "jobs": [["waiting", 2]]
+      "reasons": ["timeout", "timeout"]
     },
     {
-      "name": "an attempt whose job another worker took is cancelled, and its answer leaves the job to the next attempt",
-      "worker": { "lease": "2s" },
+      "name": "an attempt whose job another worker took ends its handler, answers nothing and leaves the job to the next attempt",
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["absorb"], ["stop"]] } }],
           "worker": []
         },
         {
-          "engine": [{ "cancel": { "id": "a", "delivery": "a1", "attempt": 1, "reason": "lost" } }],
-          "worker": [{ "id": "a", "delivery": "a1", "outcome": "cancelled" }]
+          "engine": [{ "revoke": { "delivery": "a1", "reason": "lost" } }],
+          "worker": []
         },
         {
           "engine": [{ "work": { "id": "a", "delivery": "a2", "attempt": 2, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["absorb"], ["stop"]] } }],
-          "worker": ["shutdown", { "id": "a", "delivery": "a2", "outcome": "completed" }]
+          "worker": ["shutdown", { "delivery": "a2", "outcome": "completed" }]
         },
         { "engine": ["shutdown"], "worker": [] }
       ],
-      "reasons": ["lost"],
-      "jobs": [["done", 2]]
+      "reasons": ["lost"]
     },
     {
       "name": "an attempt that outlives the grace period of a shutdown is given back, while the one beside it completes",
-      "worker": { "grace_period": "1s" },
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["hold"]] } }],
@@ -158,16 +148,15 @@
         },
         {
           "engine": [{ "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "headers": {}, "payload": [["stop"]] } }],
-          "worker": ["shutdown", { "id": "b", "delivery": "b1", "outcome": "completed" }]
+          "worker": ["shutdown", { "delivery": "b1", "outcome": "completed" }]
         },
         {
-          "engine": [{ "cancel": { "id": "a", "delivery": "a1", "attempt": 1, "reason": "shutdown" } }],
-          "worker": [{ "id": "a", "delivery": "a1", "outcome": "cancelled" }]
+          "engine": [{ "revoke": { "delivery": "a1", "reason": "shutdown" } }],
+          "worker": []
         },
         { "engine": ["shutdown"], "worker": [] }
       ],
-      "reasons": ["shutdown"],
-      "jobs": [["waiting", 0], ["done", 1]]
+      "reasons": ["shutdown"]
     }
   ],
   "faulted": [
@@ -176,19 +165,19 @@
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["fail"], ["hold"]] } }],
-          "worker": [{ "id": "a", "delivery": "a1", "outcome": "failed" }]
+          "worker": [{ "delivery": "a1", "outcome": "failed" }]
         },
         {
           "engine": [
             { "work": { "id": "a", "delivery": "a2", "attempt": 2, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["fail"], ["hold"]] } },
-            { "cancel": { "id": "a", "delivery": "a1", "attempt": 1, "reason": "lost" } },
+            { "revoke": { "delivery": "a1", "reason": "lost" } },
             { "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "headers": {}, "payload": [[]] } }
           ],
-          "worker": [{ "id": "b", "delivery": "b1", "outcome": "completed" }]
+          "worker": [{ "delivery": "b1", "outcome": "completed" }]
         },
         {
-          "engine": [{ "cancel": { "id": "a", "delivery": "a2", "attempt": 2, "reason": "timeout" } }],
-          "worker": [{ "id": "a", "delivery": "a2", "outcome": "cancelled" }]
+          "engine": [{ "cancel": { "delivery": "a2", "reason": "timeout" } }],
+          "worker": [{ "delivery": "a2", "outcome": "cancelled" }]
         },
         { "engine": ["shutdown"], "worker": [] }
       ],
@@ -206,7 +195,9 @@
     },
     {
       "name": "an engine that fails after its acknowledgement fails the worker",
-      "turns": [{ "engine": ["shutdown"], "worker": [] }],
+      "turns": [
+        { "engine": ["shutdown"], "worker": [] }
+      ],
       "status": 75,
       "fails": true
     },
@@ -223,7 +214,9 @@
     },
     {
       "name": "an acknowledgement cut short is none",
-      "turns": [{ "engine": [], "raw": "\"shutdown\"", "worker": [] }],
+      "turns": [
+        { "engine": [], "raw": "\"shutdown\"", "worker": [] }
+      ],
       "fails": true
     },
     {
@@ -245,19 +238,22 @@
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "step": "quote", "returns": { "amount": 9 } }, { "step": "mail", "returns": null }]] } }],
-          "worker": [{ "ask": { "delivery": "a1", "request": 1, "operation": { "kind": "step", "name": "quote" } } }]
+          "worker": [{ "call": { "delivery": "a1", "request": 1, "action": { "open": { "operation": { "step": { "name": "quote" } } } } } }]
         },
         {
-          "engine": [{ "recorded": { "delivery": "a1", "request": 1, "result": { "amount": 7 } } }],
+          "engine": [{ "answer": { "delivery": "a1", "request": 1, "value": { "recorded": { "amount": 7 } } } }],
           "worker": [
-            { "decoded": { "delivery": "a1", "request": 1 } },
-            { "ask": { "delivery": "a1", "request": 2, "operation": { "kind": "step", "name": "mail" } } }
+            { "end": { "delivery": "a1", "request": 1 } },
+            { "call": { "delivery": "a1", "request": 2, "action": { "open": { "operation": { "step": { "name": "mail" } } } } } }
           ]
         },
-        { "engine": [{ "recorded": { "delivery": "a1", "request": 2, "step": "491ee659-42e2-33f4-9be3-e71601ebe38f" } }], "worker": [{ "ask": { "delivery": "a1", "request": 2, "operation": { "kind": "step", "name": "mail" }, "result": null } }] },
         {
-          "engine": [{ "recorded": { "delivery": "a1", "request": 2, "result": null } }],
-          "worker": [{ "decoded": { "delivery": "a1", "request": 2 } }, { "id": "a", "delivery": "a1", "outcome": "completed" }]
+          "engine": [{ "answer": { "delivery": "a1", "request": 2, "value": { "opened": { "key": "491ee659-42e2-33f4-9be3-e71601ebe38f", "unknown": false } } } }],
+          "worker": [{ "call": { "delivery": "a1", "request": 2, "action": { "record": { "result": null } } } }]
+        },
+        {
+          "engine": [{ "answer": { "delivery": "a1", "request": 2, "value": { "recorded": null } } }],
+          "worker": [{ "end": { "delivery": "a1", "request": 2 } }, { "delivery": "a1", "outcome": "completed" }]
         },
         { "engine": ["shutdown"], "worker": [] }
       ],
@@ -269,11 +265,11 @@
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "step": "charge", "fails": true }, { "step": "mail", "returns": null }]] } }],
-          "worker": [{ "ask": { "delivery": "a1", "request": 1, "operation": { "kind": "step", "name": "charge" } } }]
+          "worker": [{ "call": { "delivery": "a1", "request": 1, "action": { "open": { "operation": { "step": { "name": "charge" } } } } } }]
         },
         {
-          "engine": [{ "recorded": { "delivery": "a1", "request": 1, "step": "988ab592-4610-3f43-9ab2-06ae42292ad4" } }],
-          "worker": [{ "failed": { "delivery": "a1", "request": 1, "reason": "failed" } }, { "id": "a", "delivery": "a1", "outcome": "failed" }]
+          "engine": [{ "answer": { "delivery": "a1", "request": 1, "value": { "opened": { "key": "988ab592-4610-3f43-9ab2-06ae42292ad4", "unknown": false } } } }],
+          "worker": [{ "end": { "delivery": "a1", "request": 1, "failure": { "reason": "failed" } } }, { "delivery": "a1", "outcome": "failed" }]
         },
         { "engine": ["shutdown"], "worker": [] }
       ],
@@ -284,58 +280,79 @@
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "wait": "approved", "timeout": "3600000000us" }, { "wait": "paid", "timeout": "3600000000us" }, { "sleep": "3600000000us" }]] } }],
-          "worker": [{ "ask": { "delivery": "a1", "request": 1, "operation": { "kind": "wait", "name": "approved" }, "delay": "3600000000us" } }]
+          "worker": [{ "call": { "delivery": "a1", "request": 1, "action": { "open": { "operation": { "wait": { "name": "approved", "timeout": "3600000000us" } } } } } }]
         },
         {
-          "engine": [{ "recorded": { "delivery": "a1", "request": 1, "result": { "signal": { "by": "ada" } } } }],
+          "engine": [{ "answer": { "delivery": "a1", "request": 1, "value": { "recorded": { "signal": { "by": "ada" } } } } }],
           "worker": [
-            { "decoded": { "delivery": "a1", "request": 1 } },
-            { "ask": { "delivery": "a1", "request": 2, "operation": { "kind": "wait", "name": "paid" }, "delay": "3600000000us" } }
+            { "end": { "delivery": "a1", "request": 1 } },
+            { "call": { "delivery": "a1", "request": 2, "action": { "open": { "operation": { "wait": { "name": "paid", "timeout": "3600000000us" } } } } } }
           ]
         },
         {
-          "engine": [{ "recorded": { "delivery": "a1", "request": 2, "result": "timeout" } }],
+          "engine": [{ "answer": { "delivery": "a1", "request": 2, "value": { "recorded": "timeout" } } }],
           "worker": [
-            { "decoded": { "delivery": "a1", "request": 2 } },
-            { "ask": { "delivery": "a1", "request": 3, "operation": { "kind": "sleep", "name": "sleep" }, "delay": "3600000000us" } }
+            { "end": { "delivery": "a1", "request": 2 } },
+            { "call": { "delivery": "a1", "request": 3, "action": { "open": { "operation": { "sleep": { "duration": "3600000000us" } } } } } }
           ]
         },
         {
-          "engine": [{ "recorded": { "delivery": "a1", "request": 3, "result": true } }],
-          "worker": [{ "decoded": { "delivery": "a1", "request": 3 } }, { "id": "a", "delivery": "a1", "outcome": "completed" }]
+          "engine": [{ "answer": { "delivery": "a1", "request": 3, "value": { "recorded": true } } }],
+          "worker": [{ "end": { "delivery": "a1", "request": 3 } }, { "delivery": "a1", "outcome": "completed" }]
         },
         { "engine": ["shutdown"], "worker": [] }
       ],
       "results": [{ "signal": { "by": "ada" } }, "timeout"]
     },
     {
-      "name": "a suspended job answers nothing and leaves its slot to the next one",
+      "name": "a suspended job ends its handler, answers nothing and leaves its slot to the next one",
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "sleep": "3600000000us" }, { "step": "mail", "returns": null }]] } }],
-          "worker": [{ "ask": { "delivery": "a1", "request": 1, "operation": { "kind": "sleep", "name": "sleep" }, "delay": "3600000000us" } }]
+          "worker": [{ "call": { "delivery": "a1", "request": 1, "action": { "open": { "operation": { "sleep": { "duration": "3600000000us" } } } } } }]
         },
         {
-          "engine": [{ "cancel": { "id": "a", "delivery": "a1", "attempt": 1, "reason": "suspended" } }, { "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "headers": {}, "payload": [[]] } }],
-          "worker": [{ "id": "b", "delivery": "b1", "outcome": "completed" }]
+          "engine": [
+            { "revoke": { "delivery": "a1", "reason": "suspended" } },
+            { "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "headers": {}, "payload": [[]] } }
+          ],
+          "worker": [{ "delivery": "b1", "outcome": "completed" }]
         },
         { "engine": ["shutdown"], "worker": [] }
-      ]
+      ],
+      "reasons": ["suspended"]
+    },
+    {
+      "name": "a job that sleeps during a shutdown is suspended and lets the worker go",
+      "turns": [
+        {
+          "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [["stop", { "sleep": "3600000000us" }]] } }],
+          "worker": [
+            "shutdown",
+            { "call": { "delivery": "a1", "request": 1, "action": { "open": { "operation": { "sleep": { "duration": "3600000000us" } } } } } }
+          ]
+        },
+        {
+          "engine": [{ "revoke": { "delivery": "a1", "reason": "suspended" } }, "shutdown"],
+          "worker": []
+        }
+      ],
+      "reasons": ["suspended"]
     },
     {
       "name": "a refused call fails its attempt with the reason and leaves the next job alone",
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "step": "quote", "returns": null }, { "step": "mail", "returns": null }]] } }],
-          "worker": [{ "ask": { "delivery": "a1", "request": 1, "operation": { "kind": "step", "name": "quote" } } }]
+          "worker": [{ "call": { "delivery": "a1", "request": 1, "action": { "open": { "operation": { "step": { "name": "quote" } } } } } }]
         },
         {
           "engine": [{ "refused": { "delivery": "a1", "request": 1, "reason": "no such upload" } }],
-          "worker": [{ "failed": { "delivery": "a1", "request": 1, "reason": "refused" } }, { "id": "a", "delivery": "a1", "outcome": "refused" }]
+          "worker": [{ "end": { "delivery": "a1", "request": 1, "failure": { "reason": "refused" } } }, { "delivery": "a1", "outcome": "refused" }]
         },
         {
           "engine": [{ "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "headers": {}, "payload": [[]] } }],
-          "worker": [{ "id": "b", "delivery": "b1", "outcome": "completed" }]
+          "worker": [{ "delivery": "b1", "outcome": "completed" }]
         },
         { "engine": ["shutdown"], "worker": [] }
       ]
@@ -345,36 +362,45 @@
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "step": "order", "asks": [{ "step": "mail", "returns": 7 }, { "sleep": "3600000000us" }] }]] } }],
-          "worker": [{ "ask": { "delivery": "a1", "request": 1, "operation": { "kind": "step", "name": "order" } } }]
+          "worker": [{ "call": { "delivery": "a1", "request": 1, "action": { "open": { "operation": { "step": { "name": "order" } } } } } }]
         },
-        { "engine": [{ "recorded": { "delivery": "a1", "request": 1, "step": "9709db2a-eca9-3e45-a767-da479702f605" } }], "worker": [{ "ask": { "delivery": "a1", "request": 2, "within": 1, "operation": { "kind": "step", "name": "mail" } } }] },
-        { "engine": [{ "recorded": { "delivery": "a1", "request": 2, "step": "d43aab62-2428-3cdb-9dad-6736ea55c105" } }], "worker": [{ "ask": { "delivery": "a1", "request": 2, "within": 1, "operation": { "kind": "step", "name": "mail" }, "result": 7 } }] },
         {
-          "engine": [{ "recorded": { "delivery": "a1", "request": 2, "result": 7 } }],
+          "engine": [{ "answer": { "delivery": "a1", "request": 1, "value": { "opened": { "key": "9709db2a-eca9-3e45-a767-da479702f605", "unknown": false } } } }],
+          "worker": [{ "call": { "delivery": "a1", "request": 2, "action": { "open": { "within": 1, "operation": { "step": { "name": "mail" } } } } } }]
+        },
+        {
+          "engine": [{ "answer": { "delivery": "a1", "request": 2, "value": { "opened": { "key": "d43aab62-2428-3cdb-9dad-6736ea55c105", "unknown": false } } } }],
+          "worker": [{ "call": { "delivery": "a1", "request": 2, "action": { "record": { "result": 7 } } } }]
+        },
+        {
+          "engine": [{ "answer": { "delivery": "a1", "request": 2, "value": { "recorded": 7 } } }],
           "worker": [
-            { "decoded": { "delivery": "a1", "request": 2 } },
-            { "ask": { "delivery": "a1", "request": 3, "within": 1, "operation": { "kind": "sleep", "name": "sleep" }, "delay": "3600000000us" } }
+            { "end": { "delivery": "a1", "request": 2 } },
+            { "call": { "delivery": "a1", "request": 3, "action": { "open": { "within": 1, "operation": { "sleep": { "duration": "3600000000us" } } } } } }
           ]
         },
         {
           "engine": [{ "refused": { "delivery": "a1", "request": 3, "reason": "no such upload" } }],
           "worker": [
-            { "failed": { "delivery": "a1", "request": 3, "reason": "refused" } },
-            { "failed": { "delivery": "a1", "request": 1, "reason": "refused" } },
-            { "id": "a", "delivery": "a1", "outcome": "refused" }
+            { "end": { "delivery": "a1", "request": 3, "failure": { "reason": "refused" } } },
+            { "end": { "delivery": "a1", "request": 1, "failure": { "reason": "refused" } } },
+            { "delivery": "a1", "outcome": "refused" }
           ]
         },
         {
           "engine": [{ "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "headers": {}, "payload": [[{ "step": "order", "asks": [{ "wait": "paid", "timeout": "3600000000us" }] }]] } }],
-          "worker": [{ "ask": { "delivery": "b1", "request": 1, "operation": { "kind": "step", "name": "order" } } }]
+          "worker": [{ "call": { "delivery": "b1", "request": 1, "action": { "open": { "operation": { "step": { "name": "order" } } } } } }]
         },
-        { "engine": [{ "recorded": { "delivery": "b1", "request": 1, "step": "92cb4fbd-97cb-3c7d-a798-ad5ec9205a8d" } }], "worker": [{ "ask": { "delivery": "b1", "request": 2, "within": 1, "operation": { "kind": "wait", "name": "paid" }, "delay": "3600000000us" } }] },
+        {
+          "engine": [{ "answer": { "delivery": "b1", "request": 1, "value": { "opened": { "key": "92cb4fbd-97cb-3c7d-a798-ad5ec9205a8d", "unknown": false } } } }],
+          "worker": [{ "call": { "delivery": "b1", "request": 2, "action": { "open": { "within": 1, "operation": { "wait": { "name": "paid", "timeout": "3600000000us" } } } } } }]
+        },
         {
           "engine": [{ "refused": { "delivery": "b1", "request": 2, "reason": "no such upload" } }],
           "worker": [
-            { "failed": { "delivery": "b1", "request": 2, "reason": "refused" } },
-            { "failed": { "delivery": "b1", "request": 1, "reason": "refused" } },
-            { "id": "b", "delivery": "b1", "outcome": "refused" }
+            { "end": { "delivery": "b1", "request": 2, "failure": { "reason": "refused" } } },
+            { "end": { "delivery": "b1", "request": 1, "failure": { "reason": "refused" } } },
+            { "delivery": "b1", "outcome": "refused" }
           ]
         },
         { "engine": ["shutdown"], "worker": [] }
@@ -383,19 +409,119 @@
       "results": [7]
     },
     {
+      "name": "an interrupted charge is looked up by its reserved key and receipt",
+      "turns": [
+        {
+          "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "effect": "charge", "lookup": { "result": { "amount": 7 }, "receipt": "ch_1" } }]] } }],
+          "worker": [{ "call": { "delivery": "a1", "request": 1, "action": { "open": { "operation": { "effect": { "name": "charge" } } } } } }]
+        },
+        {
+          "engine": [{ "answer": { "delivery": "a1", "request": 1, "value": { "opened": { "key": "988ab592-4610-3f43-9ab2-06ae42292ad4", "unknown": true, "receipt": "ch_1" } } } }],
+          "worker": [{ "call": { "delivery": "a1", "request": 1, "action": { "record": { "result": { "amount": 7 }, "receipt": "ch_1" } } } }]
+        },
+        {
+          "engine": [{ "answer": { "delivery": "a1", "request": 1, "value": { "recorded": { "amount": 7 } } } }],
+          "worker": [
+            { "end": { "delivery": "a1", "request": 1 } },
+            { "delivery": "a1", "outcome": "completed" }
+          ]
+        },
+        { "engine": ["shutdown"], "worker": [] }
+      ],
+      "effects": ["lookup 988ab592-4610-3f43-9ab2-06ae42292ad4 ch_1"],
+      "results": [{ "amount": 7 }]
+    },
+    {
+      "name": "a charge is sent once the engine allows it, and an uncertain reply fails the attempt with the receipt the engine kept",
+      "turns": [
+        {
+          "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "effect": "charge", "dispatch": { "unknown": true } }]] } }],
+          "worker": [{ "call": { "delivery": "a1", "request": 1, "action": { "open": { "operation": { "effect": { "name": "charge" } } } } } }]
+        },
+        {
+          "engine": [{ "answer": { "delivery": "a1", "request": 1, "value": { "opened": { "key": "988ab592-4610-3f43-9ab2-06ae42292ad4", "unknown": false } } } }],
+          "worker": [{ "call": { "delivery": "a1", "request": 1, "action": "prepare" } }]
+        },
+        {
+          "engine": [{ "answer": { "delivery": "a1", "request": 1, "value": { "opened": { "key": "988ab592-4610-3f43-9ab2-06ae42292ad4", "unknown": false } } } }],
+          "worker": [{ "call": { "delivery": "a1", "request": 1, "action": { "record": {} } } }]
+        },
+        {
+          "engine": [{ "answer": { "delivery": "a1", "request": 1, "value": { "opened": { "key": "988ab592-4610-3f43-9ab2-06ae42292ad4", "unknown": true, "receipt": "ch_1" } } } }],
+          "worker": [
+            { "end": { "delivery": "a1", "request": 1, "failure": { "reason": "uncertain" } } },
+            { "delivery": "a1", "outcome": "uncertain" }
+          ]
+        },
+        { "engine": ["shutdown"], "worker": [] }
+      ],
+      "effects": ["dispatch 988ab592-4610-3f43-9ab2-06ae42292ad4"]
+    },
+    {
+      "name": "a reply that a supplier gives after the timeout is recorded with its receipt, and the attempt counts",
+      "turns": [
+        {
+          "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "effect": "charge", "asks": ["stop", "absorb"], "dispatch": { "result": { "id": "ch_1" }, "receipt": "ch_1" } }]] } }],
+          "worker": [{ "call": { "delivery": "a1", "request": 1, "action": { "open": { "operation": { "effect": { "name": "charge" } } } } } }]
+        },
+        {
+          "engine": [{ "answer": { "delivery": "a1", "request": 1, "value": { "opened": { "key": "988ab592-4610-3f43-9ab2-06ae42292ad4", "unknown": false } } } }],
+          "worker": [{ "call": { "delivery": "a1", "request": 1, "action": "prepare" } }]
+        },
+        {
+          "engine": [{ "answer": { "delivery": "a1", "request": 1, "value": { "opened": { "key": "988ab592-4610-3f43-9ab2-06ae42292ad4", "unknown": false } } } }],
+          "worker": ["shutdown"]
+        },
+        {
+          "engine": [{ "cancel": { "delivery": "a1", "reason": "timeout" } }],
+          "worker": [{ "call": { "delivery": "a1", "request": 1, "action": { "record": { "result": { "id": "ch_1" }, "receipt": "ch_1" } } } }]
+        },
+        {
+          "engine": [{ "answer": { "delivery": "a1", "request": 1, "value": { "recorded": { "id": "ch_1" } } } }],
+          "worker": [{ "end": { "delivery": "a1", "request": 1 } }, { "delivery": "a1", "outcome": "completed" }]
+        },
+        { "engine": ["shutdown"], "worker": [] }
+      ],
+      "reasons": ["timeout"],
+      "effects": ["dispatch 988ab592-4610-3f43-9ab2-06ae42292ad4"],
+      "results": [{ "id": "ch_1" }]
+    },
+    {
+      "name": "a charge its supplier does not know is not sent when the engine refuses it",
+      "turns": [
+        {
+          "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "effect": "charge", "lookup": "absent" }]] } }],
+          "worker": [{ "call": { "delivery": "a1", "request": 1, "action": { "open": { "operation": { "effect": { "name": "charge" } } } } } }]
+        },
+        {
+          "engine": [{ "answer": { "delivery": "a1", "request": 1, "value": { "opened": { "key": "988ab592-4610-3f43-9ab2-06ae42292ad4", "unknown": true } } } }],
+          "worker": [{ "call": { "delivery": "a1", "request": 1, "action": "prepare" } }]
+        },
+        {
+          "engine": [{ "refused": { "delivery": "a1", "request": 1, "reason": "no such upload" } }],
+          "worker": [
+            { "end": { "delivery": "a1", "request": 1, "failure": { "reason": "refused" } } },
+            { "delivery": "a1", "outcome": "refused" }
+          ]
+        },
+        { "engine": ["shutdown"], "worker": [] }
+      ],
+      "effects": ["lookup 988ab592-4610-3f43-9ab2-06ae42292ad4"]
+    },
+    {
       "name": "a handler states a delay, or that its job failed, with a reason or without",
       "turns": [
         {
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "answers": "postponed" }]] } }],
-          "worker": [{ "id": "a", "delivery": "a1", "outcome": "postponed" }]
+          "worker": [{ "delivery": "a1", "outcome": "postponed" }]
         },
         {
           "engine": [{ "work": { "id": "b", "delivery": "b1", "attempt": 1, "enqueued": "2026-12-24T08:00:02Z", "headers": {}, "payload": [[{ "answers": "rejected" }]] } }],
-          "worker": [{ "id": "b", "delivery": "b1", "outcome": "rejected" }]
+          "worker": [{ "delivery": "b1", "outcome": "rejected" }]
         },
         {
           "engine": [{ "work": { "id": "c", "delivery": "c1", "attempt": 1, "enqueued": "2026-12-24T08:00:03Z", "headers": {}, "payload": [[{ "answers": "explained" }]] } }],
-          "worker": [{ "id": "c", "delivery": "c1", "outcome": "explained" }]
+          "worker": [{ "delivery": "c1", "outcome": "explained" }]
         },
         { "engine": ["shutdown"], "worker": [] }
       ]

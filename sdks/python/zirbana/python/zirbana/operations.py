@@ -1,4 +1,4 @@
-"""Inputs, results and progress of engine operations."""
+"""Inputs, results and progress of engine operations, written by `cargo xtask generate` from their Rust types."""
 
 from dataclasses import dataclass
 from typing import Final, Generic, Literal, NotRequired, TypedDict, TypeVar
@@ -12,6 +12,52 @@ _Output_co = TypeVar("_Output_co", covariant=True)
 @dataclass(frozen=True, slots=True)
 class Operation(Generic[_Input, _Output_co]):
     name: str
+
+
+type Absence = AbsenceName | AbsenceUnpinned | AbsenceSuperseded | AbsenceWithheld | AbsenceUnreachable | AbsenceUnread
+
+
+type AbsenceName = Literal["ungranted", "withdrawn", "unready", "unissued"]
+
+
+class AbsenceSuperseded(TypedDict):
+    superseded: AbsenceSupersededSuperseded
+
+
+class AbsenceSupersededSuperseded(TypedDict):
+    pin: str
+
+
+class AbsenceUnpinned(TypedDict):
+    unpinned: AbsenceUnpinnedUnpinned
+
+
+class AbsenceUnpinnedUnpinned(TypedDict):
+    pin: str
+
+
+class AbsenceUnreachable(TypedDict):
+    unreachable: AbsenceUnreachableUnreachable
+
+
+class AbsenceUnreachableUnreachable(TypedDict):
+    reason: str
+
+
+class AbsenceUnread(TypedDict):
+    unread: AbsenceUnreadUnread
+
+
+class AbsenceUnreadUnread(TypedDict):
+    reason: str
+
+
+class AbsenceWithheld(TypedDict):
+    withheld: AbsenceWithheldWithheld
+
+
+class AbsenceWithheldWithheld(TypedDict):
+    fields: list[Property]
 
 
 class Accelerators(TypedDict):
@@ -34,10 +80,12 @@ class AcceleratorsDevicesValueHolderWorkload(TypedDict):
     workload: str
 
 
+type Access = Literal["read", "write"]
+
+
 class Account(TypedDict):
-    environment_machines: list[str]
-    evidence: ReadingOfStatement
-    scope: BillingScope
+    isConfirmed: bool
+    name: str
 
 
 class AccountBucket(TypedDict):
@@ -65,16 +113,15 @@ type ActiveState = Literal["active", "activating", "reloading", "deactivating", 
 
 
 class Activity(TypedDict):
-    cpuSeconds: ReadingOfMapOfDouble
-    disks: ReadingOfMapOfDiskActivity
-    filesystems: ReadingOfArrayOfFilesystem
-    interfaces: ReadingOfMapOfInterfaceActivity
-    uptimeSeconds: ReadingOfDouble
+    since: str
+    step: str
+    transfer: Transfer | None
 
 
 class Address(TypedDict):
     assigned: list[Attachment]
     ip: str | None
+    replaces: NotRequired[str | None]
 
 
 type AddressFamily = Literal["ipv4", "ipv6"]
@@ -173,6 +220,9 @@ class AlertSilenceReport(TypedDict):
     unread: list[Unread]
 
 
+type AlertState = Literal["clear", "undetermined", "firing"]
+
+
 type AlertTransport = AlertTransportAlertWebhook | AlertTransportAlertSlack | AlertTransportAlertPagerDuty | AlertTransportAlertMail
 
 
@@ -221,26 +271,45 @@ class Allocation(TypedDict):
 
 class App(TypedDict):
     aliases: NotRequired[list[str]]
-    env: NotRequired[dict[str, ProgramValue]]
+    env: NotRequired[dict[str, Expression]]
+    files: NotRequired[dict[str, AppFilesValue]]
     id: str
     processes: dict[str, AppProcessesProcess]
     protect: NotRequired[bool]
     resources: dict[str, Request]
-    settings: dict[str, Setting]
+    settings: dict[str, Expression]
     source: AppSource
 
 
+class AppException(TypedDict):
+    at: str
+    kind: str | None
+    message: str | None
+    place: str | None
+    trace: str | None
+
+
+type AppFilesValue = Expression | ProgramFile
+
+
 class AppProcessesProcess(TypedDict):
+    after: NotRequired[list[str]]
     cpus: NotRequired[float | None]
+    develop: NotRequired[list[str] | None]
     entry: NotRequired[list[str] | None]
-    env: NotRequired[dict[str, ProgramValue]]
+    env: NotRequired[dict[str, Expression]]
+    files: NotRequired[dict[str, AppProcessesProcessFilesValue]]
     gpus: NotRequired[int | None]
+    inputs: NotRequired[list[str]]
     keep: Lifecycle
     memory: NotRequired[str | None]
     mounts: NotRequired[dict[str, str]]
     port: NotRequired[int | None]
     run: AppProcessesProcessRun
     timeout: NotRequired[str | None]
+
+
+type AppProcessesProcessFilesValue = Expression | ProgramFile
 
 
 type AppProcessesProcessRun = AppProcessesProcessRunName | AppProcessesProcessRunSeed | AppProcessesProcessRunSchedule
@@ -282,7 +351,6 @@ class Application(TypedDict):
     image: NotRequired[str | None]
     processes: dict[str, Process]
     resources: dict[str, Resource]
-    settings: dict[str, SettingSource]
     source: str
 
 
@@ -293,7 +361,7 @@ class Applied(TypedDict):
     release: DeploymentIdentity | None
     released: list[str]
     removed: list[str]
-    withheld: dict[str, list[str]]
+    withheld: dict[str, dict[str, Wait]]
 
 
 class ApplyInput(TypedDict):
@@ -306,7 +374,7 @@ class ApplyInput(TypedDict):
     recover_machine: NotRequired[str | None]
 
 
-type ApplyReport = ApplyReportReceipt | ApplyReportApplied | ApplyReportPartialPlan | ApplyReportRemoved | ApplyReportArchiveRemoved | ApplyReportRestored | ApplyReportServiceRestored | ApplyReportResourceRestored | ApplyReportFormerDataRemoved
+type ApplyReport = ApplyReportReceipt | ApplyReportApplied | ApplyReportPartialPlan | ApplyReportRemoved | ApplyReportArchiveRemoved | ApplyReportRestored | ApplyReportDataRestored | ApplyReportFormerDataRemoved
 
 
 class ApplyReportApplied(TypedDict):
@@ -317,6 +385,11 @@ class ApplyReportApplied(TypedDict):
 class ApplyReportArchiveRemoved(TypedDict):
     kind: Literal["archiveRemoved"]
     value: Removed
+
+
+class ApplyReportDataRestored(TypedDict):
+    kind: Literal["dataRestored"]
+    value: RestoredData
 
 
 class ApplyReportFormerDataRemoved(TypedDict):
@@ -341,17 +414,7 @@ class ApplyReportRemoved(TypedDict):
 
 class ApplyReportRemovedApplied(TypedDict):
     failures: list[str]
-    outcomes: list[ApplyReportRemovedAppliedOutcomesOutcome]
-
-
-class ApplyReportRemovedAppliedOutcomesOutcome(TypedDict):
-    settlement: Settlement
-    target: Target
-
-
-class ApplyReportResourceRestored(TypedDict):
-    kind: Literal["resourceRestored"]
-    value: DataRestored
+    outcomes: list[Outcome]
 
 
 class ApplyReportRestored(TypedDict):
@@ -359,18 +422,13 @@ class ApplyReportRestored(TypedDict):
     value: Restored
 
 
-class ApplyReportServiceRestored(TypedDict):
-    kind: Literal["serviceRestored"]
-    value: RestoredService
-
-
 class Archive(TypedDict):
     bytes: int
     captured: str
     description: JsonValue
+    expiry: Expiry
     hold: Hold | None
     id: str
-    isScheduled: bool
     sha256: str
     subject: Subject
     version: NotRequired[str | None]
@@ -388,6 +446,13 @@ ArchiveReader = TypedDict("ArchiveReader", {
 
 class ArchiveReaderPgRestoreDirectoryZstdStatistics(TypedDict):
     major: int
+
+
+type ArchivedSource = ArchivedSourceSanitized | Selector
+
+
+class ArchivedSourceSanitized(TypedDict):
+    sanitized: str
 
 
 class ArchiverActivity(TypedDict):
@@ -418,6 +483,7 @@ class AssetDetailsSnapshot(TypedDict):
 
 
 class Attachment(TypedDict):
+    device: NotRequired[GuestDevice | None]
     interface: str | None
     machine: str
 
@@ -431,6 +497,11 @@ type Attempts = int | Literal["unlimited"]
 
 
 type Availability = Literal["offered", "unknown", "unavailable"]
+
+
+class AwaitedRun(TypedDict):
+    id: str
+    workload: str
 
 
 class AwsEc2(TypedDict):
@@ -544,6 +615,7 @@ class Backend(TypedDict):
     backend: str
     delivery: NotRequired[Delivery | None]
     environments: list[Environment]
+    exchange: NotRequired[Store | None]
     hosted: list[HostedService]
     local: Local
     network: NotRequired[Mesh | None]
@@ -565,13 +637,6 @@ class Backends(TypedDict):
     wait_event_type: str
 
 
-class Backing(TypedDict):
-    archive: str | None
-    directory: str
-    disk: str
-    owner: str
-
-
 class Backup(TypedDict):
     bytes: int | None
     createdAt: str | None
@@ -581,6 +646,7 @@ class Backup(TypedDict):
 
 class BackupCreateBackups(TypedDict):
     archives: list[Archive]
+    cleared: NotRequired[dict[str, list[Cleared]]]
     excluded: NotRequired[list[Exclusion]]
     failures: NotRequired[list[BackupCreateBackupsFailuresFailure]]
     unread: NotRequired[list[BackupCreateBackupsUnread]]
@@ -591,14 +657,14 @@ class BackupCreateBackupsFailuresFailure(TypedDict):
     subject: Subject
 
 
-type BackupCreateBackupsUnread = BackupCreateBackupsUnreadField | BackupCreateBackupsUnreadUndescribed
+type BackupCreateBackupsUnread = BackupCreateBackupsUnreadMalformed | BackupCreateBackupsUnreadUndescribed
 
 
-class BackupCreateBackupsUnreadField(TypedDict):
+class BackupCreateBackupsUnreadMalformed(TypedDict):
     bytes: int
-    field: str
     hold: Hold | None
     id: str
+    reason: str
     subject: Subject
     version: NotRequired[str | None]
 
@@ -614,6 +680,7 @@ class BackupCreateInput(TypedDict):
     database: NotRequired[Database | None]
     environment: str
     resource: NotRequired[str | None]
+    sanitized: NotRequired[bool]
 
 
 class BackupForgetInput(TypedDict):
@@ -626,6 +693,7 @@ class BackupListInput(TypedDict):
     database: NotRequired[Database | None]
     environment: str
     resource: NotRequired[str | None]
+    sanitized: NotRequired[bool]
     versions: NotRequired[bool]
 
 
@@ -641,6 +709,7 @@ class BackupRemoveInput(TypedDict):
     instance: NotRequired[str | None]
     out: NotRequired[str | None]
     resource: NotRequired[str | None]
+    sanitized: NotRequired[bool]
 
 
 class BackupRestoreInput(TypedDict):
@@ -674,6 +743,7 @@ class BackupTestInput(TypedDict):
 class Backups(TypedDict):
     deletion: NotRequired[ArchiveDeletion | None]
     lock: NotRequired[str | None]
+    sanitized: NotRequired[BackupSchedule | None]
     schedule: NotRequired[BackupSchedule | None]
     store: Store
 
@@ -704,6 +774,12 @@ class BaseRust(TypedDict):
     rust: Crate
 
 
+class Basis(TypedDict):
+    moves: dict[str, str]
+    parts: dict[str, str]
+    scope: ReviewedReleaseScope
+
+
 type Batch = BatchMetrics | BatchLogs | BatchTraces
 
 
@@ -723,9 +799,15 @@ class BatchTraces(TypedDict):
 
 
 class Billing(TypedDict):
-    accounts: list[Account]
+    accounts: list[BillingAccountsAccount]
     dates: RangeOfString
     unread: list[str]
+
+
+class BillingAccountsAccount(TypedDict):
+    environment_machines: list[str]
+    evidence: ReadingOfStatement
+    scope: BillingScope
 
 
 BillingPeriod = TypedDict("BillingPeriod", {
@@ -773,37 +855,33 @@ class BinaryFile(TypedDict):
     file: str
 
 
+type Binding = BindingExisting | BindingAdopt | BindingGranted | BindingEndpoint
+
+
+class BindingAdopt(TypedDict):
+    adopt: str
+
+
+class BindingEndpoint(TypedDict):
+    endpoint: ExternalEndpoint
+
+
+class BindingExisting(TypedDict):
+    existing: str
+
+
+class BindingGranted(TypedDict):
+    granted: str
+
+
 class BootDisk(TypedDict):
     kind: NotRequired[DiskKind | None]
     size: str
 
 
-type Bound = BoundAbsent | BoundAbove | BoundBelow
-
-
-class BoundAbove(TypedDict):
-    above: BoundAboveAbove
-
-
-class BoundAboveAbove(TypedDict):
-    fresh_for: Duration
-    limit: float
-
-
-type BoundAbsent = Literal["absent"]
-
-
-class BoundBelow(TypedDict):
-    below: BoundBelowBelow
-
-
-class BoundBelowBelow(TypedDict):
-    fresh_for: Duration
-    limit: float
-
-
 class Bucket(TypedDict):
     aliases: NotRequired[list[str]]
+    copies: NotRequired[Copies | None]
     expire: NotRequired[str | None]
     lock: bool
     name: NotRequired[str | None]
@@ -821,7 +899,7 @@ class BucketEvidence(TypedDict):
     origins: list[str] | None
     public: bool | None
     publicAccessBlock: PublicAccess | None
-    standing: Standing
+    standing: SyncStatus
     unresolved: list[str]
     versioning: str | None
 
@@ -864,9 +942,6 @@ class BucketRestoreOperationsOperationReplaceReplaceCurrentRevision(TypedDict):
     version: str | None
 
 
-type BucketStore = Literal["aws", "backblaze", "cloudflare", "digitalocean", "rustfs", "seaweedfs", "s3Compatible"]
-
-
 class BuildImages(TypedDict):
     builder: str
     runtime: str
@@ -881,19 +956,24 @@ class BurnRate(TypedDict):
 
 
 class BurnRateRule(TypedDict):
+    condition: BurnRateRuleConditionBurnRate
+    name: str
+    severity: Severity
+
+
+class BurnRateRuleConditionBurnRate(TypedDict):
     budget: float
     long: Duration
-    name: str
     short: Duration
 
 
 class BurnRateState(TypedDict):
     burn_rate: float
-    firing: bool | None
     limit: float
     long: BurnRateStateLongAvailability
     rule: BurnRateRule
     short: BurnRateStateLongAvailability
+    state: AlertState
 
 
 class BurnRateStateLongAvailability(TypedDict):
@@ -928,7 +1008,7 @@ class Change(TypedDict):
     basis: str | None
     cost: list[Charge] | None
     data: DataEffect
-    dependencies: list[str]
+    dependencies: dict[str, list[str]]
     inputs: dict[str, Input]
     interruption: Interruption
     observed: JsonValue
@@ -937,6 +1017,7 @@ class Change(TypedDict):
     protected: bool
     reason: Reason
     recorded: bool
+    references: list[str]
     scope: str | None
     within: str | None
     work: JsonValue
@@ -969,10 +1050,13 @@ class CheckFailure(TypedDict):
 
 
 class Checkout(TypedDict):
+    container_ports: NotRequired[dict[str, int]]
     disk: OsString | None
     docker: CheckoutDocker | None
     folder: OsString
     guest: LocalDocker | None
+    paused: NotRequired[Writers]
+    ports: NotRequired[dict[str, int]]
 
 
 class CheckoutDocker(TypedDict):
@@ -1001,6 +1085,45 @@ class ClaimRemoval(TypedDict):
     addresses: list[str]
     environment: str
     removed: list[InspectionHoldersHolder]
+
+
+type Cleared = ClearedRows | ClearedUnmatched | ClearedCronJob | ClearedQueue | ClearedSubscription | ClearedForeignServer | ClearedLargeObjects
+
+
+class ClearedCopy(TypedDict):
+    database: NotRequired[list[Cleared]]
+    jobs: NotRequired[dict[str, dict[str, int]]]
+
+
+ClearedCronJob = TypedDict("ClearedCronJob", {
+    "cron-job": "str",
+})
+
+
+ClearedForeignServer = TypedDict("ClearedForeignServer", {
+    "foreign-server": "str",
+})
+
+
+ClearedLargeObjects = TypedDict("ClearedLargeObjects", {
+    "large-objects": "int",
+})
+
+
+class ClearedQueue(TypedDict):
+    queue: str
+
+
+class ClearedRows(TypedDict):
+    rows: str
+
+
+class ClearedSubscription(TypedDict):
+    subscription: str
+
+
+class ClearedUnmatched(TypedDict):
+    unmatched: str
 
 
 class CloudflareTunnel(TypedDict):
@@ -1038,6 +1161,14 @@ class Committed(TypedDict):
     release: DeploymentIdentity
 
 
+class Component(TypedDict):
+    activity: Activity | None
+    current: Current
+    exception: AppException | None
+    since: str
+    update: Phase | None
+
+
 class ConfigInput(TypedDict):
     pass
 
@@ -1072,13 +1203,20 @@ class ConnectInput(TypedDict):
     stdin: NotRequired[str | None]
 
 
+class Connection(TypedDict):
+    instance: str
+    program: Program
+
+
 class Container(TypedDict):
     adopt: NotRequired[str | None]
+    after: NotRequired[list[str]]
     aliases: NotRequired[list[str]]
     command: NotRequired[list[str] | None]
     cpus: NotRequired[float | None]
-    env: dict[str, ProgramValue]
+    env: dict[str, Expression]
     existing: NotRequired[str | None]
+    files: NotRequired[dict[str, ContainerFilesValue]]
     id: str
     image: str
     keep: Lifecycle
@@ -1094,59 +1232,15 @@ class Container(TypedDict):
     timeout: NotRequired[str | None]
 
 
-type ContainerSample = ContainerSamplePostgres | ContainerSampleRedis | ContainerSampleBase
+type ContainerFilesValue = Expression | ProgramFile
 
 
-class ContainerSampleBase(TypedDict):
-    application: NotRequired[str | None]
-    container: ReadingOfContainerState
-    instance: NotRequired[str | None]
-    name: str | None
-    observed: str
-    pooler: NotRequired[PoolerSample | None]
-    release: NotRequired[str | None]
-    sample: ReadingOfNullableMeasurements
-    sizes: NotRequired[DatabaseSizes | None]
-
-
-class ContainerSamplePostgres(TypedDict):
-    application: NotRequired[str | None]
-    container: ReadingOfContainerState
-    instance: NotRequired[str | None]
-    name: str | None
-    observed: str
-    pooler: NotRequired[PoolerSample | None]
-    postgres: ServerSample
-    release: NotRequired[str | None]
-    sample: ReadingOfNullableMeasurements
-    sizes: NotRequired[DatabaseSizes | None]
-
-
-class ContainerSampleRedis(TypedDict):
-    application: NotRequired[str | None]
-    container: ReadingOfContainerState
-    instance: NotRequired[str | None]
-    name: str | None
-    observed: str
-    pooler: NotRequired[PoolerSample | None]
-    redis: ContainerSampleRedisRedisServerSample
-    release: NotRequired[str | None]
-    sample: ReadingOfNullableMeasurements
-    sizes: NotRequired[DatabaseSizes | None]
-
-
-class ContainerSampleRedisRedisServerSample(TypedDict):
-    databases: dict[str, dict[str, int]]
-    info: dict[str, str]
-    time: str
-
-
-class ContainerSamples(TypedDict):
-    containers: dict[str, ContainerSample]
-    failures: list[SampleFailure]
-    observed: str
-    project: str
-    unstarted: list[str]
+class ContainerRemoval(TypedDict):
+    before: list[str]
+    owner: str | None
+    stage: Stage
+    status: str | None
+    volumes: list[str]
 
 
 class ContainerState(TypedDict):
@@ -1164,6 +1258,11 @@ class ContainerState(TypedDict):
     status: str
     task_limit: int | None
     time: str
+
+
+class ContainerUsage(TypedDict):
+    container: ReadingOfContainerState
+    sample: ReadingOfNullableMeasurements
 
 
 class ControllerInstallInput(TypedDict):
@@ -1189,6 +1288,47 @@ class ControllerUpdateInput(TypedDict):
     environment: str
 
 
+class Copied(TypedDict):
+    copy: PublishedCopy
+    empty: list[str]
+    omitted: list[str]
+    original: NotRequired[Original | None]
+
+
+class CopiedResource(TypedDict):
+    captured: str
+    cleared: NotRequired[ClearedCopy | None]
+    source: CopySource
+
+
+class Copies(TypedDict):
+    omit: list[str]
+
+
+class CopyInput(TypedDict):
+    expire: NotRequired[str | None]
+    replace: NotRequired[bool]
+    resource: NotRequired[list[str]]
+    schedules: NotRequired[bool]
+    source: str
+
+
+type CopySource = CopySourceCheckout | CopySourceEnvironment
+
+
+class CopySourceCheckout(TypedDict):
+    checkout: str
+
+
+class CopySourceEnvironment(TypedDict):
+    environment: CopySourceEnvironmentEnvironment
+
+
+class CopySourceEnvironmentEnvironment(TypedDict):
+    archive: str
+    name: str
+
+
 class Cores(TypedDict):
     since: str
     system: float | None
@@ -1205,27 +1345,11 @@ class CostReport(TypedDict):
     at: str
     backend: str
     billing: Billing | None
-    databases: list[Quote]
-    disks: list[CostReportDisksQuote]
     environment: str
     existing: list[str]
-    machines: list[CostReportMachinesQuote]
+    quotes: list[Quote]
     unpriced: list[str]
     unrecorded: list[str]
-
-
-class CostReportDisksQuote(TypedDict):
-    account: str | None
-    evidence: ReadingOfPrice
-    product: str
-    resources: list[str]
-
-
-class CostReportMachinesQuote(TypedDict):
-    account: str | None
-    evidence: ReadingOfOffering
-    product: str
-    resources: list[str]
 
 
 class Coverage(TypedDict):
@@ -1238,22 +1362,64 @@ class Crate(TypedDict):
     bin: NotRequired[str | None]
     build: NotRequired[list[str] | None]
     cache: list[str]
-    env: dict[str, str]
+    env: dict[str, Expression]
     images: NotRequired[BuildImages | None]
     packages: NotRequired[SystemPackages | None]
     path: str
-    secrets: list[str]
+    secrets: dict[str, Expression]
+
+
+type Current = CurrentAbsent | CurrentServing | CurrentExternal | CurrentExited | CurrentCompleted
+
+
+class CurrentAbsent(TypedDict):
+    state: Literal["absent"]
+
+
+class CurrentCompleted(TypedDict):
+    source: str | None
+    state: Literal["completed"]
+
+
+class CurrentExited(TypedDict):
+    at: str
+    cause: str | None
+    output: list[str]
+    source: str | None
+    state: Literal["exited"]
+    status: int | None
+
+
+class CurrentExternal(TypedDict):
+    account: Account | None
+    changes: list[str]
+    endpoint: str
+    login: str | None
+    owner: str
+    refused: dict[str, str]
+    schema: SchemaAuthority | None
+    state: Literal["external"]
+
+
+class CurrentServing(TypedDict):
+    container: str | None
+    ports: list[Published]
+    restarts: int
+    since: str
+    source: str | None
+    state: Literal["serving"]
 
 
 class Daemon(TypedDict):
     adopt: NotRequired[str | None]
-    after: list[str]
+    after: NotRequired[list[str]]
     aliases: NotRequired[list[str]]
     binary: Binary
     command: list[str]
     cwd: NotRequired[str | None]
-    env: dict[str, ProgramValue]
+    env: dict[str, Expression]
     existing: NotRequired[str | None]
+    files: NotRequired[dict[str, DaemonFilesValue]]
     id: str
     keep: Supervision
     limits: Limits
@@ -1261,12 +1427,15 @@ class Daemon(TypedDict):
     mark: NotRequired[str | None]
     protect: NotRequired[bool]
     schedule: NotRequired[Schedule | None]
-    scope: DaemonScope
+    scope: Scope
     timeout: NotRequired[str | None]
     user: NotRequired[str | None]
 
 
 type DaemonAction = Literal["status", "restart"]
+
+
+type DaemonFilesValue = Expression | ProgramFile
 
 
 class DaemonRestartInput(TypedDict):
@@ -1283,16 +1452,13 @@ class DaemonRestartReport(TypedDict):
     name: str
 
 
-type DaemonScope = Literal["user", "system"]
-
-
 class DaemonStatusInput(TypedDict):
     environment: NotRequired[str]
     machine: NotRequired[str | None]
     name: str
 
 
-type Data = DataVolume | DataBucket
+type Data = DataDatabase | DataKeys | DataBucket | DataVolume
 
 
 class DataBucket(TypedDict):
@@ -1306,38 +1472,36 @@ class DataBucketBucket(TypedDict):
     writable: bool
 
 
+type DataCopy = DataCopyAwaited | DataCopyPublished
+
+
+class DataCopyAwaited(TypedDict):
+    awaited: DataCopyAwaitedAwaited
+
+
+class DataCopyAwaitedAwaited(TypedDict):
+    former: NotRequired[PublishedCopy | None]
+    resources: list[str]
+
+
+class DataCopyPublished(TypedDict):
+    published: PublishedCopy
+
+
+class DataDatabase(TypedDict):
+    database: Database
+
+
 type DataEffect = Literal["none", "retained", "copied", "rewritten", "deleted", "unknown"]
 
 
-class DataRestoration(TypedDict):
-    archive: Archive
-    backend: str
-    bucket: BucketRestore | None
-    environment: str
-    id: str
-    interveningArchives: NotRequired[list[Preservation]]
-    keepUntil: str
-    machine: str
-    recovery: NotRequired[str | None]
-    store: Store
-    target: Data
-    volume: Retained | None
+class DataKeys(TypedDict):
+    keys: DataKeysKeys
 
 
-class DataRestored(TypedDict):
-    archive: Archive
-    backend: str
-    bucket: BucketRestore | None
-    environment: str
-    formerArchive: str
-    id: str
-    interveningArchives: NotRequired[list[Preservation]]
-    keepUntil: str
-    machine: str
-    recovery: NotRequired[str | None]
-    store: Store
-    target: Data
-    volume: Retained | None
+class DataKeysKeys(TypedDict):
+    instance: str
+    namespace: str
 
 
 class DataVolume(TypedDict):
@@ -1372,6 +1536,12 @@ class DatabaseSizes(TypedDict):
     time: str
 
 
+class Dataset(TypedDict):
+    captured: str
+    engine: EntryChangeKeyValueEngine
+    image: str
+
+
 class DeadLetter(TypedDict):
     attempt: int
     cause: DeadLetterCause
@@ -1387,7 +1557,7 @@ class DeadLetter(TypedDict):
     stream: NotRequired[StreamOrigin | None]
 
 
-type DeadLetterCause = Literal["cancelled", "failed", "attempts", "diverged"]
+type DeadLetterCause = Literal["cancelled", "failed", "attempts", "diverged", "invalid"]
 
 
 class Decision(TypedDict):
@@ -1425,6 +1595,7 @@ class DeliveryInputActionPipelinePipeline(TypedDict):
     engineRepository: NotRequired[str | None]
     engineRun: NotRequired[int | None]
     engineVersion: NotRequired[str | None]
+    language: NotRequired[Language | None]
     noDefinition: NotRequired[bool]
     runner: NotRequired[str | None]
     schedule: NotRequired[str | None]
@@ -1473,11 +1644,34 @@ class DeliveryReportRemoved(TypedDict):
 
 class DeliveryReportWorkflow(TypedDict):
     kind: Literal["workflow"]
-    value: Pipeline
+    value: dict[str, JsonValue]
+
+
+type DeliveryState = DeliveryStatePending | DeliveryStateAccepted | DeliveryStateRefused | DeliveryStateSuppressed
+
+
+class DeliveryStateAccepted(TypedDict):
+    at: str
+    kind: Literal["accepted"]
+    receipt: str
+
+
+class DeliveryStatePending(TypedDict):
+    kind: Literal["pending"]
+    retryAt: str
+
+
+class DeliveryStateRefused(TypedDict):
+    at: str
+    kind: Literal["refused"]
+
+
+class DeliveryStateSuppressed(TypedDict):
+    at: str
+    kind: Literal["suppressed"]
 
 
 class DeliveryStatus(TypedDict):
-    accepted: str | None
     attempts: int
     completedParts: int
     delivery: str
@@ -1485,12 +1679,8 @@ class DeliveryStatus(TypedDict):
     failure: str | None
     firing: bool
     occurrence: str
-    provider: str | None
     receiver: str
-    refused: str | None
-    retryAt: str | None
-    suppressed: str | None
-    uncertain: bool
+    state: DeliveryState
     uncertainPart: int | None
 
 
@@ -1597,6 +1787,7 @@ class DirectSender(TypedDict):
 class Disk(TypedDict):
     attached: list[Attachment]
     bytes: int | None
+    default_interface: NotRequired[str | None]
     kind: NotRequired[DiskKind | None]
 
 
@@ -1673,26 +1864,31 @@ class Docker(TypedDict):
     warnings: NotRequired[list[str]]
 
 
-type DockerStanding = DockerStandingName | DockerStandingHolding
+type DockerCleanup = DockerCleanupName | DockerCleanupNeeded
 
 
-class DockerStandingHolding(TypedDict):
-    holding: list[str]
+type DockerCleanupName = Literal["absent", "foreign", "removed"]
 
 
-type DockerStandingName = Literal["absent", "found", "removed"]
+class DockerCleanupNeeded(TypedDict):
+    needed: list[str]
 
 
 class Dockerfile(TypedDict):
     context: NotRequired[str | None]
-    env: dict[str, str]
+    develop: NotRequired[DockerfileDevelopment | None]
+    env: dict[str, Expression]
     path: str
-    secrets: list[str]
+    secrets: dict[str, Expression]
+    target: NotRequired[str | None]
+
+
+class DockerfileDevelopment(TypedDict):
+    sync: dict[str, str]
     target: NotRequired[str | None]
 
 
 class DrainingWorker(TypedDict):
-    cancellations: int
     group: str | None
     handling: list[str]
     handling_remaining: str
@@ -1727,25 +1923,11 @@ class EffectAbandoned(TypedDict):
 
 
 class EffectContainer(TypedDict):
-    container: EffectContainerContainer
-
-
-class EffectContainerContainer(TypedDict):
-    before: list[str]
-    owner: str | None
-    stage: Stage
-    status: str | None
-    volumes: list[str]
+    container: ContainerRemoval
 
 
 class EffectHost(TypedDict):
-    host: EffectHostHost
-
-
-class EffectHostHost(TypedDict):
-    emptying: Emptying
-    firewall: bool
-    sysctls: bool
+    host: HostCleanup
 
 
 class EffectMachine(TypedDict):
@@ -1753,11 +1935,7 @@ class EffectMachine(TypedDict):
 
 
 class EffectNetwork(TypedDict):
-    network: EffectNetworkNetwork
-
-
-class EffectNetworkNetwork(TypedDict):
-    before: list[str]
+    network: NetworkRemoval
 
 
 class EffectObject(TypedDict):
@@ -1771,7 +1949,7 @@ class EffectOrder(TypedDict):
 class EffectOrderOrder(TypedDict):
     found: str | None
     machine: ProviderImpact | None
-    object: Recorded
+    object: ObjectReference
 
 
 class EffectRecords(TypedDict):
@@ -1784,19 +1962,18 @@ class EffectStorage(TypedDict):
 
 class EffectStorageStorage(TypedDict):
     data: list[str]
+    identities: list[list[str]]
     volumes: list[list[MountPoint | Retained]]
 
 
 type EffectUnits = Literal["units"]
 
 
-class Emptying(TypedDict):
-    docker: DockerStanding
-    paths: list[str]
-    units: list[str]
+type Encoding = Literal["text", "secret", "port", "flag", "integer"]
 
 
 class Endpoint(TypedDict):
+    database: NotRequired[str | None]
     host: str
     port: int
     private: bool | None
@@ -1804,16 +1981,53 @@ class Endpoint(TypedDict):
     tls: bool | None
 
 
-class EndpointSample(TypedDict):
-    endpoint: str
-    identity: ServiceIdentity
-    observed: str
-    outcome: ReadingOfBatch
-    refused: NotRequired[list[str]]
-    target: str
-
-
 type Enforcement = Literal["supported", "requested", "unsupported"]
+
+
+class Entry(TypedDict):
+    archive: Archive
+    change: EntryChange
+    data: Data
+    formerArchives: NotRequired[list[FormerArchive]]
+    machine: str
+    owners: list[str]
+    recovery: NotRequired[str | None]
+
+
+type EntryChange = EntryChangePostgres | EntryChangeKeyValue | EntryChangeBucket | EntryChangeVolume
+
+
+class EntryChangeBucket(TypedDict):
+    kind: Literal["bucket"]
+    restore: BucketRestore
+
+
+class EntryChangeKeyValue(TypedDict):
+    archivedKeys: int
+    currentKeys: int
+    engine: EntryChangeKeyValueEngine
+    kind: Literal["keyValue"]
+    volume: Retained
+
+
+type EntryChangeKeyValueEngine = Literal["valkey", "redis"]
+
+
+class EntryChangePostgres(TypedDict):
+    bytes: int
+    kind: Literal["postgres"]
+    limit: int
+    objects: list[ObjectDifference]
+    oid: int
+    reader: ArchiveReader
+    requiredBytes: int
+    sourceSystem: int
+    system: int
+
+
+class EntryChangeVolume(TypedDict):
+    kind: Literal["volume"]
+    volume: Retained
 
 
 class Environment(TypedDict):
@@ -1823,9 +2037,10 @@ class Environment(TypedDict):
     backup: NotRequired[Backups | None]
     billingExports: dict[str, str]
     collection: NotRequired[Collection | None]
-    containers: list[Container]
+    containers: list[EnvironmentContainersContainer]
     daemons: list[EnvironmentDaemonsDaemon]
     disks: list[EnvironmentDisksDisk]
+    grants: list[Grant]
     hosted: list[HostedService]
     id: str
     images: list[MachineImage]
@@ -1854,15 +2069,43 @@ class Environment(TypedDict):
     zone: NotRequired[HostnameZone | None]
 
 
+class EnvironmentContainersContainer(TypedDict):
+    adopt: NotRequired[str | None]
+    after: NotRequired[list[str]]
+    aliases: NotRequired[list[str]]
+    command: NotRequired[list[str] | None]
+    cpus: NotRequired[float | None]
+    env: dict[str, Expression]
+    existing: NotRequired[str | None]
+    files: NotRequired[dict[str, EnvironmentContainersContainerFilesValue]]
+    id: str
+    image: str
+    keep: Lifecycle
+    keepRunning: NotRequired[bool]
+    lifetime: Lifetime
+    logs: Logs
+    mark: NotRequired[str | None]
+    memory: NotRequired[str | None]
+    mounts: NotRequired[dict[str, str]]
+    port: NotRequired[int | None]
+    protect: NotRequired[bool]
+    run: Run
+    timeout: NotRequired[str | None]
+
+
+type EnvironmentContainersContainerFilesValue = Expression | ProgramFile
+
+
 class EnvironmentDaemonsDaemon(TypedDict):
     adopt: NotRequired[str | None]
-    after: list[str]
+    after: NotRequired[list[str]]
     aliases: NotRequired[list[str]]
     binary: Binary
     command: list[str]
     cwd: NotRequired[str | None]
-    env: dict[str, ProgramValue]
+    env: dict[str, Expression]
     existing: NotRequired[str | None]
+    files: NotRequired[dict[str, EnvironmentDaemonsDaemonFilesValue]]
     id: str
     keep: EnvironmentDaemonsDaemonKeepSupervision
     limits: Limits
@@ -1870,14 +2113,18 @@ class EnvironmentDaemonsDaemon(TypedDict):
     mark: NotRequired[str | None]
     protect: NotRequired[bool]
     schedule: NotRequired[Schedule | None]
-    scope: DaemonScope | None
+    scope: Scope | None
     timeout: NotRequired[str | None]
     user: NotRequired[str | None]
+
+
+type EnvironmentDaemonsDaemonFilesValue = Expression | ProgramFile
 
 
 class EnvironmentDaemonsDaemonKeepSupervision(TypedDict):
     attempts: Attempts
     ready: NotRequired[Readiness | None]
+    reload: NotRequired[ServiceReload | None]
     restart: Restart | None
     start: Start | None
     stop: Stop
@@ -1980,6 +2227,9 @@ class EnvironmentVolumesVolume(TypedDict):
 
 
 class ErrorGroup(TypedDict):
+    baseline: int | None
+    checkout: NotRequired[str | None]
+    container: NotRequired[str | None]
     deployment: NotRequired[str | None]
     environment: str | None
     file: str | None
@@ -1997,11 +2247,18 @@ class ErrorGroup(TypedDict):
     message: str | None
     name: str | None
     namespace: str | None
+    process: NotRequired[str | None]
     resource: dict[str, JsonValue]
     service: str | None
+    session: NotRequired[str | None]
     severity: int | None
     span_events: int
     version: NotRequired[str | None]
+
+
+class Estimate(TypedDict):
+    priceWarnings: NotRequired[list[str]]
+    prices: list[OfferPricesPrice]
 
 
 class Exclusion(TypedDict):
@@ -2010,12 +2267,12 @@ class Exclusion(TypedDict):
     resource: str
 
 
-type ExclusionReason = Literal["hosted-postgres", "object-storage", "retained-service", "retained-volume", "occupied"]
+type ExclusionReason = Literal["hosted-postgres", "object-storage", "retained-service", "retained-volume", "occupied", "endpoint"]
 
 
 class ExecInput(TypedDict):
-    app: str
     command: list[str]
+    program: str
     stdin: NotRequired[str | None]
 
 
@@ -2048,6 +2305,16 @@ class Expired(TypedDict):
     version: NotRequired[str | None]
 
 
+type Expiry = ExpiryName | ExpiryAt
+
+
+class ExpiryAt(TypedDict):
+    at: str
+
+
+type ExpiryName = Literal["scheduled", "never"]
+
+
 class Export(TypedDict):
     accepted: int
     failures: list[ExportFailure]
@@ -2065,6 +2332,55 @@ class Exposure(TypedDict):
     machine: str
     private: list[str]
     public: list[str]
+
+
+type Expression = ExpressionOutput | ExpressionSecret | ExpressionLocalValue | ExpressionJoin | ExpressionJson | ExpressionToml | ExpressionBase64 | SettingValue
+
+
+class ExpressionBase64(TypedDict):
+    base64: ExpressionBase64Base64
+
+
+class ExpressionBase64Base64(TypedDict):
+    value: Expression
+
+
+class ExpressionJoin(TypedDict):
+    join: Join
+
+
+class ExpressionJson(TypedDict):
+    json: ExpressionJsonJson
+
+
+class ExpressionJsonJson(TypedDict):
+    value: Tree | None
+
+
+class ExpressionLocalValue(TypedDict):
+    localValue: LocalValue
+
+
+class ExpressionOutput(TypedDict):
+    output: ExpressionOutput2
+
+
+ExpressionOutput2 = TypedDict("ExpressionOutput2", {
+    "field": "Property",
+    "from": "str",
+})
+
+
+class ExpressionSecret(TypedDict):
+    secret: Secret
+
+
+class ExpressionToml(TypedDict):
+    toml: ExpressionTomlToml
+
+
+class ExpressionTomlToml(TypedDict):
+    value: Tree | None
 
 
 type Extension = str | ExtensionVersion
@@ -2087,6 +2403,47 @@ class ExtensionIndex(TypedDict):
 class ExtensionVersion(TypedDict):
     name: str
     version: str
+
+
+class ExternalEndpoint(TypedDict):
+    account: NotRequired[str | None]
+    fields: ExternalEndpointFields
+    owner: str
+    schema: SchemaAuthority
+
+
+class ExternalEndpointFields(TypedDict):
+    accessKeyId: NotRequired[Expression]
+    app: NotRequired[Expression]
+    audience: NotRequired[Expression]
+    authority: NotRequired[Expression]
+    bucket: NotRequired[Expression]
+    callback: NotRequired[Expression]
+    clientId: NotRequired[Expression]
+    clientSecret: NotRequired[Expression]
+    database: NotRequired[Expression]
+    discoveryUrl: NotRequired[Expression]
+    endpoint: NotRequired[Expression]
+    forcePathStyle: NotRequired[Expression]
+    host: NotRequired[Expression]
+    issuer: NotRequired[Expression]
+    jwksUrl: NotRequired[Expression]
+    name: NotRequired[Expression]
+    password: NotRequired[Expression]
+    poolUrl: NotRequired[Expression]
+    port: NotRequired[Expression]
+    prefix: NotRequired[Expression]
+    publicUrl: NotRequired[Expression]
+    readUrl: NotRequired[Expression]
+    region: NotRequired[Expression]
+    requestChecksumCalculation: NotRequired[Expression]
+    scopes: NotRequired[Expression]
+    secretAccessKey: NotRequired[Expression]
+    store: NotRequired[Expression]
+    tls: NotRequired[Expression]
+    url: NotRequired[Expression]
+    user: NotRequired[Expression]
+    value: NotRequired[Expression]
 
 
 _Failure = TypedDict("_Failure", {
@@ -2133,7 +2490,9 @@ class Filesystem(TypedDict):
 
 class Firewall(TypedDict):
     blocked: list[list[IngressRule | str]]
+    exposes_machines: NotRequired[bool]
     ingress: list[IngressRule]
+    internet_gateway: NotRequired[str | None]
     subnets: list[IpNet] | None
     undecoded: list[str]
     unmanaged: list[IngressRule]
@@ -2160,19 +2519,28 @@ class ForgetReportReceipt(TypedDict):
 class Forgotten(TypedDict):
     environment: str
     id: str
-    removed: list[RetainedDatabase]
+    removed: list[FormerDatabase]
+
+
+class FormerArchive(TypedDict):
+    id: str
+    keepUntil: str
 
 
 class FormerData(TypedDict):
     backend: str
+    entries: list[Entry]
     environment: str
     id: str
     keepUntil: str
-    resources: NotRequired[list[DataRestoration]]
-    restores: list[Restoring]
-    retained: list[RetainedDatabase]
+    retained: list[FormerDatabase]
     scope: RestoreScope
     store: Store
+
+
+class FormerDatabase(TypedDict):
+    data: Data
+    location: str
 
 
 class GenerateInput(TypedDict):
@@ -2197,8 +2565,10 @@ class GithubEngineRelease(TypedDict):
 
 class GithubPreviewPolicy(TypedDict):
     applicationSecrets: NotRequired[SecretSource | None]
+    data: NotRequired[str | None]
     environment: str
     lifetime: str
+    schedules: bool
 
 
 type Goal = Literal["running", "domains", "machines"]
@@ -2238,6 +2608,14 @@ class GoogleZone(TypedDict):
     protect: NotRequired[bool]
 
 
+Grant = TypedDict("Grant", {
+    "access": "Access",
+    "fields": "list[Property]",
+    "from": "str",
+    "to": "list[str]",
+})
+
+
 type GroupChange = Literal["applied", "absent", "busy", "held_dead_letters"]
 
 
@@ -2252,6 +2630,11 @@ class GroupStatistics(TypedDict):
     paused: bool
     position: int
     stream: str
+
+
+class GuestDevice(TypedDict):
+    links: list[str]
+    serials: list[str]
 
 
 class Heartbeat(TypedDict):
@@ -2314,7 +2697,7 @@ class HoldingsDatabasesDatabasesSurvey(TypedDict):
 
 
 class HoldingsDatabasesDatabasesSurveyResourcesSurveyed(TypedDict):
-    declared: NotRequired[list[list[str | Standing]]]
+    declared: NotRequired[list[list[str | SyncStatus]]]
     failure: NotRequired[str | None]
     holder: Holder
     identity: Identity
@@ -2347,7 +2730,7 @@ class HoldingsNetworksNetworksNetworksSurvey(TypedDict):
 
 
 class HoldingsNetworksNetworksNetworksSurveyResourcesSurveyed(TypedDict):
-    declared: NotRequired[list[list[str | Standing]]]
+    declared: NotRequired[list[list[str | SyncStatus]]]
     failure: NotRequired[str | None]
     holder: Holder
     identity: Identity
@@ -2368,7 +2751,7 @@ class HoldingsNetworksNetworksSubnetsSurvey(TypedDict):
 
 
 class HoldingsNetworksNetworksSubnetsSurveyResourcesSurveyed(TypedDict):
-    declared: NotRequired[list[list[str | Standing]]]
+    declared: NotRequired[list[list[str | SyncStatus]]]
     failure: NotRequired[str | None]
     holder: Holder
     identity: Identity
@@ -2396,7 +2779,7 @@ class HoldingsZonesZonesSurvey(TypedDict):
 
 
 class HoldingsZonesZonesSurveyResourcesSurveyed(TypedDict):
-    declared: NotRequired[list[list[str | Standing]]]
+    declared: NotRequired[list[list[str | SyncStatus]]]
     failure: NotRequired[str | None]
     holder: Holder
     identity: Identity
@@ -2409,9 +2792,14 @@ class HoldingsZonesZonesSurveyResourcesSurveyed(TypedDict):
     revision: NotRequired[str | None]
 
 
+class HostCleanup(TypedDict):
+    engine: Uninstall
+    settings: list[HostSetting]
+
+
 class HostFile(TypedDict):
     content: str
-    mode: int
+    mode: str
 
 
 type HostIdentity = HostIdentityHostKey | HostIdentityHostAuthority
@@ -2435,7 +2823,7 @@ class HostResources(TypedDict):
 
 
 class HostSample(TypedDict):
-    activity: Activity
+    activity: PlanNamedMachinesMachineHostObservationActivity
     architecture: str
     bootId: ReadingOfUuid
     cpus: ReadingOfNonZeroU32
@@ -2452,6 +2840,9 @@ class HostSamplePressure(TypedDict):
     cpu: NotRequired[ReadingOfPressure]
     io: NotRequired[ReadingOfPressure]
     memory: NotRequired[ReadingOfPressure]
+
+
+type HostSetting = Literal["firewall", "sysctls"]
 
 
 type HostedService = HostedServiceAwsRds | HostedServiceAzureFlexibleServer | HostedServiceGoogleCloudSql | HostedServiceDigitaloceanPostgres | HostedServiceAwsObjectStorage | HostedServiceDigitaloceanSpaces | HostedServiceCloudflareObjectStorage
@@ -2568,6 +2959,13 @@ class Import(TypedDict):
     releases: list[Deployment]
 
 
+class ImportReport(TypedDict):
+    access: NotRequired[Access | None]
+    fields: list[Property]
+    missing: NotRequired[MissingImport | None]
+    object: NotRequired[str | None]
+
+
 type IncusEndpoint = IncusEndpointUnix | IncusEndpointHttps
 
 
@@ -2625,6 +3023,7 @@ class InitInstallation(TypedDict):
     backend: str
     domain: str | None
     environment: str | None
+    excluded: list[str]
     file: str
     skipped: dict[str, str]
 
@@ -2633,6 +3032,76 @@ class Input(TypedDict):
     name: str
     output: Output
     producer: str
+
+
+type InputSource = InputSourceOutput | InputSourceSecret
+
+
+class InputSourceOutput(TypedDict):
+    output: ExpressionOutput2
+
+
+class InputSourceSecret(TypedDict):
+    secret: str
+
+
+class Inputs(TypedDict):
+    files: NotRequired[dict[str, InputsFilesInput]]
+    variables: NotRequired[dict[str, InputsFilesInput]]
+
+
+type InputsFilesInput = InputsFilesInputKnown | InputsFilesInputPrivate | InputsFilesInputPending | InputsFilesInputNull | InputsFilesInputFailed | InputsFilesInputVaries
+
+
+class InputsFilesInputFailed(TypedDict):
+    content: NotRequired[str | None]
+    declared: str
+    reason: str
+    sources: NotRequired[list[InputSource]]
+    state: Literal["failed"]
+    type: Encoding
+
+
+class InputsFilesInputKnown(TypedDict):
+    content: NotRequired[str | None]
+    declared: str
+    sources: NotRequired[list[InputSource]]
+    state: Literal["known"]
+    type: Encoding
+    value: NotRequired[SettingValue | None]
+
+
+class InputsFilesInputNull(TypedDict):
+    content: NotRequired[str | None]
+    declared: str
+    sources: NotRequired[list[InputSource]]
+    state: Literal["null"]
+    type: Encoding
+
+
+class InputsFilesInputPending(TypedDict):
+    content: NotRequired[str | None]
+    declared: str
+    needs: dict[str, list[str]]
+    sources: NotRequired[list[InputSource]]
+    state: Literal["pending"]
+    type: Encoding
+
+
+class InputsFilesInputPrivate(TypedDict):
+    content: NotRequired[str | None]
+    declared: str
+    sources: NotRequired[list[InputSource]]
+    state: Literal["private"]
+    type: Encoding
+
+
+class InputsFilesInputVaries(TypedDict):
+    content: NotRequired[str | None]
+    declared: str
+    sources: NotRequired[list[InputSource]]
+    state: Literal["varies"]
+    type: Encoding
 
 
 class Inspection(TypedDict):
@@ -2653,7 +3122,7 @@ class InspectionHoldersHolder(TypedDict):
 
 class Installation(TypedDict):
     machine: str | None
-    scope: DaemonScope
+    scope: Scope
     status: NotRequired[ServiceStatus | None]
     supervisor: Manager
     unit: str
@@ -2763,7 +3232,7 @@ class InventoryDisksSurvey(TypedDict):
 
 
 class InventoryDisksSurveyResourcesSurveyed(TypedDict):
-    declared: NotRequired[list[list[str | Standing]]]
+    declared: NotRequired[list[list[str | SyncStatus]]]
     failure: NotRequired[str | None]
     holder: Holder
     identity: Identity
@@ -2784,7 +3253,7 @@ class InventoryImagesSurvey(TypedDict):
 
 
 class InventoryImagesSurveyResourcesSurveyed(TypedDict):
-    declared: NotRequired[list[list[str | Standing]]]
+    declared: NotRequired[list[list[str | SyncStatus]]]
     failure: NotRequired[str | None]
     holder: Holder
     identity: Identity
@@ -2810,7 +3279,7 @@ class InventoryMachinesSurvey(TypedDict):
 
 
 class InventoryMachinesSurveyResourcesSurveyed(TypedDict):
-    declared: NotRequired[list[list[str | Standing]]]
+    declared: NotRequired[list[list[str | SyncStatus]]]
     failure: NotRequired[str | None]
     holder: Holder
     identity: Identity
@@ -2847,7 +3316,7 @@ class InventorySnapshotsSurvey(TypedDict):
 
 
 class InventorySnapshotsSurveyResourcesSurveyed(TypedDict):
-    declared: NotRequired[list[list[str | Standing]]]
+    declared: NotRequired[list[list[str | SyncStatus]]]
     failure: NotRequired[str | None]
     holder: Holder
     identity: Identity
@@ -2867,22 +3336,6 @@ class IpForwarding(TypedDict):
 
 
 type IpNet = str
-
-
-Job = TypedDict("Job", {
-    "environment": "NotRequired[JobEnvironment | None]",
-    "if": "str",
-    "needs": "NotRequired[list[str]]",
-    "outputs": "NotRequired[dict[str, str]]",
-    "permissions": "dict[str, str]",
-    "runs-on": "str",
-    "steps": "list[JsonValue]",
-})
-
-
-class JobEnvironment(TypedDict):
-    deployment: NotRequired[bool | None]
-    name: str
 
 
 type JobStatus = JobStatusPending | JobStatusCompleted | JobStatusFailed | JobStatusCancelled
@@ -2922,10 +3375,27 @@ class JobStatusPendingPending(TypedDict):
     leased: bool
 
 
+class Join(TypedDict):
+    parts: list[Expression]
+
+
 type JsonType = Literal["object", "array", "string", "number", "integer", "boolean", "null"]
 
 
-type Language = Literal["typescript", "python"]
+class Keyspace(TypedDict):
+    avg_ttl: int
+    expires: int
+    hashes_with_expiring_fields: int
+    keys: int
+
+
+class Kv(TypedDict):
+    aliases: NotRequired[list[str]]
+    copies: NotRequired[Copies | None]
+    protect: NotRequired[bool]
+
+
+type Language = Literal["typescript", "python", "csharp", "rust"]
 
 
 class Latency(TypedDict):
@@ -2944,10 +3414,10 @@ class LatencyChange(TypedDict):
 
 
 class Launch(TypedDict):
+    endpoint: str | None
     id: str | None
     image: str
     name: str
-    outcome: Outcome
     port: int | None
     predecessor: str | None
     reference: str
@@ -2956,6 +3426,7 @@ class Launch(TypedDict):
 
 class Lifecycle(TypedDict):
     ready: NotRequired[Ready | None]
+    reload: NotRequired[Reload | None]
     stop: Stop
 
 
@@ -2969,6 +3440,13 @@ class LifetimeExpiring(TypedDict):
 class LifetimeExpiringExpiring(TypedDict):
     renew: NotRequired[bool]
     time: str
+
+
+class Limit(TypedDict):
+    fresh_for: Duration
+    held: Duration
+    side: Side
+    value: float
 
 
 class Limits(TypedDict):
@@ -2989,11 +3467,27 @@ class Listed(TypedDict):
     previews: list[Summary]
 
 
+type Listing = ListingMachine | ListingAsset | ListingDatabase
+
+
+class ListingAsset(TypedDict):
+    asset: Estimate
+
+
+class ListingDatabase(TypedDict):
+    database: Offer
+
+
+class ListingMachine(TypedDict):
+    machine: Offering
+
+
 class Local(TypedDict):
-    containers: list[Container]
+    containers: list[EnvironmentContainersContainer]
     daemons: list[EnvironmentDaemonsDaemon]
     docker: LocalDocker
     instances: list[Instance]
+    overrides: list[Override]
     postgres: dict[str, SettingValue]
     secrets: NotRequired[SecretSource | None]
     selfHosted: list[SelfHostedService]
@@ -3006,9 +3500,9 @@ class LocalDocker(TypedDict):
     start: NotRequired[Literal["login"] | None]
 
 
-class LocalVolume(TypedDict):
-    archive: str | None
-    owner: str
+class LocalValue(TypedDict):
+    local: Expression
+    value: Expression
 
 
 class Location(TypedDict):
@@ -3031,22 +3525,10 @@ class LockActivity(TypedDict):
 
 
 class LockWait(TypedDict):
-    blocker: LockWaitBlockerSession | None
+    blocker: Session | None
     blockers: int
     has_prepared_blocker: bool
     waited: float
-
-
-class LockWaitBlockerSession(TypedDict):
-    application: str | None
-    database: str | None
-    kind: str
-    pid: int
-    role: str | None
-    state: str
-    statement: float | None
-    transaction: float | None
-    wait_event_type: str
 
 
 type LogSeverity = Literal["trace", "debug", "info", "warn", "error", "fatal"]
@@ -3078,8 +3560,9 @@ class Machine(TypedDict):
     private: list[str]
     public: list[str]
     removal: Removal
-    size: str
+    size: NotRequired[str | None]
     state: str
+    temporary_disk: NotRequired[bool]
     vcpus: NotRequired[int | None]
 
 
@@ -3121,33 +3604,47 @@ class MachineImage(TypedDict):
 
 
 class MachineSample(TypedDict):
-    attempted: str
-    containers: ReadingOfContainerSamples
-    host: NotRequired[ReadingOfHostSample | None]
-    readings: NotRequired[list[MachineSampleReadingsReading]]
+    host: MachineSampleHostReading
+    readings: list[MachineSampleHostReading]
 
 
-class MachineSampleReadingsReading(TypedDict):
+class MachineSampleHostReading(TypedDict):
     attributes: NotRequired[list[JsonValue]]
+    checkout: NotRequired[str | None]
+    container: NotRequired[str | None]
     deployment: NotRequired[str | None]
     environment: str | None
     failure: NotRequired[str | None]
     host: NotRequired[str | None]
     instance: NotRequired[str | None]
-    metrics: NotRequired[list[JsonValue]]
     namespace: str | None
     observed: str
+    process: NotRequired[str | None]
+    sample: NotRequired[Sample | None]
     service: str | None
+    session: NotRequired[str | None]
     source: str
     version: NotRequired[str | None]
 
 
-class MachineStatus(TypedDict):
+type MachineStatus = MachineStatusMoved | MachineStatusEnrolled | MachineStatusReported
+
+
+class MachineStatusEnrolled(TypedDict):
+    requested: str | None
+    state: Literal["enrolled"]
+
+
+class MachineStatusMoved(TypedDict):
+    state: Literal["moved"]
+
+
+class MachineStatusReported(TypedDict):
     active: bool
-    desiredVersion: str | None
-    installed: bool
-    lastSeen: str | None
-    version: str | None
+    lastSeen: str
+    requested: str | None
+    state: Literal["reported"]
+    version: str
 
 
 class MaintainInput(TypedDict):
@@ -3250,16 +3747,23 @@ class MeshTailscaleTailnetTailscaleTailnet(TypedDict):
     tailnet: str
 
 
-class Message(TypedDict):
-    anyOf: NotRequired[list[Message] | None]
-    const: NotRequired[SettingValue | None]
-    description: NotRequired[str | None]
-    enum: NotRequired[list[SettingValue] | None]
-    items: NotRequired[Message | None]
-    oneOf: NotRequired[list[Message] | None]
-    properties: NotRequired[dict[str, Message] | None]
-    required: list[str]
-    type: NotRequired[JsonType | None]
+Message = TypedDict("Message", {
+    "$defs": "dict[str, Subschema]",
+    "$ref": "NotRequired[str | None]",
+    "additionalProperties": "NotRequired[MessageAdditionalProperties | None]",
+    "anyOf": "NotRequired[list[Subschema] | None]",
+    "const": "NotRequired[SettingValue | None]",
+    "description": "NotRequired[str | None]",
+    "enum": "NotRequired[list[SettingValue] | None]",
+    "items": "NotRequired[Subschema | None]",
+    "oneOf": "NotRequired[list[Subschema] | None]",
+    "properties": "NotRequired[dict[str, Subschema] | None]",
+    "required": "list[str]",
+    "type": "NotRequired[JsonType | None]",
+})
+
+
+type MessageAdditionalProperties = bool | Subschema
 
 
 type MessageBinding = MessageBindingStored | MessageBindingForwarded
@@ -3288,7 +3792,7 @@ class MetricsCollection(TypedDict):
     environment: str
     machines: dict[str, MachineSample]
     namespace: str
-    prometheus: list[EndpointSample]
+    prometheus: list[MachineSampleHostReading]
 
 
 class MetricsInput(TypedDict):
@@ -3299,6 +3803,11 @@ class MetricsInput(TypedDict):
 
 
 type MissedTimes = Literal["newest", "all", "skip"]
+
+
+class MissingImport(TypedDict):
+    contract: str
+    reason: Absence
 
 
 class Monitoring(TypedDict):
@@ -3313,13 +3822,6 @@ class Monitoring(TypedDict):
 class MountPoint(TypedDict):
     path: str
     replica: Replica
-
-
-MovedPort = TypedDict("MovedPort", {
-    "from": "int",
-    "instance": "str",
-    "port": "int",
-})
 
 
 class Nat(TypedDict):
@@ -3451,6 +3953,10 @@ class NetworkProviderGoogleVpcGoogleVpc(TypedDict):
     project: str
 
 
+class NetworkRemoval(TypedDict):
+    before: list[str]
+
+
 type NextHop = NextHopAddress | NextHopInterface | NextHopInternetGateway | NextHopMachine | NextHopNatGateway | NextHopPeering
 
 
@@ -3481,12 +3987,12 @@ class NextHopPeering(TypedDict):
 class NodePackage(TypedDict):
     build: NotRequired[list[str] | None]
     cache: list[str]
-    env: dict[str, str]
+    env: dict[str, Expression]
     images: NotRequired[BuildImages | None]
     includeWorkspaceRoot: bool
     packages: NotRequired[SystemPackages | None]
     path: str
-    secrets: list[str]
+    secrets: dict[str, Expression]
 
 
 class ObjectDifference(TypedDict):
@@ -3496,6 +4002,13 @@ class ObjectDifference(TypedDict):
 
 
 type ObjectProperty = Literal["contentType", "contentEncoding", "contentDisposition", "contentLanguage", "cacheControl", "expires", "websiteRedirect", "userMetadata", "tags", "versionId", "lastModified", "retention", "legalHold", "eventHold"]
+
+
+class ObjectReference(TypedDict):
+    account: NotRequired[str | None]
+    identity: Identity
+    owner: NotRequired[str | None]
+    scope: NotRequired[NativeScope | None]
 
 
 class ObjectStorage(TypedDict):
@@ -3519,10 +4032,10 @@ class ObjectiveReport(TypedDict):
     availability: float | None
     budget_consumed: float
     measured: BurnRateStateLongAvailability
-    met: bool | None
     objective: ServiceLevelObjective
     outages: list[Outage]
     probe: ProbeIdentity
+    state: AlertState
     through: str
 
 
@@ -3554,11 +4067,10 @@ class Occurrence(TypedDict):
     acknowledged: str | None
     alert: AlertIdentity
     evidence: JsonValue
-    firing: bool | None
     occurrence: str
     opened: str
-    recovered: str | None
     severity: Severity
+    state: AlertState
     through: str
 
 
@@ -3569,7 +4081,7 @@ class Offer(TypedDict):
     memoryBytes: int | None
     notes: NotRequired[list[str]]
     priceWarnings: NotRequired[list[str]]
-    prices: NotRequired[list[OfferPricesPrice]]
+    prices: list[OfferPricesPrice]
     replicas: bool | None
     restrictions: NotRequired[list[Restriction]]
     storage: list[str]
@@ -3643,6 +4155,22 @@ class OfferingLocationsLocationZone(TypedDict):
     region: str | None
 
 
+type Omitted = OmittedRecords | OmittedBefore
+
+
+class OmittedBefore(TypedDict):
+    kind: Literal["before"]
+    value: int
+
+
+class OmittedRecords(TypedDict):
+    kind: Literal["records"]
+    value: int
+
+
+type OnChange = Literal["restart", "reload", "none"]
+
+
 type OperationResult[T] = OperationResultCompleted[T] | OperationResultFailed[T]
 
 
@@ -3662,7 +4190,7 @@ class Order(TypedDict):
     offering: HostedService
     point: Point
     region: str | None
-    source: Recorded
+    source: ObjectReference
     sources: list[Source] | None
 
 
@@ -3676,6 +4204,13 @@ class Origin(TypedDict):
     adopt: NotRequired[str | None]
     existing: NotRequired[str | None]
     mark: NotRequired[str | None]
+
+
+class Original(TypedDict):
+    connected: list[Connection]
+    first: str
+    last: str
+    waited: str
 
 
 type OsString = OsStringUnix | OsStringWindows
@@ -3711,18 +4246,9 @@ class OutboxStatistics(TypedDict):
     queue: str
 
 
-type Outcome = OutcomeCompleted | OutcomeReady
-
-
-type OutcomeCompleted = Literal["completed"]
-
-
-class OutcomeReady(TypedDict):
-    ready: OutcomeReadyReady
-
-
-class OutcomeReadyReady(TypedDict):
-    endpoint: str | None
+class Outcome(TypedDict):
+    settlement: Settlement
+    target: Target
 
 
 class OutdatedIndexes(TypedDict):
@@ -3758,8 +4284,8 @@ type Overlap = Literal["skip", "queue", "allow"]
 
 class Override(TypedDict):
     app: str
-    resources: dict[str, Origin]
-    settings: dict[str, SettingValue]
+    resources: dict[str, Binding]
+    settings: dict[str, Expression]
 
 
 type Owner = str
@@ -3775,52 +4301,52 @@ class Ownership(TypedDict):
 class Package(TypedDict):
     build: NotRequired[list[str] | None]
     cache: list[str]
-    env: dict[str, str]
+    env: dict[str, Expression]
     images: NotRequired[BuildImages | None]
     packages: NotRequired[SystemPackages | None]
     path: str
-    secrets: list[str]
+    secrets: dict[str, Expression]
 
 
-type PackageCommand = Literal["refresh", "configure", "repair-security", "security", "repair-docker", "docker"]
+type PackageCommand = Literal["refresh", "security", "docker"]
 
 
 class PageOfErrorGroup(TypedDict):
-    before: int | None
-    omitted: NotRequired[int | None]
+    after: int
+    omitted: NotRequired[Omitted | None]
     records: list[ErrorGroup]
     since: str
     until: str
 
 
-class PageOfQueueStatus(TypedDict):
-    before: int | None
-    omitted: NotRequired[int | None]
-    records: list[QueueStatus]
-    since: str
-    until: str
-
-
 class PageOfRouteStatistics(TypedDict):
-    before: int | None
-    omitted: NotRequired[int | None]
+    after: int
+    omitted: NotRequired[Omitted | None]
     records: list[RouteStatistics]
     since: str
     until: str
 
 
 class PageOfStoredBatch(TypedDict):
-    before: int | None
-    omitted: NotRequired[int | None]
+    after: int
+    omitted: NotRequired[Omitted | None]
     records: list[StoredBatch]
     since: str
     until: str
 
 
 class PageOfStoredSeries(TypedDict):
-    before: int | None
-    omitted: NotRequired[int | None]
+    after: int
+    omitted: NotRequired[Omitted | None]
     records: list[StoredSeries]
+    since: str
+    until: str
+
+
+class PageOfTrace(TypedDict):
+    after: int
+    omitted: NotRequired[Omitted | None]
+    records: list[Trace]
     since: str
     until: str
 
@@ -3943,7 +4469,7 @@ class PendingEffect(TypedDict):
 type Period = Literal["second", "hour", "day", "week", "month", "year", "none"]
 
 
-type Phase = PhaseStarted | PhaseWaiting | PhaseSubmitted | PhaseCompleted | PhaseFailed | PhaseWithheld
+type Phase = PhasePreparing | PhaseStarted | PhaseWaiting | PhaseSubmitted | PhaseCompleted | PhaseFailed | PhaseWithheld
 
 
 class PhaseCompleted(TypedDict):
@@ -3953,6 +4479,10 @@ class PhaseCompleted(TypedDict):
 class PhaseFailed(TypedDict):
     failure: Failure[None]
     status: Literal["failed"]
+
+
+class PhasePreparing(TypedDict):
+    status: Literal["preparing"]
 
 
 class PhaseStarted(TypedDict):
@@ -3967,24 +4497,14 @@ class PhaseSubmitted(TypedDict):
 
 
 class PhaseWaiting(TypedDict):
-    needs: list[str]
+    needs: dict[str, Wait]
     retryIn: Duration | None
     status: Literal["waiting"]
 
 
 class PhaseWithheld(TypedDict):
-    needs: list[str]
+    needs: dict[str, Wait]
     status: Literal["withheld"]
-
-
-class Pipeline(TypedDict):
-    concurrency: dict[str, str]
-    defaults: dict[str, dict[str, str]]
-    env: dict[str, str]
-    jobs: dict[str, Job]
-    name: str
-    on: dict[str, JsonValue]
-    permissions: dict[str, str]
 
 
 class Place(TypedDict):
@@ -4019,7 +4539,7 @@ class PlanInput(TypedDict):
 
 class PlanLocal(TypedDict):
     applications: dict[str, Application]
-    awaitingRestore: NotRequired[dict[str, list[str]]]
+    awaitingRestore: NotRequired[dict[str, dict[str, Wait]]]
     backend: str
     changes: list[Change] | None
     containers: list[Container]
@@ -4028,6 +4548,8 @@ class PlanLocal(TypedDict):
     environment: str
     exec: dict[str, list[str]]
     failures: NotRequired[list[str]]
+    imports: NotRequired[dict[str, ImportReport]]
+    inputs: NotRequired[dict[str, Inputs]]
     instances: dict[str, Service]
     observed: dict[str, ObservedContainer] | None
     scope: Literal["local"]
@@ -4037,7 +4559,7 @@ class PlanLocal(TypedDict):
 class PlanNamed(TypedDict):
     applications: dict[str, Application]
     assets: NotRequired[list[list[str | Observation | None]]]
-    awaitingRestore: NotRequired[dict[str, list[str]]]
+    awaitingRestore: NotRequired[dict[str, dict[str, Wait]]]
     backend: str
     backup: NotRequired[Backups]
     backupCoverage: NotRequired[Coverage]
@@ -4047,17 +4569,20 @@ class PlanNamed(TypedDict):
     choices: NotRequired[dict[str, Choice]]
     connectivity: NotRequired[dict[str, Network]]
     containers: list[Container]
+    copies: NotRequired[dict[str, CopiedResource]]
     daemons: list[Daemon]
     databases: dict[str, Offer]
     declaredNetworks: list[Vpc]
-    disks: NotRequired[dict[str, OfferPricesPrice]]
+    disks: NotRequired[dict[str, Estimate]]
     drift: NotRequired[Report | None]
     environment: str
     exposure: NotRequired[Exposure | None]
     failures: list[str]
     holdings: NotRequired[list[Holdings]]
     images: list[str]
+    imports: NotRequired[dict[str, ImportReport]]
     ingress: Ingress | None
+    inputs: NotRequired[dict[str, Inputs]]
     instances: dict[str, Service]
     machines: dict[str, PlanNamedMachinesMachine]
     managed: NotRequired[dict[str, PlanNamedManagedChange]]
@@ -4081,7 +4606,7 @@ class PlanNamed(TypedDict):
 
 
 class PlanNamedMachinesMachine(TypedDict):
-    boot_price: NotRequired[OfferPricesPrice | None]
+    boot_price: NotRequired[Estimate | None]
     capacity: str
     catalog_error: NotRequired[str | None]
     host: NotRequired[PlanNamedMachinesMachineHostObservation | None]
@@ -4094,7 +4619,7 @@ class PlanNamedMachinesMachine(TypedDict):
 
 class PlanNamedMachinesMachineHostObservation(TypedDict):
     accelerators: NotRequired[ReadingOfAccelerators | None]
-    activity: Activity
+    activity: PlanNamedMachinesMachineHostObservationActivity
     architecture: str
     bootId: ReadingOfUuid
     bootstrap: NotRequired[bool]
@@ -4107,6 +4632,14 @@ class PlanNamedMachinesMachineHostObservation(TypedDict):
     memory: ReadingOfMemory
     operatingSystem: str
     pressure: PlanNamedMachinesMachineHostObservationPressure
+
+
+class PlanNamedMachinesMachineHostObservationActivity(TypedDict):
+    cpuSeconds: ReadingOfMapOfDouble
+    disks: ReadingOfMapOfDiskActivity
+    filesystems: ReadingOfArrayOfFilesystem
+    interfaces: ReadingOfMapOfInterfaceActivity
+    uptimeSeconds: ReadingOfDouble
 
 
 class PlanNamedMachinesMachineHostObservationPressure(TypedDict):
@@ -4142,7 +4675,7 @@ class PlanNamedManagedChange(TypedDict):
     action: Action
     admission: PlanNamedManagedChangeAdmission | None
     configuration: Configuration
-    held: Recorded | None
+    held: ObjectReference | None
     observed: PlanNamedManagedChangeObservedObservation | None
 
 
@@ -4184,11 +4717,14 @@ class PlanNamedZonesObservation(TypedDict):
     revision: NotRequired[str | None]
 
 
-type Point = PointBackup | PointTime
+type Point = PointLatest | PointBackup | PointTime
 
 
 class PointBackup(TypedDict):
     backup: str
+
+
+type PointLatest = Literal["latest"]
 
 
 class PointTime(TypedDict):
@@ -4224,12 +4760,18 @@ class Position(TypedDict):
 
 class Postgres(TypedDict):
     aliases: NotRequired[list[str]]
+    copies: NotRequired[PostgresCopies | None]
     extensions: list[Extension]
     limits: PostgresLimits
     protect: NotRequired[bool]
     queries: NotRequired[str | None]
     settings: dict[str, SettingValue]
     structure: NotRequired[PostgresStructure | None]
+
+
+class PostgresCopies(TypedDict):
+    omit: list[str]
+    sanitize: NotRequired[str | None]
 
 
 class PostgresLimits(TypedDict):
@@ -4254,11 +4796,6 @@ class PreparedTransaction(TypedDict):
     transaction: float
 
 
-class Preservation(TypedDict):
-    id: str
-    keepUntil: str
-
-
 class Pressure(TypedDict):
     full: NotRequired[dict[str, float] | None]
     some: dict[str, float]
@@ -4276,7 +4813,7 @@ class PreviewRemoveInput(TypedDict):
 class PreviewRemoveRemoved(TypedDict):
     environment: str
     found: bool
-    outcomes: list[ApplyReportRemovedAppliedOutcomesOutcome]
+    outcomes: list[Outcome]
     pending: bool
     preview: str
 
@@ -4312,7 +4849,6 @@ class ProbeIdentity(TypedDict):
 class Process(TypedDict):
     cpus: float | None
     entry: list[str] | None
-    environment: NotRequired[dict[str, str]]
     gpus: int | None
     keep: Lifecycle
     memory: str | None
@@ -4354,63 +4890,25 @@ class ProcessStateRunningRunning(TypedDict):
     pid: int
 
 
-type ProgramValue = str | ProgramValueConnectionField | ProgramValueAppSetting | ProgramValueNamedSecret | ProgramValuePublicUrl | ProgramValueMachineAddress | ProgramValueJoin
-
-
-class ProgramValueAppSetting(TypedDict):
-    appSetting: ProgramValueAppSettingAppSetting
-
-
-class ProgramValueAppSettingAppSetting(TypedDict):
-    app: NotRequired[str | None]
-    key: str
-
-
-class ProgramValueConnectionField(TypedDict):
-    connectionField: ProgramValueConnectionFieldConnectionField
-
-
-class ProgramValueConnectionFieldConnectionField(TypedDict):
-    app: NotRequired[str | None]
-    field: Property
-    key: str
-
-
-class ProgramValueJoin(TypedDict):
-    join: ProgramValueJoinJoin
-
-
-class ProgramValueJoinJoin(TypedDict):
-    parts: list[ProgramValue]
-
-
-class ProgramValueMachineAddress(TypedDict):
-    machineAddress: ProgramValueMachineAddressMachineAddress
-
-
-class ProgramValueMachineAddressMachineAddress(TypedDict):
-    local: NotRequired[str | None]
-    machine: str
-
-
-class ProgramValueNamedSecret(TypedDict):
-    namedSecret: ProgramValueNamedSecretNamedSecret
-
-
-class ProgramValueNamedSecretNamedSecret(TypedDict):
+class Program(TypedDict):
     name: str
+    pid: int
 
 
-class ProgramValuePublicUrl(TypedDict):
-    publicUrl: ProgramValuePublicUrlPublicUrl
+class ProgramFile(TypedDict):
+    change: OnChange
+    content: Expression
+    mode: NotRequired[str | None]
+    owner: NotRequired[str | None]
 
 
-class ProgramValuePublicUrlPublicUrl(TypedDict):
-    domain: str
-    local: NotRequired[str | None]
+type Progress = ProgressRun | ProgressRunEvent | ProgressRevision | ProgressChange | ProgressCurrent | ProgressActivity | ProgressOutput | ProgressException | ProgressWritten | ProgressDashboard | ProgressFailed | ProgressSettled | ProgressResend | ProgressBucketRestore
 
 
-type Progress = ProgressSession | ProgressRun | ProgressSlackRetry | ProgressBucketRestore | ProgressRunEvent | ProgressChange
+class ProgressActivity(TypedDict):
+    activity: Activity | None
+    address: str
+    kind: Literal["activity"]
 
 
 class ProgressBucketRestore(TypedDict):
@@ -4423,6 +4921,47 @@ class ProgressChange(TypedDict):
     address: str
     kind: Literal["change"]
     phase: Phase
+
+
+class ProgressCurrent(TypedDict):
+    address: str
+    current: Current
+    kind: Literal["current"]
+
+
+class ProgressDashboard(TypedDict):
+    kind: Literal["dashboard"]
+    url: str
+
+
+class ProgressException(TypedDict):
+    address: str
+    exception: AppException
+    kind: Literal["exception"]
+
+
+class ProgressFailed(TypedDict):
+    failure: Failure[None]
+    kind: Literal["failed"]
+
+
+class ProgressOutput(TypedDict):
+    address: str
+    kind: Literal["output"]
+    text: str
+
+
+class ProgressResend(TypedDict):
+    delivery: str
+    kind: Literal["resend"]
+    occurrence: str
+    part: int
+    receiver: str
+
+
+class ProgressRevision(TypedDict):
+    kind: Literal["revision"]
+    revision: str | None
 
 
 class ProgressRun(TypedDict):
@@ -4442,17 +4981,14 @@ class ProgressRunEvent(TypedDict):
     sequence: int
 
 
-class ProgressSession(TypedDict):
-    kind: Literal["session"]
-    value: Session
+class ProgressSettled(TypedDict):
+    kind: Literal["settled"]
 
 
-class ProgressSlackRetry(TypedDict):
-    delivery: str
-    kind: Literal["slackRetry"]
-    occurrence: str
-    part: int
-    receiver: str
+class ProgressWritten(TypedDict):
+    address: str
+    kind: Literal["written"]
+    path: str
 
 
 class ProjectBilling(TypedDict):
@@ -4481,6 +5017,7 @@ type Property = Literal[
     "app",
     "readUrl",
     "tls",
+    "authority",
     "issuer",
     "discoveryUrl",
     "jwksUrl",
@@ -4489,6 +5026,8 @@ type Property = Literal[
     "clientSecret",
     "callback",
     "scopes",
+    "publicUrl",
+    "value",
 ]
 
 
@@ -4518,7 +5057,7 @@ class ProviderImpact(TypedDict):
     volumes: list[str]
 
 
-type ProviderName = Literal["aws", "azure", "backblaze", "cloudflare", "digitalocean", "doppler", "github", "google", "hostinger", "incus", "netbird", "open-bao", "s3-compatible", "tailscale"]
+type ProviderName = Literal["aws", "azure", "backblaze", "cloudflare", "digitalocean", "doppler", "github", "google", "hostinger", "incus", "netbird", "open-bao", "rustfs", "s3-compatible", "seaweedfs", "tailscale"]
 
 
 type Provision = Literal["allocate", "initialize", "adopt", "resize", "start"]
@@ -4549,6 +5088,18 @@ class PublicAccess(TypedDict):
     restrictPublicBuckets: bool
 
 
+class Published(TypedDict):
+    host: str
+    port: int
+    url: str | None
+
+
+class PublishedCopy(TypedDict):
+    expires: str | None
+    resources: dict[str, CopiedResource]
+    schedules: str | None
+
+
 class PublishedService(TypedDict):
     endpoint: str
     instance: str
@@ -4571,10 +5122,10 @@ class PurposeSeed(TypedDict):
     seed: str
 
 
-type QueryKind = Literal["batches", "errors", "exports", "routes", "series", "services"]
+type QueryKind = Literal["batches", "errors", "exports", "routes", "series", "services", "traces"]
 
 
-type QueryReport = QueryReportBatches | QueryReportErrors | QueryReportExports | QueryReportRoutes | QueryReportSeries | QueryReportServices
+type QueryReport = QueryReportBatches | QueryReportErrors | QueryReportExports | QueryReportRoutes | QueryReportSeries | QueryReportServices | QueryReportTraces
 
 
 class QueryReportBatches(TypedDict):
@@ -4589,7 +5140,7 @@ class QueryReportErrors(TypedDict):
 
 class QueryReportExports(TypedDict):
     kind: Literal["exports"]
-    value: PageOfQueueStatus
+    value: list[QueueStatus]
 
 
 class QueryReportRoutes(TypedDict):
@@ -4605,6 +5156,11 @@ class QueryReportSeries(TypedDict):
 class QueryReportServices(TypedDict):
     kind: Literal["services"]
     value: PageOfRouteStatistics
+
+
+class QueryReportTraces(TypedDict):
+    kind: Literal["traces"]
+    value: PageOfTrace
 
 
 class Queue(TypedDict):
@@ -4751,7 +5307,7 @@ class Quota(TypedDict):
     countsReservations: bool
     limit: int
     name: str
-    observed: NotRequired[str | None]
+    observed: str
     required: int
     scope: QuotaScope
     used: int
@@ -4765,7 +5321,7 @@ class QuotaScope(TypedDict):
 
 class Quote(TypedDict):
     account: str | None
-    evidence: ReadingOfOffer
+    evidence: ReadingOfListing
     product: str
     resources: list[str]
 
@@ -4797,12 +5353,6 @@ type ReadingOfArrayOfInterface = list[Interface] | UnavailableReading
 type ReadingOfArraySize3OfFloat = list[float] | UnavailableReading
 
 
-type ReadingOfBatch = Batch | UnavailableReading
-
-
-type ReadingOfContainerSamples = ContainerSamples | UnavailableReading
-
-
 type ReadingOfContainerState = ContainerState | UnavailableReading
 
 
@@ -4818,7 +5368,7 @@ type ReadingOfDouble = float | UnavailableReading
 type ReadingOfFilesystem = Filesystem | UnavailableReading
 
 
-type ReadingOfHostSample = HostSample | UnavailableReading
+type ReadingOfListing = Listing | UnavailableReading
 
 
 type ReadingOfMapOfContainer = dict[str, ReadingOfMapOfContainerMeasuredContainer] | UnavailableReading
@@ -4849,16 +5399,7 @@ type ReadingOfNonZeroU32 = int | UnavailableReading
 type ReadingOfNullableMeasurements = Measurements | UnavailableReading | None
 
 
-type ReadingOfOffer = Offer | UnavailableReading
-
-
-type ReadingOfOffering = Offering | UnavailableReading
-
-
 type ReadingOfPressure = Pressure | UnavailableReading
-
-
-type ReadingOfPrice = OfferPricesPrice | UnavailableReading
 
 
 type ReadingOfSetOfString = list[str] | UnavailableReading
@@ -4958,13 +5499,6 @@ class RecordSetFields(TypedDict):
     values: list[str]
 
 
-class Recorded(TypedDict):
-    account: NotRequired[str | None]
-    identity: Identity
-    owner: NotRequired[str | None]
-    scope: NotRequired[NativeScope | None]
-
-
 type Refusal = RefusalName | RefusalState | RefusalUnsupported | RefusalInvalid
 
 
@@ -4997,6 +5531,14 @@ class RegistryConnectionAuthority(TypedDict):
     authority: str
 
 
+class Rehearsal(TypedDict):
+    archive: NotRequired[str | None]
+    data: Data
+    machine: NotRequired[str | None]
+    restored: Rehearsed
+    version: NotRequired[str | None]
+
+
 class Rehearsals(TypedDict):
     every: str
     freshFor: str
@@ -5004,22 +5546,58 @@ class Rehearsals(TypedDict):
     within: NotRequired[str | None]
 
 
+type Rehearsed = RehearsedPostgres | RehearsedKeyValue | RehearsedFiles
+
+
+class RehearsedFiles(TypedDict):
+    bytes: int
+    kind: Literal["files"]
+
+
+class RehearsedKeyValue(TypedDict):
+    keys: int
+    kind: Literal["keyValue"]
+    source: Dataset
+
+
+class RehearsedPostgres(TypedDict):
+    kind: Literal["postgres"]
+    restored: VerifiedRestore
+    source: RehearsedPostgresSourceSnapshot
+
+
+class RehearsedPostgresSourceSnapshot(TypedDict):
+    captured: str
+    database: str
+    image: str
+    settings: dict[str, str]
+    system: int
+
+
 class ReindexInput(TypedDict):
     database: NotRequired[Database | None]
     environment: NotRequired[str]
 
 
-type Relation = Literal["runs", "needs", "configures", "uses", "runs-on"]
+type Relation = Literal["runs", "needs", "configures", "serves", "uses", "calls", "references", "follows", "runs-on"]
 
 
 class ReleaseResumeInput(TypedDict):
     environment: str
 
 
+type Reload = ReloadSignal | ReloadCommand
+
+
+class ReloadCommand(TypedDict):
+    command: list[str]
+
+
+class ReloadSignal(TypedDict):
+    signal: Signal
+
+
 type Removal = Literal["stopped", "running", "term-end"]
-
-
-type RemovalTarget = Literal["archive", "markers"]
 
 
 type RemoveReport = RemoveReportReceipt | RemoveReportPlan | RemoveReportArchiveRemoved
@@ -5042,10 +5620,9 @@ class RemoveReportPlanRemoval(TypedDict):
     captured: str | None
     digest: str | None
     environment: str
-    source: RemovedSource
+    source: ArchivedSource
     store: Store
     subject: Subject
-    target: RemovalTarget
     version: str | None
 
 
@@ -5056,21 +5633,9 @@ class RemoveReportReceipt(TypedDict):
 
 class Removed(TypedDict):
     archive: str
-    markerFailure: NotRequired[str | None]
-    source: RemovedSource
+    source: ArchivedSource
     version: str | None
     wasAbsent: bool
-
-
-type RemovedSource = RemovedSourceDatabase | RemovedSourceResource
-
-
-class RemovedSourceDatabase(TypedDict):
-    database: Database
-
-
-class RemovedSourceResource(TypedDict):
-    resource: str
 
 
 class RepairReport(TypedDict):
@@ -5169,7 +5734,7 @@ class RequestIdentityIdentity(TypedDict):
 
 
 class RequestKv(TypedDict):
-    kv: ResourceOptions
+    kv: Kv
 
 
 class RequestPostgres(TypedDict):
@@ -5215,7 +5780,25 @@ class ReservedAddress(TypedDict):
     resourceGroup: NotRequired[str | None]
 
 
-type Resource = ResourceService | ResourceProcess | ResourceUnresolved
+type Resource = ResourceService | ResourceProcess | ResourceEndpoint | ResourceGranted | ResourceUnresolved
+
+
+class ResourceEndpoint(TypedDict):
+    account: str | None
+    address: str
+    category: ServiceKind
+    owner: str
+    role: str | None
+    schema: SchemaAuthority
+    variables: list[str]
+
+
+class ResourceGranted(TypedDict):
+    address: str
+    category: ServiceKind
+    contract: str
+    role: str | None
+    variables: list[str]
 
 
 class ResourceKey(TypedDict):
@@ -5232,6 +5815,7 @@ class ResourceOptions(TypedDict):
 
 
 class ResourceProcess(TypedDict):
+    address: str
     category: ServiceKind
     process: str
     role: str | None
@@ -5239,6 +5823,7 @@ class ResourceProcess(TypedDict):
 
 
 class ResourceService(TypedDict):
+    address: str
     category: ServiceKind
     instance: str
     owner: str
@@ -5247,6 +5832,7 @@ class ResourceService(TypedDict):
 
 
 class ResourceUnresolved(TypedDict):
+    address: str
     category: ServiceKind
     role: str | None
     unresolved: str
@@ -5265,37 +5851,28 @@ class Restorable(TypedDict):
 
 class Restoration(TypedDict):
     backend: str
+    entries: list[Entry]
     environment: str
     id: str
     keepUntil: str
-    resources: NotRequired[list[DataRestoration]]
-    restores: list[Restoring]
     scope: RestoreScope
     store: Store
 
 
-type RestoreCondition = RestoreConditionIfNoneMatchAny | RestoreConditionIfMatchEtag
-
-
-class RestoreConditionIfMatchEtag(TypedDict):
-    enforcement: Enforcement
-    header: Literal["ifMatchEtag"]
-
-
-class RestoreConditionIfNoneMatchAny(TypedDict):
-    enforcement: Enforcement
-    header: Literal["ifNoneMatchAny"]
-
-
 class RestoreConditions(TypedDict):
-    add: UploadConditions | None
-    deleteObject: RestoreCondition | None
+    add: Enforcement | None
     etagOmissions: list[ObjectProperty]
-    replace: UploadConditions | None
-    store: BucketStore
+    provider: Provider
+    remove: Enforcement | None
+    replace: Enforcement | None
 
 
-type RestoreReport = RestoreReportReceipt | RestoreReportLocalPlan | RestoreReportServiceRestored | RestoreReportResourcePlan | RestoreReportResourceRestored | RestoreReportHostedPlan | RestoreReportRestored | RestoreReportHostedBackups
+type RestoreReport = RestoreReportReceipt | RestoreReportPlan | RestoreReportDataRestored | RestoreReportHostedPlan | RestoreReportRestored | RestoreReportHostedBackups
+
+
+class RestoreReportDataRestored(TypedDict):
+    kind: Literal["dataRestored"]
+    value: RestoredData
 
 
 class RestoreReportHostedBackups(TypedDict):
@@ -5318,8 +5895,8 @@ class RestoreReportHostedPlanRestoration(TypedDict):
     provider: Provider
 
 
-class RestoreReportLocalPlan(TypedDict):
-    kind: Literal["localPlan"]
+class RestoreReportPlan(TypedDict):
+    kind: Literal["plan"]
     value: Restoration
 
 
@@ -5328,102 +5905,38 @@ class RestoreReportReceipt(TypedDict):
     value: RunHandle
 
 
-class RestoreReportResourcePlan(TypedDict):
-    kind: Literal["resourcePlan"]
-    value: DataRestoration
-
-
-class RestoreReportResourceRestored(TypedDict):
-    kind: Literal["resourceRestored"]
-    value: DataRestored
-
-
 class RestoreReportRestored(TypedDict):
     kind: Literal["restored"]
     value: Restored
 
 
-class RestoreReportServiceRestored(TypedDict):
-    kind: Literal["serviceRestored"]
-    value: RestoredService
-
-
-type RestoreScope = Literal["database", "allDatabases", "machineRecovery"]
+type RestoreScope = Literal["selected", "databases", "machineRecovery"]
 
 
 class Restored(TypedDict):
     failures: list[str]
-    former: Recorded
+    former: ObjectReference
     instance: str
     machines: dict[str, MachineApplied]
     plan: Plan
     release: DeploymentIdentity | None
     released: list[str]
     removed: list[str]
-    server: Recorded
-    withheld: dict[str, list[str]]
+    server: ObjectReference
+    withheld: dict[str, dict[str, Wait]]
 
 
-class RestoredService(TypedDict):
+class RestoredData(TypedDict):
     applied: NotRequired[Applied | None]
     backend: str
+    entries: list[Entry]
     environment: str
     id: str
     keepUntil: str
-    resources: NotRequired[list[DataRestoration]]
-    restores: list[Restoring]
-    retained: list[RetainedDatabase]
+    retained: list[FormerDatabase]
     scope: RestoreScope
     store: Store
     verified: NotRequired[dict[str, VerifiedRestore]]
-
-
-class Restoring(TypedDict):
-    archive: Archive
-    database: Database
-    difference: RestoringDifference
-    machine: str
-    recovery: NotRequired[str | None]
-    resources: list[str]
-    target: RestoringTarget
-
-
-type RestoringDifference = RestoringDifferencePostgres | RestoringDifferenceKeyValue
-
-
-class RestoringDifferenceKeyValue(TypedDict):
-    archivedKeys: int
-    currentKeys: int
-    kind: Literal["keyValue"]
-
-
-class RestoringDifferencePostgres(TypedDict):
-    bytes: int
-    kind: Literal["postgres"]
-    objects: list[ObjectDifference]
-    reader: ArchiveReader
-    requiredBytes: int
-    sourceSystem: int
-
-
-type RestoringTarget = RestoringTargetPostgres | RestoringTargetKeyValue
-
-
-class RestoringTargetKeyValue(TypedDict):
-    container: str
-    engine: RestoringTargetKeyValueEngine
-    kind: Literal["keyValue"]
-    volume: Retained
-
-
-type RestoringTargetKeyValueEngine = Literal["valkey", "redis"]
-
-
-class RestoringTargetPostgres(TypedDict):
-    kind: Literal["postgres"]
-    limit: int
-    oid: int
-    system: int
 
 
 type Restriction = RestrictionUnversioned | RestrictionUnlisted | RestrictionRestricted
@@ -5476,15 +5989,19 @@ class Resumed(TypedDict):
 
 
 class Retained(TypedDict):
-    backing: NotRequired[Backing | None]
     created: str | None
-    local: NotRequired[LocalVolume | None]
+    storage: VolumeStorage
     volume: str
 
 
-class RetainedDatabase(TypedDict):
-    database: Database
-    location: str
+type Retention = RetentionName | RetentionFormer
+
+
+class RetentionFormer(TypedDict):
+    former: str
+
+
+type RetentionName = Literal["source", "lost"]
 
 
 class RetireMachine(TypedDict):
@@ -5497,18 +6014,23 @@ class RetireMachine(TypedDict):
 class Retirement(TypedDict):
     actions: list[list[Target | Effect]]
     backend: str
-    basis: dict[str, str]
+    basis: Basis
     engines: dict[str, str]
     environment: str
     graph: list[Change]
-    moves: dict[str, str]
-    outcomes: list[ApplyReportRemovedAppliedOutcomesOutcome]
+    outcomes: list[Outcome]
     selection: Selection
+    withdrawals: dict[str, list[str]]
 
 
 class ReviewedRelease(TypedDict):
     fingerprint: str
-    scope: Scope
+    scope: ReviewedReleaseScope
+
+
+class ReviewedReleaseScope(TypedDict):
+    read: list[str]
+    write: list[str]
 
 
 class Revision(TypedDict):
@@ -5585,8 +6107,40 @@ class RollbackReportReceipt(TypedDict):
 
 class RotateInput(TypedDict):
     addresses: NotRequired[list[str]]
+    apply: NotRequired[bool]
     environment: str
     id: NotRequired[str | None]
+    interrupt: NotRequired[bool]
+    withdraw: NotRequired[bool]
+
+
+type RotateReport = RotateReportPlan | RotateReportRotated
+
+
+class RotateReportPlan(TypedDict):
+    kind: Literal["plan"]
+    value: RotateReportPlan2
+
+
+class RotateReportPlan2(TypedDict):
+    addresses: list[str]
+    backups: list[str]
+    environment: str
+    id: str | None
+    machines: list[str]
+    phase: RotateReportPlan2Phase
+    programs: dict[str, Interruption]
+    refusals: dict[str, str]
+    runs: list[AwaitedRun]
+    unsupported: dict[str, str]
+
+
+type RotateReportPlan2Phase = Literal["issuing", "moving", "retiring", "complete", "returning", "withdrawing", "withdrawn"]
+
+
+class RotateReportRotated(TypedDict):
+    kind: Literal["rotated"]
+    value: Rotated
 
 
 class Rotated(TypedDict):
@@ -5594,12 +6148,9 @@ class Rotated(TypedDict):
     apps: list[str]
     environment: str
     id: str
-    phase: RotatedPhase
+    phase: RotateReportPlan2Phase
     unsupported: dict[str, str]
     workloads: list[str]
-
-
-type RotatedPhase = Literal["issuing", "moving", "retiring", "complete"]
 
 
 class Route(TypedDict):
@@ -5613,6 +6164,8 @@ class Route(TypedDict):
 class RouteStatistics(TypedDict):
     baseline: Latency | None
     change: LatencyChange | None
+    checkout: NotRequired[str | None]
+    container: NotRequired[str | None]
     deployment: NotRequired[str | None]
     environment: str | None
     host: NotRequired[str | None]
@@ -5621,8 +6174,10 @@ class RouteStatistics(TypedDict):
     latency: Latency | None
     method: str | None
     namespace: str | None
+    process: NotRequired[str | None]
     route: str | None
     service: str | None
+    session: NotRequired[str | None]
     version: NotRequired[str | None]
 
 
@@ -5722,18 +6277,49 @@ class S3Compatible(TypedDict):
     region: str
 
 
-class Sample(TypedDict):
-    age: str
-    at: str
-    rate: float | None
-    value: float | None
+type Sample = SampleHost | SampleListing | SampleContainer | SamplePostgres | SampleDatabases | SamplePooler | SampleKeyValue | SampleExposition | SampleMetrics
 
 
-class SampleFailure(TypedDict):
-    error: str
-    observed: str
-    source: str
-    subject: str
+class SampleContainer(TypedDict):
+    container: ContainerUsage
+
+
+class SampleDatabases(TypedDict):
+    databases: DatabaseSizes
+
+
+class SampleExposition(TypedDict):
+    exposition: Batch
+
+
+class SampleHost(TypedDict):
+    host: HostSample
+
+
+class SampleKeyValue(TypedDict):
+    keyValue: SampleKeyValueKeyServerSample
+
+
+class SampleKeyValueKeyServerSample(TypedDict):
+    databases: dict[str, Keyspace]
+    info: dict[str, str]
+    time: str
+
+
+class SampleListing(TypedDict):
+    listing: int
+
+
+class SampleMetrics(TypedDict):
+    metrics: list[JsonValue]
+
+
+class SamplePooler(TypedDict):
+    pooler: PoolerSample
+
+
+class SamplePostgres(TypedDict):
+    postgres: ServerSample
 
 
 class Schedule(TypedDict):
@@ -5748,12 +6334,13 @@ class Schema(TypedDict):
     owner: str
 
 
+type SchemaAuthority = Literal["read", "reconcile"]
+
+
 type SchemaRisk = Literal["drop-schema", "drop-table", "drop-column", "drop-sequence", "drop-type", "alter-column-type", "restart-sequence", "expose-rows"]
 
 
-class Scope(TypedDict):
-    read: list[str]
-    write: list[str]
+type Scope = Literal["user", "system"]
 
 
 class Scrape(TypedDict):
@@ -5769,6 +6356,10 @@ type SealedFileIdentity = str | SealedFileIdentityFile
 
 class SealedFileIdentityFile(TypedDict):
     file: str
+
+
+class Secret(TypedDict):
+    name: NotRequired[str | None]
 
 
 type SecretSource = SecretSourceEnvironmentSecrets | SecretSourceSealedFile | SecretSourceDopplerProject | SecretSourceAwsSecretsManager | SecretSourceGoogleSecretManager | SecretSourceAzureKeyVault | SecretSourceOpenBao
@@ -5853,6 +6444,7 @@ class SecretSourceSealedFileSealedFile(TypedDict):
 
 class SecretSources(TypedDict):
     application: NotRequired[SecretSource | None]
+    exchange: NotRequired[SecretSource | None]
     state: NotRequired[SecretSource | None]
     suppliers: NotRequired[SecretSource | None]
 
@@ -5871,14 +6463,28 @@ class SelectionObsoleteObsolete(TypedDict):
 type SelectionWorkloads = Literal["workloads"]
 
 
+type Selector = SelectorDatabase | SelectorResource
+
+
+class SelectorDatabase(TypedDict):
+    database: Database
+
+
+class SelectorResource(TypedDict):
+    resource: str
+
+
 type SelfHostedService = Literal["redis", "rustfs"]
 
 
 class Server(TypedDict):
+    administrator: NotRequired[str | None]
     capacity: Capacity | None
     connectionName: NotRequired[str | None]
+    createdAt: NotRequired[str | None]
     endpoints: list[Endpoint]
     engine: Software
+    expiresAt: NotRequired[str | None]
     managedAdministrator: bool
     network: str | None
     role: Role
@@ -5900,8 +6506,8 @@ class ServerSample(TypedDict):
     maintenance: list[str]
     max_connections: int
     oldest_lock_wait: LockWait | None
-    oldest_statement: LockWaitBlockerSession | None
-    oldest_transaction: LockWaitBlockerSession | None
+    oldest_statement: Session | None
+    oldest_transaction: Session | None
     pending_restart: list[str]
     prepared: list[PreparedTransaction]
     reserved_connections: int
@@ -5938,14 +6544,9 @@ class Service(TypedDict):
 type ServiceEngine = Literal["postgres", "valkey", "redis", "seaweedfs", "rustfs", "traefik", "zitadel", "cloudflared"]
 
 
-class ServiceIdentity(TypedDict):
-    deployment: NotRequired[str | None]
-    environment: str | None
-    host: NotRequired[str | None]
-    instance: NotRequired[str | None]
-    namespace: str | None
-    service: str | None
-    version: NotRequired[str | None]
+class ServiceId(TypedDict):
+    name: str
+    scope: Scope
 
 
 type ServiceKind = ServiceKindName | ResourceKind
@@ -5959,6 +6560,9 @@ class ServiceLevelObjective(TypedDict):
     name: str
     target: float
     window: Duration
+
+
+type ServiceReload = Reload | Literal["notify"]
 
 
 class ServiceStatus(TypedDict):
@@ -5979,20 +6583,15 @@ class ServiceStatus(TypedDict):
 
 
 class Session(TypedDict):
-    earlier: list[Launch]
-    failures: list[str]
-    files: list[str]
-    machines: dict[str, MachineApplied]
-    moved: list[MovedPort]
-    ports: dict[str, dict[str, int]]
-    processes: list[Launch]
-    release: DeploymentIdentity | None
-    released: list[str]
-    removed: list[str]
-    withheld: dict[str, list[str]]
-
-
-type Setting = SettingSecret | SettingLocalSetting | SettingValue
+    application: str | None
+    database: str | None
+    kind: str
+    pid: int
+    role: str | None
+    state: str
+    statement: float | None
+    transaction: float | None
+    wait_event_type: str
 
 
 class SettingChanges(TypedDict):
@@ -6000,33 +6599,6 @@ class SettingChanges(TypedDict):
     reconnect: list[str]
     reload: list[str]
     restart: list[str]
-
-
-class SettingLocalSetting(TypedDict):
-    localSetting: SettingLocalSettingLocalSetting
-
-
-class SettingLocalSettingLocalSetting(TypedDict):
-    local: SettingValue
-    value: SettingValue
-
-
-class SettingSecret(TypedDict):
-    secret: SettingSecretSecret
-
-
-class SettingSecretSecret(TypedDict):
-    name: NotRequired[str | None]
-
-
-type SettingSource = SettingSourceName | SettingSourceInput
-
-
-class SettingSourceInput(TypedDict):
-    input: str
-
-
-type SettingSourceName = Literal["environment", "local", "declaration"]
 
 
 type SettingValue = str | int | bool
@@ -6047,7 +6619,7 @@ class SettlementKept(TypedDict):
     kept: SettlementKeptKeptReason
 
 
-type SettlementKeptKeptReason = SettlementKeptKeptReasonName | SettlementKeptKeptReasonData | SettlementKeptKeptReasonStored | SettlementKeptKeptReasonAttached | SettlementKeptKeptReasonProtected | SettlementKeptKeptReasonHolding | SettlementKeptKeptReasonMoving | SettlementKeptKeptReasonUnretired | SettlementKeptKeptReasonUnnamed | SettlementKeptKeptReasonStated
+type SettlementKeptKeptReason = SettlementKeptKeptReasonName | SettlementKeptKeptReasonData | SettlementKeptKeptReasonStored | SettlementKeptKeptReasonUnrecorded | SettlementKeptKeptReasonAttached | SettlementKeptKeptReasonProtected | SettlementKeptKeptReasonGranted | SettlementKeptKeptReasonRestoring | SettlementKeptKeptReasonHolding | SettlementKeptKeptReasonMoving | SettlementKeptKeptReasonUnretired | SettlementKeptKeptReasonUnnamed | SettlementKeptKeptReasonStated
 
 
 class SettlementKeptKeptReasonAttached(TypedDict):
@@ -6056,6 +6628,15 @@ class SettlementKeptKeptReasonAttached(TypedDict):
 
 class SettlementKeptKeptReasonData(TypedDict):
     data: list[str]
+
+
+class SettlementKeptKeptReasonGranted(TypedDict):
+    granted: SettlementKeptKeptReasonGrantedGranted
+
+
+class SettlementKeptKeptReasonGrantedGranted(TypedDict):
+    object: str
+    users: list[str]
 
 
 class SettlementKeptKeptReasonHolding(TypedDict):
@@ -6073,16 +6654,24 @@ class SettlementKeptKeptReasonProtected(TypedDict):
     protected: str
 
 
+class SettlementKeptKeptReasonRestoring(TypedDict):
+    restoring: list[str | Retention]
+
+
 class SettlementKeptKeptReasonStated(TypedDict):
     stated: str
 
 
 class SettlementKeptKeptReasonStored(TypedDict):
-    stored: str | None
+    stored: str
 
 
 class SettlementKeptKeptReasonUnnamed(TypedDict):
     unnamed: str
+
+
+class SettlementKeptKeptReasonUnrecorded(TypedDict):
+    unrecorded: str | None
 
 
 class SettlementKeptKeptReasonUnretired(TypedDict):
@@ -6171,6 +6760,9 @@ class SharePrefix(TypedDict):
     name: str
     owner: str
     replicas: int
+
+
+type Side = Literal["above", "below"]
 
 
 type Signal = Literal["HUP", "INT", "QUIT", "KILL", "USR1", "USR2", "TERM", "WINCH"]
@@ -6292,16 +6884,6 @@ class Standby(TypedDict):
     replay_delay: float | None
 
 
-type Standing = StandingName | StandingRefused
-
-
-type StandingName = Literal["settled", "underway", "differs"]
-
-
-class StandingRefused(TypedDict):
-    refused: Refusal
-
-
 type Start = Literal["boot", "login", "manual"]
 
 
@@ -6407,11 +6989,11 @@ class Statistics(TypedDict):
     draining_workers: list[DrainingWorker]
     outboxes: list[OutboxStatistics]
     queues: list[QueueStatistics]
+    runs_schedules: bool
     streams: list[StreamStatistics]
 
 
 class Status(TypedDict):
-    desiredVersion: str | None
     environment: str
     leader: str | None
     machines: dict[str, MachineStatus]
@@ -6504,8 +7086,15 @@ class StoredSeries(TypedDict):
     instrument: Instrument
     name: str
     resource: dict[str, JsonValue]
-    samples: list[Sample]
+    samples: list[StoredSeriesSamplesSample]
     unit: str
+
+
+class StoredSeriesSamplesSample(TypedDict):
+    age: str
+    at: str
+    rate: float | None
+    value: float | None
 
 
 class StoredSignal(TypedDict):
@@ -6554,6 +7143,24 @@ class Subnet(TypedDict):
     location: str | None
     network: str
     prefixes: list[IpNet]
+
+
+Subschema = TypedDict("Subschema", {
+    "$ref": "NotRequired[str | None]",
+    "additionalProperties": "NotRequired[SubschemaAdditionalProperties | None]",
+    "anyOf": "NotRequired[list[Subschema] | None]",
+    "const": "NotRequired[SettingValue | None]",
+    "description": "NotRequired[str | None]",
+    "enum": "NotRequired[list[SettingValue] | None]",
+    "items": "NotRequired[Subschema | None]",
+    "oneOf": "NotRequired[list[Subschema] | None]",
+    "properties": "NotRequired[dict[str, Subschema] | None]",
+    "required": "list[str]",
+    "type": "NotRequired[JsonType | None]",
+})
+
+
+type SubschemaAdditionalProperties = bool | Subschema
 
 
 class Subscription(TypedDict):
@@ -6646,6 +7253,7 @@ type SummaryPhase = Literal["preparing", "ready", "removing"]
 class Supervision(TypedDict):
     attempts: Attempts
     ready: NotRequired[Readiness | None]
+    reload: NotRequired[ServiceReload | None]
     restart: Restart
     start: Start
     stop: Stop
@@ -6659,7 +7267,7 @@ class Survey(TypedDict):
 
 
 class Surveyed(TypedDict):
-    declared: NotRequired[list[list[str | Standing]]]
+    declared: NotRequired[list[list[str | SyncStatus]]]
     failure: NotRequired[str | None]
     holder: Holder
     identity: Identity
@@ -6675,6 +7283,16 @@ class Surveyed(TypedDict):
 class Swap(TypedDict):
     freeBytes: int
     totalBytes: int
+
+
+type SyncStatus = SyncStatusName | SyncStatusRefused
+
+
+type SyncStatusName = Literal["synced", "progressing", "out-of-sync"]
+
+
+class SyncStatusRefused(TypedDict):
+    refused: Refusal
 
 
 class SystemPackages(TypedDict):
@@ -6741,8 +7359,9 @@ class Telemetry(TypedDict):
 
 class TelemetryAlert(TypedDict):
     evidence: ThresholdState
-    firing: bool | None
     rule: str
+    severity: Severity
+    state: AlertState
     subject: dict[str, str]
 
 
@@ -6753,6 +7372,14 @@ class TelemetryAlertInput(TypedDict):
     until: NotRequired[str | None]
     webhook: NotRequired[str | None]
     webhookTimeout: NotRequired[str]
+
+
+class TelemetryException(TypedDict):
+    file: str | None
+    frame: str | None
+    function: str | None
+    kind: str | None
+    message: str | None
 
 
 class TelemetryProbeInput(TypedDict):
@@ -6767,8 +7394,11 @@ class TelemetryProbeInput(TypedDict):
 
 
 class TelemetryQueryInput(TypedDict):
+    after: NotRequired[int | None]
     baseline: NotRequired[str | None]
     before: NotRequired[int | None]
+    checkout: NotRequired[str | None]
+    container: NotRequired[str | None]
     contains: NotRequired[str | None]
     deployment: NotRequired[str | None]
     environment: NotRequired[str | None]
@@ -6779,8 +7409,10 @@ class TelemetryQueryInput(TypedDict):
     limit: NotRequired[int | None]
     metric: NotRequired[str | None]
     namespace: NotRequired[str | None]
+    process: NotRequired[str | None]
     route: NotRequired[str | None]
     service: NotRequired[str | None]
+    session: NotRequired[str | None]
     severity: NotRequired[LogSeverity | None]
     shared: NotRequired[str | None]
     signal: NotRequired[TelemetrySignal | None]
@@ -6819,16 +7451,25 @@ class TelemetrySloInput(TypedDict):
     window: NotRequired[str]
 
 
-class ThresholdRule(TypedDict):
-    bound: Bound
+type Threshold = ThresholdLimit | ThresholdAbsent
+
+
+class ThresholdAbsent(TypedDict):
+    absent: ThresholdAbsentAbsent
+
+
+class ThresholdAbsentAbsent(TypedDict):
     held: Duration
-    name: str
+
+
+class ThresholdLimit(TypedDict):
+    limit: Limit
 
 
 class ThresholdState(TypedDict):
     latest: list[str | float] | None
-    rule: ThresholdRule
     since: str | None
+    threshold: Threshold
 
 
 class TimeoutSeconds(TypedDict):
@@ -6837,8 +7478,83 @@ class TimeoutSeconds(TypedDict):
     udp: int | None
 
 
+class Trace(TypedDict):
+    duration_ns: int
+    events: list[TraceEvent]
+    id: str
+    spans: list[TraceSpan]
+    start: str
+
+
+class TraceEvent(TypedDict):
+    at: str
+    attributes: dict[str, JsonValue]
+    body: str | None
+    checkout: NotRequired[str | None]
+    container: NotRequired[str | None]
+    deployment: NotRequired[str | None]
+    environment: str | None
+    exception: TelemetryException | None
+    host: NotRequired[str | None]
+    instance: NotRequired[str | None]
+    name: str | None
+    namespace: str | None
+    process: NotRequired[str | None]
+    service: str | None
+    session: NotRequired[str | None]
+    severity: int | None
+    version: NotRequired[str | None]
+
+
+class TraceSpan(TypedDict):
+    attributes: dict[str, JsonValue]
+    checkout: NotRequired[str | None]
+    container: NotRequired[str | None]
+    deployment: NotRequired[str | None]
+    depth: int
+    duration_ns: int
+    environment: str | None
+    events: list[TraceEvent]
+    failed: bool
+    host: NotRequired[str | None]
+    id: str
+    instance: NotRequired[str | None]
+    kind: str
+    message: str | None
+    name: str
+    namespace: str | None
+    parent: str | None
+    process: NotRequired[str | None]
+    service: str | None
+    session: NotRequired[str | None]
+    start: str
+    version: NotRequired[str | None]
+
+
+class Transfer(TypedDict):
+    doneBytes: int
+    totalBytes: int | None
+
+
+type Tree = TreeObject | TreeArray | float | Expression
+
+
+class TreeArray(TypedDict):
+    array: list[Tree | None]
+
+
+class TreeObject(TypedDict):
+    object: dict[str, Tree | None]
+
+
 class UnavailableReading(TypedDict):
     error: str
+
+
+class Uninstall(TypedDict):
+    docker: DockerCleanup
+    paths: list[str]
+    units: list[str]
 
 
 class Unread(TypedDict):
@@ -6847,7 +7563,17 @@ class Unread(TypedDict):
 
 
 class UpInput(TypedDict):
-    pass
+    names: NotRequired[list[str]]
+    schedules: NotRequired[bool]
+
+
+class UpSession(TypedDict):
+    components: dict[str, Component]
+    failure: Failure[None] | None
+    files: list[str]
+    revision: str | None
+    settled: bool
+    telemetry: str | None
 
 
 class UpgradePrice(TypedDict):
@@ -6862,34 +7588,9 @@ class Upkeep(TypedDict):
     sysctls: dict[str, str]
 
 
-class UploadConditions(TypedDict):
-    completeMultipartUpload: RestoreCondition
-    putObject: RestoreCondition
-
-
 class Usage(TypedDict):
     ownBytes: int
     promisedBytes: int
-
-
-type Verification = VerificationDatabase | VerificationResource
-
-
-class VerificationDatabase(TypedDict):
-    archive: NotRequired[str | None]
-    database: Database
-    kind: Literal["database"]
-    machine: NotRequired[str | None]
-    version: NotRequired[str | None]
-
-
-class VerificationResource(TypedDict):
-    archive: str
-    bytes: int
-    kind: Literal["resource"]
-    machine: str | None
-    resource: str
-    version: str | None
 
 
 class VerifiedRestore(TypedDict):
@@ -6906,6 +7607,31 @@ class Volume(TypedDict):
     disk: NotRequired[str | None]
     id: str
     on: NotRequired[str | None]
+
+
+class VolumeIdentity(TypedDict):
+    archive: str | None
+    owner: str
+
+
+type VolumeStorage = VolumeStorageAnonymous | VolumeStorageMachine | VolumeStorageDisk
+
+
+type VolumeStorageAnonymous = Literal["anonymous"]
+
+
+class VolumeStorageDisk(TypedDict):
+    disk: VolumeStorageDiskDisk
+
+
+class VolumeStorageDiskDisk(TypedDict):
+    directory: str
+    disk: str
+    identity: VolumeIdentity
+
+
+class VolumeStorageMachine(TypedDict):
+    machine: VolumeIdentity
 
 
 class Vpc(TypedDict):
@@ -6937,6 +7663,16 @@ class VpcSubnetsSubnet(TypedDict):
     routes: list[StaticRoute]
 
 
+type Wait = WaitName | WaitValues
+
+
+type WaitName = Literal["end", "success", "release", "restore"]
+
+
+class WaitValues(TypedDict):
+    values: list[str]
+
+
 class WalActivity(TypedDict):
     buffers_full: int
     bytes: int
@@ -6966,6 +7702,7 @@ class WithheldSnapshot(TypedDict):
     archive_owners: NotRequired[dict[str, str]]
     changed_by: NotRequired[dict[str, str]]
     checkout: NotRequired[Checkout | None]
+    copy: NotRequired[DataCopy | None]
     declared: NotRequired[Environment | None]
     hosts: NotRequired[dict[str, str]]
     last_runs: NotRequired[dict[str, TaskRun]]
@@ -6980,25 +7717,30 @@ class WithheldSnapshot(TypedDict):
 
 
 class WithheldSnapshotRecordsRecord(TypedDict):
-    latest: WithheldSnapshotRecordsRecordLatestRequest | None
-    left: list[WithheldSnapshotRecordsRecordLatestRequest]
-    standing: WithheldSnapshotRecordsRecordLatestRequest | None
+    abandoned: list[WithheldSnapshotRecordsRecordAbandonedRequest]
+    current: WithheldSnapshotRecordsRecordAbandonedRequest | None
+    latest: WithheldSnapshotRecordsRecordAbandonedRequest | None
 
 
-class WithheldSnapshotRecordsRecordLatestRequest(TypedDict):
+class WithheldSnapshotRecordsRecordAbandonedRequest(TypedDict):
     action: Action
     at: str
     basis: str | None
     dependencies: list[str]
-    ended: str | None
     id: str
     inputs: Outputs
-    outcome: ResultOfOutputsOrString | None
+    outcome: WithheldSnapshotRecordsRecordAbandonedRequestOutcome | None
     protected: bool
     receipt: JsonValue
+    references: list[str]
     release: str | None
     scope: str | None
     work: JsonValue
+
+
+class WithheldSnapshotRecordsRecordAbandonedRequestOutcome(TypedDict):
+    at: str
+    result: ResultOfOutputsOrString
 
 
 class WithheldSnapshotServicesRecord(TypedDict):
@@ -7095,6 +7837,11 @@ class WorkloadRunsInput(TypedDict):
     workload: str
 
 
+class Writers(TypedDict):
+    containers: list[str]
+    daemons: list[ServiceId]
+
+
 class Written(TypedDict):
     files: list[str]
     kept: list[str]
@@ -7105,6 +7852,7 @@ class Zone(TypedDict):
     account: str | None
     domain: str
     nameServers: list[str]
+    plan: str | None
     provider: Provider | None
     status: str | None
     visibility: Visibility | None
@@ -7121,13 +7869,14 @@ BACKUP_LIST: Final[Operation[BackupListInput, BackupCreateBackups]] = Operation(
 BACKUP_PRUNE: Final[Operation[BackupPruneInput, Pruned]] = Operation("backup prune")
 BACKUP_REMOVE: Final[Operation[BackupRemoveInput, RemoveReport]] = Operation("backup remove")
 BACKUP_RESTORE: Final[Operation[BackupRestoreInput, RestoreReport]] = Operation("backup restore")
-BACKUP_TEST: Final[Operation[BackupTestInput, Verification]] = Operation("backup test")
+BACKUP_TEST: Final[Operation[BackupTestInput, Rehearsal]] = Operation("backup test")
 CONFIG: Final[Operation[ConfigInput, Backend]] = Operation("config")
 CONNECT: Final[Operation[ConnectInput, Execution]] = Operation("connect")
 CONTROLLER_INSTALL: Final[Operation[ControllerInstallInput, Status]] = Operation("controller install")
 CONTROLLER_REMOVE: Final[Operation[ControllerRemoveInput, Status]] = Operation("controller remove")
 CONTROLLER_STATUS: Final[Operation[ControllerStatusInput, Status]] = Operation("controller status")
 CONTROLLER_UPDATE: Final[Operation[ControllerUpdateInput, Status]] = Operation("controller update")
+COPY: Final[Operation[CopyInput, Copied]] = Operation("copy")
 COST: Final[Operation[CostInput, CostReport]] = Operation("cost")
 DAEMON_RESTART: Final[Operation[DaemonRestartInput, DaemonRestartReport]] = Operation("daemon restart")
 DAEMON_STATUS: Final[Operation[DaemonStatusInput, DaemonRestartReport]] = Operation("daemon status")
@@ -7161,7 +7910,7 @@ REINDEX: Final[Operation[ReindexInput, Rebuilt]] = Operation("reindex")
 RELEASE_RESUME: Final[Operation[ReleaseResumeInput, Resumed]] = Operation("release resume")
 REPEAT: Final[Operation[RepeatInput, RepeatReport]] = Operation("repeat")
 ROLLBACK: Final[Operation[RollbackInput, RollbackReport]] = Operation("rollback")
-ROTATE: Final[Operation[RotateInput, Rotated]] = Operation("rotate")
+ROTATE: Final[Operation[RotateInput, RotateReport]] = Operation("rotate")
 RUN_CANCEL: Final[Operation[RunCancelInput, RunReport]] = Operation("run cancel")
 RUN_FOLLOW: Final[Operation[RunFollowInput, RunReport]] = Operation("run follow")
 RUN_RESUME: Final[Operation[RunResumeInput, RunReport]] = Operation("run resume")
@@ -7179,7 +7928,7 @@ TELEMETRY_QUERY: Final[Operation[TelemetryQueryInput, QueryReport]] = Operation(
 TELEMETRY_RELEASES: Final[Operation[TelemetryReleasesInput, Import]] = Operation("telemetry releases")
 TELEMETRY_RETENTION: Final[Operation[TelemetryRetentionInput, dict[str, Duration]]] = Operation("telemetry retention")
 TELEMETRY_SLO: Final[Operation[TelemetrySloInput, ObjectiveReport]] = Operation("telemetry slo")
-UP: Final[Operation[UpInput, Session]] = Operation("up")
+UP: Final[Operation[UpInput, UpSession]] = Operation("up")
 WORKLOAD_RUN: Final[Operation[WorkloadRunInput, WorkloadReceipt]] = Operation("workload run")
 WORKLOAD_RUNS: Final[Operation[WorkloadRunsInput, WorkloadHistory]] = Operation("workload runs")
 
@@ -7188,11 +7937,24 @@ __all__ = [
     "ALERT_LIST",
     "ALERT_SILENCE",
     "APPLY",
+    "Absence",
+    "AbsenceName",
+    "AbsenceSuperseded",
+    "AbsenceSupersededSuperseded",
+    "AbsenceUnpinned",
+    "AbsenceUnpinnedUnpinned",
+    "AbsenceUnreachable",
+    "AbsenceUnreachableUnreachable",
+    "AbsenceUnread",
+    "AbsenceUnreadUnread",
+    "AbsenceWithheld",
+    "AbsenceWithheldWithheld",
     "Accelerators",
     "AcceleratorsDevicesValueHolder",
     "AcceleratorsDevicesValueHolderContainer",
     "AcceleratorsDevicesValueHolderProcess",
     "AcceleratorsDevicesValueHolderWorkload",
+    "Access",
     "Account",
     "AccountBucket",
     "AccountInventory",
@@ -7217,6 +7979,7 @@ __all__ = [
     "AlertReceiver",
     "AlertSilenceInput",
     "AlertSilenceReport",
+    "AlertState",
     "AlertTransport",
     "AlertTransportAlertMail",
     "AlertTransportAlertMailAlertMail",
@@ -7228,7 +7991,10 @@ __all__ = [
     "AlertTransportAlertWebhookAlertWebhook",
     "Allocation",
     "App",
+    "AppException",
+    "AppFilesValue",
     "AppProcessesProcess",
+    "AppProcessesProcessFilesValue",
     "AppProcessesProcessRun",
     "AppProcessesProcessRunName",
     "AppProcessesProcessRunSchedule",
@@ -7244,19 +8010,19 @@ __all__ = [
     "ApplyReport",
     "ApplyReportApplied",
     "ApplyReportArchiveRemoved",
+    "ApplyReportDataRestored",
     "ApplyReportFormerDataRemoved",
     "ApplyReportPartialPlan",
     "ApplyReportReceipt",
     "ApplyReportRemoved",
     "ApplyReportRemovedApplied",
-    "ApplyReportRemovedAppliedOutcomesOutcome",
-    "ApplyReportResourceRestored",
     "ApplyReportRestored",
-    "ApplyReportServiceRestored",
     "Archive",
     "ArchiveDeletion",
     "ArchiveReader",
     "ArchiveReaderPgRestoreDirectoryZstdStatistics",
+    "ArchivedSource",
+    "ArchivedSourceSanitized",
     "ArchiverActivity",
     "AssetDetails",
     "AssetDetailsAddress",
@@ -7267,6 +8033,7 @@ __all__ = [
     "Attempt",
     "Attempts",
     "Availability",
+    "AwaitedRun",
     "AwsEc2",
     "AwsLaunch",
     "AwsRds",
@@ -7291,12 +8058,11 @@ __all__ = [
     "BACKUP_TEST",
     "Backend",
     "Backends",
-    "Backing",
     "Backup",
     "BackupCreateBackups",
     "BackupCreateBackupsFailuresFailure",
     "BackupCreateBackupsUnread",
-    "BackupCreateBackupsUnreadField",
+    "BackupCreateBackupsUnreadMalformed",
     "BackupCreateBackupsUnreadUndescribed",
     "BackupCreateInput",
     "BackupForgetInput",
@@ -7313,11 +8079,13 @@ __all__ = [
     "BaseNode",
     "BasePython",
     "BaseRust",
+    "Basis",
     "Batch",
     "BatchLogs",
     "BatchMetrics",
     "BatchTraces",
     "Billing",
+    "BillingAccountsAccount",
     "BillingPeriod",
     "BillingScope",
     "BillingScopeAws",
@@ -7327,13 +8095,12 @@ __all__ = [
     "BillingScopeHostinger",
     "Binary",
     "BinaryFile",
+    "Binding",
+    "BindingAdopt",
+    "BindingEndpoint",
+    "BindingExisting",
+    "BindingGranted",
     "BootDisk",
-    "Bound",
-    "BoundAbove",
-    "BoundAboveAbove",
-    "BoundAbsent",
-    "BoundBelow",
-    "BoundBelowBelow",
     "Bucket",
     "BucketEvidence",
     "BucketRestore",
@@ -7344,10 +8111,10 @@ __all__ = [
     "BucketRestoreOperationsOperationReplace",
     "BucketRestoreOperationsOperationReplaceReplace",
     "BucketRestoreOperationsOperationReplaceReplaceCurrentRevision",
-    "BucketStore",
     "BuildImages",
     "BurnRate",
     "BurnRateRule",
+    "BurnRateRuleConditionBurnRate",
     "BurnRateState",
     "BurnRateStateLongAvailability",
     "CONFIG",
@@ -7356,6 +8123,7 @@ __all__ = [
     "CONTROLLER_REMOVE",
     "CONTROLLER_STATUS",
     "CONTROLLER_UPDATE",
+    "COPY",
     "COST",
     "Capacity",
     "CapturedStream",
@@ -7372,34 +8140,54 @@ __all__ = [
     "Checksums",
     "Choice",
     "ClaimRemoval",
+    "Cleared",
+    "ClearedCopy",
+    "ClearedCronJob",
+    "ClearedForeignServer",
+    "ClearedLargeObjects",
+    "ClearedQueue",
+    "ClearedRows",
+    "ClearedSubscription",
+    "ClearedUnmatched",
     "CloudflareTunnel",
     "CloudflareZone",
     "Collection",
     "Committed",
+    "Component",
     "ConfigInput",
     "Configuration",
     "ConflictResolution",
     "ConflictingMessage",
     "ConnectInput",
+    "Connection",
     "Container",
-    "ContainerSample",
-    "ContainerSampleBase",
-    "ContainerSamplePostgres",
-    "ContainerSampleRedis",
-    "ContainerSampleRedisRedisServerSample",
-    "ContainerSamples",
+    "ContainerFilesValue",
+    "ContainerRemoval",
     "ContainerState",
+    "ContainerUsage",
     "ControllerInstallInput",
     "ControllerRemoveInput",
     "ControllerStatusInput",
     "ControllerUpdateInput",
+    "Copied",
+    "CopiedResource",
+    "Copies",
+    "CopyInput",
+    "CopySource",
+    "CopySourceCheckout",
+    "CopySourceEnvironment",
+    "CopySourceEnvironmentEnvironment",
     "Cores",
     "CostInput",
     "CostReport",
-    "CostReportDisksQuote",
-    "CostReportMachinesQuote",
     "Coverage",
     "Crate",
+    "Current",
+    "CurrentAbsent",
+    "CurrentCompleted",
+    "CurrentExited",
+    "CurrentExternal",
+    "CurrentServing",
     "DAEMON_RESTART",
     "DAEMON_STATUS",
     "DELIVERY",
@@ -7407,21 +8195,27 @@ __all__ = [
     "DRIFT",
     "Daemon",
     "DaemonAction",
+    "DaemonFilesValue",
     "DaemonRestartInput",
     "DaemonRestartReport",
-    "DaemonScope",
     "DaemonStatusInput",
     "Data",
     "DataBucket",
     "DataBucketBucket",
+    "DataCopy",
+    "DataCopyAwaited",
+    "DataCopyAwaitedAwaited",
+    "DataCopyPublished",
+    "DataDatabase",
     "DataEffect",
-    "DataRestoration",
-    "DataRestored",
+    "DataKeys",
+    "DataKeysKeys",
     "DataVolume",
     "Database",
     "DatabaseActivity",
     "DatabaseReport",
     "DatabaseSizes",
+    "Dataset",
     "DeadLetter",
     "DeadLetterCause",
     "Decision",
@@ -7442,6 +8236,11 @@ __all__ = [
     "DeliveryReportPreview",
     "DeliveryReportRemoved",
     "DeliveryReportWorkflow",
+    "DeliveryState",
+    "DeliveryStateAccepted",
+    "DeliveryStatePending",
+    "DeliveryStateRefused",
+    "DeliveryStateSuppressed",
     "DeliveryStatus",
     "Demand",
     "Deployment",
@@ -7472,10 +8271,11 @@ __all__ = [
     "DiskSnapshot",
     "Distribution",
     "Docker",
-    "DockerStanding",
-    "DockerStandingHolding",
-    "DockerStandingName",
+    "DockerCleanup",
+    "DockerCleanupName",
+    "DockerCleanupNeeded",
     "Dockerfile",
+    "DockerfileDevelopment",
     "DrainingWorker",
     "DriftInput",
     "Duration",
@@ -7484,12 +8284,9 @@ __all__ = [
     "Effect",
     "EffectAbandoned",
     "EffectContainer",
-    "EffectContainerContainer",
     "EffectHost",
-    "EffectHostHost",
     "EffectMachine",
     "EffectNetwork",
-    "EffectNetworkNetwork",
     "EffectObject",
     "EffectOrder",
     "EffectOrderOrder",
@@ -7497,12 +8294,21 @@ __all__ = [
     "EffectStorage",
     "EffectStorageStorage",
     "EffectUnits",
-    "Emptying",
+    "Encoding",
     "Endpoint",
-    "EndpointSample",
     "Enforcement",
+    "Entry",
+    "EntryChange",
+    "EntryChangeBucket",
+    "EntryChangeKeyValue",
+    "EntryChangeKeyValueEngine",
+    "EntryChangePostgres",
+    "EntryChangeVolume",
     "Environment",
+    "EnvironmentContainersContainer",
+    "EnvironmentContainersContainerFilesValue",
     "EnvironmentDaemonsDaemon",
+    "EnvironmentDaemonsDaemonFilesValue",
     "EnvironmentDaemonsDaemonKeepSupervision",
     "EnvironmentDisksDisk",
     "EnvironmentMachinesMachine",
@@ -7519,6 +8325,7 @@ __all__ = [
     "EnvironmentRoutesRouteTargetIdentity",
     "EnvironmentVolumesVolume",
     "ErrorGroup",
+    "Estimate",
     "Exclusion",
     "ExclusionReason",
     "ExecInput",
@@ -7528,13 +8335,30 @@ __all__ = [
     "ExitStatusExited",
     "ExitStatusSignalled",
     "Expired",
+    "Expiry",
+    "ExpiryAt",
+    "ExpiryName",
     "Export",
     "ExportFailure",
     "Exposure",
+    "Expression",
+    "ExpressionBase64",
+    "ExpressionBase64Base64",
+    "ExpressionJoin",
+    "ExpressionJson",
+    "ExpressionJsonJson",
+    "ExpressionLocalValue",
+    "ExpressionOutput",
+    "ExpressionOutput2",
+    "ExpressionSecret",
+    "ExpressionToml",
+    "ExpressionTomlToml",
     "Extension",
     "ExtensionChange",
     "ExtensionIndex",
     "ExtensionVersion",
+    "ExternalEndpoint",
+    "ExternalEndpointFields",
     "Failure",
     "FailureClass",
     "Field",
@@ -7546,7 +8370,9 @@ __all__ = [
     "ForgetReportPlan",
     "ForgetReportReceipt",
     "Forgotten",
+    "FormerArchive",
     "FormerData",
+    "FormerDatabase",
     "GENERATE",
     "GenerateInput",
     "GithubDelivery",
@@ -7557,8 +8383,10 @@ __all__ = [
     "GoogleCompute",
     "GoogleLaunch",
     "GoogleZone",
+    "Grant",
     "GroupChange",
     "GroupStatistics",
+    "GuestDevice",
     "Heartbeat",
     "History",
     "Hold",
@@ -7582,6 +8410,7 @@ __all__ = [
     "HoldingsZones",
     "HoldingsZonesZonesSurvey",
     "HoldingsZonesZonesSurveyResourcesSurveyed",
+    "HostCleanup",
     "HostFile",
     "HostIdentity",
     "HostIdentityHostAuthority",
@@ -7589,6 +8418,7 @@ __all__ = [
     "HostResources",
     "HostSample",
     "HostSamplePressure",
+    "HostSetting",
     "HostedService",
     "HostedServiceAwsObjectStorage",
     "HostedServiceAwsRds",
@@ -7614,6 +8444,7 @@ __all__ = [
     "Identity",
     "Image",
     "Import",
+    "ImportReport",
     "IncusEndpoint",
     "IncusEndpointHttps",
     "IncusEndpointUnix",
@@ -7624,6 +8455,17 @@ __all__ = [
     "InitInput",
     "InitInstallation",
     "Input",
+    "InputSource",
+    "InputSourceOutput",
+    "InputSourceSecret",
+    "Inputs",
+    "InputsFilesInput",
+    "InputsFilesInputFailed",
+    "InputsFilesInputKnown",
+    "InputsFilesInputNull",
+    "InputsFilesInputPending",
+    "InputsFilesInputPrivate",
+    "InputsFilesInputVaries",
     "Inspection",
     "InspectionHoldersHolder",
     "Installation",
@@ -7654,8 +8496,6 @@ __all__ = [
     "InventorySnapshotsSurveyResourcesSurveyed",
     "IpForwarding",
     "IpNet",
-    "Job",
-    "JobEnvironment",
     "JobStatus",
     "JobStatusCancelled",
     "JobStatusCancelledCancelled",
@@ -7665,8 +8505,11 @@ __all__ = [
     "JobStatusFailedFailed",
     "JobStatusPending",
     "JobStatusPendingPending",
+    "Join",
     "JsonType",
     "JsonValue",
+    "Keyspace",
+    "Kv",
     "LOGS",
     "Language",
     "Latency",
@@ -7676,18 +8519,22 @@ __all__ = [
     "Lifetime",
     "LifetimeExpiring",
     "LifetimeExpiringExpiring",
+    "Limit",
     "Limits",
     "Link",
     "LinkState",
     "Listed",
+    "Listing",
+    "ListingAsset",
+    "ListingDatabase",
+    "ListingMachine",
     "Local",
     "LocalDocker",
-    "LocalVolume",
+    "LocalValue",
     "Location",
     "Lock",
     "LockActivity",
     "LockWait",
-    "LockWaitBlockerSession",
     "LogSeverity",
     "Logs",
     "LogsInput",
@@ -7699,8 +8546,11 @@ __all__ = [
     "MachineDisk",
     "MachineImage",
     "MachineSample",
-    "MachineSampleReadingsReading",
+    "MachineSampleHostReading",
     "MachineStatus",
+    "MachineStatusEnrolled",
+    "MachineStatusMoved",
+    "MachineStatusReported",
     "MaintainInput",
     "Maintained",
     "Maintenance",
@@ -7720,6 +8570,7 @@ __all__ = [
     "MeshTailscaleTailnet",
     "MeshTailscaleTailnetTailscaleTailnet",
     "Message",
+    "MessageAdditionalProperties",
     "MessageBinding",
     "MessageBindingForwarded",
     "MessageBindingStored",
@@ -7727,9 +8578,9 @@ __all__ = [
     "MetricsCollection",
     "MetricsInput",
     "MissedTimes",
+    "MissingImport",
     "Monitoring",
     "MountPoint",
-    "MovedPort",
     "Nat",
     "NatGateway",
     "NativeScope",
@@ -7754,6 +8605,7 @@ __all__ = [
     "NetworkProviderDigitaloceanVpcDigitaloceanVpc",
     "NetworkProviderGoogleVpc",
     "NetworkProviderGoogleVpcGoogleVpc",
+    "NetworkRemoval",
     "NextHop",
     "NextHopAddress",
     "NextHopInterface",
@@ -7764,6 +8616,7 @@ __all__ = [
     "NodePackage",
     "ObjectDifference",
     "ObjectProperty",
+    "ObjectReference",
     "ObjectStorage",
     "Objective",
     "ObjectiveReport",
@@ -7781,6 +8634,10 @@ __all__ = [
     "OfferingLocationsLocationProject",
     "OfferingLocationsLocationRegion",
     "OfferingLocationsLocationZone",
+    "Omitted",
+    "OmittedBefore",
+    "OmittedRecords",
+    "OnChange",
     "Operation",
     "OperationResult",
     "OperationResultCompleted",
@@ -7788,6 +8645,7 @@ __all__ = [
     "Order",
     "OrderNetwork",
     "Origin",
+    "Original",
     "OsString",
     "OsStringUnix",
     "OsStringWindows",
@@ -7796,9 +8654,6 @@ __all__ = [
     "Outage",
     "OutboxStatistics",
     "Outcome",
-    "OutcomeCompleted",
-    "OutcomeReady",
-    "OutcomeReadyReady",
     "OutdatedIndexes",
     "Output",
     "OutputPublic",
@@ -7816,10 +8671,10 @@ __all__ = [
     "Package",
     "PackageCommand",
     "PageOfErrorGroup",
-    "PageOfQueueStatus",
     "PageOfRouteStatistics",
     "PageOfStoredBatch",
     "PageOfStoredSeries",
+    "PageOfTrace",
     "Part",
     "PartIpForwarding",
     "PartName",
@@ -7850,11 +8705,11 @@ __all__ = [
     "Phase",
     "PhaseCompleted",
     "PhaseFailed",
+    "PhasePreparing",
     "PhaseStarted",
     "PhaseSubmitted",
     "PhaseWaiting",
     "PhaseWithheld",
-    "Pipeline",
     "Place",
     "PlaceOn",
     "PlaceWorkload",
@@ -7865,6 +8720,7 @@ __all__ = [
     "PlanNamed",
     "PlanNamedMachinesMachine",
     "PlanNamedMachinesMachineHostObservation",
+    "PlanNamedMachinesMachineHostObservationActivity",
     "PlanNamedMachinesMachineHostObservationPressure",
     "PlanNamedMachinesMachineServerObservation",
     "PlanNamedMachinesMachineServicesService",
@@ -7875,18 +8731,19 @@ __all__ = [
     "PlanNamedZonesObservation",
     "Point",
     "PointBackup",
+    "PointLatest",
     "PointTime",
     "Pool",
     "PoolerSample",
     "Ports",
     "Position",
     "Postgres",
+    "PostgresCopies",
     "PostgresLimits",
     "PostgresStore",
     "PostgresStructure",
     "PowerState",
     "PreparedTransaction",
-    "Preservation",
     "Pressure",
     "PreviewListInput",
     "PreviewRemoveInput",
@@ -7904,26 +8761,23 @@ __all__ = [
     "ProcessStateNotLoaded",
     "ProcessStateRunning",
     "ProcessStateRunningRunning",
-    "ProgramValue",
-    "ProgramValueAppSetting",
-    "ProgramValueAppSettingAppSetting",
-    "ProgramValueConnectionField",
-    "ProgramValueConnectionFieldConnectionField",
-    "ProgramValueJoin",
-    "ProgramValueJoinJoin",
-    "ProgramValueMachineAddress",
-    "ProgramValueMachineAddressMachineAddress",
-    "ProgramValueNamedSecret",
-    "ProgramValueNamedSecretNamedSecret",
-    "ProgramValuePublicUrl",
-    "ProgramValuePublicUrlPublicUrl",
+    "Program",
+    "ProgramFile",
     "Progress",
+    "ProgressActivity",
     "ProgressBucketRestore",
     "ProgressChange",
+    "ProgressCurrent",
+    "ProgressDashboard",
+    "ProgressException",
+    "ProgressFailed",
+    "ProgressOutput",
+    "ProgressResend",
+    "ProgressRevision",
     "ProgressRun",
     "ProgressRunEvent",
-    "ProgressSession",
-    "ProgressSlackRetry",
+    "ProgressSettled",
+    "ProgressWritten",
     "ProjectBilling",
     "Property",
     "Protocol",
@@ -7938,6 +8792,8 @@ __all__ = [
     "PruneRemoved",
     "Pruned",
     "PublicAccess",
+    "Published",
+    "PublishedCopy",
     "PublishedService",
     "Purpose",
     "PurposeRelease",
@@ -7962,6 +8818,7 @@ __all__ = [
     "QueryReportRoutes",
     "QueryReportSeries",
     "QueryReportServices",
+    "QueryReportTraces",
     "Queue",
     "QueueCancelInput",
     "QueueConflictsInput",
@@ -8000,14 +8857,12 @@ __all__ = [
     "ReadingOfArrayOfFilesystem",
     "ReadingOfArrayOfInterface",
     "ReadingOfArraySize3OfFloat",
-    "ReadingOfBatch",
-    "ReadingOfContainerSamples",
     "ReadingOfContainerState",
     "ReadingOfDistribution",
     "ReadingOfDocker",
     "ReadingOfDouble",
     "ReadingOfFilesystem",
-    "ReadingOfHostSample",
+    "ReadingOfListing",
     "ReadingOfMapOfContainer",
     "ReadingOfMapOfContainerMeasuredContainer",
     "ReadingOfMapOfDiskActivity",
@@ -8016,10 +8871,7 @@ __all__ = [
     "ReadingOfMemory",
     "ReadingOfNonZeroU32",
     "ReadingOfNullableMeasurements",
-    "ReadingOfOffer",
-    "ReadingOfOffering",
     "ReadingOfPressure",
-    "ReadingOfPrice",
     "ReadingOfSetOfString",
     "ReadingOfStatement",
     "ReadingOfUsage",
@@ -8042,7 +8894,6 @@ __all__ = [
     "Receive",
     "ReceivedQueue",
     "RecordSetFields",
-    "Recorded",
     "Refusal",
     "RefusalInvalid",
     "RefusalName",
@@ -8051,21 +8902,26 @@ __all__ = [
     "RefusedBatch",
     "RegistryConnection",
     "RegistryConnectionAuthority",
+    "Rehearsal",
     "Rehearsals",
+    "Rehearsed",
+    "RehearsedFiles",
+    "RehearsedKeyValue",
+    "RehearsedPostgres",
+    "RehearsedPostgresSourceSnapshot",
     "ReindexInput",
     "Relation",
     "ReleaseResumeInput",
+    "Reload",
+    "ReloadCommand",
+    "ReloadSignal",
     "Removal",
-    "RemovalTarget",
     "RemoveReport",
     "RemoveReportArchiveRemoved",
     "RemoveReportPlan",
     "RemoveReportPlanRemoval",
     "RemoveReportReceipt",
     "Removed",
-    "RemovedSource",
-    "RemovedSourceDatabase",
-    "RemovedSourceResource",
     "RepairReport",
     "RepeatInput",
     "RepeatReport",
@@ -8094,6 +8950,8 @@ __all__ = [
     "Reservation",
     "ReservedAddress",
     "Resource",
+    "ResourceEndpoint",
+    "ResourceGranted",
     "ResourceKey",
     "ResourceKind",
     "ResourceOptions",
@@ -8103,31 +8961,18 @@ __all__ = [
     "Restart",
     "Restorable",
     "Restoration",
-    "RestoreCondition",
-    "RestoreConditionIfMatchEtag",
-    "RestoreConditionIfNoneMatchAny",
     "RestoreConditions",
     "RestoreReport",
+    "RestoreReportDataRestored",
     "RestoreReportHostedBackups",
     "RestoreReportHostedPlan",
     "RestoreReportHostedPlanRestoration",
-    "RestoreReportLocalPlan",
+    "RestoreReportPlan",
     "RestoreReportReceipt",
-    "RestoreReportResourcePlan",
-    "RestoreReportResourceRestored",
     "RestoreReportRestored",
-    "RestoreReportServiceRestored",
     "RestoreScope",
     "Restored",
-    "RestoredService",
-    "Restoring",
-    "RestoringDifference",
-    "RestoringDifferenceKeyValue",
-    "RestoringDifferencePostgres",
-    "RestoringTarget",
-    "RestoringTargetKeyValue",
-    "RestoringTargetKeyValueEngine",
-    "RestoringTargetPostgres",
+    "RestoredData",
     "Restriction",
     "RestrictionRestricted",
     "RestrictionRestrictedRestricted",
@@ -8142,10 +8987,13 @@ __all__ = [
     "ResultOfOutputsOrStringOk",
     "Resumed",
     "Retained",
-    "RetainedDatabase",
+    "Retention",
+    "RetentionFormer",
+    "RetentionName",
     "RetireMachine",
     "Retirement",
     "ReviewedRelease",
+    "ReviewedReleaseScope",
     "Revision",
     "Rewritten",
     "RewrittenMoved",
@@ -8160,8 +9008,12 @@ __all__ = [
     "RollbackReportPlan",
     "RollbackReportReceipt",
     "RotateInput",
+    "RotateReport",
+    "RotateReportPlan",
+    "RotateReportPlan2",
+    "RotateReportPlan2Phase",
+    "RotateReportRotated",
     "Rotated",
-    "RotatedPhase",
     "Route",
     "RouteStatistics",
     "RouteTable",
@@ -8190,14 +9042,25 @@ __all__ = [
     "STATE_SHARE",
     "STATE_UNLOCK",
     "Sample",
-    "SampleFailure",
+    "SampleContainer",
+    "SampleDatabases",
+    "SampleExposition",
+    "SampleHost",
+    "SampleKeyValue",
+    "SampleKeyValueKeyServerSample",
+    "SampleListing",
+    "SampleMetrics",
+    "SamplePooler",
+    "SamplePostgres",
     "Schedule",
     "Schema",
+    "SchemaAuthority",
     "SchemaRisk",
     "Scope",
     "Scrape",
     "SealedFileIdentity",
     "SealedFileIdentityFile",
+    "Secret",
     "SecretSource",
     "SecretSourceAwsSecretsManager",
     "SecretSourceAwsSecretsManagerAwsSecretsManager",
@@ -8218,6 +9081,9 @@ __all__ = [
     "SelectionObsolete",
     "SelectionObsoleteObsolete",
     "SelectionWorkloads",
+    "Selector",
+    "SelectorDatabase",
+    "SelectorResource",
     "SelfHostedService",
     "Server",
     "ServerSample",
@@ -8225,21 +9091,14 @@ __all__ = [
     "ServerStateDeleting",
     "Service",
     "ServiceEngine",
-    "ServiceIdentity",
+    "ServiceId",
     "ServiceKind",
     "ServiceKindName",
     "ServiceLevelObjective",
+    "ServiceReload",
     "ServiceStatus",
     "Session",
-    "Setting",
     "SettingChanges",
-    "SettingLocalSetting",
-    "SettingLocalSettingLocalSetting",
-    "SettingSecret",
-    "SettingSecretSecret",
-    "SettingSource",
-    "SettingSourceInput",
-    "SettingSourceName",
     "SettingValue",
     "Settings",
     "Settlement",
@@ -8247,13 +9106,17 @@ __all__ = [
     "SettlementKeptKeptReason",
     "SettlementKeptKeptReasonAttached",
     "SettlementKeptKeptReasonData",
+    "SettlementKeptKeptReasonGranted",
+    "SettlementKeptKeptReasonGrantedGranted",
     "SettlementKeptKeptReasonHolding",
     "SettlementKeptKeptReasonMoving",
     "SettlementKeptKeptReasonName",
     "SettlementKeptKeptReasonProtected",
+    "SettlementKeptKeptReasonRestoring",
     "SettlementKeptKeptReasonStated",
     "SettlementKeptKeptReasonStored",
     "SettlementKeptKeptReasonUnnamed",
+    "SettlementKeptKeptReasonUnrecorded",
     "SettlementKeptKeptReasonUnretired",
     "SettlementName",
     "SettlementUnavailable",
@@ -8268,6 +9131,7 @@ __all__ = [
     "ShareDatabase",
     "ShareIdentity",
     "SharePrefix",
+    "Side",
     "Signal",
     "SignalLimit",
     "SignalRetention",
@@ -8293,9 +9157,6 @@ __all__ = [
     "SshIdentitySshCertificateSshCertificate",
     "Stage",
     "Standby",
-    "Standing",
-    "StandingName",
-    "StandingRefused",
     "Start",
     "State",
     "StateAdoptInput",
@@ -8335,6 +9196,7 @@ __all__ = [
     "StoreS3Compatible",
     "StoredBatch",
     "StoredSeries",
+    "StoredSeriesSamplesSample",
     "StoredSignal",
     "Stream",
     "StreamOrigin",
@@ -8342,6 +9204,8 @@ __all__ = [
     "Structure",
     "Subject",
     "Subnet",
+    "Subschema",
+    "SubschemaAdditionalProperties",
     "Subscription",
     "SuggestedArguments",
     "SuggestedCall",
@@ -8360,6 +9224,9 @@ __all__ = [
     "Survey",
     "Surveyed",
     "Swap",
+    "SyncStatus",
+    "SyncStatusName",
+    "SyncStatusRefused",
     "SystemPackages",
     "TELEMETRY_ALERT",
     "TELEMETRY_PROBE",
@@ -8379,39 +9246,58 @@ __all__ = [
     "Telemetry",
     "TelemetryAlert",
     "TelemetryAlertInput",
+    "TelemetryException",
     "TelemetryProbeInput",
     "TelemetryQueryInput",
     "TelemetryReleasesInput",
     "TelemetryRetentionInput",
     "TelemetrySignal",
     "TelemetrySloInput",
-    "ThresholdRule",
+    "Threshold",
+    "ThresholdAbsent",
+    "ThresholdAbsentAbsent",
+    "ThresholdLimit",
     "ThresholdState",
     "TimeoutSeconds",
+    "Trace",
+    "TraceEvent",
+    "TraceSpan",
+    "Transfer",
+    "Tree",
+    "TreeArray",
+    "TreeObject",
     "UP",
     "UnavailableReading",
+    "Uninstall",
     "Unread",
     "UpInput",
+    "UpSession",
     "UpgradePrice",
     "Upkeep",
-    "UploadConditions",
     "Usage",
-    "Verification",
-    "VerificationDatabase",
-    "VerificationResource",
     "VerifiedRestore",
     "Visibility",
     "Volume",
+    "VolumeIdentity",
+    "VolumeStorage",
+    "VolumeStorageAnonymous",
+    "VolumeStorageDisk",
+    "VolumeStorageDiskDisk",
+    "VolumeStorageMachine",
     "Vpc",
     "VpcSubnetsSubnet",
     "WORKLOAD_RUN",
     "WORKLOAD_RUNS",
+    "Wait",
+    "WaitName",
+    "WaitValues",
     "WalActivity",
     "WalSender",
     "Window",
     "WithheldSnapshot",
     "WithheldSnapshotRecordsRecord",
-    "WithheldSnapshotRecordsRecordLatestRequest",
+    "WithheldSnapshotRecordsRecordAbandonedRequest",
+    "WithheldSnapshotRecordsRecordAbandonedRequestOutcome",
     "WithheldSnapshotServicesRecord",
     "WithheldSnapshotServicesRecordInstancesInstance",
     "WithheldSnapshotServicesRecordInstancesInstancePostgresInstallation",
@@ -8427,6 +9313,7 @@ __all__ = [
     "WorkloadRunStatusStarting",
     "WorkloadRunStatusUnknown",
     "WorkloadRunsInput",
+    "Writers",
     "Written",
     "Zone",
 ]

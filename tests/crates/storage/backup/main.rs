@@ -5,21 +5,30 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::{sync::Arc, time::SystemTime};
 
 use async_trait::async_trait;
-use futures::{StreamExt, TryStreamExt, stream, stream::BoxStream};
+use futures::{FutureExt, StreamExt, TryStreamExt, stream::BoxStream};
 use jiff::Timestamp;
 use object_store::{
     Attribute, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, UploadPart,
 };
 use object_store::{memory::InMemory, path::Path};
-use proptest::collection::vec;
-use proptest::prelude::{any, prop_assert, prop_assert_eq};
+use proptest::prelude::{prop_assert, prop_assert_eq};
 use proptest::property_test;
+use proptest::sample::Index;
 use rstest::rstest;
 use uuid::Uuid;
-use zirbana_accounts::{Provider, Refusal};
-use zirbana_backup::{Archive, Capture, Defect, Objects, Repository, RepositoryError, Store, Subject, Unread};
-use zirbana_backup_tests::{FORMAT, a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents, capture, file, subject};
-use zirbana_faults::{Broken, Fault, Line, ran, sweep};
+use zirbana_accounts::{Provider, ProviderError};
+use zirbana_backup::{Archive, Capture, Defect, Expiry, Extent, Objects, Repository, RepositoryError, Store, Subject, Unread, Versions};
+use zirbana_backup_tests::{a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents, capture, contents, file, subject};
+use zirbana_faults::{Broken, Fault, Line, interleaved, order, overtaken, ran, sweep};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod host;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ONE: NonZero<usize> = NonZero::<usize>::MIN;
+const PART: NonZero<u64> = NonZero::new(1 << 16).unwrap();
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -33,8 +42,8 @@ struct FaultyStore {
     denied: Option<Path> = None,
     deleting: Option<(Path, Arc<Line>)> = None,
     can_delete: bool = true,
-    can_finish: bool = true,
     modified: BTreeMap<Path, SystemTime> = BTreeMap::new(),
+    listed: Option<Arc<InMemory>> = None,
 }
 
 impl fmt::Display for FaultyStore {
@@ -45,10 +54,7 @@ fn connection_reset() -> object_store::Error { object_store::Error::Generic { st
 
 #[async_trait]
 impl ObjectStore for FaultyStore {
-    async fn put_opts(&self, path: &Path, payload: PutPayload, options: PutOptions) -> Result<PutResult> {
-        (self.can_finish || !path.as_ref().contains("/.retention/finished/")).ok_or_else(connection_reset)?;
-        self.line.call(self.objects.put_opts(path, payload, options), connection_reset).await
-    }
+    async fn put_opts(&self, path: &Path, payload: PutPayload, options: PutOptions) -> Result<PutResult> { self.line.call(self.objects.put_opts(path, payload, options), connection_reset).await }
 
     async fn put_multipart_opts(&self, path: &Path, options: PutMultipartOptions) -> Result<Box<dyn MultipartUpload>> {
         let upload = self.line.call(self.objects.put_multipart_opts(path, options), connection_reset).await?;
@@ -65,7 +71,7 @@ impl ObjectStore for FaultyStore {
         paths
             .and_then(move |path| {
                 let objects = Arc::clone(&objects);
-                let line = Arc::clone(deleting.as_ref().filter(|(key, _)| key == &path).map_or(&line, |(_, held)| held));
+                let line = Arc::clone(deleting.as_ref().filter(|(key, _)| key == &path).map_or(&line, |(_, delayed)| delayed));
                 async move {
                     can_delete.ok_or_else(|| object_store::Error::PermissionDenied { path: path.to_string(), source: "delete denied".into() })?;
                     line.call(objects.delete(&path), connection_reset).await.map(|()| path)
@@ -76,7 +82,12 @@ impl ObjectStore for FaultyStore {
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, Result<ObjectMeta>> {
         let modified = self.modified.clone();
-        self.objects.list(prefix).map_ok(move |meta| ObjectMeta { last_modified: modified.get(&meta.location).map_or(meta.last_modified, |time| (*time).into()), ..meta }).boxed()
+        self.listed
+            .as_ref()
+            .unwrap_or(&self.objects)
+            .list(prefix)
+            .map_ok(move |meta| ObjectMeta { last_modified: modified.get(&meta.location).map_or(meta.last_modified, |time| (*time).into()), ..meta })
+            .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> Result<ListResult> { self.objects.list_with_delimiter(prefix).await }
@@ -104,24 +115,21 @@ impl MultipartUpload for FaultyUpload {
 
 // --- [ARCHIVES]
 
-fn archive_store(store: Arc<dyn ObjectStore>) -> Arc<dyn Store> { Arc::new(Objects::new(store, Provider::Google)) }
+fn archive_store(client: Arc<dyn ObjectStore>) -> Store { Store::objects(Objects { client, provider: Provider::Google, part_bytes: PART }) }
 
-fn repository(store: Arc<dyn ObjectStore>) -> Repository { Repository::new(archive_store(store), "production/".to_owned(), FORMAT) }
+fn repository(client: Arc<dyn ObjectStore>) -> Repository { Repository::new(archive_store(client), "production/".to_owned()) }
+
+fn through(objects: &Arc<InMemory>, line: &Arc<Line>) -> Repository { repository(Arc::new(FaultyStore { objects: Arc::clone(objects), line: Arc::clone(line), .. })) }
+
+fn deleting_through(objects: &Arc<InMemory>, key: String, line: &Arc<Line>) -> Repository {
+    repository(Arc::new(FaultyStore { objects: Arc::clone(objects), line: Arc::new(Line::intact()), deleting: Some((key.into(), Arc::clone(line))), .. }))
+}
 
 fn scheduled<'file>(orders: &'file Subject, slot: u64, file: &'file std::path::Path) -> Capture<'file, str> {
     Capture { captured: Timestamp::UNIX_EPOCH + Duration::from_secs(slot), ..capture(orders, Uuid::from_u128(slot.into()), file) }
 }
 
-const fn defect(Unread { id, defect, .. }: &Unread) -> (Uuid, Option<&'static str>) {
-    match defect {
-        Defect::Field { field, .. } => (*id, Some(*field)),
-        Defect::Undescribed { .. } => (*id, None),
-    }
-}
-
-fn ids_and_defects((archives, unread): (Vec<Archive>, Vec<Unread>)) -> (Vec<Uuid>, Vec<(Uuid, Option<&'static str>)>) {
-    (archives.into_iter().map(|archive| archive.id).collect(), unread.iter().map(defect).collect())
-}
+fn ids<'archive>(archives: impl IntoIterator<Item = &'archive Archive>) -> Vec<Uuid> { archives.into_iter().map(|archive| archive.id).collect() }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -130,10 +138,11 @@ fn ids_and_defects((archives, unread): (Vec<Archive>, Vec<Unread>)) -> (Vec<Uuid
 #[rstest]
 #[tokio::test(start_paused = true)]
 async fn interrupted_backups_preserve_listed_archives(#[values(Fault::Unsent, Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault) -> Result<(), Broken<RepositoryError>> {
+    let large = contents(200_000);
     sweep(fault, 1, async |line| {
         let objects = Arc::new(InMemory::new());
         let interrupted = archive_store(Arc::new(FaultyStore { objects: Arc::clone(&objects), line: Arc::clone(line), .. }));
-        a_cut_backup_keeps_what_it_reports(line, "production/", archive_store(objects), interrupted).await
+        a_cut_backup_keeps_what_it_reports(line, "production/", archive_store(objects), interrupted, &large).await
     })
     .await
     .map(drop)
@@ -142,21 +151,80 @@ async fn interrupted_backups_preserve_listed_archives(#[values(Fault::Unsent, Fa
 #[tokio::test]
 async fn archive_ids_preserve_the_first_capture() -> Result<(), RepositoryError> { an_archive_keeps_its_first_contents("production/", archive_store(Arc::new(InMemory::new()))).await }
 
+#[tokio::test]
+async fn a_folder_keeps_archives_and_drops_what_a_killed_save_left() -> Result<(), Box<dyn Error>> {
+    let folder = tempfile::tempdir()?;
+    let store = Store::folder(folder.path().join("archives"));
+    an_archive_keeps_its_first_contents("first/", store.clone()).await?;
+    a_cut_backup_keeps_what_it_reports(&Line::intact(), "kept/", store.clone(), store.clone(), b"archive").await?;
+
+    let (repository, orders, [killed, running]) = (Repository::new(store, "open/".to_owned()), subject("orders"), [1, 2].map(Uuid::from_u128));
+    let staging = |id: Uuid| folder.path().join("archives/.unfinished").join(format!("{}.a1b2c3", repository.key(&orders, id)));
+    for id in [killed, running] {
+        fs_err::create_dir_all(staging(id))?;
+        fs_err::write(staging(id).join("contents"), b"half")?;
+    }
+    repository.discard_unfinished(&orders, |id, _| id == killed, ONE).await?;
+    assert_eq!([killed, running].map(|id| fs_err::exists(staging(id)).ok()), [Some(false), Some(true)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_damaged_archive_in_a_folder_is_listed_as_unread() -> Result<(), Box<dyn Error>> {
+    let (folder, orders, source) = (tempfile::tempdir()?, subject("orders"), file(b"archive")?);
+    let repository = Repository::new(Store::folder(folder.path().to_owned()), "production/".to_owned());
+    let [whole, garbled, emptied] = [1, 2, 3].map(Uuid::from_u128);
+    for id in [whole, garbled, emptied] {
+        repository.save(capture(&orders, id, source.path())).await?;
+    }
+    let path = |id, name: &str| folder.path().join(repository.key(&orders, id)).join(name);
+    fs_err::write(path(garbled, "metadata.json"), b"half")?;
+    fs_err::remove_file(path(emptied, "contents"))?;
+    let listing = repository.list(Some(&orders), Versions::Current, ONE).await?;
+    assert_eq!(ids(&listing.archives), [whole]);
+    assert_eq!(listing.unread.iter().map(|unread| (unread.id, matches!(unread.defect, Defect::Malformed { .. }))).collect::<BTreeSet<_>>(), BTreeSet::from([(garbled, true), (emptied, true)]));
+    Ok(())
+}
+
 #[property_test]
 fn descriptions_round_trip_as_printable_ascii_and_report_type_errors(description: String) {
-    let stated = BTreeMap::from([("system".to_owned(), description)]);
-    let (sent, found) = ran(async {
+    let description = BTreeMap::from([("system".to_owned(), description)]);
+    let (sent, archive) = ran(async {
         let (objects, orders, source) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?);
         let repository = repository(objects.clone());
-        repository.save(Capture { description: &stated, ..capture(&orders, Uuid::nil(), source.path()) }).await?;
+        repository.save(Capture { description: &description, ..capture(&orders, Uuid::nil(), source.path()) }).await?;
         let sent = objects.get(&repository.key(&orders, Uuid::nil()).into()).await?.attributes.iter().map(|(_, value)| value.to_string()).collect::<String>();
-        Ok((sent, repository.find(&orders, Uuid::nil()).await?.ok_or("missing archive")?))
+        Ok((sent, repository.find(&orders, Uuid::nil(), None).await?.ok_or("missing archive")?))
     })?;
     prop_assert!(sent.bytes().all(|byte| matches!(byte, b' '..=b'~')), "{sent}");
-    prop_assert_eq!(found.read_description().ok(), Some(stated));
-    let misread = found.read_description::<BTreeMap<String, u64>>();
-    let is_named = matches!(&misread, Err(RepositoryError::Description { subject, id, source }) if (subject, id) == (&found.subject, &found.id) && source.path().to_string() == "system");
+    prop_assert_eq!(archive.read_description().ok(), Some(description));
+    let misread = archive.read_description::<BTreeMap<String, u64>>();
+    let is_named = matches!(&misread, Err(RepositoryError::Description { subject, id, source }) if (subject, id) == (&archive.subject, &archive.id) && source.path().to_string() == "system");
     prop_assert!(is_named, "expected archive identity and field path, got {:?}", misread);
+}
+
+#[tokio::test]
+async fn the_settings_of_a_database_fit_into_the_metadata_of_an_s3_object() -> Result<(), Box<dyn Error>> {
+    let (objects, orders, source) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?);
+    let repository = repository(objects.clone());
+    let settings = (0..80).map(|index| (format!("autovacuum_vacuum_cost_limit_{index}"), format!("{}MB", index * 64))).collect::<BTreeMap<_, _>>();
+    let saved = repository.save(Capture { description: &settings, ..capture(&orders, Uuid::nil(), source.path()) }).await?;
+    assert_eq!(saved.read_description::<BTreeMap<String, String>>()?, settings);
+    let attributes = objects.get(&repository.key(&orders, Uuid::nil()).into()).await?.attributes;
+    let bytes = attributes.iter().filter_map(|(attribute, value)| if let Attribute::Metadata(name) = attribute { Some(name.len() + value.len()) } else { None }).sum::<usize>();
+    assert!(bytes <= 2048, "{bytes} bytes of metadata");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_description_the_store_cannot_hold_is_refused_before_the_upload() -> Result<(), Box<dyn Error>> {
+    let (objects, orders, source) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?);
+    let repository = repository(objects.clone());
+    let random = iter::repeat_with(|| Uuid::new_v4().to_string()).take(160).collect::<Vec<_>>();
+    let refused = repository.save(Capture { description: &random, ..capture(&orders, Uuid::nil(), source.path()) }).await;
+    assert_matches!(refused, Err(RepositoryError::Oversized { bytes, limit: 2048, .. }) if bytes > 2048);
+    assert_matches!(objects.head(&repository.key(&orders, Uuid::nil()).into()).await, Err(object_store::Error::NotFound { .. }));
+    Ok(())
 }
 
 #[tokio::test]
@@ -169,146 +237,266 @@ async fn write_only_access_allows_creation_but_cannot_resolve_a_retry() -> Resul
     Ok(())
 }
 
-// --- [DISCOVERY]
-
-#[property_test]
-fn latest_matches_capture_order_despite_store_clock_skew(#[strategy = vec((0..6_i64, -3..4_i64), 0..8)] archives: Vec<(i64, i64)>) {
-    let captures = (0..).map(Uuid::from_u128).zip(&archives);
-    let expected = captures.clone().map(|(id, &(second, _))| (second, id)).max();
-    let (latest, first) = ran(async {
-        let (objects, orders, source) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?);
-        let writer = repository(objects.clone());
-        let modified = stream::iter(captures)
-            .then(async |(id, &(second, lag))| {
-                writer.save(Capture { captured: Timestamp::from_second(second)?, ..capture(&orders, id, source.path()) }).await?;
-                Ok::<_, Box<dyn Error + Send + Sync>>((Path::from(writer.key(&orders, id)), SystemTime::try_from(Timestamp::from_second(second + lag)?)?))
-            })
-            .try_collect()
-            .await?;
-        let reader = repository(Arc::new(FaultyStore { objects, line: Arc::new(Line::intact()), modified, .. }));
-        let identity = |archive: Archive| (archive.captured.as_second(), archive.id);
-        Ok((reader.latest(&orders).await?.map(identity), reader.list(Some(&orders), NonZero::<usize>::MIN).await?.0.into_iter().next().map(identity)))
-    })?;
-    prop_assert_eq!(latest, expected);
-    prop_assert_eq!(first, expected);
+#[tokio::test]
+async fn a_save_overtaken_by_a_deletion_and_another_capture_returns_no_false_receipt() -> Result<(), Box<dyn Error>> {
+    let (orders, source, changed) = (subject("orders"), file(b"archive")?, file(b"changed")?);
+    for polls in 0..24 {
+        let objects = Arc::new(InMemory::new());
+        let [writer, storage] = [(); 2].map(|()| through(&objects, &Arc::new(Line::intact())));
+        let replacing = async {
+            storage.remove(&orders, Uuid::from_u128(1), None).await?;
+            storage.save(scheduled(&orders, 1, changed.path())).await
+        };
+        let (saved, replacement, is_first) = overtaken(polls, writer.save(scheduled(&orders, 1, source.path())), replacing).await;
+        if let Some(receipt) = saved.ok().filter(|_| !is_first) {
+            assert_eq!(storage.refresh(&receipt).await.ok().as_ref(), Some(&receipt), "after {polls} polls, beside {replacement:?}");
+        }
+    }
+    Ok(())
 }
+
+// --- [DISCOVERY]
 
 #[property_test]
 fn listing_and_removal_match_the_exact_subject(#[strategy = "[a-z0-9 ./=%é-]{1,6}"] service: String, #[strategy = "\\PC{1,6}"] name: String, #[strategy = "[a-z0-9 ./=%é-]{1,3}"] suffix: String) {
     let own = Subject { service: service.clone(), name: name.clone() };
     let others = [Subject { service: format!("{service}{suffix}"), name: name.clone() }, Subject { service, name: format!("{name}{suffix}") }];
     let (listed, left) = ran(async {
-        let (repository, source, one) = (repository(Arc::new(InMemory::new())), file(b"archive")?, NonZero::<usize>::MIN);
+        let objects = Arc::new(InMemory::new());
+        let repository = repository(objects.clone());
         for subject in iter::once(&own).chain(&others) {
-            repository.save(capture(subject, Uuid::nil(), source.path())).await?;
+            objects.put(&repository.key(subject, Uuid::nil()).into(), PutPayload::new()).await?;
         }
-        let (listed, _) = repository.list(Some(&own), one).await?;
-        assert!(repository.remove(&own, Uuid::nil(), None).await?.is_none());
-        Ok((listed, repository.list(None, one).await?.0))
+        let listed = repository.list(Some(&own), Versions::Current, ONE).await?.unread;
+        repository.remove(&own, Uuid::nil(), None).await?;
+        Ok((listed, repository.list(None, Versions::Current, ONE).await?.unread))
     })?;
-    prop_assert_eq!(listed.iter().map(|archive| &archive.subject).collect::<Vec<_>>(), [&own]);
-    prop_assert_eq!(left.iter().map(|archive| &archive.subject).collect::<BTreeSet<_>>(), BTreeSet::from(others.each_ref()));
+    prop_assert_eq!(listed.iter().map(|unread| &unread.subject).collect::<Vec<_>>(), [&own]);
+    prop_assert_eq!(left.iter().map(|unread| &unread.subject).collect::<BTreeSet<_>>(), BTreeSet::from(others.each_ref()));
 }
 
 #[rstest]
-#[case::content_type(Some(Attribute::ContentType), Some("content-type"))]
-#[case::capture_time(Some(Attribute::Metadata("captured".into())), Some("captured"))]
-#[case::schedule(Some(Attribute::Metadata("scheduled".into())), Some("scheduled"))]
-#[case::description(Some(Attribute::Metadata(FORMAT.metadata_name.into())), Some(FORMAT.metadata_name))]
-#[case::read_denied(None, None)]
+#[case::damaged(Some("half"))]
+#[case::read_denied(None)]
 #[tokio::test]
-async fn unread_archives_block_automatic_selection_despite_earlier_receipts(#[case] damaged: Option<Attribute>, #[case] field: Option<&'static str>) -> Result<(), Box<dyn Error>> {
-    let (objects, orders, source, one) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?, NonZero::<usize>::MIN);
+async fn unread_archives_block_automatic_selection_despite_earlier_receipts(#[case] metadata: Option<&'static str>) -> Result<(), Box<dyn Error>> {
+    let (objects, orders, source) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?);
     let writer = repository(objects.clone());
-    let captures = [1_u64, 2, 3].map(|slot| (Uuid::from_u128(slot.into()), Duration::from_secs(slot * 10)));
-    let [(older, first), (unread, second), (newer, third)] = captures;
-    let save = async |id, offset: Duration| writer.save(Capture { captured: Timestamp::UNIX_EPOCH + offset, ..capture(&orders, id, source.path()) }).await;
-    save(older, first).await?;
-    save(unread, second).await?;
+    let save = async |slot| writer.save(scheduled(&orders, slot, source.path())).await;
+    let (older, unread) = (save(10).await?.id, save(20).await?.id);
     let key = Path::from(writer.key(&orders, unread));
-    let denied = match damaged {
-        Some(attribute) => {
+    let denied = match metadata {
+        Some(text) => {
             let mut attributes = objects.get(&key).await?.attributes;
-            attributes.insert(attribute, "half".into());
+            attributes.insert(Attribute::Metadata("archive".into()), text.into());
             objects.put_opts(&key, PutPayload::from_static(b"archive"), attributes.into()).await?;
             None
         }
-        None => Some(key),
+        None => Some(key.clone()),
     };
-    let modified = BTreeMap::from([(writer.key(&orders, unread).into(), SystemTime::UNIX_EPOCH + first - Duration::from_secs(1))]);
+    let modified = BTreeMap::from([(key, SystemTime::UNIX_EPOCH + Duration::from_secs(9))]);
     let reader = repository(Arc::new(FaultyStore { objects, line: Arc::new(Line::intact()), denied, modified, .. }));
-    let listed = async || reader.list(Some(&orders), one).await.map(ids_and_defects);
-    let named = (unread, field);
-    assert_matches!(reader.latest(&orders).await, Err(RepositoryError::Unread(archive)) if defect(&archive) == named, "unread archive {unread} could be newest");
-    assert_eq!(listed().await?, (vec![older], vec![named]), "listing before a newer capture");
+    let is_expected = |unreadable: &Unread| unreadable.id == unread && matches!(unreadable.defect, Defect::Malformed { .. }) == metadata.is_some();
+    let list = async || reader.list(Some(&orders), Versions::Current, ONE).await;
+    let current = list().await?;
+    assert_matches!((ids(&current.archives).as_slice(), current.unread.as_slice()), ([id], [unreadable]) if *id == older && is_expected(unreadable), "listing before a newer capture");
+    assert_matches!(current.latest(|_| true), Err(RepositoryError::Unread(unreadable)) if is_expected(&unreadable), "unread archive {unread} could be newest");
 
-    let fresh = save(newer, third).await?;
-    assert_matches!(reader.latest_matching(&orders, |archive| archive.id != older).await, Err(RepositoryError::Unread(archive)) if defect(&archive) == named);
-    assert_eq!(reader.find(&orders, newer).await?.as_ref(), Some(&fresh), "explicit archive selection");
-    assert_eq!(ids_and_defects(reader.retain(&fresh, Duration::ZERO, one).await?), (vec![older], vec![named]), "retention reports unread archives");
-    assert_eq!(listed().await?, (vec![newer], vec![named]), "listing after retention");
-    assert_matches!(reader.remove(&orders, unread, None).await?, None);
-    assert_eq!(reader.latest_matching(&orders, |archive| archive.id != newer).await?, None, "only an excluded capture remains");
+    let fresh = save(30).await?;
+    assert_matches!(list().await?.latest(|archive| archive.id != older), Err(RepositoryError::Unread(unreadable)) if is_expected(&unreadable));
+    assert_eq!(reader.find(&orders, fresh.id, None).await?.as_ref(), Some(&fresh), "explicit archive selection");
+    let pruned = reader.prune(&orders, Duration::ZERO, ONE).await?;
+    assert_matches!((ids(&pruned.archives).as_slice(), pruned.unread.as_slice()), ([id], [unreadable]) if *id == older && is_expected(unreadable), "retention reports unread archives");
+    reader.remove(&orders, unread, None).await?;
+    assert_eq!(list().await?.latest(|archive| archive.id != fresh.id)?, None, "only an excluded capture remains");
     Ok(())
 }
 
-// --- [RETENTION]
+// --- [RESERVATIONS]
 
 #[tokio::test]
-async fn a_retired_request_cannot_reserve_a_subject_again() -> Result<(), RepositoryError> {
-    let (storage, orders, retired, active) = (repository(Arc::new(InMemory::new())), subject("orders"), Uuid::new_v4(), Uuid::new_v4());
-    storage.reserve_subject(&orders, retired).await?;
-    storage.discard_reservation(&orders, retired).await?;
-    storage.reserve_subject(&orders, active).await?;
-    assert_matches!(
-        storage.reserve_subject(&orders, retired).await,
-        Err(RepositoryError::Storage(error)) if matches!(error.refusal(), Some(Refusal::State(_))),
-        "retrying abandoned request {retired}"
-    );
-    assert_eq!(storage.pending(&orders).await?, BTreeSet::from([active]), "the concurrent recovery keeps its reservation");
+async fn a_released_request_cannot_reserve_again() -> Result<(), RepositoryError> {
+    let (storage, orders, source, [released, active]) = (repository(Arc::new(InMemory::new())), subject("orders"), file(b"archive")?, [1, 2].map(Uuid::from_u128));
+    let archive = storage.save(scheduled(&orders, 1, source.path())).await?;
+    storage.reserve(&archive, released, Extent::Subject).await?;
+    storage.release(&orders, released).await?;
+    storage.reserve(&archive, active, Extent::Subject).await?;
+    assert_matches!(storage.reserve(&archive, released, Extent::Subject).await, Err(RepositoryError::Released { request, .. }) if request == released);
+    assert_eq!(storage.reservations(&orders).await?, BTreeSet::from([active]), "the concurrent recovery keeps its reservation");
     Ok(())
 }
 
 #[rstest]
-#[case::replaced(None)]
-#[case::deletion_interrupted(Some(Fault::KilledAfter))]
+#[case::archive(Extent::Archive, &[2])]
+#[case::subject(Extent::Subject, &[])]
 #[tokio::test]
-async fn a_rejected_rehearsal_cannot_displace_the_last_proven_copy(#[case] interruption: Option<Fault>) -> Result<(), Box<dyn Error>> {
+async fn a_reservation_keeps_its_extent_and_leaves_no_entry_behind(#[case] extent: Extent, #[case] expired: &[u128]) -> Result<(), Box<dyn Error>> {
+    let (objects, orders, source, request) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?, Uuid::from_u128(9));
+    let storage = repository(objects.clone());
+    let save = async |slot| storage.save(scheduled(&orders, slot, source.path())).await;
+    let [reserved, _, latest] = [save(1).await?, save(2).await?, save(3).await?];
+    let prune = async || storage.prune(&orders, Duration::ZERO, ONE).await.map(|pruned| ids(&pruned.archives));
+    storage.record_rehearsal(&latest).await?;
+    storage.reserve(&reserved, request, extent).await?;
+    assert_eq!(prune().await?, expired.iter().copied().map(Uuid::from_u128).collect::<Vec<_>>(), "archives that expire beside the reservation");
+    assert_matches!(storage.remove(&orders, reserved.id, None).await, Err(RepositoryError::Reserved { id, .. }) if id == reserved.id);
+    storage.release(&orders, request).await?;
+    prune().await?;
+    storage.remove(&orders, latest.id, None).await?;
+    assert_matches!(prune().await?.as_slice(), [], "every archive is gone");
+    let keys = objects.list(None).map_ok(|object| object.location).try_collect::<Vec<_>>().await?;
+    assert_matches!(keys.as_slice(), [], "retention clears what finished operations recorded");
+    Ok(())
+}
+
+#[property_test]
+fn a_reserved_archive_outlives_concurrent_deletions(#[strategy = order()] schedule: Vec<Index>) {
+    let (reserved, removed, is_present) = ran(async {
+        let (objects, orders, source) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?);
+        let [storage, restore, expiry, operator] = [(); 4].map(|()| through(&objects, &Arc::new(Line::intact())));
+        let archive = storage.save(scheduled(&orders, 1, source.path())).await?;
+        let outcomes = interleaved(&schedule, [
+            restore.reserve(&archive, Uuid::from_u128(9), Extent::Archive).boxed_local(),
+            expiry.remove(&orders, archive.id, None).boxed_local(),
+            operator.remove(&orders, archive.id, None).boxed_local(),
+        ])
+        .await;
+        let [reserved, removed @ ..] = <[_; 3]>::try_from(outcomes).map_err(|outcomes| format!("{outcomes:?}"))?;
+        Ok((reserved.is_ok(), removed.iter().any(Result::is_ok), storage.find(&orders, archive.id, None).await?.is_some()))
+    })?;
+    prop_assert_eq!((reserved && removed, is_present), (false, !removed));
+}
+
+#[tokio::test]
+async fn a_listing_that_lags_admits_neither_a_restore_nor_a_deletion() -> Result<(), RepositoryError> {
+    let (objects, orders, source) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?);
+    let storage = repository(objects.clone());
+    let archive = storage.save(scheduled(&orders, 1, source.path())).await?;
+    let listed = Some(Arc::new(objects.fork()));
+    let lagging = repository(Arc::new(FaultyStore { objects, line: Arc::new(Line::intact()), listed, .. }));
+    assert_matches!(lagging.reserve(&archive, Uuid::from_u128(9), Extent::Archive).await, Err(RepositoryError::Storage(ProviderError::Unusable { .. })));
+    assert_matches!(lagging.remove(&orders, archive.id, None).await, Err(RepositoryError::Storage(ProviderError::Unusable { .. })));
+    assert_eq!(storage.refresh(&archive).await?, archive);
+    Ok(())
+}
+
+// --- [DELETION]
+
+#[tokio::test]
+async fn an_id_takes_no_archive_while_its_deletion_is_pending() -> Result<(), RepositoryError> {
+    let (objects, orders, source, changed) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?, file(b"changed")?);
+    let storage = repository(objects.clone());
+    let uploading = Arc::new(Line::new(Fault::Held, 0));
+    let writer = through(&objects, &uploading);
+    let mut replacement = pin!(writer.save(scheduled(&orders, 1, changed.path())));
+    assert_matches!(uploading.until_killed(&mut replacement).await, None, "the save reached the store");
+    let archive = storage.save(scheduled(&orders, 1, source.path())).await?;
+    let line = Arc::new(Line::new(Fault::Held, 0));
+    let remover = deleting_through(&objects, storage.key(&orders, archive.id), &line);
+    let mut removal = pin!(remover.remove(&orders, archive.id, None));
+    assert_matches!(line.until_killed(&mut removal).await, None, "the key delete is pending");
+    storage.remove(&orders, archive.id, None).await?;
+    assert_matches!(storage.save(scheduled(&orders, 1, changed.path())).await, Err(RepositoryError::Deleting { .. }), "the first request still owns the key");
+    uploading.release();
+    assert_matches!(replacement.await, Err(RepositoryError::Deleting { .. }), "the raced save cannot report success");
+    let raced = storage.find(&orders, archive.id, None).await?.ok_or_else(|| RepositoryError::Missing { subject: orders.clone(), id: archive.id })?;
+    let request = Uuid::new_v4();
+    assert_matches!(storage.reserve(&raced, request, Extent::Archive).await, Err(RepositoryError::Deleting { .. }), "the raced copy cannot be reserved");
+    storage.release(&orders, request).await?;
+    line.release();
+    removal.await?;
+    let recovered = storage.save(scheduled(&orders, 1, changed.path())).await?;
+    storage.reserve(&recovered, Uuid::new_v4(), Extent::Archive).await?;
+    assert_eq!(storage.refresh(&recovered).await?, recovered, "the reservation protects the replacement");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_id_whose_deletion_lost_its_reply_takes_no_new_archive_before_its_release() -> Result<(), Box<dyn Error>> {
+    let (objects, orders, source) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?);
+    let storage = repository(objects.clone());
+    let archive = storage.save(scheduled(&orders, 1, source.path())).await?;
+    let line = Arc::new(Line::new(Fault::KilledAfter, 0));
+    let interrupted = deleting_through(&objects, storage.key(&orders, archive.id), &line);
+    assert_matches!(line.until_killed(interrupted.remove(&orders, archive.id, None)).await, None, "the delete lost its reply");
+    storage.remove(&orders, archive.id, None).await?;
+    let refused = storage.save(scheduled(&orders, 1, source.path())).await;
+    let Err(RepositoryError::Deleting { request, .. }) = refused else { return Err(format!("a new capture under {} returned {refused:?}", archive.id).into()) };
+    assert_eq!(storage.find(&orders, archive.id, None).await?, None, "the key stays empty");
+    storage.release(&orders, request).await?;
+    assert_eq!(storage.save(scheduled(&orders, 1, source.path())).await?, archive, "the process of the deletion has ended");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_deletion_is_reported_and_leaves_its_archive_to_a_restore() -> Result<(), Box<dyn Error>> {
+    let (objects, orders, source, damaged) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?, Uuid::from_u128(3));
+    let writer = repository(objects.clone());
+    let older = writer.save(scheduled(&orders, 1, source.path())).await?;
+    writer.save(scheduled(&orders, 2, source.path())).await?;
+    objects.put(&writer.key(&orders, damaged).into(), PutPayload::from_static(b"half")).await?;
+    let pruned = repository(Arc::new(FaultyStore { objects, line: Arc::new(Line::intact()), can_delete: false, .. })).prune(&orders, Duration::ZERO, ONE).await?;
+    assert_matches!(
+        (pruned.archives.as_slice(), pruned.failures.as_slice(), pruned.unread.as_slice()),
+        ([], [(refused, RepositoryError::Storage(_))], [unread]) if *refused == older && unread.id == damaged
+    );
+    writer.reserve(&older, Uuid::new_v4(), Extent::Archive).await?;
+    Ok(())
+}
+
+// --- [REHEARSALS]
+
+#[tokio::test]
+async fn a_rehearsal_proves_no_archive_that_pruning_is_deleting() -> Result<(), RepositoryError> {
+    let (objects, orders, source) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?);
+    let storage = repository(objects.clone());
+    let [older, _] = [storage.save(scheduled(&orders, 1, source.path())).await?, storage.save(scheduled(&orders, 2, source.path())).await?];
+    let line = Arc::new(Line::new(Fault::Held, 0));
+    let pruning = deleting_through(&objects, storage.key(&orders, older.id), &line);
+    let mut retention = pin!(pruning.prune(&orders, Duration::ZERO, ONE));
+    assert_matches!(line.until_killed(&mut retention).await, None, "the deletion is pending");
+    assert_matches!(storage.record_rehearsal(&older).await, Err(RepositoryError::Deleting { id, .. }) if id == older.id);
+    line.release();
+    assert_eq!(retention.await?.archives, [older]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_replacement_cannot_displace_the_last_rehearsed_copy() -> Result<(), Box<dyn Error>> {
     let (objects, orders, source, changed) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?, file(b"changed")?);
     let storage = repository(objects.clone());
     let save = async |slot, file: &std::path::Path| storage.save(scheduled(&orders, slot, file)).await;
-    let fallback = save(0, source.path()).await?;
-    storage.rehearsed(&fallback).await?;
-    let proven = save(1, source.path()).await?;
-    storage.rehearsed(&proven).await?;
-    let stale = save(2, source.path()).await?;
-    let expiring = match interruption {
-        None => {
-            storage.rehearsed(&stale).await?;
-            objects.delete(&storage.key(&orders, stale.id).into()).await?;
-            let replacement = save(2, changed.path()).await?;
-            assert_matches!(storage.rehearsed(&stale).await, Err(RepositoryError::Conflict { id, .. }) if id == stale.id, "replaced copy {}", stale.id);
-            vec![replacement, fallback]
-        }
-        Some(fault) => {
-            let interrupt = async |id| {
-                let line = Arc::new(Line::new(fault, 0));
-                let interrupted = repository(Arc::new(FaultyStore { objects: Arc::clone(&objects), line: Arc::clone(&line), .. }));
-                line.until_killed(interrupted.remove(&orders, id, None)).await
-            };
-            assert_matches!(interrupt(stale.id).await, None);
-            assert_matches!(storage.rehearsed(&stale).await, Err(RepositoryError::Storage(error)) if matches!(error.refusal(), Some(Refusal::State(_))));
-            assert_matches!(interrupt(proven.id).await, None);
-            vec![stale]
-        }
-    };
-    let latest = save(3, changed.path()).await?;
-    let (expired, _) = storage.retain(&latest, Duration::ZERO, NonZero::<usize>::MIN).await?;
-    assert_eq!(expired, expiring, "a rejected rehearsal must leave {} available", proven.id);
-    assert_eq!(storage.reviewed(&proven).await?, proven);
-    let retry = save(2, changed.path()).await?;
-    storage.reserve(&retry, Uuid::new_v4()).await?;
-    assert_matches!(storage.remove(&orders, retry.id, None).await, Err(error) if matches!(error.refusal(), Some(Refusal::State(_))));
+    let [fallback, proven, stale] = [save(1, source.path()).await?, save(2, source.path()).await?, save(3, source.path()).await?];
+    for archive in [&fallback, &proven, &stale] {
+        storage.record_rehearsal(archive).await?;
+    }
+    objects.delete(&storage.key(&orders, stale.id).into()).await?;
+    let replacement = save(3, changed.path()).await?;
+    assert_matches!(storage.record_rehearsal(&stale).await, Err(RepositoryError::Conflict { id, .. }) if id == stale.id);
+    save(4, changed.path()).await?;
+    assert_eq!(storage.prune(&orders, Duration::ZERO, ONE).await?.archives, [replacement, fallback]);
+    assert_eq!(storage.refresh(&proven).await?, proven);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_archive_with_an_unfinished_deletion_cannot_displace_the_last_rehearsed_copy() -> Result<(), Box<dyn Error>> {
+    let (objects, orders, source) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?);
+    let storage = repository(objects.clone());
+    let save = async |slot| storage.save(scheduled(&orders, slot, source.path())).await;
+    let [fallback, abandoned, _] = [save(1).await?, save(2).await?, save(3).await?];
+    storage.record_rehearsal(&fallback).await?;
+    storage.record_rehearsal(&abandoned).await?;
+    let line = Arc::new(Line::new(Fault::KilledAfter, 0));
+    assert_matches!(line.until_killed(through(&objects, &line).remove(&orders, abandoned.id, None)).await, None, "the deletion was announced");
+    let restore = Uuid::new_v4();
+    let refused = storage.reserve(&abandoned, restore, Extent::Archive).await;
+    let Err(RepositoryError::Deleting { request, .. }) = refused else { return Err(format!("reserving {} returned {refused:?}", abandoned.id).into()) };
+    assert_matches!(storage.prune(&orders, Duration::ZERO, ONE).await?.archives.as_slice(), []);
+    assert_eq!(storage.refresh(&fallback).await?, fallback);
+    storage.release(&orders, request).await?;
+    storage.reserve(&abandoned, restore, Extent::Archive).await?;
+    assert_eq!(storage.prune(&orders, Duration::ZERO, ONE).await?.archives, [fallback], "the reserved copy is proven again");
     Ok(())
 }
 
@@ -316,22 +504,21 @@ async fn a_rejected_rehearsal_cannot_displace_the_last_proven_copy(#[case] inter
 async fn losing_the_newer_proof_during_pruning_preserves_the_last_rehearsed_copy() -> Result<(), RepositoryError> {
     let (objects, orders, source) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?);
     let storage = repository(objects.clone());
-    let save = |slot| storage.save(scheduled(&orders, slot, source.path()));
-    let fallback = save(1).await?;
-    let proven = save(2).await?;
-    let latest = save(3).await?;
-    storage.rehearsed(&fallback).await?;
-    storage.rehearsed(&proven).await?;
+    let save = async |slot| storage.save(scheduled(&orders, slot, source.path())).await;
+    let archives = [save(1).await?, save(2).await?, save(3).await?];
+    let [fallback, proven, _] = &archives;
+    storage.record_rehearsal(fallback).await?;
+    storage.record_rehearsal(proven).await?;
 
-    let line = Arc::new(Line::new(Fault::Held, 3));
-    let pruning = repository(Arc::new(FaultyStore { objects, line: Arc::clone(&line), .. }));
-    let mut retention = pin!(pruning.retain(&latest, Duration::ZERO, NonZero::<usize>::MIN));
-    assert_matches!(line.until_killed(&mut retention).await, None);
-    assert_matches!(storage.remove(&orders, proven.id, None).await?, None);
+    let line = Arc::new(Line::new(Fault::Held, archives.len()));
+    let pruning = through(&objects, &line);
+    let mut retention = pin!(pruning.prune(&orders, Duration::ZERO, ONE));
+    assert_matches!(line.until_killed(&mut retention).await, None, "retention read every archive and announces a deletion");
+    storage.remove(&orders, proven.id, None).await?;
     line.release();
 
-    assert_matches!(retention.await?.0.as_slice(), []);
-    assert_eq!(storage.reviewed(&fallback).await?, fallback);
+    assert_matches!(retention.await?.archives.as_slice(), []);
+    assert_eq!(storage.refresh(fallback).await?, *fallback);
     Ok(())
 }
 
@@ -339,180 +526,73 @@ async fn losing_the_newer_proof_during_pruning_preserves_the_last_rehearsed_copy
 async fn pruning_reserves_the_newer_proof_until_the_older_delete_returns() -> Result<(), RepositoryError> {
     let (objects, orders, source) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?);
     let storage = repository(objects.clone());
-    let save = |slot| storage.save(scheduled(&orders, slot, source.path()));
-    let fallback = save(1).await?;
-    let proven = save(2).await?;
-    let latest = save(3).await?;
-    storage.rehearsed(&fallback).await?;
-    storage.rehearsed(&proven).await?;
+    let save = async |slot| storage.save(scheduled(&orders, slot, source.path())).await;
+    let [fallback, proven, _] = [save(1).await?, save(2).await?, save(3).await?];
+    storage.record_rehearsal(&fallback).await?;
+    storage.record_rehearsal(&proven).await?;
     let line = Arc::new(Line::new(Fault::Held, 0));
-    let deleting = Some((storage.key(&orders, fallback.id).into(), Arc::clone(&line)));
-    let pruning = repository(Arc::new(FaultyStore { objects, line: Arc::new(Line::intact()), deleting, .. }));
-    let mut retention = pin!(pruning.retain(&latest, Duration::ZERO, NonZero::<usize>::MIN));
+    let pruning = deleting_through(&objects, storage.key(&orders, fallback.id), &line);
+    let mut retention = pin!(pruning.prune(&orders, Duration::ZERO, ONE));
     assert_matches!(line.until_killed(&mut retention).await, None, "the older deletion is pending");
-    assert_matches!(storage.remove(&orders, proven.id, None).await, Err(error) if matches!(error.refusal(), Some(Refusal::State(_))), "pruning needs the successor");
+    assert_matches!(storage.remove(&orders, proven.id, None).await, Err(RepositoryError::Reserved { .. }), "pruning needs the successor");
     line.release();
-    assert_eq!(retention.await?.0, [fallback], "only the older copy expires");
-    assert_eq!(storage.reviewed(&proven).await?, proven, "the newer rehearsed copy remains");
-    assert_matches!(storage.remove(&orders, proven.id, None).await?, None, "completion releases the successor");
-    Ok(())
+    assert_eq!(retention.await?.archives, [fallback], "only the older copy expires");
+    assert_eq!(storage.refresh(&proven).await?, proven, "the newer rehearsed copy remains");
+    storage.remove(&orders, proven.id, None).await
 }
 
 #[tokio::test]
-async fn a_retry_cannot_release_a_key_while_the_first_delete_is_pending() -> Result<(), RepositoryError> {
-    let (objects, orders, source, changed) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?, file(b"changed")?);
-    let storage = repository(objects.clone());
-    let archive = storage.save(scheduled(&orders, 1, source.path())).await?;
-    let uploading = Arc::new(Line::new(Fault::Held, 0));
-    let writer = repository(Arc::new(FaultyStore { objects: Arc::clone(&objects), line: Arc::clone(&uploading), .. }));
-    let mut replacement = pin!(writer.save(scheduled(&orders, 1, changed.path())));
-    assert_matches!(uploading.until_killed(&mut replacement).await, None, "the save reached the store");
-    let line = Arc::new(Line::new(Fault::Held, 0));
-    let deleting = Some((storage.key(&orders, archive.id).into(), Arc::clone(&line)));
-    let remover = repository(Arc::new(FaultyStore { objects, line: Arc::new(Line::intact()), deleting, .. }));
-    let mut removal = pin!(remover.remove(&orders, archive.id, None));
-    assert_matches!(line.until_killed(&mut removal).await, None, "the key delete is pending");
-    assert_matches!(storage.remove(&orders, archive.id, None).await?, None, "the retry removed the first copy");
-    assert_matches!(storage.save(scheduled(&orders, 1, changed.path())).await, Err(RepositoryError::Storage(error)) if matches!(error.refusal(), Some(Refusal::State(_))), "the first request still owns the key");
-    uploading.release();
-    assert_matches!(replacement.await, Err(RepositoryError::Storage(error)) if matches!(error.refusal(), Some(Refusal::State(_))), "the raced save cannot report success");
-    let raced = storage.find(&orders, archive.id).await?.ok_or_else(|| RepositoryError::Missing { subject: orders.clone(), id: archive.id })?;
-    let request = Uuid::new_v4();
-    assert_matches!(storage.reserve(&raced, request).await, Err(RepositoryError::Storage(error)) if matches!(error.refusal(), Some(Refusal::State(_))), "the raced copy cannot be reserved");
-    storage.release(&orders, request).await?;
-    line.release();
-    assert_matches!(removal.await?, None, "the first deletion finished");
-    let recovered = storage.save(scheduled(&orders, 1, changed.path())).await?;
-    storage.reserve(&recovered, Uuid::new_v4()).await?;
-    assert_eq!(storage.reviewed(&recovered).await?, recovered, "the reservation protects the replacement");
-    Ok(())
-}
-
-#[tokio::test]
-async fn absent_cleanup_cannot_clear_an_unanswered_key_delete() -> Result<(), RepositoryError> {
+async fn a_lost_reply_frees_the_newer_proof_once_the_older_copy_is_gone() -> Result<(), RepositoryError> {
     let (objects, orders, source) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?);
     let storage = repository(objects.clone());
-    let archive = storage.save(scheduled(&orders, 1, source.path())).await?;
-    storage.rehearsed(&archive).await?;
-    let uploading = Arc::new(Line::new(Fault::Held, 0));
-    let writer = repository(Arc::new(FaultyStore { objects: Arc::clone(&objects), line: Arc::clone(&uploading), .. }));
-    let mut replacement = pin!(writer.save(scheduled(&orders, 1, source.path())));
-    assert_matches!(uploading.until_killed(&mut replacement).await, None, "the save reached the store");
+    let save = async |slot| storage.save(scheduled(&orders, slot, source.path())).await;
+    let [fallback, proven, _] = [save(1).await?, save(2).await?, save(3).await?];
+    storage.record_rehearsal(&fallback).await?;
+    storage.record_rehearsal(&proven).await?;
     let line = Arc::new(Line::new(Fault::KilledAfter, 0));
-    let deleting = Some((storage.key(&orders, archive.id).into(), Arc::clone(&line)));
-    let interrupted = repository(Arc::new(FaultyStore { objects: Arc::clone(&objects), line: Arc::new(Line::intact()), deleting, .. }));
-    assert_matches!(line.until_killed(interrupted.remove(&orders, archive.id, None)).await, None, "the delete lost its reply");
-    assert_matches!(storage.finish_removal(&orders, archive.id, None).await?, None, "finish proof cleanup without another delete");
-    assert!(!storage.unfinished_removal(&orders, archive.id, None).await?, "the proof no longer needs cleanup");
-    assert!(!storage.reserved(&orders, archive.id, None).await?, "a pending deletion does not prevent a removal retry");
-    assert_matches!(storage.save(scheduled(&orders, 1, source.path())).await, Err(RepositoryError::Storage(error)) if matches!(error.refusal(), Some(Refusal::State(_))), "a new capture needs another ID");
-    assert_eq!(storage.find(&orders, archive.id).await?, None, "the key stays empty");
-    uploading.release();
-    assert_matches!(replacement.await, Err(RepositoryError::Storage(error)) if matches!(error.refusal(), Some(Refusal::State(_))), "the raced upload has no receipt");
-    let raced = storage.reviewed(&archive).await?;
-    assert_matches!(storage.reserve(&raced, Uuid::new_v4()).await, Err(RepositoryError::Storage(error)) if matches!(error.refusal(), Some(Refusal::State(_))), "the unanswered delete still blocks recovery");
-    Ok(())
+    let interrupted = deleting_through(&objects, storage.key(&orders, fallback.id), &line);
+    assert_matches!(line.until_killed(interrupted.prune(&orders, Duration::ZERO, ONE)).await, None, "the older deletion lost its reply");
+    storage.remove(&orders, proven.id, None).await
 }
+
+// --- [EXPIRY]
 
 #[tokio::test]
-async fn failed_proof_cleanup_cannot_displace_the_surviving_rehearsal() -> Result<(), RepositoryError> {
+async fn an_archive_with_an_open_deletion_expires_no_other() -> Result<(), RepositoryError> {
     let (objects, orders, source) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?);
     let storage = repository(objects.clone());
-    let save = |slot| storage.save(scheduled(&orders, slot, source.path()));
-    let fallback = save(1).await?;
-    let original = save(2).await?;
-    let latest = save(3).await?;
-    storage.rehearsed(&fallback).await?;
-    storage.rehearsed(&original).await?;
-    let interrupted = repository(Arc::new(FaultyStore { objects, line: Arc::new(Line::new(Fault::Unsent, 5)), .. }));
-    assert_matches!(interrupted.remove(&orders, original.id, None).await?, Some(_), "the store refused proof cleanup");
-    assert_eq!(storage.find(&orders, original.id).await?, None, "the archive itself was removed");
-
-    let replacement = save(2).await?;
-    assert_matches!(storage.retain(&latest, Duration::ZERO, NonZero::<usize>::MIN).await?.0.as_slice(), [], "the replacement has no rehearsal");
-    assert_eq!(storage.reviewed(&fallback).await?, fallback, "the last rehearsed copy survives");
-    assert_matches!(storage.remove(&orders, replacement.id, None).await?, None, "retry finishes cleanup");
-    storage.rehearsed(&save(2).await?).await
-}
-
-#[tokio::test]
-async fn late_cleanup_preserves_proof_published_after_a_deletion_retry() -> Result<(), RepositoryError> {
-    let (objects, orders, source) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?);
-    let storage = repository(objects.clone());
-    let save = async || storage.save(capture(&orders, Uuid::nil(), source.path())).await;
-    let original = save().await?;
-    storage.rehearsed(&original).await?;
-
-    let line = Arc::new(Line::new(Fault::Held, 5));
-    let deleting = repository(Arc::new(FaultyStore { objects, line: Arc::clone(&line), .. }));
-    let mut removal = pin!(deleting.remove(&orders, original.id, None));
-    assert_matches!(line.until_killed(&mut removal).await, None);
-    let replacement = save().await?;
-    assert_matches!(storage.rehearsed(&replacement).await, Err(RepositoryError::Storage(error)) if matches!(error.refusal(), Some(Refusal::State(_))));
-    assert_matches!(storage.remove(&orders, replacement.id, None).await?, None);
-    let recovered = save().await?;
-    storage.rehearsed(&recovered).await?;
-    line.release();
-    assert_matches!(removal.await?, None);
-    let latest = storage.save(Capture { captured: Timestamp::UNIX_EPOCH + Duration::from_secs(1), ..capture(&orders, Uuid::new_v4(), source.path()) }).await?;
-    assert_matches!(storage.retain(&latest, Duration::ZERO, NonZero::<usize>::MIN).await?.0.as_slice(), []);
-    assert_eq!(storage.reviewed(&recovered).await?, recovered);
+    let [older, newest] = [storage.save(scheduled(&orders, 1, source.path())).await?, storage.save(scheduled(&orders, 9, source.path())).await?];
+    let line = Arc::new(Line::new(Fault::KilledAfter, 0));
+    assert_matches!(line.until_killed(through(&objects, &line).remove(&orders, newest.id, None)).await, None, "the deletion was announced");
+    assert_matches!(storage.prune(&orders, Duration::ZERO, ONE).await?.archives.as_slice(), []);
+    assert_eq!(storage.refresh(&older).await?, older);
     Ok(())
-}
-
-#[property_test]
-fn retention_removes_only_expired_scheduled_archives(
-    #[strategy = vec((0..6_i64, any::<bool>()), 0..8)] earlier: Vec<(i64, bool)>,
-    #[strategy = (0..6_i64, 0..4_i64)] newest: (i64, i64),
-    #[strategy = 0..3_usize] unreadable: usize,
-    #[strategy = 0..4_u32] keep: u32,
-) {
-    let (latest_second, ahead) = newest;
-    let outcome = ran(async {
-        let (objects, orders, source, one) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?, NonZero::<usize>::MIN);
-        let writer = repository(objects.clone());
-        for id in (100..).take(unreadable) {
-            objects.put(&writer.key(&orders, Uuid::from_u128(id)).into(), PutPayload::from_static(b"half")).await?;
-        }
-        let save = async |id, captured, is_scheduled| writer.save(Capture { captured, is_scheduled, ..capture(&orders, Uuid::from_u128(id), source.path()) }).await;
-        for (id, &(second, is_scheduled)) in (1..).zip(&earlier) {
-            save(id, Timestamp::from_second(second)?, is_scheduled).await?;
-        }
-        let latest = save(0, Timestamp::from_second(latest_second)?, true).await?;
-        let modified = BTreeMap::from([(writer.key(&orders, latest.id).into(), Timestamp::from_second(latest_second - ahead)?.try_into()?)]);
-        let reader = repository(Arc::new(FaultyStore { objects, line: Arc::new(Line::intact()), modified, .. }));
-        let (removed, defects) = reader.retain(&latest, Duration::from_secs(keep.into()), one).await?;
-        let (listed, unread) = reader.list(Some(&orders), one).await?;
-        let kept = listed.into_iter().map(|archive| archive.id.as_u128()).collect::<BTreeSet<_>>();
-        Ok((kept, removed.into_iter().map(|archive| archive.id.as_u128()).collect::<BTreeSet<_>>(), [defects, unread].map(|issues| issues.iter().map(defect).collect::<Vec<_>>())))
-    })?;
-    let expired = |(second, scheduled): &(i64, bool)| *scheduled && latest_second - ahead - second > i64::from(keep);
-    let kept = iter::once(0).chain((1..).zip(&earlier).filter(|(_, archive)| !expired(archive)).map(|(id, _)| id)).collect::<BTreeSet<_>>();
-    let removed = (1..).zip(&earlier).filter(|(_, archive)| expired(archive)).map(|(id, _)| id).collect::<BTreeSet<_>>();
-    let unread = (100..).take(unreadable).map(|id| (Uuid::from_u128(id), Some("content-type"))).collect::<Vec<_>>();
-    prop_assert_eq!(outcome, (kept, removed, [unread.clone(), unread]));
 }
 
 #[rstest]
-#[case::deletion_denied(false)]
-#[case::completion_denied(true)]
+#[case::age_counts_from_the_newest_capture(&[(1, Expiry::Scheduled), (2, Expiry::Scheduled), (5, Expiry::Scheduled)], &[], &[0])]
+#[case::a_capture_ahead_of_its_receipt_counts_from_the_receipt(&[(1, Expiry::Scheduled), (3, Expiry::Scheduled), (90, Expiry::Scheduled)], &[(2, 5)], &[0])]
+#[case::a_capture_ahead_of_all_receipts_holds_up_no_expiry(&[(90, Expiry::Scheduled), (1, Expiry::Scheduled), (9, Expiry::Scheduled)], &[(0, 1)], &[1])]
+#[case::archives_outside_the_schedule_set_no_age(&[(1, Expiry::Scheduled), (90, Expiry::Never)], &[], &[])]
+#[case::a_stated_end_needs_no_schedule(&[(1, Expiry::At(Timestamp::UNIX_EPOCH)), (1, Expiry::At(Timestamp::MAX)), (1, Expiry::Never)], &[], &[0])]
 #[tokio::test]
-async fn failed_retention_reports_what_was_deleted_and_what_was_unread(#[case] can_delete: bool) -> Result<(), Box<dyn Error>> {
-    let (objects, orders, source, [older, newer, damaged]) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?, [1, 2, 3].map(Uuid::from_u128));
+async fn pruning_deletes_what_its_preview_lists(#[case] captures: &[(u64, Expiry)], #[case] receipts: &[(usize, u64)], #[case] expired: &[u128]) -> Result<(), Box<dyn Error>> {
+    let (objects, orders, source, damaged) = (Arc::new(InMemory::new()), subject("orders"), file(b"archive")?, Uuid::from_u128(100));
     let writer = repository(objects.clone());
-    writer.save(capture(&orders, older, source.path())).await?;
-    let saved = writer.save(Capture { captured: Timestamp::from_second(1)?, ..capture(&orders, newer, source.path()) }).await?;
+    let numbered = || captures.iter().zip((0..).map(Uuid::from_u128));
     objects.put(&writer.key(&orders, damaged).into(), PutPayload::from_static(b"half")).await?;
-    let reader = repository(Arc::new(FaultyStore { objects, line: Arc::new(Line::intact()), can_delete, can_finish: !can_delete, .. }));
-    assert_matches!(
-        reader.retain(&saved, Duration::ZERO, NonZero::<usize>::MIN).await,
-        Err(RepositoryError::Unremoved { removed, left, unsettled, unread })
-            if removed.iter().map(|archive| archive.id).eq(can_delete.then_some(older))
-                && left.iter().map(|(_, id, _)| *id).eq((!can_delete).then_some(older))
-                && unsettled.iter().map(|(_, id, _)| *id).eq(can_delete.then_some(older))
-                && matches!(unread.as_slice(), [archive] if archive.id == damaged),
-        "expected the deletion outcome of {older} and unread archive {damaged}"
-    );
-    assert_eq!(writer.find(&orders, older).await?.is_none(), can_delete);
+    for (&(second, expiry), id) in numbered() {
+        writer.save(Capture { expiry, id, ..scheduled(&orders, second, source.path()) }).await?;
+    }
+    let modified = receipts.iter().filter_map(|&(index, second)| Some((writer.key(&orders, numbered().nth(index)?.1).into(), SystemTime::UNIX_EPOCH + Duration::from_secs(second)))).collect();
+    let pruner = repository(Arc::new(FaultyStore { objects, line: Arc::new(Line::intact()), modified, .. }));
+    let (keep, expired) = (Duration::from_secs(3), expired.iter().copied().map(Uuid::from_u128).collect::<BTreeSet<_>>());
+    let found = |archives: &[Archive], unread: &[Unread]| (ids(archives).into_iter().collect::<BTreeSet<_>>(), unread.iter().map(|unread| unread.id).collect::<Vec<_>>());
+    let preview = pruner.expired(&orders, keep, ONE).await?;
+    assert_eq!(found(&preview.archives, &preview.unread), (expired.clone(), vec![damaged]));
+    let pruned = pruner.prune(&orders, keep, ONE).await?;
+    assert_eq!(found(&pruned.archives, &pruned.unread), (expired.clone(), vec![damaged]));
+    let current = pruner.list(Some(&orders), Versions::Current, ONE).await?;
+    assert_eq!(found(&current.archives, &current.unread), (numbered().map(|(_, id)| id).filter(|id| !expired.contains(id)).collect(), vec![damaged]));
     Ok(())
 }

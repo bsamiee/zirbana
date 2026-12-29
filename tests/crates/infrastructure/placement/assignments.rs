@@ -357,6 +357,24 @@ fn admission_reports_overloaded_machines_and_resource_demands(#[strategy = fleet
     }
 }
 
+#[test]
+fn a_repair_moves_no_copy_from_a_machine_that_does_not_answer() -> Result<(), Failure> {
+    let apps = ["away", "near", "split"].map(|name| web_app(name, "", r#"{"memory":"256MiB"}"#));
+    let document = decode(&backend("", &["box", "web"], &apps, r#","place":[{"workload":"app:split/process:web","replicas":2}]"#))?;
+    let environment = target(&document)?;
+    let released = [("app:away/process:web", &["box"][..]), ("app:near/process:web", &["web"]), ("app:split/process:web", &["box", "web"])].map(|(process, machines)| {
+        let hosts = machines.iter().map(|name| Ok((format!("machine:{name}").parse()?, 1))).collect::<Result<_, Failure>>()?;
+        Ok::<_, Failure>((process.parse::<Address>()?, hosts))
+    });
+    let mut evidence = Evidence { released: released.into_iter().collect::<Result<_, _>>()?, ..observed(environment) };
+    evidence.machines.get_mut(&"box".parse::<Name>()?).ok_or(Failure::Missing("machine"))?.available = false;
+    let placement = solved(&document, environment, evidence)?;
+    let placed = placement.allocations().map(|held| (held.workload.to_string(), held.machine.to_string(), held.copies)).collect::<Vec<_>>();
+    assert_eq!(placed, [("app:near/process:web".to_owned(), "machine:web".to_owned(), 1)]);
+    assert_eq!(placement.refused.keys().map(ToString::to_string).collect::<Vec<_>>(), ["app:away", "app:split"]);
+    Ok(())
+}
+
 #[rstest]
 #[case::between_neighbors("app:shop")]
 #[case::between_a_neighbor_and_the_selected_app("app:blog")]

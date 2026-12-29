@@ -6,9 +6,10 @@ use zirbana::names::Name;
 
 use super::{Reply, declared};
 use crate::DeploymentError;
-use crate::delivery::preview::{self, Summary};
 use crate::host::{Host, Run};
-use crate::retirement::{Applied, report::Outcome};
+use crate::releases::delivery::preview::{self, Summary};
+use crate::retirement::Applied;
+use crate::retirement::report::Outcome;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -87,6 +88,6 @@ pub(super) async fn remove(Remove { environment, preview }: Remove, lifetime: &R
     reply.send_partial(Removed { environment, preview, found, pending, outcomes }, |report| Applied { outcomes: report.outcomes, failures }.unresolved())
 }
 
-pub(super) async fn resume(Resume { environment }: Resume, lifetime: &Run, host: &Host) -> Result<crate::rollback::Resumed, DeploymentError> {
-    declared(lifetime, host, Some(&environment), async |run, document| crate::rollback::resume(run, document, &environment, host).await).await
+pub(super) async fn resume(Resume { environment }: Resume, lifetime: &Run, host: &Host) -> Result<crate::releases::rollback::Resumed, DeploymentError> {
+    declared(lifetime, host, Some(&environment), async |run, document| crate::releases::rollback::resume(run, document, &environment, host).await).await
 }

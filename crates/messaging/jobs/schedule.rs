@@ -161,4 +161,10 @@ impl FromStr for Cron {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[cfg(feature = "runtime")]
+pub(crate) fn truncate_interval(length: Duration) -> Duration {
+    let length = length.min(PositiveDuration::MAX.get());
+    Duration::new(length.as_secs(), length.subsec_micros() * 1_000)
+}
+
 fn duration_with_fixed_days(span: Span) -> Result<SignedDuration, jiff::Error> { span.to_duration(SpanRelativeTo::days_are_24_hours()) }

@@ -23,7 +23,7 @@
 - Call the maintained SDK of a provider. Without one, generate the calls from its published specification, or implement its published protocol
 - Keep the wire types, request construction, ID rules and recovery guarantees of a provider in its implementation module
 - Take inputs that one provider alone has through its module, such as `machines::aws::Launch`
-- State through the shared contract what an implementation supports, as `ZoneProvider::capabilities` and `Supplier::replay` do
+- State through the shared contract what an implementation supports, as `Supplier::capabilities` and `Supplier::replay` do
 - Put a provider client that capabilities share in `cloud/accounts`. What it does to a resource stays with the capability
 
 ## [03]-[OPERATIONS]

@@ -3,10 +3,12 @@ use std::collections::HashMap;
 use itertools::Itertools;
 use zirbana::app::App;
 use zirbana::names::Key;
-use zirbana::reference::{Address, Kind, ProcessReference};
+use zirbana::overrides::{self, ExternalEndpoint};
+use zirbana::reference::{Address, Kind, ProcessReference, RecordedAddress};
 use zirbana::resource::Request;
 use zirbana::resource::connection::Connection;
 use zirbana::resource::queue::Role;
+use zirbana::values::View;
 
 use crate::PlanError;
 use crate::services::{Instance, MessageBinding, Share, owned};
@@ -17,6 +19,8 @@ use crate::services::{Instance, MessageBinding, Share, owned};
 pub enum Binding<'definition, P> {
     Service(ServiceBinding<'definition, P>),
     Process(&'definition ProcessReference),
+    Endpoint(&'definition ExternalEndpoint),
+    Granted(&'definition RecordedAddress),
 }
 
 #[derive(Debug)]
@@ -53,19 +57,23 @@ impl<'definition, P> Bindings<'definition, P> {
         self.served.get(owner).copied().flatten().filter(|(_, share)| share.kind.received().any(|(message, _)| message.name == *owner))
     }
 
-    pub fn resolve(&self, app: &'definition App) -> impl ExactSizeIterator<Item = (&'definition Key, Connection<'definition>, Result<Binding<'definition, P>, PlanError>)> {
+    pub fn resolve(&self, view: View<'definition>, app: &'definition App) -> impl ExactSizeIterator<Item = (&'definition Key, Connection<'definition>, Result<Binding<'definition, P>, PlanError>)> {
         app.connections().map(move |(key, need)| {
-            let binding = self.bind(app, key, need.request);
+            let binding = self.bind(view, app, (key, need.request));
             (key, need, binding)
         })
     }
 
-    pub fn get(&self, app: &'definition App, key: &Key) -> Result<Option<Binding<'definition, P>>, PlanError> { app.resources.get(key).map(|request| self.bind(app, key, request)).transpose() }
+    pub fn get(&self, view: View<'definition>, app: &'definition App, key: &Key) -> Result<Option<Binding<'definition, P>>, PlanError> {
+        app.resources.get(key).map(|request| self.bind(view, app, (key, request))).transpose()
+    }
 
-    pub(super) fn bind(&self, app: &App, key: &Key, request: &'definition Request) -> Result<Binding<'definition, P>, PlanError> {
-        match request {
-            Request::Process(reference) => Ok(Binding::Process(reference)),
-            _ => self.service(app, key, request).map(Binding::Service),
+    pub(super) fn bind(&self, view: View<'definition>, app: &App, (key, request): (&Key, &'definition Request)) -> Result<Binding<'definition, P>, PlanError> {
+        match (view.binding(app, key), request) {
+            (Some((_, overrides::Binding::Endpoint(endpoint))), _) => Ok(Binding::Endpoint(endpoint)),
+            (Some((_, overrides::Binding::Granted(contract))), _) => Ok(Binding::Granted(contract)),
+            (Some((_, overrides::Binding::Existing(_) | overrides::Binding::Adopt(_))) | None, Request::Process(reference)) => Ok(Binding::Process(reference)),
+            (Some((_, overrides::Binding::Existing(_) | overrides::Binding::Adopt(_))) | None, _) => self.service(app, key, request).map(Binding::Service),
         }
     }
 

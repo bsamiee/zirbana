@@ -51,7 +51,9 @@ impl State {
             Method::POST => {
                 let mut post: Value = parse(request.body()).ok()?;
                 let fields = post.as_object_mut()?;
-                fields.insert("id".to_owned(), (history.len() + 1).into());
+                let id = history.len() + 1;
+                fields.insert("id".to_owned(), id.into());
+                fields.insert("html_url".to_owned(), format!("https://github.com{}#{id}", request.uri().path()).into());
                 let sha = fields.get("ref").cloned();
                 fields.extend(sha.map(|sha| ("sha".to_owned(), sha)));
                 let response = reply(StatusCode::CREATED, post.to_string());
@@ -186,6 +188,9 @@ fn repository(id: u64, name: &str) -> Option<Reply> {
     let metadata = json!({ "id": id, "name": short, "owner": { "login": owner }, "default_branch": "main", "clone_url": format!("https://github.com/{name}.git") });
     Some(reply(StatusCode::OK, metadata.to_string()))
 }
+
+#[must_use]
+pub fn comment(id: u64, body: &str) -> Value { json!({ "id": id, "body": body, "html_url": format!("https://github.com/acme/shop/pull/1#issuecomment-{id}") }) }
 
 #[must_use]
 pub fn pull(head: &str, repository: Option<u64>) -> Value {

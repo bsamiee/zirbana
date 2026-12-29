@@ -28,14 +28,18 @@ derive_more = { workspace = true, features = ["debug", "display", "from_str"] }
 fs-err = { workspace = true, features = ["tokio"] }
 futures = { workspace = true, features = ["std"] }
 gix = { workspace = true, features = ["max-performance", "worktree-mutation"] }
+globset.workspace = true
 hyper = { workspace = true, features = ["http2", "server"] }
 hyper-util = { workspace = true, features = ["service", "tokio"] }
 itertools = { workspace = true, features = ["use_std"] }
+jiff = { workspace = true, features = ["std"] }
 jsonc-parser = { workspace = true, features = ["serde"] }
 nodejs-semver.workspace = true
 nonempty-collections = { workspace = true, features = ["serde"] }
+notify = { workspace = true, features = ["macos_fsevent", "tokio"] }
 nutype.workspace = true
 oci-spec = { workspace = true, features = ["distribution", "image"] }
+parse-dockerfile.workspace = true
 prost.workspace = true
 quick-xml.workspace = true
 regex.workspace = true
@@ -43,7 +47,9 @@ secrecy.workspace = true
 semver.workspace = true
 serde-saphyr.workspace = true
 serde.workspace = true
+serde_jcs.workspace = true
 serde_json.workspace = true
+serde_path_to_error.workspace = true
 serde_with.workspace = true
 shlex.workspace = true
 tar.workspace = true
@@ -51,7 +57,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io", "rt"] }
-toml.workspace = true
+toml = { workspace = true, features = ["display"] }
 tonic = { workspace = true, features = ["channel", "router"] }
 tonic-health.workspace = true
 tower.workspace = true
@@ -64,7 +70,11 @@ zirbana-registry = { workspace = true, features = ["layout"] }
 zirbana-terminal.workspace = true
 
 [dev-dependencies]
+flate2.workspace = true
+reqwest.workspace = true
 rstest.workspace = true
+zirbana-docker-tests.workspace = true
+zirbana-faults.workspace = true
 
 [lints]
 workspace = true

@@ -14,8 +14,8 @@ impl Machine {
             mkdir -p -- "$1" || exit
             case $(uname -s) in Darwin) lock='/usr/bin/lockf -k';; *) lock=flock;; esac
             exec $lock -- "$2" sh -c 'printf "\000" && exec cat >/dev/null'"#;
-        let work = Box::pin(work);
-        let locked = async move {
+        let locked = Box::pin(async move {
+            let work = Box::pin(work);
             if self.has_local_privilege(privilege) {
                 let _guard = Lock::acquire_async(path, Access::Exclusive).await?;
                 Ok(work.await)
@@ -36,7 +36,7 @@ impl Machine {
                     Ok(value) => released.and_then(|_| value.ok_or_else(|| self.failed(format!("keep the lock at `{}`", path.display()), None))).map(Ok),
                 }
             }
-        };
+        });
         async move { locked.await.map_err(failed).flatten() }
     }
 }

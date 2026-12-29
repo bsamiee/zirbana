@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Install, switch, drain and restore the routes of a running Traefik proxy"
-keywords = ["traefik", "proxy", "routing", "certificates"]
+description = "Switch traffic between backends, through a running Traefik proxy or on a TCP listener of your own"
+keywords = ["traefik", "proxy", "tcp", "routing", "certificates"]
 categories = ["network-programming", "config"]
 
 [lib]
@@ -15,36 +15,44 @@ doctest = false
 bench = false
 
 [[test]]
-name = "reverse_proxy"
+name = "reverse-proxy"
 path = "../../../tests/crates/networking/reverse-proxy/main.rs"
+required-features = ["docker", "opentelemetry"]
 
-[[test]]
-name = "host"
-path = "../../../tests/crates/networking/reverse-proxy/host/main.rs"
-test = false
+[features]
+docker = ["dep:bollard", "dep:zirbana-docker"]
+opentelemetry = ["dep:opentelemetry-proto", "dep:zirbana-telemetry", "tokio/rt"]
 
 [dependencies]
 async-trait.workspace = true
 backon.workspace = true
+bollard = { workspace = true, optional = true }
+derive_more = { workspace = true, features = ["display"] }
+futures = { workspace = true, features = ["alloc"] }
 hex.workspace = true
+http.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 nonempty-collections.workspace = true
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
 rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
+tracing.workspace = true
 url.workspace = true
+zirbana-docker = { workspace = true, optional = true }
+zirbana-telemetry = { workspace = true, features = ["prometheus"], optional = true }
 
 [dev-dependencies]
 rcgen.workspace = true
 rstest.workspace = true
 rustls-webpki.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
-toml.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
 zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true
 

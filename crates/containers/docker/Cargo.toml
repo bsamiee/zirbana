@@ -19,15 +19,10 @@ name = "docker"
 path = "../../../tests/crates/containers/docker/main.rs"
 required-features = ["opentelemetry"]
 
-[[test]]
-name = "host"
-path = "../../../tests/crates/containers/docker/host/main.rs"
-test = false
-
 [features]
 default = ["ssh"]
 opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
-ssh = ["dep:zirbana-ssh", "zirbana-machine/ssh", "zirbana-registry/server"]
+ssh = ["dep:russh", "dep:zirbana-ssh", "zirbana-machine/ssh", "zirbana-registry/server"]
 
 [dependencies]
 backon.workspace = true
@@ -48,11 +43,16 @@ opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "met
 opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
 petgraph = { workspace = true, features = ["std"] }
 procfs-core.workspace = true
+rand.workspace = true
+russh = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["process"] }
 schemars = { workspace = true, features = ["derive", "std"] }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
+serde_jcs.workspace = true
 serde_json.workspace = true
+serde_path_to_error.workspace = true
+serde_with = { workspace = true, features = ["base64"] }
 strum.workspace = true
 tar.workspace = true
 tempfile.workspace = true
@@ -76,8 +76,8 @@ zirbana-terminal.workspace = true
 [dev-dependencies]
 axum = { workspace = true, features = ["http1", "json", "tokio"] }
 proptest.workspace = true
+rustix = { workspace = true, features = ["fs", "pty", "termios"] }
 rstest.workspace = true
-serde_path_to_error.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true

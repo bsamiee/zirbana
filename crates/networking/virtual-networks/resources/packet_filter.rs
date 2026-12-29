@@ -1,21 +1,25 @@
-use core::{fmt, iter, net::IpAddr};
+use core::{fmt, iter, net::IpAddr, ops::RangeFrom};
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use itertools::{Either, Itertools};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_with::serde_as;
 use uuid::Uuid;
-use zirbana_accounts::{Observation, Provider, Standing};
+use zirbana_accounts::{Comparison, Difference, Observation, Provider};
 
-use super::{INTERNET, overlap, standing};
+use super::{INTERNET, overlap};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[serde_as]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Firewall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internet_gateway: Option<String>,
     pub subnets: Option<BTreeSet<IpNet>>,
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub exposes_machines: bool,
     pub ingress: BTreeSet<IngressRule>,
     #[serde_as(as = "Vec<(_, _)>")]
     #[schemars(with = "Vec<(IngressRule, String)>")]
@@ -26,6 +30,7 @@ pub struct Firewall {
 
 #[derive(Debug, Clone)]
 pub struct FirewallRequest<'input> {
+    pub owner: Uuid,
     pub network: &'input str,
     pub subnets: BTreeMap<IpNet, &'input str>,
     pub private: BTreeSet<IpNet>,
@@ -37,10 +42,14 @@ impl zirbana_accounts::Resource for Firewall {
     type Change<'input> = FirewallRequest<'input>;
     type Request<'input> = FirewallRequest<'input>;
 
-    fn compare(found: &Observation<Self>, wanted: &FirewallRequest<'_>, provider: Provider) -> Standing {
+    fn compare(found: &Observation<Self>, wanted: &FirewallRequest<'_>, _: Provider, (): ()) -> Comparison {
         let held = &found.observed;
-        let is_exposed = provider == Provider::Digitalocean && held.subnets.is_some();
-        standing(None, found.ready, !is_exposed && held.covers(wanted.subnets.keys()) && held.matches(wanted))
+        let differences = [
+            held.exposes_machines.then(|| Difference::new("exposesMachines", false, true)),
+            (!held.exposes_machines && !held.covers(wanted.subnets.keys())).then(|| Difference::new("subnets", wanted.subnets.keys().collect::<Vec<_>>(), &held.subnets)),
+            (!held.matches(wanted)).then(|| Difference::new("ingress", &wanted.ingress, &held.ingress)),
+        ];
+        Comparison { is_changing: !found.ready, differences: differences.into_iter().flatten().collect(), ..Comparison::default() }
     }
 }
 
@@ -90,7 +99,9 @@ impl Firewall {
         wanted.iter().filter(|rule| !self.is_open(rule)).find_map(|rule| Some(format!("{rule} is closed by `{}`", self.blocked.get(rule)?)))
     }
 
-    pub fn covers<'range>(&self, subnets: impl IntoIterator<Item = &'range IpNet>) -> bool { self.subnets.as_ref().is_none_or(|held| subnets.into_iter().all(|range| held.contains(range))) }
+    pub fn covers<'range>(&self, subnets: impl IntoIterator<Item = &'range IpNet>) -> bool {
+        !self.exposes_machines && self.subnets.as_ref().is_none_or(|held| subnets.into_iter().all(|range| held.contains(range)))
+    }
 
     fn missing<'rules>(&'rules self, wanted: &'rules BTreeSet<IngressRule>) -> impl Iterator<Item = IngressRule> + 'rules {
         wanted.difference(&self.ingress).filter(move |rule| !self.is_open(rule)).copied()
@@ -135,17 +146,22 @@ impl IngressRule {
     #[must_use]
     pub fn meets(&self, other: &Self) -> bool { self.protocol.shared(other.protocol).is_some() && overlap(&self.source, &other.source) }
 
-    pub fn without(self, taken: &[Self]) -> Box<dyn Iterator<Item = Self> + '_> {
-        let Some(cut) = taken.iter().find(|cut| cut.meets(&self)) else { return Box::new(iter::once(self)) };
-        let over = |protocol| Self { protocol, ..self };
-        let left = match (self.protocol, cut.protocol) {
-            _ if !cut.source.contains(&self.source) => self.source.subnets(self.source.prefix_len() + 1).into_iter().flatten().map(|source| Self { source, ..self }).collect(),
-            (Protocol::Tcp(held), Protocol::Tcp(ports)) => held.without(ports).map(Protocol::Tcp).map(over).collect(),
-            (Protocol::Udp(held), Protocol::Udp(ports)) => held.without(ports).map(Protocol::Udp).map(over).collect(),
-            (Protocol::Any, Protocol::Tcp(_) | Protocol::Udp(_) | Protocol::Icmp) => Vec::from([Protocol::Tcp(Ports::ALL), Protocol::Udp(Ports::ALL), Protocol::Icmp].map(over)),
-            _ => Vec::new(),
-        };
-        Box::new(left.into_iter().flat_map(|part| part.without(taken)))
+    pub fn without(self, taken: &[Self]) -> impl Iterator<Item = Self> + '_ {
+        let mut remaining = vec![self];
+        iter::from_fn(move || {
+            loop {
+                let rule = remaining.pop()?;
+                let Some(cut) = taken.iter().find(|cut| cut.meets(&rule)) else { return Some(rule) };
+                let over = |protocol| Self { protocol, ..rule };
+                match (rule.protocol, cut.protocol) {
+                    _ if !cut.source.contains(&rule.source) => remaining.extend(rule.source.subnets(rule.source.prefix_len() + 1).into_iter().flatten().map(|source| Self { source, ..rule })),
+                    (Protocol::Tcp(range), Protocol::Tcp(ports)) => remaining.extend(range.without(ports).map(Protocol::Tcp).map(over)),
+                    (Protocol::Udp(range), Protocol::Udp(ports)) => remaining.extend(range.without(ports).map(Protocol::Udp).map(over)),
+                    (Protocol::Any, Protocol::Tcp(_) | Protocol::Udp(_) | Protocol::Icmp) => remaining.extend([Protocol::Tcp(Ports::ALL), Protocol::Udp(Ports::ALL), Protocol::Icmp].map(over)),
+                    _ => (),
+                }
+            }
+        })
     }
 
     pub fn denial<'native>(&self, ahead: impl IntoIterator<Item = &'native NativeRule>) -> Option<String> {
@@ -155,10 +171,10 @@ impl IngressRule {
     }
 
     pub fn read<'text>(name: &str, ports: impl IntoIterator<Item = &'text str>, sources: impl IntoIterator<Item = &'text str>) -> Option<BTreeSet<Self>> {
-        let ports = ports.into_iter().flat_map(|ports| ports.split(',')).map(|ports| ports.trim().parse::<Ports>().ok().filter(|ports| ports.first <= ports.last));
+        let ports = ports.into_iter().flat_map(|ports| ports.split(',')).map(|ports| ports.trim().parse::<Ports>().ok());
         let protocols = ports.pad_using(1, |_| Some(Ports::ALL)).map(|ports| Protocol::read(name, ports?)).collect::<Option<Vec<_>>>()?;
         let sources = sources.into_iter().flat_map(|source| match source.trim() {
-            "*" | "Internet" => Either::Left(INTERNET.into_iter().map(Some)),
+            "*" => Either::Left(INTERNET.into_iter().map(Some)),
             source => Either::Right(iter::once(source.parse().or_else(|_| source.parse::<IpAddr>().map(IpNet::from)).ok().map(|range| range.trunc()))),
         });
         let sources = sources.collect::<Option<Vec<_>>>()?;
@@ -185,7 +201,7 @@ impl Protocol {
 
     #[must_use]
     pub fn shared(self, other: Self) -> Option<Self> {
-        let common = |held: Ports, ports: Ports| Some(Ports { first: held.first.max(ports.first), last: held.last.min(ports.last) }).filter(|ports| ports.first <= ports.last);
+        let common = |held: Ports, ports: Ports| Ports::new(held.first.max(ports.first), held.last.min(ports.last)).ok();
         match (self, other) {
             (Self::Any, narrow) | (narrow, Self::Any) => Some(narrow),
             (Self::Tcp(held), Self::Tcp(ports)) => common(held, ports).map(Self::Tcp),
@@ -208,20 +224,44 @@ impl Protocol {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, schemars::JsonSchema)]
 pub struct Ports {
-    pub first: u16,
-    pub last: u16,
+    first: u16,
+    last: u16,
 }
 
 impl Ports {
     pub const ALL: Self = Self { first: 0, last: u16::MAX };
 
+    pub const fn new(first: u16, last: u16) -> Result<Self, &'static str> { if first <= last { Ok(Self { first, last }) } else { Err("the first port exceeds the last port") } }
+
+    #[must_use]
+    pub const fn first(self) -> u16 { self.first }
+
+    #[must_use]
+    pub const fn last(self) -> u16 { self.last }
+
     fn without(self, taken: Self) -> impl Iterator<Item = Self> {
-        let below = taken.first.checked_sub(1).map(|last| Self { last, ..self });
-        let above = taken.last.checked_add(1).map(|first| Self { first, ..self });
-        [below, above].into_iter().flatten().filter(|left| left.first <= left.last)
+        let below = taken.first.checked_sub(1).and_then(|last| Self::new(self.first, last).ok());
+        let above = taken.last.checked_add(1).and_then(|first| Self::new(first, self.last).ok());
+        [below, above].into_iter().flatten()
     }
+}
+
+impl<'de> Deserialize<'de> for Ports {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Bounds {
+            first: u16,
+            last: u16,
+        }
+        let Bounds { first, last } = Bounds::deserialize(deserializer)?;
+        Self::new(first, last).map_err(serde::de::Error::custom)
+    }
+}
+
+impl From<RangeFrom<u16>> for Ports {
+    fn from(range: RangeFrom<u16>) -> Self { Self { first: range.start, ..Self::ALL } }
 }
 
 impl From<u16> for Ports {
@@ -229,13 +269,14 @@ impl From<u16> for Ports {
 }
 
 impl core::str::FromStr for Ports {
-    type Err = core::num::ParseIntError;
+    type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let port = |value: &str| value.trim().parse().map_err(|_| "expected a port number");
         match text.split_once('-') {
             None if matches!(text, "all" | "*") => Ok(Self::ALL),
-            None => text.parse::<u16>().map(Self::from),
-            Some((first, last)) => Ok(Self { first: first.trim().parse()?, last: last.trim().parse()? }),
+            None => port(text).map(Self::from),
+            Some((first, last)) => Self::new(port(first)?, port(last)?),
         }
     }
 }

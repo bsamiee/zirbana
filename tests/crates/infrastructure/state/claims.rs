@@ -1,7 +1,7 @@
 use core::assert_matches;
 use core::cell::{Cell, RefCell};
 use core::error::Error;
-use core::pin::pin;
+use core::{future::pending, pin::pin};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -14,10 +14,13 @@ use proptest::prelude::{Just, ProptestConfig, Strategy, prop_assert, prop_assert
 use proptest::property_test;
 use proptest::sample::{Index, select};
 use rstest::rstest;
-use tempfile::TempDir;
-use tokio::time::{advance, sleep};
-use zirbana_faults::{Broken, Fault, Line, interleaved, order, paused, sweep};
-use zirbana_state::{Claim, Environment, Files, Scope, StateFailure, Store, store::Stored};
+use tempfile::{NamedTempFile, TempDir};
+use tokio::time::{Instant, advance, sleep};
+use zirbana_faults::{Broken, Fault, Line, abandoned, interleaved, order, paused, sweep};
+use zirbana_state::{
+    Claim, Environment, Files, Scope, StateFailure, Store,
+    store::{Stored, write_confirmed},
+};
 use zirbana_state_tests::{Memory, Step, follows, holder, keeps, over};
 
 use crate::object_count;
@@ -141,6 +144,55 @@ fn takeover_preserves_acknowledged_writes_and_fences_the_previous_writer(#[strat
     prop_assert!((acknowledged..=acknowledged + 1).contains(&kept.unwrap_or(0)), "{} acknowledged, {:?} kept", acknowledged, kept);
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_waiting_claim_follows_its_rival_or_names_it_once_stopped() -> Result<(), StateFailure> {
+    let environment = over(Memory::default());
+    let rival = environment.claim::<String, u8>(Scope::write(["web"]), &holder("ann")).await?;
+    let (bob, patience) = (holder("bob"), environment.lease * 3);
+    let started = Instant::now();
+    let refused = environment.claim_until::<String, u8>(Scope::everything(), &bob, sleep(patience)).await;
+    assert_matches!(refused, Err(StateFailure::Held { holder, .. }) if holder.user == "ann", "a live claim stays");
+    assert_eq!(started.elapsed(), patience, "the limit covers the whole wait");
+
+    let releasing = async {
+        sleep(patience).await;
+        rival.set("web".to_owned(), Some(1)).await?;
+        rival.release().await
+    };
+    let (next, released) = tokio::join!(environment.claim_until::<String, u8>(Scope::everything(), &bob, pending::<()>()), releasing);
+    released?;
+    let next = next?;
+    assert_eq!(next.state().get(&"web".to_owned()), Some(&1), "the last write of the rival");
+    drop(next);
+    environment.claim_until::<String, u8>(Scope::everything(), &holder("eve"), pending::<()>()).await?.release().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_stopped_at_any_moment_leaves_no_claim() -> Result<(), StateFailure> {
+    for polls in 0.. {
+        let environment = over(Memory::default());
+        let rival = environment.claim::<String, u8>(Scope::everything(), &holder("ann")).await?;
+        let (bob, stop) = (holder("bob"), abandoned(polls, pending::<()>()));
+        let releasing = async {
+            sleep(environment.lease / 1_000).await;
+            rival.release().await
+        };
+        let (answer, released) = tokio::join!(environment.claim_until::<String, u8>(Scope::everything(), &bob, stop), releasing);
+        released?;
+        let is_claimed = match answer {
+            Ok(claim) => claim.release().await.map(|()| true)?,
+            Err(StateFailure::Held { .. }) => false,
+            Err(failure) => return Err(failure),
+        };
+        assert_matches!(&*environment.inspect::<String, u8>().await?.claims, [], "stopped after {polls} polls");
+        if is_claimed {
+            assert_ne!(polls, 0, "the rival left before the wait began");
+            break;
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_delayed_takeover_cannot_end_a_successor_claim() -> Result<(), StateFailure> {
     let (memory, scope) = (Memory::default(), Scope::everything());
@@ -193,6 +245,25 @@ fn plan_basis_accepts_unchanged_values_and_prior_writes_within_scope(
 async fn local_files_support_conditional_writes_and_exclusive_claims() -> Result<(), Box<dyn Error + Send + Sync>> {
     let folder = TempDir::new()?;
     Ok(keeps(&over(Files::new(folder.path().to_owned()))).await?)
+}
+
+#[tokio::test]
+async fn files_a_crash_left_staged_are_no_records() -> Result<(), Box<dyn Error>> {
+    let folder = TempDir::new()?;
+    let _staged = NamedTempFile::new_in(folder.path())?;
+    assert_matches!(&*Files::new(folder.path().to_owned()).list(&Path::default()).await?, []);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lost_write_over_a_removed_record_is_reported() -> Result<()> {
+    let (memory, key) = (Memory::default(), Path::from("record"));
+    let version = memory.write(&key, None, "one".into()).await?;
+    memory.remove(&key).await?;
+    let store = memory.behind(&Arc::new(Line::new(Fault::Unsent, 0)));
+    let answer = write_confirmed(&store, &key, version.as_ref(), &"two".into()).await;
+    assert_matches!(answer, Err(object_store::Error::Generic { .. }), "nobody knows whether another writer refused it");
+    Ok(())
 }
 
 #[rstest]

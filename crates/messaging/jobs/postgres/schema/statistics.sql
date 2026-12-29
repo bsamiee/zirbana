@@ -3,18 +3,18 @@ WITH moment AS MATERIALIZED (SELECT jobs.now() AS now),
 held AS MATERIALIZED (
     SELECT q.name AS queue, q.paused, q.retired, g.name AS stream_group, g.position, g.dropped_records, open.*,
            (SELECT count(*) FROM jobs.job j
-            WHERE j.queue = q.name AND j.stream_group = coalesce(g.name, '') AND j.outcome >= 'cancelled'
-                AND jobs.retained_dead(j.id, j.outcome, j.finished_at, j.dead_letter_released_at, q.retention)) AS dead
+            WHERE j.queue = q.name AND j.stream_group = coalesce(g.name, '') AND jobs.is_dead_letter(j, q)) AS dead
     FROM moment m CROSS JOIN jobs.queue q LEFT JOIN jobs.consumer_group g ON g.stream = q.name CROSS JOIN LATERAL (
         SELECT count(*) AS waiting, count(*) FILTER (WHERE j.visible_at <= m.now) AS ready, count(*) FILTER (WHERE j.visible_at > m.now AND j.delivery IS NOT NULL) AS leased,
                count(*) FILTER (WHERE j.visible_at > m.now AND j.delivery IS NULL
-                                  AND EXISTS (SELECT FROM jobs.workflow_step o WHERE o.job = j.id AND o.result IS NULL AND o.kind <> 'step')) AS suspended,
+                                  AND EXISTS (SELECT FROM jobs.workflow_step o WHERE o.job = j.id AND o.result IS NULL AND o.kind IN ('sleep', 'wait'))) AS suspended,
                m.now - min(j.visible_at) FILTER (WHERE j.visible_at <= m.now) AS oldest_ready, min(j.stream_position) AS first_open
         FROM jobs.job j WHERE j.queue = q.name AND j.stream_group = coalesce(g.name, '') AND j.finished_at IS NULL
     ) open WHERE q.remote_app IS NULL AND q.stream = (g.name IS NOT NULL) AND (queue_name IS NULL OR q.name = queue_name)
 )
 SELECT json_build_object(
     'at', statement_timestamp(),
+    'runs_schedules', (SELECT i.schedules_from < 'infinity' FROM jobs.installation i),
     'queues', (
         SELECT coalesce(json_agg(counts ORDER BY counts.name), '[]') FROM (
             SELECT h.queue AS name, h.paused, h.retired, h.ready, h.waiting - h.ready - h.leased - h.suspended AS delayed, h.leased, h.suspended, h.dead,
@@ -40,7 +40,7 @@ SELECT json_build_object(
     'draining_workers', (
         SELECT coalesce(json_agg(json_build_object(
             'id', w.id, 'process', w.process, 'queue', w.queue, 'group', w.stream_group, 'version', w.version, 'handling', w.handling, 'settling', w.settling,
-            'leasing', w.leasing, 'cancellations', w.cancellations,
+            'leasing', w.leasing,
             'handling_remaining', greatest(0, trunc(1000000 * extract(epoch FROM w.handling_until - m.now))) || 'us',
             'shutdown_remaining', trunc(1000000 * extract(epoch FROM w.shutdown_until - m.now)) || 'us'
         ) ORDER BY w.shutdown_until, w.id), '[]')

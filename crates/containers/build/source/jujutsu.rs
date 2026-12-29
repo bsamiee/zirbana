@@ -6,7 +6,7 @@ use tokio::{io::empty, process::Command};
 use zirbana_filesystem::existing;
 use zirbana_terminal::process::{Process, line};
 
-use crate::source::git::{self, Checkout};
+use crate::source::git::Checkout;
 use crate::source::{Refusal, SourceError, blocking};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -21,15 +21,15 @@ pub(super) async fn checkout(folder: &Path) -> Result<Option<Checkout>, SourceEr
     let store = run_jj(root, &["--ignore-working-copy", "git", "root"]).await?;
     let mut fields = working.split(|&byte| byte == 0);
     let commit = ObjectId::from_hex(fields.next().unwrap_or_default().trim_ascii())?;
-    let conflicts = fields.map(|path| (BString::from(path), Refusal::Unmerged)).collect();
+    let refusals = fields.map(|path| (BString::from(path), Refusal::Unmerged.into())).collect();
     let (root, store) = (root.to_owned(), root.join(OsStr::from_bytes(store.trim_ascii_end())));
     blocking(move || {
-        let (mut repository, storage) = git::overlay(gix::open(store)?)?;
+        let mut repository = gix::open(store)?;
         repository.set_workdir(root)?;
         let tree = repository.find_commit(commit)?.tree_id()?.detach();
         let mut index = repository.index_from_tree(&tree)?;
         index.entries_mut().iter_mut().for_each(|entry| entry.flags.insert(Flags::ASSUME_VALID));
-        Ok(Some(Checkout { repository, storage, index: index.into(), tree, conflicts }))
+        Ok(Some(Checkout { repository, index: index.into(), tree: Some(tree), refusals, .. }))
     })
     .await
 }

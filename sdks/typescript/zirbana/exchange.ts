@@ -14,14 +14,19 @@ export const encodeNumber = (_key: string, value: unknown): unknown => {
 export const decodeInteger = (_key: string, value: unknown, { source = '' }): unknown =>
     typeof value === 'number' && !Number.isSafeInteger(value) && /^-?\d+$/u.test(source) ? BigInt(source) : value;
 
-async function* readMessages(output: Readable): AsyncGenerator<unknown, void> {
+export async function* readLines(chunks: AsyncIterable<string>): AsyncGenerator<string, void> {
     let partial = '';
-    for await (const chunk of output.setEncoding('utf8')) {
-        const lines = String(chunk).split('\n');
+    for await (const chunk of chunks) {
+        const lines = chunk.split('\n');
         lines[0] = partial + lines[0];
         partial = lines.pop() ?? '';
-        yield* lines.values().map((line): unknown => JSON.parse(line, decodeInteger));
+        yield* lines.values().map((line) => `${line}\n`);
     }
+    if (partial !== '') yield partial;
+}
+
+async function* readMessages(output: Readable): AsyncGenerator<unknown, void> {
+    for await (const line of readLines(output.setEncoding('utf8'))) if (line.endsWith('\n')) yield JSON.parse(line, decodeInteger);
 }
 
 export const exchange = async (engine: Engine, command: 'hold' | 'work') => {

@@ -1,5 +1,6 @@
 use core::error::Error;
-use std::{io, path::PathBuf};
+use std::io;
+use std::path::{Path, PathBuf};
 
 use sysexits::ExitCode;
 use tracing_subscriber::filter::ParseError;
@@ -8,12 +9,16 @@ use zirbana_jobs::bindings::ServeError;
 use zirbana_mcp::TransportError;
 use zirbana_terminal::{TerminalError, program};
 
+use crate::arguments::CompiledDefinition;
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CliError {
     #[error("a home directory is required through `HOME` or `--home`")]
     MissingHome,
+    #[error("the requests of this command arrive on standard input. State the file of the definition in place of `--definition -`")]
+    Input,
     #[error("invalid log filter in `--log` or `ZIRBANA_LOG`")]
     Log(#[from] ParseError),
     #[error(transparent)]
@@ -29,7 +34,7 @@ impl CliError {
 
     pub(crate) fn class(&self) -> Option<FailureClass> {
         match self {
-            Self::MissingHome | Self::Log(_) => None,
+            Self::MissingHome | Self::Input | Self::Log(_) => None,
             Self::Transport(TransportError::Serve(source)) if source.is_panic() => Some(FailureClass::Defect),
             Self::Transport(_) => Some(FailureClass::Unavailable),
             Self::Worker(ServeError::Connection { source }) => Some(source.into()),
@@ -49,6 +54,7 @@ impl From<TerminalError> for CliError {
 pub(crate) struct CommandFailure {
     pub(crate) error: Box<CliError>,
     pub(crate) directory: Option<PathBuf>,
+    pub(crate) definition: Option<CompiledDefinition>,
 }
 
 impl Error for CommandFailure {
@@ -69,10 +75,13 @@ impl program::Failure for CommandFailure {
 
     fn next_command(&self) -> Option<String> {
         let CliError::Deployment(error) = self.error.as_ref() else { return None };
-        let selected = match &self.directory {
-            Some(folder) => format!("--directory={} ", shlex::try_quote(folder.to_str()?).ok()?),
-            None => String::new(),
+        let definition = match &self.definition {
+            None => None,
+            Some(CompiledDefinition::File(file)) => Some(file.as_path()),
+            Some(CompiledDefinition::Input) => return None,
         };
+        let options = [("directory", self.directory.as_deref()), ("definition", definition)].into_iter().filter_map(|(name, path): (_, Option<&Path>)| Some((name, path?)));
+        let selected = options.map(|(name, path)| Some(format!("--{name}={} ", shlex::try_quote(path.to_str()?).ok()?))).collect::<Option<String>>()?;
         Some(format!("{} {selected}{}", env!("CARGO_BIN_NAME"), error.advice()?))
     }
 }

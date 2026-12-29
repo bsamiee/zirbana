@@ -1,3 +1,5 @@
+use core::marker::PhantomData;
+use core::ops::BitOr;
 use core::{fmt, str::FromStr};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -5,7 +7,7 @@ use std::io::{Read, Write};
 use age::{DecryptError, Decryptor, Encryptor, Identity, Recipient, pq};
 use bytes::Bytes;
 use chacha20poly1305::aead::{Aead, Generate, Payload};
-use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
+use chacha20poly1305::{AeadInOut, Key, KeyInit, XChaCha20Poly1305, XNonce};
 use object_store::path::Path;
 use secrecy::{ExposeSecret, SecretSlice, SecretString};
 use serde::{Deserialize, Serialize};
@@ -13,6 +15,7 @@ use serde_with::{DeserializeFromStr, SerializeDisplay, base64::Base64, serde_as}
 use sha2::{Digest, Sha256};
 
 use crate::errors::{KeyFault, StateFailure};
+use crate::records::Value;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -74,6 +77,12 @@ impl FromStr for Readers {
     }
 }
 
+impl BitOr for &Readers {
+    type Output = Readers;
+
+    fn bitor(self, other: Self) -> Readers { Readers(self.0.iter().chain(&other.0).map(|(name, reader)| (name.clone(), reader.clone())).collect()) }
+}
+
 impl Readers {
     pub fn seal(&self, contents: &[u8]) -> Result<Vec<u8>, StateFailure> {
         let sealed = Encryptor::with_recipients(self.0.values().map(|reader| -> &dyn Recipient { reader })).and_then(|encryptor| {
@@ -94,6 +103,62 @@ impl Readers {
 
 #[serde_as]
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(bound = "", deny_unknown_fields)]
+pub struct Sealed<T> {
+    readers: Option<Readers>,
+    #[serde_as(as = "Base64")]
+    contents: Vec<u8>,
+    #[serde(skip)]
+    value: PhantomData<fn() -> T>,
+}
+
+impl<T: Value> Sealed<T> {
+    pub fn new(value: &T, readers: Option<Readers>) -> Result<Self, StateFailure> {
+        let plain = serde_json::to_vec(value)?;
+        let contents = match &readers {
+            Some(readers) => readers.seal(&plain)?,
+            None => plain,
+        };
+        Ok(Self { readers, contents, value: PhantomData })
+    }
+
+    #[must_use]
+    pub const fn readers(&self) -> Option<&Readers> { self.readers.as_ref() }
+
+    pub fn open(&self, key: Option<&StateKey>) -> Result<T, StateFailure> {
+        let opened = self.readers.as_ref().map(|_| key.ok_or(StateFailure::Key(KeyFault::Missing))?.open(&self.contents)).transpose()?;
+        let mut input = serde_json::Deserializer::from_slice(opened.as_ref().map_or(self.contents.as_slice(), |opened| opened.expose_secret()));
+        serde_path_to_error::deserialize(&mut input).map_err(|source| StateFailure::Unread { at: "a value sealed to its readers".to_owned(), source: source.into() })
+    }
+}
+
+#[serde_as]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, derive_more::Debug)]
+#[serde(transparent)]
+#[debug("DataKey")]
+pub(crate) struct DataKey(#[serde_as(as = "Base64")] [u8; 32]);
+
+impl DataKey {
+    pub(crate) fn generate() -> Self { Self(Key::generate().0) }
+
+    pub(crate) fn fingerprint(&self) -> String { hex::encode(Sha256::digest(self.0)) }
+
+    pub(crate) fn seal(&self, label: &[u8], mut contents: Vec<u8>) -> Result<Vec<u8>, StateFailure> {
+        let nonce = XNonce::generate();
+        self.cipher().encrypt_in_place(&nonce, label, &mut contents).map_err(|source| StateFailure::Sealing(source.into()))?;
+        Ok([nonce.as_slice(), &contents].concat())
+    }
+
+    pub(crate) fn open(&self, label: &[u8], sealed: &[u8]) -> Option<Vec<u8>> {
+        let (nonce, sealed) = sealed.split_first_chunk::<24>()?;
+        self.cipher().decrypt(nonce.into(), Payload { msg: sealed, aad: label }).ok()
+    }
+
+    fn cipher(&self) -> XChaCha20Poly1305 { XChaCha20Poly1305::new((&self.0).into()) }
+}
+
+#[serde_as]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Vault {
     pub(crate) readers: Readers,
@@ -101,16 +166,12 @@ pub(crate) struct Vault {
     sealed: Vec<u8>,
 }
 
-#[derive(derive_more::Debug)]
-#[debug("Seal")]
-pub(crate) struct Seal(Option<XChaCha20Poly1305>);
-
 impl Vault {
     pub(crate) fn create(readers: Option<Readers>) -> Result<(Option<Self>, Seal), StateFailure> {
         let Some(readers) = readers else { return Ok((None, Seal(None))) };
-        let key = Key::generate();
-        let sealed = readers.seal(&[key.as_slice(), &readers.digest()].concat())?;
-        Ok((Some(Self { readers, sealed }), Seal(Some(XChaCha20Poly1305::new(&key)))))
+        let key = DataKey::generate();
+        let sealed = readers.seal(&[key.0, readers.digest()].concat())?;
+        Ok((Some(Self { readers, sealed }), Seal(Some(key))))
     }
 
     pub(crate) fn verify_reader(self, key: Option<&StateKey>) -> Result<Readers, StateFailure> {
@@ -118,27 +179,37 @@ impl Vault {
         Ok(self.readers)
     }
 
-    fn open(&self, key: Option<&StateKey>) -> Result<XChaCha20Poly1305, StateFailure> {
+    fn open(&self, key: Option<&StateKey>) -> Result<DataKey, StateFailure> {
         let held = key.ok_or(StateFailure::Key(KeyFault::Missing))?.open(&self.sealed)?;
         let opened = held.expose_secret().split_first_chunk::<32>().filter(|(_, digest)| **digest == self.readers.digest());
-        opened.map(|(contents, _)| XChaCha20Poly1305::new(contents.into())).ok_or_else(|| StateFailure::altered("the list of readers"))
+        opened.map(|(contents, _)| DataKey(*contents)).ok_or_else(|| StateFailure::altered("the list of readers"))
     }
 }
+
+#[derive(Debug, Clone)]
+pub(crate) struct Seal(Option<DataKey>);
 
 impl Seal {
     pub(crate) fn of(vault: Option<&Vault>, key: Option<&StateKey>) -> Result<Self, StateFailure> { vault.map(|vault| vault.open(key)).transpose().map(Self) }
 
+    pub(crate) fn derive(&self, contents: &[u8]) -> DataKey {
+        let secret = self.0.as_ref().map_or_default(|key| key.0.as_slice());
+        DataKey(Sha256::new_with_prefix(secret).chain_update(Sha256::digest(contents)).finalize().0)
+    }
+
     pub(crate) fn seal(&self, key: &Path, contents: Vec<u8>) -> Result<Bytes, StateFailure> {
-        let Some(cipher) = &self.0 else { return Ok(contents.into()) };
-        let nonce = XNonce::generate();
-        let sealed = cipher.encrypt(&nonce, Payload { msg: &contents, aad: key.as_ref().as_bytes() }).map_err(|source| StateFailure::Sealing(source.into()))?;
-        Ok([nonce.as_slice(), &sealed].concat().into())
+        let sealed = match &self.0 {
+            Some(data) => data.seal(key.as_ref().as_bytes(), contents)?,
+            None => contents,
+        };
+        Ok(sealed.into())
     }
 
     pub(crate) fn open(&self, key: &Path, sealed: &[u8]) -> Result<Vec<u8>, StateFailure> {
-        let Some(cipher) = &self.0 else { return Ok(sealed.to_vec()) };
-        let opened = sealed.split_first_chunk::<24>().and_then(|(nonce, sealed)| cipher.decrypt(nonce.into(), Payload { msg: sealed, aad: key.as_ref().as_bytes() }).ok());
-        opened.ok_or_else(|| StateFailure::altered(format_args!("`{key}`")))
+        match &self.0 {
+            Some(data) => data.open(key.as_ref().as_bytes(), sealed).ok_or_else(|| StateFailure::altered(format_args!("`{key}`"))),
+            None => Ok(sealed.to_vec()),
+        }
     }
 }
 

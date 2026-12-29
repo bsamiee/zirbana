@@ -15,10 +15,12 @@ doctest = false
 bench = false
 
 [dependencies]
-derive_more = { workspace = true, features = ["debug", "display"] }
+backon.workspace = true
+derive_more = { workspace = true, features = ["debug", "display", "from", "into"] }
 fs-err.workspace = true
 futures = { workspace = true, features = ["alloc"] }
 hmac.workspace = true
+itertools = { workspace = true, features = ["use_std"] }
 nix = { workspace = true, features = ["signal"] }
 russh.workspace = true
 rustix = { workspace = true, features = ["net", "termios"] }

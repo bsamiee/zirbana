@@ -28,14 +28,14 @@ use crate::support::{BUSYBOX, Report, interrupt_worker, succeeded};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-struct Reviewed {
-    changes: Vec<Change<Address, Value>>,
+pub(super) struct Reviewed {
+    pub(super) changes: Vec<Change<Address, Value>>,
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn define(machine: &Machine, database: &Value) -> io::Result<()> {
-    let serve = json!({ "entry": ["sh", "-c", "hostname; exec httpd -f -p 8080"], "keep": { "ready": { "tcp": 8080 }, "stop": { "within": "1s" } } });
+    let serve = json!({ "entry": ["sh", "-c", "hostname; exec httpd -f -p 8080"], "keep": { "ready": { "tcp": 8080 }, "stop": { "signal": "KILL", "within": "1s" } } });
     let environment = json!({
         "instances": [{ "id": "instance:rows", "service": "postgres", "serves": ["app:web"] }],
         "place": [{ "workload": "app:web/process:serve", "on": "machine:web", "replicas": 2 }]
@@ -81,7 +81,7 @@ async fn a_saved_plan_records_an_existing_engine_once_even_when_nothing_needs_in
     state.applied().ok_or("the first deployment was not recorded")?;
 
     Report::read(&machine.replayed().await?)?.whole()?;
-    assert_eq!(machine.state().await?.basis()?, state.basis()?);
+    assert_eq!(machine.state().await?.fingerprint()?, state.fingerprint()?);
     Ok(())
 }
 
@@ -109,7 +109,7 @@ async fn a_saved_app_release_starts_an_absent_dependency_and_replays_without_rep
     let operated = machine.state().await?;
     assert!(operated.is_operated(), "the first whole deployment must activate controller duties even when all apps already run");
     Report::read(&machine.replayed().await?)?.whole()?;
-    assert_eq!((machine.state().await?.basis()?, machine.running().await?), (operated.basis()?, running));
+    assert_eq!((machine.state().await?.fingerprint()?, machine.running().await?), (operated.fingerprint()?, running));
     Ok(())
 }
 
@@ -142,7 +142,7 @@ async fn a_saved_caller_cannot_publish_its_running_dependency_or_restart_it_afte
     let (refused, changed) = machine.changes(machine.replayed()).await?;
     assert_eq!(ExitCode::try_from(refused.status), Ok(ExitCode::DataErr), "{}", String::from_utf8_lossy(&refused.stderr));
     assert!(changed.is_empty(), "{changed:?}");
-    assert_eq!(machine.state().await?.basis()?, state.basis()?);
+    assert_eq!(machine.state().await?.fingerprint()?, state.fingerprint()?);
     Ok(())
 }
 
@@ -169,12 +169,12 @@ async fn a_saved_app_release_does_not_read_an_unrelated_daemon_binary() -> Resul
 #[tokio::test]
 async fn a_saved_plan_applies_from_another_checkout_and_its_replay_changes_nothing() -> Result<(), Box<dyn Error>> {
     let machine = applied("saved-replay").await?;
-    let (running, basis) = (machine.running().await?, machine.state().await?.basis()?);
+    let (running, basis) = (machine.running().await?, machine.state().await?.fingerprint()?);
     assert_eq!(running.keys().collect::<Vec<_>>(), ["app.web.serve.1", "app.web.serve.2", "rows", "rows-pgbouncer"]);
 
     let (_, changed) = machine.changes(async { succeeded(machine.replayed().await?) }).await?;
     assert_eq!((changed, machine.running().await?), (Vec::new(), running));
-    assert_eq!(machine.state().await?.basis()?, basis, "the replay records no release of its own");
+    assert_eq!(machine.state().await?.fingerprint()?, basis, "the replay records no release of its own");
     Ok(())
 }
 
@@ -276,8 +276,9 @@ async fn a_saved_schema_change_is_refused_once_the_database_changed_and_a_new_re
     assert_eq!(posts(&mut database).await?, json!([{ "id": 1, "body": "kept", "likes": 7 }]), "nobody reviewed the loss of the new column");
 
     assert_eq!(review().await?, ([Step::Transaction(vec!["ALTER TABLE public.posts DROP COLUMN likes".to_owned(), add])], DataEffect::Deleted));
+    fs_err::write(machine.runner.path().join("sql/posts.sql"), format!("{TABLE}alter table posts add column later int;\n"))?;
     succeeded(machine.replayed().await?)?;
-    assert_eq!(posts(&mut database).await?, json!([{ "id": 1, "body": "kept", "stars": null }]));
+    assert_eq!(posts(&mut database).await?, json!([{ "id": 1, "body": "kept", "stars": null }]), "the plan brings the files that were reviewed");
     Ok(())
 }
 

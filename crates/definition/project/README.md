@@ -35,32 +35,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Fields are public, and `#![feature(default_field_values)]` fills those you leave out, as in `Queue { name, .. }`. `App::connections` lists the variables that each resource gives an app.
 
-Use `values::ProgramValue` in a program's `env`. A `ConnectionField` selects a field from `App::connection` by key. An `AppSetting` selects a setting. Both use the current app when you omit `app`. Containers and daemons must name the supplying app, including inside joins.
+Use `values::Expression` for settings, variables and files. An `Output` names its producer by address, such as `app:shop/database:db`. `Expression::Json` and `Expression::Toml` hold a `Tree`, whose leaves are expressions that keep their type.
 
-`App::environment` combines app variables with the overrides of one process. `ProgramValue::parts` walks nested joins in order. If a process waits on itself, `compile` points to each reference in the cycle.
+`values::View` reads a document as one environment sees it. `View::programs` lists each process, container and daemon there, and the command and build of each app. Their inputs follow settings, overrides and local values. `Content::sources` lists the secrets and fields that remain, each with its place. Pass `Content::text` or `Content::bytes` a function that answers those sources to get what a variable or a file holds. It is `None` where the supplier has no value. If a process waits on itself, `compile` points to each reference in the cycle.
 
-Definitions that the `zirbana` command runs are in TypeScript or Python. Pass a document made in Rust to [`zirbana-deployment`](../../infrastructure/deployment/README.md).
+Definitions that the `zirbana` command runs are in TypeScript, Python, C# or Rust, where a team writes them with [`zirbana-declarations`](../declarations/README.md). Pass a document made in Rust to [`zirbana-deployment`](../../infrastructure/deployment/README.md).
 
 ## [02]-[READ]
 
-Definitions in TypeScript and Python become one JSON document, and a second file with the line that wrote each part. This program reads both and prints each broken rule at its line:
+Definitions in TypeScript, Python, C# and Rust become one JSON document, and a second file with the line that wrote each part. This program reads both and prints each broken rule at its line:
 
 ```rust
 use std::error::Error;
 use std::fs;
 
 use zirbana::Document;
-use zirbana::diagnostics::{SourceMap, SourcePosition};
+use zirbana::decoding::read;
+use zirbana::diagnostics::SourceMap;
 use zirbana::project::DocumentError;
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let positions = SourceMap::read(&fs::read("positions.json")?)?;
+    let positions = read::<SourceMap>(&fs::read("positions.json")?)?;
     match Document::decode(&fs::read("document.json")?)?.compile() {
         Ok(project) => println!("{} apps", project.document().apps.len()),
         Err(DocumentError::Rules { document, refusals }) => {
-            for fault in positions.locate(&document, None, refusals) {
-                let place = fault.position.map_or_else(String::new, |SourcePosition(file, line)| format!("{}:{line}: ", file.display()));
-                println!("{place}{}", fault.refusal);
+            for diagnostic in positions.locate(&document, None, refusals) {
+                println!("{diagnostic}");
             }
         }
         Err(error) => return Err(error.into()),
@@ -73,10 +73,10 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 `Document::schema` returns a JSON Schema for editors and code generators such as [`zirbana-bindings`](../bindings/README.md). It describes the form alone, so a document that fits it can still break a rule of `compile`.
 
-`schema::Annotation::Program` maps each connection interface and field to its encoding. A database URL carries credentials, while a process URL is plain text. Use `Encoding::is_public` to select the fields of a static site's connections.
+`schema::Annotation::Outputs` lists the fields of each kind of declaration that supplies values, with their encodings and the word of its address. A database URL carries credentials, while a process URL is plain text. Use `Encoding::is_public` to select the fields of a static site's connections.
 
 ## [03]-[COMPARE_WITH_RECORDS]
 
-If your program records what it made, store the `reference::Address` of each declaration, such as `app:shop/database:db`. `Document::declarations` lists them for an environment, with their protection and the ID at the supplier. To name an object that another backend recorded, store a `reference::RecordedAddress`, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. It ends with the ID of the revision. No definition takes one.
+If your program records what it made, store the `reference::Address` of each declaration, such as `app:shop/database:db`. `Document::declarations` lists them for an environment, with their protection and the ID at the supplier. To name an object that another backend recorded, store a `reference::RecordedAddress`, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. It can end with the ID of a revision. `Binding::Granted` and an `Output` take one.
 
 When a declaration lists former addresses in `aliases`, use `Document::renames` before comparing records with the new document. Otherwise a renamed database looks like a removed one beside a new, empty one. `Renames::current` translates one address. Import `project::Rename` to call `renamed` on an app or environment. It updates typed references and preserves literal text, resource keys and former addresses.

@@ -1,28 +1,30 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use oci_spec::image::Digest;
-use secrecy::SecretString;
-use serde::{Deserialize, Serialize};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use serde_with::serde_as;
+use serde_with::{base64::Base64, serde_as};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::{errors::grouped, names::Name};
 use zirbana_postgres::schema::Reviewed;
 use zirbana_postgres::schema::changes::{Changes, Lock};
-use zirbana_provisioning::execution::Exposed;
 use zirbana_provisioning::graph::{Action, Change, DataEffect, Graph, Reason};
-use zirbana_state::Scope;
+use zirbana_provisioning::outputs::Exposed;
 use zirbana_state::records::{Fingerprint, Revision};
+use zirbana_state::{KeyFault, Scope, StateFailure};
 
-use super::{Apps, Review};
+use super::Apps;
+use crate::DeploymentError;
+use crate::changes::changed_fields;
 use crate::host::{Host, Run};
-use crate::release::{Contents, Running};
-use crate::rollout::{Applied, Promotion};
+use crate::operator::Operator;
+use crate::plan::graph::Assignment;
 use crate::services::postgres::schemas::SchemaInputs;
-use crate::state::{Progress, ReviewedRelease, Snapshot, differing, sealed};
-use crate::{DeploymentError, apply::graph::Assignment, changes::changed_fields};
+use crate::state::{Basis, Progress, ReviewedRelease, Snapshot, differing, sealed};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -36,21 +38,22 @@ pub struct Executable {
     engine: String,
     definition: Fingerprint,
     pub(crate) revision: Revision,
-    pub(crate) scope: Scope,
-    basis: BTreeMap<Address, Fingerprint>,
-    moves: BTreeMap<Address, Address>,
+    basis: Basis,
     pub(crate) placed: BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, usize>>,
     #[serde_as(serialize_as = "Option<Exposed>")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) key: Option<SecretString>,
     graph: Graph<Address, Value>,
+    #[serde_as(as = "BTreeMap<_, Arc<BTreeMap<_, Base64>>>")]
+    sql: BTreeMap<PathBuf, Arc<BTreeMap<PathBuf, Vec<u8>>>>,
 }
 
 impl Executable {
     pub(super) async fn capture(
         assignment: &Assignment<'_>,
         graph: &Graph<Address, Value>,
-        (scope, basis): (&Scope, &BTreeMap<Address, Fingerprint>),
+        schemas: &SchemaInputs,
+        basis: Basis,
         state: &Snapshot,
         key: SecretString,
     ) -> Result<Self, DeploymentError> {
@@ -67,39 +70,26 @@ impl Executable {
             engine: host.engine.release_identity().await?,
             definition: definition(&key, document)?,
             revision: Revision::new(host.started),
-            scope: scope.clone(),
-            basis: basis.clone(),
-            moves: state.moving.clone(),
+            basis,
             placed: grouped(placed),
             key: state.key().is_none().then_some(key),
             graph: Graph::new(graph.iter().cloned(), [])?,
+            sql: schemas.folders(),
         })
     }
 
-    pub async fn apply(&self, run: &Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> { self.resume(run, document, host, None, None).await }
-
-    pub(crate) async fn resume(
-        &self,
-        run: &Run,
-        document: &Document,
-        host: &Host,
-        restored: Option<&BTreeMap<Name, (Contents, Running)>>,
-        promotion: Option<Promotion>,
-    ) -> Result<Applied, DeploymentError> {
-        let observed = Review::Execute(self).proposal(run, document, &self.environment, (self.apps.clone(), restored), host).await?;
-        Box::pin(observed.apply_resolved(run, promotion)).await
-    }
+    pub(super) fn files(&self, folder: &Path) -> Option<Arc<BTreeMap<PathBuf, Vec<u8>>>> { self.sql.get(folder).cloned() }
 
     pub(super) fn capture_of(&self, app: &Name) -> Option<Digest> {
         let artifacts = Address::from(Segment::App(app.clone())).child(Segment::Artifacts);
         self.graph.iter().find(|change| change.address == artifacts)?.work.get("source")?.as_str()?.parse().ok()
     }
 
-    pub(crate) fn review_basis(&self) -> Result<ReviewedRelease, DeploymentError> { Ok(ReviewedRelease { fingerprint: Fingerprint::of(self)?, scope: self.scope.clone() }) }
+    pub(crate) fn review_basis(&self) -> Result<ReviewedRelease, DeploymentError> { Ok(ReviewedRelease { fingerprint: Fingerprint::of(self)?, scope: self.basis.scope.clone() }) }
 
     pub(crate) fn approval(&self, source: &impl Serialize) -> Result<Fingerprint, DeploymentError> {
-        let Self { backend, environment, apps, engine, definition, revision: _, scope, basis, moves, placed, key: _, graph } = self;
-        Ok(Fingerprint::of(&(source, backend, environment, apps, engine, definition, scope, basis, moves, placed, by_address(graph)))?)
+        let Self { backend, environment, apps, engine, definition, revision: _, basis, placed, key: _, graph, sql: _ } = self;
+        Ok(Fingerprint::of(&(source, backend, environment, apps, engine, definition, basis, placed, by_address(graph)))?)
     }
 
     fn stale(&self, reason: impl core::fmt::Display) -> DeploymentError { DeploymentError::Stale { environment: self.environment.clone(), reason: reason.to_string() } }
@@ -110,11 +100,12 @@ impl Executable {
         (self.engine == host.engine.release_identity().await?).ok_or_else(|| self.stale("the engine release changed"))
     }
 
-    pub(super) fn compare(&self, proposed: Option<(&Graph<Address, Value>, &Scope)>, state: &Snapshot) -> Result<BTreeMap<Address, Fingerprint>, DeploymentError> {
+    pub(super) fn compare(&self, proposed: Option<(&Graph<Address, Value>, &Scope)>, state: &Snapshot) -> Result<Basis, DeploymentError> {
+        let Basis { scope: reviewed_scope, moves, .. } = &self.basis;
         let live = proposed.map(|(graph, _)| graph);
-        state.unreviewed_move(&self.moves).map_or(Ok(()), |address| Err(self.stale(format_args!("{address} now needs to move"))))?;
+        state.unreviewed_move(moves).map_or(Ok(()), |address| Err(self.stale(format_args!("{address} now needs to move"))))?;
         if let Some((_, scope)) = proposed {
-            let expanded = scope.write.iter().find(|address| !self.scope.writes(*address)).or_else(|| scope.read.iter().find(|address| !self.scope.covers(*address)));
+            let expanded = scope.write.iter().find(|address| !reviewed_scope.writes(*address)).or_else(|| scope.read.iter().find(|address| !reviewed_scope.covers(*address)));
             expanded.map_or(Ok(()), |address| Err(self.stale(format_args!("{address} now falls outside the reviewed scope"))))?;
         }
         let progress = state.progress(self.revision);
@@ -123,7 +114,7 @@ impl Executable {
             (!matches!(progress, Progress::Unstarted)).ok_or_else(|| self.stale("another release superseded this one"))?;
             (held.reviewed.as_ref() == Some(&review)).ok_or_else(|| self.stale("the saved plan changed since the release began"))?;
         }
-        let current = state.parts(&self.scope)?;
+        let current = Basis::of(state, reviewed_scope.clone())?;
         let reviewed = by_address(&self.graph);
         let rebinds = |now: &Change<Address, Value>| {
             let saved = reviewed.get(&now.address);
@@ -136,12 +127,11 @@ impl Executable {
                 _ => false,
             }
         };
-        let ours = |address: &Address| self.scope.writes(address) && state.changed_by(address) == Some(review.fingerprint);
+        let ours = |address: &Address| reviewed_scope.writes(address) && state.changed_by(address) == Some(review.fingerprint);
         let admitted = self.graph.changes().any(|change| is_opening(&change.address) && ours(&change.address));
-        let altered = || differing(&current, &self.basis, PartialEq::eq);
+        let altered = || self.basis.changed(&current);
         let changed = match progress {
-            Progress::Unstarted if !admitted =>
-                live.and_then(|live| differing(&by_address(live), &reviewed, PartialEq::eq).next().map(|address| (**address).clone())).or_else(|| altered().next().cloned()),
+            Progress::Unstarted if !admitted => live.and_then(|live| differing(&by_address(live), &reviewed).next().map(|address| (**address).clone())).or_else(|| altered().next().cloned()),
             Progress::Unstarted | Progress::Pending => {
                 let unreviewed = live.and_then(|live| {
                     let active = live.changes().map(|change| &change.address).collect::<BTreeSet<_>>();
@@ -149,11 +139,12 @@ impl Executable {
                         rebinds(now)
                             || now.action.is_change()
                                 && reviewed.get(&now.address).is_none_or(|saved| {
-                                    let completed = state.record(&now.address).and_then(|held| held.standing.as_ref()).filter(|held| held.release == Some(self.revision.id));
+                                    let completed = state.record(&now.address).and_then(|held| held.current.as_ref()).filter(|held| held.release == Some(self.revision.id));
                                     let repeated = completed.is_some() && matches!(now.reason, Reason::Drifted(_) | Reason::Missing | Reason::Unrecorded);
                                     let opened = is_opening(&now.address) && ours(&now.address) && completed.is_some_and(|held| held.dependencies.is_empty()) && now.dependencies == saved.dependencies;
                                     let remains = |address: &&Address| active.contains(address);
-                                    let ordered = now.dependencies.iter().filter(remains).eq(saved.dependencies.iter().filter(remains))
+                                    let ordered = now.references == saved.references
+                                        && now.dependencies.keys().filter(remains).eq(saved.dependencies.keys().filter(remains))
                                         && now.after.iter().filter(remains).eq(saved.after.iter().filter(remains));
                                     repeated || !ordered || !is_left(now, saved, opened)
                                 })
@@ -161,14 +152,11 @@ impl Executable {
                 });
                 let removed = self.graph.changes().filter(|change| change.action == Action::Remove && ours(&change.address));
                 let removed = removed.filter(|change| state.record(&change.address).is_some_and(|held| held.removed().is_some())).map(|change| &change.address).collect::<Vec<_>>();
-                let advances = |address: &Address| ours(address) || !current.contains_key(address) && removed.iter().any(|owner| owner.contains(address));
+                let advances = |address: &Address| ours(address) || !current.parts.contains_key(address) && removed.iter().any(|owner| owner.contains(address));
                 unreviewed.map(|change| change.address.clone()).or_else(|| altered().find(|address| !advances(address)).cloned())
             }
-            Progress::Applied(release) => live
-                .and_then(|live| live.iter().find(|now| now.action.is_change() || rebinds(now)))
-                .map(|now| &now.address)
-                .or_else(|| differing(&release.basis, &current, PartialEq::eq).next())
-                .cloned(),
+            Progress::Applied(release) =>
+                live.and_then(|live| live.iter().find(|now| now.action.is_change() || rebinds(now))).map(|now| &now.address).or_else(|| differing(&release.basis, &current.parts).next()).cloned(),
         };
         changed.map_or(Ok(current), |address| {
             let reason = live.and_then(|live| live.changes().find(|now| now.address == address));
@@ -179,9 +167,9 @@ impl Executable {
         })
     }
 
-    pub(crate) fn opening(&self, scope: &BTreeSet<Address>, state: &Snapshot) -> Result<BTreeMap<Address, Fingerprint>, DeploymentError> {
+    pub(crate) fn opening(&self, scope: &BTreeSet<Address>, state: &Snapshot) -> Result<Basis, DeploymentError> {
         let pending = !matches!(state.progress(self.revision), Progress::Applied(_));
-        let reviewed = |address: &Address| pending && self.graph.changes().any(|change| &change.address == address && change.action == Action::Update && self.scope.writes(address));
+        let reviewed = |address: &Address| pending && self.graph.changes().any(|change| &change.address == address && change.action == Action::Update && self.basis.scope.writes(address));
         scope.iter().find(|address| !reviewed(address)).map_or(Ok(()), |address| Err(self.stale(format_args!("{address} now needs to admit operators"))))?;
         self.compare(None, state)
     }
@@ -191,6 +179,7 @@ impl Executable {
         schemas.review(|address| {
             selected
                 .get(address)
+                .filter(|change| schema(change).is_none_or(|observed| observed.get("follows").is_none()))
                 .map(|change| match schema(change) {
                     _ if unresolved_schema(change) => Err(self.stale(format_args!("{address} has no reviewed schema changes"))),
                     Some(observed) if observed.get("steps").is_some() => Ok(Reviewed::Changes {
@@ -207,6 +196,17 @@ impl Executable {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) async fn seal(run: &Run, operator: &Operator<'_>, contents: &impl Serialize) -> Result<Option<Vec<u8>>, DeploymentError> {
+    let readers = run.bounded(async || Ok::<_, DeploymentError>(operator.store().await?.environment(&operator.name()).readers().await?)).await?;
+    readers.map(|readers| Ok(readers.seal(&serde_json::to_vec(contents)?)?)).transpose()
+}
+
+pub(crate) async fn unseal<T: DeserializeOwned>(run: &Run, operator: &Operator<'_>, contents: &[u8]) -> Result<T, DeploymentError> {
+    let environment = run.bounded(async || Ok::<_, DeploymentError>(operator.store().await?.environment(&operator.name()))).await?;
+    let key = environment.key.as_deref().ok_or(StateFailure::Key(KeyFault::Missing))?;
+    Ok(zirbana::decoding::read(key.open(contents)?.expose_secret())?)
+}
 
 fn definition(key: &SecretString, document: &Document) -> Result<Fingerprint, serde_json::Error> {
     let mut intended = document.clone();

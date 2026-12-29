@@ -2,11 +2,10 @@ use core::{fmt::Display, iter, mem};
 use std::process::{Command, Output};
 use std::{collections::BTreeMap, io, path::Path};
 
-use heck::{AsLowerCamelCase, ToLowerCamelCase};
+use heck::AsLowerCamelCase;
 use itertools::{Either, Itertools};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use zirbana::resource::connection::Interface;
 use zirbana::{names::python_identifier, schema::EXTENSION};
 use zirbana_project_tests::samples::{definition, forms};
 
@@ -14,7 +13,6 @@ use zirbana_project_tests::samples::{definition, forms};
 
 pub(crate) const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");
 const PYTHON_PACKAGES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../sdks/python/zirbana/python");
-const SUPPLIER: &str = "app:sample-values";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -88,14 +86,11 @@ impl Runtime {
         if !output.status.success() {
             return Err(output_text(&output).into());
         }
-        let document = zirbana::decoding::read(&fs_err::read(written.path().join("document.json"))?)?;
-        let sites = zirbana::decoding::read::<Vec<(Vec<Value>, String, usize)>>(&fs_err::read(written.path().join("positions.json"))?)?;
-        let place = |steps: Vec<Value>| steps.iter().fold(String::new(), |above, step| format!("{above}/{}", step.as_str().map_or_else(|| step.to_string(), str::to_owned)));
-        Ok((document, sites.into_iter().map(|(steps, file, line)| (place(steps), (file, line))).collect()))
+        read_evaluation(written.path())
     }
 
     pub(crate) fn evaluate_statements(self, statements: &str) -> Result<Value, Failure> {
-        let names = "app, backend, environment, local, node, postgres, queue, route";
+        let names = "app, backend, bucket, environment, grant, json, local, node, postgres, queue, route";
         let import = match self {
             Self::TypeScript => format!("import {{ {names} }} from 'zirbana';"),
             Self::Python => format!("from zirbana import {names}"),
@@ -123,22 +118,15 @@ pub(crate) struct Program<'schema> {
 }
 
 impl<'schema> Program<'schema> {
-    pub(crate) fn new(language: Runtime, schema: &'schema Value, mut document: Value) -> io::Result<Self> {
-        let mut program = Self { language, schema, text: String::new(), document: Value::Null, calls: 0, lines: BTreeMap::new() };
-        let supplying_app = supply_program_values(&mut document);
-        let fields = document.as_object_mut().ok_or(io::ErrorKind::InvalidData)?;
-        let apps = fields.entry("apps").or_insert_with(|| json!([])).as_array_mut().ok_or(io::ErrorKind::InvalidData)?;
-        let builder = schema.pointer("/$defs/App").ok_or(io::ErrorKind::InvalidData)?;
-        let supplier = program.render_call(builder, &supplying_app, &format!("/apps/{}", apps.len()), "App");
-        apps.push(supplying_app);
-        let (start, end) = match language {
-            Runtime::TypeScript => (format!("const supplier ={supplier}; export default "), ";"),
-            Runtime::Python => (format!("import typing, zirbana; true, false = True, False; supplier = ({supplier}); project = ("), ")"),
-        };
+    pub(crate) fn new(language: Runtime, schema: &'schema Value, document: Value) -> Self {
         let source = document.clone();
-        program.document = document;
+        let mut program = Self { language, schema, text: String::new(), document, calls: 0, lines: BTreeMap::new() };
+        let (start, end) = match language {
+            Runtime::TypeScript => ("export default ", ";"),
+            Runtime::Python => ("import typing, zirbana; true, false, null = True, False, None; project = (", ")"),
+        };
         let backend = program.render_value(schema, &source, "", schema.get("title").and_then(Value::as_str).unwrap_or_default());
-        Ok(Self { text: format!("{start}{backend}{end}\n"), ..program })
+        Self { text: format!("{start}{backend}{end}\n"), ..program }
     }
 
     fn record_python_line(&mut self, place: &str) {
@@ -151,7 +139,6 @@ impl<'schema> Program<'schema> {
     fn render_value(&mut self, node: &'schema Value, value: &Value, place: &str, name: &'schema str) -> String {
         let (name, target) = definition(self.schema, node).unwrap_or((name, node));
         match value {
-            _ if value == SUPPLIER && place.ends_with("/app") || value.get("id").is_some_and(|id| id == SUPPLIER) => "supplier".to_owned(),
             _ if ["reference", "kind"].iter().any(|word| role(node, word).or_else(|| role(target, word)).is_some()) => self.language.unchecked(value),
             _ if let Some((tag, builder)) = role(node, "copied").and_then(Value::as_str).and_then(|tag| Some((tag, self.find_tagged_variant(tag)?))) => {
                 let (calls, lines) = (self.calls, mem::take(&mut self.lines));
@@ -159,15 +146,22 @@ impl<'schema> Program<'schema> {
                 (self.calls, self.lines) = (calls, lines);
                 self.language.unchecked(copied.trim_start())
             }
+            _ if target.get(EXTENSION).is_some_and(|annotation| annotation == "tree") => self.render_data(target, value, place, name),
             _ if let Some(form) = forms(target).and_then(|forms| forms.iter().find(|form| self.matches_schema(form, value))) => self.render_value(form, value, place, name),
-            _ if role(target, "builder").is_some() => self.render_call(target, value, place, name),
+            _ if role(target, "builder").is_some() => {
+                let call = self.render_call(target, value, place, name);
+                if *value == json!({ "secret": {} }) { self.language.unchecked(call) } else { call }
+            }
+            _ if let Some(parts) = value.pointer("/join/parts").and_then(Value::as_array) => self.render_join(parts, place),
             Value::Object(fields) => {
+                let is_public = node.get(EXTENSION).is_some_and(|annotation| annotation == "public");
                 let row = target.get("patternProperties").and_then(|patterns| patterns.as_object()?.values().next()).or_else(|| target.get("additionalProperties"));
                 let mut rows = fields.iter().map(|(key, field)| {
                     let held = target.get("properties").and_then(|known| known.get(key)).or(row).unwrap_or(target);
                     let place = format!("{place}/{key}");
                     self.record_python_line(&place);
-                    format!("{}: {}", Value::from(key.as_str()), self.render_value(held, field, &place, name))
+                    let text = self.render_value(held, field, &place, name);
+                    format!("{}: {}", Value::from(key.as_str()), if is_public { self.language.unchecked(text) } else { text })
                 });
                 format!("{{{}}}", rows.join(", "))
             }
@@ -181,6 +175,47 @@ impl<'schema> Program<'schema> {
                 format!("[{}]", rows.join(", "))
             }
             _ => value.to_string(),
+        }
+    }
+
+    fn render_data(&mut self, tree: &'schema Value, value: &Value, place: &str, name: &'schema str) -> String {
+        let expression = forms(tree).into_iter().flatten().find(|form| form.get("$ref").is_some_and(|target| target != "#/$defs/Tree")).unwrap_or(tree);
+        match value {
+            _ if let Some(Value::Object(fields)) = value.get("object") => {
+                let mut rows = fields.iter().map(|(key, field)| {
+                    let place = format!("{place}/object/{key}");
+                    self.record_python_line(&place);
+                    format!("{}: {}", Value::from(key.as_str()), self.render_data(tree, field, &place, name))
+                });
+                format!("{{{}}}", rows.join(", "))
+            }
+            _ if let Some(Value::Array(items)) = value.get("array") => {
+                let mut rows = items.iter().enumerate().map(|(index, item)| {
+                    let place = format!("{place}/array/{index}");
+                    self.record_python_line(&place);
+                    self.render_data(tree, item, &place, name)
+                });
+                format!("[{}]", rows.join(", "))
+            }
+            Value::Null | Value::Number(_) => value.to_string(),
+            _ => self.render_value(expression, value, place, name),
+        }
+    }
+
+    fn render_join(&mut self, parts: &[Value], place: &str) -> String {
+        let expression = self.schema.pointer("/$defs/Expression").unwrap_or(self.schema);
+        let marker = match self.language {
+            Runtime::TypeScript => {
+                self.calls += 1;
+                self.lines.insert(place.to_owned(), self.calls + 1);
+                "$"
+            }
+            Runtime::Python => "",
+        };
+        let text = parts.iter().enumerate().map(|(index, part)| format!("{marker}{{{}}}", self.render_value(expression, part, &format!("{place}/join/parts/{index}"), "Expression"))).join("");
+        match self.language {
+            Runtime::TypeScript => format!("\n{}`{text}`", self.language.function("join")),
+            Runtime::Python => format!("t\"{text}\""),
         }
     }
 
@@ -251,6 +286,13 @@ impl<'schema> Program<'schema> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) fn read_evaluation(written: &Path) -> Result<(Value, BTreeMap<String, (String, usize)>), Failure> {
+    let document = zirbana::decoding::read(&fs_err::read(written.join("document.json"))?)?;
+    let sites = zirbana::decoding::read::<Vec<(Vec<Value>, String, usize)>>(&fs_err::read(written.join("positions.json"))?)?;
+    let place = |steps: Vec<Value>| steps.iter().fold(String::new(), |above, step| format!("{above}/{}", step.as_str().map_or_else(|| step.to_string(), str::to_owned)));
+    Ok((document, sites.into_iter().map(|(steps, file, line)| (place(steps), (file, line))).collect()))
+}
+
 pub(crate) fn output_text(output: &Output) -> String { [&output.stdout, &output.stderr].map(|bytes| String::from_utf8_lossy(bytes).into_owned()).concat() }
 
 fn role<'schema>(node: &'schema Value, role: &str) -> Option<&'schema Value> { node.get(EXTENSION)?.get(role) }
@@ -258,37 +300,3 @@ fn role<'schema>(node: &'schema Value, role: &str) -> Option<&'schema Value> { n
 fn is_record(node: &Value) -> bool { node.get("type").is_some_and(|word| word == "object") }
 
 fn properties(node: &Value) -> impl Iterator<Item = (&str, &Value)> { node.get("properties").and_then(Value::as_object).into_iter().flatten().map(|(key, field)| (key.as_str(), field)) }
-
-fn supply_program_values(document: &mut Value) -> Value {
-    let resources = [
-        ("db", Interface::RelationalDatabase, json!({"postgres": {}})),
-        ("media", Interface::ObjectStorage, json!({"bucket": {}})),
-        ("cache", Interface::Cache, json!({"cache": {}})),
-        ("events", Interface::Stream, json!({"stream": {}})),
-        ("login", Interface::IdentityConfidentialClient, json!({"identity": {"callback": "/signin"}})),
-    ];
-    let keys = resources.iter().flat_map(|(key, interface, _)| interface.properties().iter().map(move |field| (field.to_string().to_lower_camel_case(), *key))).collect();
-    link_program_values(document, &keys);
-    let resources = Value::from_iter(resources.into_iter().map(|(key, _, resource)| (key.to_owned(), resource)));
-    json!({"id": SUPPLIER, "source": {"node": {"path": "."}}, "resources": resources, "settings": {"region": "eu"}})
-}
-
-fn link_program_values(value: &mut Value, keys: &BTreeMap<String, &str>) {
-    match value {
-        Value::Array(items) => items.iter_mut().for_each(|item| link_program_values(item, keys)),
-        Value::Object(fields) => {
-            let resource = fields.get("connectionField").and_then(|program| program.get("field")).and_then(Value::as_str).and_then(|field| keys.get(field)).copied();
-            let mut link = |tag, key: Option<&str>| {
-                let program = fields.get_mut(tag).and_then(Value::as_object_mut);
-                program.zip(key).into_iter().for_each(|(program, key)| {
-                    program.insert("app".to_owned(), json!(SUPPLIER));
-                    program.insert("key".to_owned(), json!(key));
-                });
-            };
-            link("connectionField", resource);
-            link("appSetting", Some("region"));
-            fields.values_mut().for_each(|field| link_program_values(field, keys));
-        }
-        _ => (),
-    }
-}

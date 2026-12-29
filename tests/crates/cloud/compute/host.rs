@@ -6,12 +6,12 @@ use rstest::rstest;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, Credential, connect};
 use zirbana_accounts::aws_sdk::AccessKey;
-use zirbana_accounts::{Location, Lookup, ProviderError, Recorded, Refusal, Submission, Supplier};
+use zirbana_accounts::{Location, Lookup, ObjectReference, ProviderError, Refusal, Submission, Supplier};
 use zirbana_accounts_tests::{Internet, Moto, Outcome, bought, census, converges, keeps_the_contract, online, orders_once};
 use zirbana_compute::addresses::{self, Address, AddressFamily};
 use zirbana_compute::disks::{self, Disk, Snapshot};
 use zirbana_compute::machines::{self, BootDisk, Change, DiskDisposition, DiskRetention, Machine, Power, Size, aws};
-use zirbana_docker_tests::cloud;
+use zirbana_docker_tests::Service;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -53,7 +53,7 @@ const fn ordered((launch, size): &(aws::Launch, Size)) -> machines::Request<'_> 
 
 #[rstest]
 fn aws_keeps_the_contract(#[values(Kind::Machine, Kind::Disk, Kind::Snapshot, Kind::Address)] kind: Kind) -> Outcome {
-    online(Moto::ec2(cloud()?), async |internet| {
+    online(Moto::ec2(Service::moto()?.url()), async |internet| {
         let (account, client, image) = &opened(internet).await?;
         let beside_another = async || {
             let placement = Placement::builder().availability_zone(ZONE).build();
@@ -74,7 +74,7 @@ fn aws_keeps_the_contract(#[values(Kind::Machine, Kind::Disk, Kind::Snapshot, Ki
 
 #[test]
 fn a_machine_and_its_disk_are_changed_and_retired_across_a_cut_at_any_write() -> Outcome {
-    online(Moto::ec2(cloud()?), async |internet| {
+    online(Moto::ec2(Service::moto()?.url()), async |internet| {
         let (account, client, image) = &opened(internet).await?;
         let (machines, disks): (&dyn Supplier<Machine>, &dyn Supplier<Disk>) = (account, account);
         let (larger, doubled) = (Size::Named("t3.small".to_owned()), const { GIBIBYTE.saturating_mul(NonZero::new(2).unwrap()) });
@@ -82,13 +82,13 @@ fn a_machine_and_its_disk_are_changed_and_retired_across_a_cut_at_any_write() ->
         let is_refused = |answer: Result<Submission, ProviderError>| answer.is_err_and(|error| matches!(error.refusal(), Some(Refusal::State(_))));
         let launched = async || {
             let (server, owner) = (server(client, image).await?, Uuid::new_v4());
-            let machine = Recorded { identity: bought(machines, ordered(&server), owner).await?.identity, owner: Some(owner), account: None, scope: None };
-            let disk = Recorded { identity: bought(disks, DISK, owner).await?.identity, owner: Some(owner), account: None, scope: None };
+            let machine = ObjectReference { identity: bought(machines, ordered(&server), owner).await?.identity, owner: Some(owner), account: None, scope: None };
+            let disk = ObjectReference { identity: bought(disks, DISK, owner).await?.identity, owner: Some(owner), account: None, scope: None };
             let is_kept = is_refused(machines.change(&machine, &Change::Resize(&larger), owner).await) && is_refused(machines.remove(&machine, owner).await);
             assert!(is_kept, "a running machine keeps its size and stays");
             Ok((machine, disk))
         };
-        let retired = async |(machine, disk): &(Recorded, Recorded)| {
+        let retired = async |(machine, disk): &(ObjectReference, ObjectReference)| {
             let Some(found) = machines.read(Lookup::Id(&machine.identity.id)).await? else { return Outcome::Ok(()) };
             for change in [Change::Power(Power::Off), Change::Resize(&larger), Change::Retain(kept)] {
                 machines.change(machine, &change, Uuid::new_v4()).await?;
@@ -97,12 +97,12 @@ fn a_machine_and_its_disk_are_changed_and_retired_across_a_cut_at_any_write() ->
             disks.change(disk, &disks::Change::Attach(place), Uuid::new_v4()).await?;
             disks.change(disk, &disks::Change::Grow(doubled), Uuid::new_v4()).await?;
             assert!(is_refused(disks.remove(disk, Uuid::new_v4()).await), "an attached disk stays");
-            assert_eq!(machines.require(machine).await?.observed.size, "t3.small");
+            assert_eq!(machines.require(machine).await?.observed.size.as_deref(), Some("t3.small"));
             disks.change(disk, &disks::Change::Detach(place), Uuid::new_v4()).await?;
             machines.remove(machine, Uuid::new_v4()).await?;
             Ok(())
         };
-        let left = async |(machine, disk): &(Recorded, Recorded)| {
+        let left = async |(machine, disk): &(ObjectReference, ObjectReference)| {
             let held = census(disks).await?.into_iter().map(|held| (held.identity == disk.identity, held.observed.bytes, held.observed.attached)).collect::<Vec<_>>();
             assert_eq!((machines.read(Lookup::Id(&machine.identity.id)).await?, &held), (None, &vec![(true, Some(doubled.get()), Vec::new())]), "the boot disk goes with its machine");
             Ok(held)
@@ -113,7 +113,7 @@ fn a_machine_and_its_disk_are_changed_and_retired_across_a_cut_at_any_write() ->
 
 #[test]
 fn a_spot_machine_is_removed_as_it_runs_and_its_order_buys_no_other() -> Outcome {
-    online(Moto::ec2(cloud()?), async |internet| {
+    online(Moto::ec2(Service::moto()?.url()), async |internet| {
         let (account, client, image) = &opened(internet).await?;
         let (machines, owner): (&dyn Supplier<Machine>, _) = (account, Uuid::new_v4());
         let wanted = RequestSpotLaunchSpecification::builder().image_id(image).instance_type("t3.micro".into()).build();
@@ -124,7 +124,7 @@ fn a_spot_machine_is_removed_as_it_runs_and_its_order_buys_no_other() -> Outcome
         };
         let id = open().await?.pop().ok_or("the order launched nothing")?;
         let found = machines.read(Lookup::Id(&id)).await?.ok_or("the instance is gone")?;
-        let machine = Recorded { identity: found.identity, owner: Some(owner), account: None, scope: None };
+        let machine = ObjectReference { identity: found.identity, owner: Some(owner), account: None, scope: None };
         machines.adopt(&machine, None).await?;
         machines.remove(&machine, Uuid::new_v4()).await?;
         assert_eq!((machines.read(Lookup::Id(&id)).await?, open().await?), (None, Vec::new()), "the running machine and the request that would replace it");

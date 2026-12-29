@@ -6,13 +6,13 @@ use async_trait::async_trait;
 use futures::TryStreamExt;
 use uuid::Uuid;
 use zirbana_accounts_tests::{Bytes, Cloud, Moto, Outcome, Reply, Request, online};
-use zirbana_docker_tests::cloud;
+use zirbana_docker_tests::Service;
 use zirbana_virtual_networks::resources::{IngressRule, NextHop, Resource, State};
 use zirbana_virtual_networks::topology::{NetworkSpec, Part, ResourceKey, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
-use crate::RECONCILE_TIMEOUT;
-use crate::ec2::{account, account_at};
+use super::RECONCILE_TIMEOUT;
+use super::ec2::{account, account_at};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -77,16 +77,21 @@ async fn peered_networks_route_to_each_other_until_the_peering_is_removed() -> R
     public.reconcile(Some(&peered), RECONCILE_TIMEOUT).await?;
     let apart = declared(&[], Some(BTreeSet::new()))?;
     let settled = apart.reconcile(Some(&public), RECONCILE_TIMEOUT).await?;
-    assert_eq!(apart.changes("shop", &settled)?, [], "the subnet reaches the internet through the main table once its own is gone");
+    assert_eq!(apart.changes("shop", &settled)?, [], "its own table still reaches the internet after the peering leaves");
     let left = networks.discover().try_filter(|found| core::future::ready(found.owner.is_some())).map_ok(|found| found.observed).try_collect::<Vec<_>>().await?;
-    assert!(left.iter().all(|held| matches!(held, Resource::Network(_) | Resource::Subnet(_) | Resource::Firewall(_))), "the peering leaves with its routes: {left:?}");
-    assert_eq!(left.len(), 5, "both networks, their subnets and the firewall stay");
+    assert!(left.iter().all(|held| matches!(held, Resource::Network(_) | Resource::Subnet(_) | Resource::Firewall(_) | Resource::RouteTable(_))), "the peering leaves: {left:?}");
+    let tables = left.iter().filter_map(Resource::try_as_route_table_ref).collect::<Vec<_>>();
+    assert_eq!(tables.len(), 1, "only the public subnet keeps a separate table");
+    assert!(
+        tables.iter().all(|table| table.routes.is_empty() && table.inherited.iter().any(|route| matches!(route.next_hop, Some(NextHop::InternetGateway(_))))),
+        "the gateway route stays: {tables:?}"
+    );
     Ok(())
 }
 
 #[test]
 fn a_peering_that_fails_tells_its_reason_and_stands_in_no_removal() -> Outcome {
-    online(Refusing(Moto::ec2(cloud()?)), async |internet| {
+    online(Refusing(Moto::ec2(Service::moto()?.url())), async |internet| {
         let networks = Arc::new(account_at(&internet.address).await) as Arc<dyn Networks>;
         let specs = [("shop", network("10.20.0.0/16", "10.20.1.0/24", &["warehouse"])?), ("warehouse", network("10.30.0.0/16", "10.30.1.0/24", &[])?)];
         let peered = Topology::new(specs.map(|(name, spec)| (name.to_owned(), Arc::clone(&networks), spec)), BTreeMap::new())?;

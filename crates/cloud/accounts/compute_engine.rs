@@ -8,7 +8,7 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::errors::{ProviderError, Refusal, present};
+use crate::errors::{ProviderError, present};
 use crate::google::{Client, Mutation, Project, Service, items, mutations, optional, write_error};
 use crate::provider::{Operation, Provider, Submission};
 use crate::resource::{self, Lookup, Observation, Owner};
@@ -17,6 +17,8 @@ use crate::supplier::{Kind, Natives};
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Google;
+
+pub const NAME_PREFIX: &str = "resource";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -108,11 +110,12 @@ macro_rules! listing {
 }
 
 macro_rules! resource_identity {
-    ($native:ident labels $($field:ident)?) => {
-        (
-            $native.name.as_deref()$(.filter(|_| $native.$field.is_some()))?.or_else(|| $native.self_link.as_deref().map(resource_path)),
-            Owner::among($native.labels.iter().map(|(key, value)| (key.as_str(), value.as_str()))),
-        )
+    ($native:ident name $($field:ident)?) => {
+        $native.name.as_deref()$(.filter(|_| $native.$field.is_some()))?.or_else(|| $native.self_link.as_deref().map(resource_path))
+    };
+    ($native:ident labels $($field:ident)?) => { (resource_identity!($native name $($field)?), Owner::among(&$native.labels)) };
+    ($native:ident labels_after_insert $($field:ident)?) => {
+        (resource_identity!($native name $($field)?), Owner::among_or(&$native.labels, || Owner::named(NAME_PREFIX, $native.name.as_deref()?)))
     };
     ($native:ident description $($field:ident)?) => { ($native.self_link.as_deref().map(resource_path), described($native.description.as_deref())) };
 }
@@ -183,7 +186,7 @@ macro_rules! implement_resources {
 }
 
 implement_resources! {
-    Address labels address of Addresses addresses (Region region) {
+    Address labels_after_insert address of Addresses addresses (Region region) {
         Location::Global => GlobalAddresses global_addresses (Global) (GlobalSetLabelsRequest on resource) [set_labels SetLabelsRequest];
         Location::Region(region) => Addresses addresses (Region region) (RegionSetLabelsRequest on resource) [set_labels SetLabelsRequest];
     }
@@ -228,7 +231,8 @@ impl<N: Native> Natives<N> for Project {
     fn id(&self, prefix: &'static str, owner: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(Owner::name(prefix, owner))) }
 
     async fn tag<T: Sync>(&self, _: &'static str, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let (path, native) = current::<N, _>(self, found).await?;
+        let path = N::at(self, found)?;
+        let native = found.confirm(PROVIDER, identified::<N>(self, path).await?)?.observed;
         native.mark(self, path, owner).await.map(Some)
     }
 
@@ -270,12 +274,13 @@ fn observation<T>(name: Option<&str>, identity: (Option<&str>, Option<u64>), loc
     Ok(Observation { name: Some(name.to_owned()), location, ..Observation::new(id, immutable.to_string(), owner, ready, observed) })
 }
 
-pub async fn current<'found, T: Native, Held>(project: &'found Project, found: &'found Observation<Held>) -> Result<(Path<'found>, T), ProviderError>
-where Held: Sync {
-    let id = &found.identity.id;
-    let path = T::at(project, found)?;
-    let native = T::read(project, path).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
-    (native.observation(true, ())?.identity == found.identity).then_some((path, native)).ok_or_else(|| PROVIDER.refuse(id, Refusal::Replaced))
+pub async fn identified<N: Native>(project: &Project, path: Path<'_>) -> Result<Option<Observation<N>>, ProviderError> {
+    N::read(project, path).await?.map(|native| native.observation(true, ()).map(|found| found.map(|()| native))).transpose()
+}
+
+pub async fn current<'found, N: Native, T: Sync>(project: &'found Project, found: &'found Observation<T>) -> Result<(Path<'found>, N), ProviderError> {
+    let path = N::at(project, found)?;
+    Ok((path, found.confirm(PROVIDER, identified(project, path).await?)?.observed))
 }
 
 #[must_use]

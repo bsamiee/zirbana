@@ -21,7 +21,7 @@ use zirbana::resource::queue::{Queue, Receive};
 use zirbana::resource::stream::Stream;
 use zirbana::route::{Ingress, Route, Target};
 use zirbana::{environment::Environment, errors::InvalidValue};
-use zirbana::{resource::Request, resource::bucket::Bucket, resource::postgres::Postgres};
+use zirbana::{resource::Kv, resource::Request, resource::bucket::Bucket, resource::postgres::Postgres};
 use zirbana_placement::scheduling::{Evidence, Limits};
 use zirbana_service_manager::supervision::Logs;
 
@@ -123,7 +123,7 @@ fn app(index: usize, definition: &AppDefinition, receiver: Option<usize>) -> Res
     let owned = requests.iter().map(|&key| {
         let request = match key {
             "cache" => Request::Cache(ResourceOptions::default()),
-            "sessions" => Request::Kv(ResourceOptions::default()),
+            "sessions" => Request::Kv(Kv::default()),
             "events" => Request::Stream(Stream { database: database.clone(), .. }),
             "jobs" => Request::Queue(Queue { database: database.clone(), .. }),
             "files" => Request::Bucket(Bucket { .. }),

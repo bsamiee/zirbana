@@ -1,166 +1,170 @@
 # [FUNCTIONAL_JQ]
 
-Use [jq 1.8](https://jqlang.org/manual/v1.8/) to turn JSON inputs into a stream of values. Design each filter around the shape and number of results its caller needs. Use [Bash](Bash.md) for process lifetimes and pipeline status.
+Use jq where a workflow step, a build or a script reads or writes JSON. This guide covers the forms our filters need, and the [manual](https://jqlang.org/manual/v1.8/) has the rest of the language. Use [Bash](Bash.md) for the processes around a filter.
 
-## [01]-[REPORTS]
+## [01]-[PROGRAMS]
 
-[`zirbana run follow`](../../crates/infrastructure/deployment/requests/runs.rs) takes a run ID and an optional environment. It waits for the run to finish. With `--json`, the CLI writes the [report](../../crates/infrastructure/deployment/runs.rs) directly to standard output. Read `.status.state` for the run outcome and `.events[].phase.status` for individual changes. A failed change on an earlier attempt can appear in a successful run.
+Find out which program will read the filter. Tools that accept jq syntax differ in what they know.
 
-To list withheld changes for one page, pass the run ID as `id` and the environment name as `environment`.
+| [INDEX] | [PLACE]                                  | [PROGRAM]        | [DIFFERENCE]                                                       |
+| :-----: | :--------------------------------------- | :--------------- | :----------------------------------------------------------------- |
+|  [01]   | Nix, runners with Ubuntu 26.04 or macOS  | `jq` 1.8         | Every form of this guide                                           |
+|  [02]   | Runners with Ubuntu 24.04, `ubuntu-slim` | `jq` 1.7         | No `add(f)`, `skip`, `trim`, `trimstr`, `toboolean` or `@urid`     |
+|  [03]   | `gh --jq`                                | `gojq`           | Sorted keys, no `keys_unsorted` or `$__loc__`, `gh` has no `--arg` |
+|  [04]   | `yq`                                     | Its own language | No `def` or `reduce`                                               |
+|  [05]   | Hosts and most containers                | None             | Program that sent the script decodes the reply                     |
+
+- Convert TOML and YAML with `yq -p toml -o json` and compute in jq
+- Put parentheses around an operator in an object value, `{size: (.size + 1)}`. jq 1.7 refuses it without them
+- Keep a short filter inline in single quotes. Give one with definitions a `.jq` file beside its workflow
+- Load definitions with `jq -L <folder> 'include "<file>"; <entry>'`. The file defines, and the command line names the entry
+
+Keep the text of a filter constant. Whatever the shell sets into it runs as code.
+
+| [INDEX] | [VALUE]                        | [FORM]                                                 |
+| :-----: | :----------------------------- | :----------------------------------------------------- |
+|  [01]   | Text                           | `--arg name "$name"`, read as `$name`                  |
+|  [02]   | Number, list or object         | `--argjson ports "$ports"`                             |
+|  [03]   | Secret, any value in `gh --jq` | `$ENV.TOKEN`                                           |
+|  [04]   | Content of a file              | `--rawfile` for text, `--slurpfile` for JSON documents |
+|  [05]   | Object of all named arguments  | `jq -n --arg id "$id" '$ARGS.named'`                   |
+|  [06]   | Path chosen by the caller      | `getpath($path)` with `--argjson path '["auth","id"]'` |
+
+## [02]-[SHAPES]
+
+Parse a name once into a record and read every fact about it from one table row.
+
+```jq
+def lookup($table): $table[.] // error("\(.) is none of \($table | keys)");
+
+def engine:
+    . as $name
+    | (capture("^engine-(?<os>[a-z]+)-(?<cpu>[a-z0-9]+)$") // error("\($name) names no engine"))
+    | (.cpu | lookup({arm64: "aarch64", x64: "x86_64"})) as $arch
+    | (.os | lookup({darwin: {system: "apple-darwin"}, linux: {system: "unknown-linux-musl", wheel: "--zig"}}))
+    | {artifact: $name, target: "\($arch)-\(.system)", wheel: (.wheel // "")};
+
+{include: map(engine)}
+```
+
+`capture` yields nothing for another name, and `map` would leave that item out without a word. An unknown key gives `null`, and the target would read `null-apple-darwin`. `// error(…)` stops at both. With one row per system, a new system states its target and its options in one place.
+
+- Take a value as a parameter `$name` and a filter as `name`. The filter runs on the input of each place that uses it
+- `{name, state: .status.state}` picks and renames. `{($key): .value}` computes the key
+- Fields that yield more than one value make one object for each. Fields that yield nothing remove the whole object
+- Add a part under a condition as `[{type: "file"}, (select($account != "") | {account: $account})] | add`
+- `a + b` replaces fields at the top level. `a * b` merges nested objects and replaces arrays
+- Change a document in place, `(.apps[] | select(.name == $name) | .image) = $image`. All other fields stay
+- Keep `select` on the left of an update. `.apps[] |= select(.name == $name)` deletes the other apps
+- Pass 64-bit IDs through unchanged. jq keeps their digits until arithmetic rounds them to a double
+
+## [03]-[STREAMS]
+
+Decide how many results each step yields. A filter runs once per input, `f | g` runs `g` once per result of `f`, and `f, g` yields the results of both.
+
+| [INDEX] | [FILTER]                                    | [YIELDS]                                 |
+| :-----: | :------------------------------------------ | :--------------------------------------- |
+|  [01]   | `.apps`                                     | One array, or `null` for a missing field |
+|  [02]   | `.apps[]`                                   | One value per app                        |
+|  [03]   | `.apps[] \| select(.port)`                  | Apps with a port, possibly none          |
+|  [04]   | `[.apps[] \| .name]`, `.apps \| map(.name)` | One array                                |
+|  [05]   | `first(.apps[] \| select(.port))`           | One app or nothing                       |
+|  [06]   | `any(.apps[]; .state == "failed")`          | One boolean, `false` without apps        |
+|  [07]   | `all(.apps[]; .state == "ready")`           | One boolean, `true` without apps         |
+
+Take apart files with different roles by their order.
 
 ```bash
-set -o pipefail
-zirbana run follow "$id" "$environment" --json |
-    jq -c '
-        . as {$id, $environment}
-        | .events[]
-        | select(.phase.status == "withheld")
-        | {$id, $environment, sequence, attempt, address, needs: .phase.needs}
-    '
+jq -n --arg type application/vnd.oci.image.manifest.v1+json \
+    '{schemaVersion: 2, mediaType: $type, config: input, layers: [inputs]}' config.json layers.json
 ```
 
-Binding `$id` and `$environment` before iterating keeps both in scope as `.` changes from the report to each event. Each row includes the event's sequence, the attempt that produced it and the unmet dependencies. Pages without withheld changes produce no rows.
+`-n` starts without an input. `input` takes the first document and `[inputs]` the rest. Without `-n`, jq has already read the first one into `.`, and `inputs` misses it.
 
-For a caller that fetches the next page, filter only the event list. Supply the phase status with `--arg status "$status"`. This [update](https://jqlang.org/manual/v1.8/#update-assignment) keeps the run outcome, any failure details and the page cursor even when no event matches.
+- Use `-s` when the filter needs all documents as one array. `. as [{$version}]` then takes fields from the first
+- Use `reduce inputs as $row (…)` for a total over many documents. It holds one document at a time
+- Use `INDEX(.id)` once for repeated lookups. It turns keys into text, so read with `$rows[$id | tostring]`
+- Use `group_by(.app)` for rows and `reduce .[].state as $state ({}; .[$state] += 1)` for counts
+- Bind a value before the input changes, `. as {$id} | .apps[] | {$id, name}`
 
-```jq
-.events |= map(select(.phase.status == $status))
-```
+## [04]-[DECISIONS]
 
-Keep the environment and run ID with the position you save for replay. After processing the page, apply `select(.end != null and .cursor < .end) | .cursor` to the report. Pass the result as `--after` even if the event filter matched nothing. When the cursor filter emits nothing, stop paging.
+Decide by the kind of answer: a value from a table, a part that is there or not, or a refusal.
 
-`--progress json` sends [live notifications](../../crates/infrastructure/deployment/requests/progress.rs) to standard error alongside any diagnostics. Separate the JSON notifications from diagnostic text before passing them to jq. Use `select(.kind == "runEvent") | {environment, id, sequence}` to extract each position. Live events can continue beyond the page in the report. To recover a missing event, call `run follow` again with `--after` set to the last sequence you processed before the gap.
+| [INDEX] | [DECISION]                    | [FORM]                                                      |
+| :-----: | :---------------------------- | :---------------------------------------------------------- |
+|  [01]   | Value by key                  | `{x64: "x86_64"}[$cpu] // error("no target for \($cpu)")`   |
+|  [02]   | Choice by one condition       | `(select(.version \| contains("-")) \| "next") // "latest"` |
+|  [03]   | First rule that matches       | `first((select(.a) \| "x"), (select(.b) \| "y"), "z")`      |
+|  [04]   | Change under a condition      | `select(.port == null) \|= del(.route)`                     |
+|  [05]   | Name out of a set             | `select(.state \| IN("failed", "cancelled"))`               |
+|  [06]   | By type                       | `(arrays \| map(.id)), (objects \| [.id])`                  |
+|  [07]   | Default that keeps `false`    | `first(.enabled \| values, true)`                           |
+|  [08]   | Missing key apart from `null` | `has("port")`                                               |
 
-`run cancel` and `run resume` return the observed state without waiting for completion. Their reports include events only when given `--after`. Zero in `.end` means the run finished without recorded events. When `.end` is `null`, read `.status.state`. For `"queued"`, `"running"` or `"cancelling"`, use `run follow` to wait for completion.
+- `a // b` replaces `false` as well as `null`. Use it on fields that cannot hold `false`
+- `0`, `""`, `[]` and `{}` count as true. Test `.apps | length > 0` for a list with content
+- `.port` gives `null` for a missing key and fails on a text or a list. `.port?` skips those inputs in silence
 
-Failed and cancelled runs can lack a final sequence when the worker could neither save progress nor read that sequence. Keep the outcome and pause pagination until the event pages are readable and their claims have ended. To [read the next stored page](../design/releases.md#03-interruption) without starting another attempt, use `run follow` for the same run with `--after` set to the last sequence you processed without a gap, or zero if you processed none.
+## [05]-[FAILURE]
 
-## [02]-[CARDINALITY]
-
-jq runs a filter once per input. In `f, g`, both filters receive the same input and jq emits the results of `f` followed by those of `g`. In `f | g`, jq runs `g` once for each result of `f`. Collect the results only where a consumer needs an array.
-
-| [INDEX] | [FILTER]                                    | [OUTPUTS_PER_PAGE]                     |
-| :-----: | :------------------------------------------ | :------------------------------------- |
-|  [01]   | `.events`                                   | One array, possibly empty              |
-|  [02]   | `.events[]`                                 | One object per event                   |
-|  [03]   | `first(.events[])`                          | One event or no output                 |
-|  [04]   | `.events[0]`                                | One event or `null`                    |
-|  [05]   | `[.events[] \| .attempt, .sequence]`        | One flat array, attempt then sequence  |
-|  [06]   | `[.events[] \| [.attempt, .sequence]]`      | One array of pairs                     |
-|  [07]   | `any(.events[]; .phase.status == "failed")` | One boolean, `false` for an empty page |
-
-Object constructors combine every output of each field with every output of the others. For a page of `n` events, `{address: .events[].address, sequence: .events[].sequence}` pairs each address with every sequence and produces `n × n` objects. Use `.events[] | {address, sequence}` to keep each event's fields together. When a field produces no output, the constructor emits no object.
-
-- Use `map(f)` to collect all outputs from each element of an array or value of an object into one array
-- Use `map_values(f)` to retain the container kind. Each member gets the first output of `f` and disappears on `empty`
-- Use `select(p)` with a single boolean per input. `select` emits the input once for each true result of `p`
-- Use `limit(n; g)` or `skip(n; g)` to take or skip results of a generator. Both count outputs at that stage of the pipeline
-- Use `all(g; p)` when every item must satisfy a predicate. An empty stream gives `true`
-
-## [03]-[PRESENCE]
-
-[Absence and failure](../quality/API.md#02-outcomes) need separate representations. In an object, `.field` returns `null` for a missing key and for a key holding `null`. Use `has("field")` when that difference changes the answer. A filter that returns `empty` contributes no value at all.
-
-Only `false` and `null` are false in a condition. Zero, empty text, empty arrays and empty objects are true. To retain the `resumed` flag even on a fresh start, select started events by their tag.
-
-```jq
-.events[]
-| select(.phase.status == "started")
-| {sequence, address, resumed: .phase.resumed}
-```
-
-`a // b` emits every result of `a` except `false` and `null`. Only when none remain does it evaluate `b`. On an array of optional values, `.[] | . // $default` supplies a default for each false or null item. In `.[] // $default` the entire array contributes one default only when no other value survives.
-
-- Use `values` to discard `null` while preserving `false`
-- Use `first((.field | values), $default)` for a missing or null field that can hold `false`
-- Use `first((select(has("field")) | .field), $default)` to default only when the key is absent
-- Use `.field?` when an incompatible input may be skipped. The optional operator suppresses errors and still returns `null` for a missing key
-- Use `?//` between alternative binding patterns for different shapes. Errors in the body can cause jq to retry the next pattern
-
-## [04]-[FUNCTIONS]
-
-Pass a filter when the operation has to run on each item. Pass a value when every item uses the same choice. In the following projection, `$address` binds once per address supplied at the call and `project` runs on each matching event.
-
-```jq
-def changes($address; project):
-    .events[]
-    | select(.address == $address)
-    | project;
-
-changes($target; {sequence, attempt, phase})
-```
-
-Supply `$target` with `--arg target "$address"`. When a generator supplies a value parameter, jq runs the body once per generated value. For functions with more than one value parameter, jq runs the body for every combination of their values.
-
-- Bind `expression as $value | body` to reuse a result. The body receives the original input as `.`
-- Put parentheses around a compound expression before `as` to bind its entire result
-- Define a reusable filter before its callers. Keep a private step inside the definition that uses it
-- Use `-f` for a program in a file. Put shared definitions in a `.jq` module. The importing program supplies the final expression
-
-## [05]-[OBJECTS_AND_PATHS]
-
-Project only the fields the caller needs. To keep the rest of the input intact, update a path. Assignments produce a new value and leave earlier bindings unchanged.
-
-| [INDEX] | [EXPRESSION]                      | [EFFECT]                                             |
-| :-----: | :-------------------------------- | :--------------------------------------------------- |
-|  [01]   | `pick(.id, .status.state)`        | Preserve nesting and fill missing fields with `null` |
-|  [02]   | `{id, state: .status.state}`      | Give the selected fields a new shape                 |
-|  [03]   | `.state = .status.state`          | Read the right side from the whole report            |
-|  [04]   | `.status \|= .state`              | Read the right side from the old `status` object     |
-|  [05]   | `del(.events[].phase.failure)`    | Remove the selected fields                           |
-|  [06]   | `.events \|= map({sequence, at})` | Replace the event list with its projected rows       |
-
-Plain assignment `=` emits a complete result for each value on its right. Update assignment `|=` keeps the first result for each selected path and deletes that path on `empty`. When only some members should change, select them on the left. A `select` on the right can delete every member that fails the predicate.
-
-- Use `.[$key]` to read a string key, including an address with punctuation. Use `{($key): .}` to construct a keyed object
-- Use `to_entries` when a calculation needs both key and value. Use `with_entries(f)` to rebuild an object after changing its entries
-- Use `path(.status.state)` for a known path and `paths(type == "boolean")` for paths to all nested booleans
-- Pass a path array to `getpath` or `setpath`. Array indices are numbers and object keys are strings
-- Use `walk(f)` for a bottom-up transformation when the same rule applies at every depth
-
-## [06]-[REDUCTIONS]
-
-For a stream of nonoverlapping pages from one run, count stored events by phase with one accumulator. Invoke jq with `-n` so `inputs` sees the first page too.
+Refuse a document before the first result leaves. jq writes each result as it goes, and a later error cannot take it back.
 
 ```bash
-jq -n '
-    reduce (inputs | .events[].phase.status) as $status ({}; .[$status] += 1)
-'
+jq -r '
+    (select($ENV.TAG != "v\(.version)") | error("tag \($ENV.TAG) names another version than \(.version)")),
+    "name=\(.name)",
+    "version=\(.version)"
+' package.json >>"$GITHUB_OUTPUT"
 ```
 
-Each update receives the running counts as `.`. For a new status, `.[$status]` returns `null`. Since `null` is the identity for `+`, the count starts at 1. With no input, `reduce` returns the initial object. Counts include every event for a resource across all attempts.
+`select` lets the document through to `error` when the tag differs and yields nothing when it fits. Only then do the other lines follow.
 
-- Use `foreach stream as $item (initial; update; extract)` for running results. Emit one accumulator from each update
-- Use `add(generator)` for a sum, concatenation or merge. An empty generator gives `null`. Seed a numeric sum with `add(0, generator)`
-- Use `group_by(.attempt, .address)` to collect rows by both keys. The result follows key order
-- Use `max_by(.sequence)` within a group to select its latest event. Decide ties explicitly when the ordering key can repeat
-- Keep the environment and run ID with the sequence when merging runs. Resumption continues the sequence across attempts
+| [INDEX] | [STATUS] | [MEANING]                                    |
+| :-----: | :------: | :------------------------------------------- |
+|  [01]   |   `0`    | Filter ran, also without any input or result |
+|  [02]   |   `1`    | With `-e`, last result was `false` or `null` |
+|  [03]   |   `2`    | Wrong option or unreadable file              |
+|  [04]   |   `3`    | Filter does not compile                      |
+|  [05]   |   `4`    | With `-e`, no result                         |
+|  [06]   |   `5`    | Uncaught `error` or input that is no JSON    |
 
-For repeated lookups, [`INDEX` and `JOIN`](https://github.com/jqlang/jq/blob/jq-1.8.1/src/builtin.jq) differ in how they handle keys. `INDEX` converts keys to strings and keeps the last row for each key. `JOIN` uses the key as supplied. Convert a numeric sequence with `tostring` at lookup.
+- Read a required field with `jq -er .id`. Without `-e`, a missing field prints the text `null` and an empty input prints nothing, both with status 0
+- Behind `curl`, set `pipefail`. Otherwise a failed request looks like an empty document
+- Name the subject in `error("app \(.name) has no port")`. The message is all a reader of the log gets
+- Put `try` around one item, `map(try read catch {error: .})`. Around the whole list it ends at the first failure
+- Exit with a number the caller knows through `halt_error(65)`, which prints its input to standard error
 
-Pass a JSON array of sequence numbers with `--argjson sequences "$sequences"`. The filter emits one object per requested sequence in order, including repeats. A sequence outside this page gives `null` for `event`.
+## [06]-[OUTPUT]
 
-```jq
-INDEX(.events[]; .sequence) as $events
-| JOIN($events; $sequences[]; tostring; {sequence: .[0], event: .[1]})
-```
+Choose the output by what the next reader can split without guessing.
 
-Pass a cursor through unchanged. When [`have_literal_numbers`](https://jqlang.org/manual/v1.8/#have_literal_numbers) returns true, the jq build can preserve the digits of an input integer until arithmetic converts it to a double. Rounding can give distinct sequence numbers the same lookup key.
+| [INDEX] | [READER]                     | [FORM]                                                                      |
+| :-----: | :--------------------------- | :-------------------------------------------------------------------------- |
+|  [01]   | One variable                 | `id=$(jq -er .id <file)`                                                    |
+|  [02]   | List without NUL, `lastpipe` | `jq --raw-output0 '.apps[].name' \| mapfile -d '' -t names`                 |
+|  [03]   | List without NUL, `sh`       | `jq --raw-output0 … \| xargs -0r <program> --`                              |
+|  [04]   | Variables and lists in Bash  | `words=$(jq -r '@sh "id=\(.id) names=(\(.names))"' <file) && eval "$words"` |
+|  [05]   | `$GITHUB_OUTPUT`             | `"matrix=\({include: .} \| tojson)"` with `-r`                              |
+|  [06]   | One document per line        | `-c`                                                                        |
+|  [07]   | Query of a URL               | `"\($url)?audience=\($audience \| @uri)"`                                   |
 
-## [07]-[INPUT_AND_OUTPUT]
+- Leave `@tsv` to programs that decode it. `read` in shell leaves the escapes `\t` and `\n` in the text
+- Print everything a step needs from one run of jq. A second run parses the same document again
 
-jq normally parses one JSON value at a time and applies the filter to each. Use `-s` when the operation needs all inputs as an array. To process a single large document incrementally, `--stream` emits path and leaf pairs and path-only closing events. Empty containers count as leaves. With `--stream-errors`, handle parse errors as separate message and path pairs.
+## [07]-[SMELLS]
 
-- Use `--arg` for strings and `--argjson` for JSON values. Access all named arguments through `$ARGS.named`
-- Use `--rawfile` for a file's text and `--slurpfile` for an array of its JSON documents
-- Use `-c` for one JSON value per line. With `-r`, jq writes embedded newlines as line breaks
-- Use `--raw-output0` for NUL-delimited strings. jq refuses a string containing NUL in that mode
-- Use `@csv` or `@tsv` on arrays of fields with `-r`. Use `--unbuffered` when a reader needs each result immediately
-
-## [08]-[FAILURES]
-
-Scope `try expression catch handler` to the operation that can fail. Inside `catch`, `.` is the error. Bind the source identity before `try` if the handler needs it. A handler around a whole generator ends that generator at its first error. Put the handler inside the traversal to continue with the next independent item.
-
-Use `error(value)` for a failure the caller can handle and `error` to rethrow the current error. At a program entry, `halt_error(code)` writes its input to standard error without adding a newline and exits with the chosen code.
-
-On normal completion, `jq -e` uses the last output. It exits with 1 for `false` or `null`, 4 when no result was produced and 0 for any other value. Use a single predicate over the intended scope when the caller needs one decision. An earlier result can reach the reader before a later parse or evaluation failure.
+| [INDEX] | [SMELL]                                                       | [REBUILD]                                        |
+| :-----: | :------------------------------------------------------------ | :----------------------------------------------- |
+|  [01]   | Tables with the same keys side by side                        | One table whose rows hold every fact of a key    |
+|  [02]   | `{…}[$key]` without an answer for a miss                      | `// error(…)`, or `// ""` where absence is valid |
+|  [03]   | `with_entries(select($name != ""))` over a constant condition | Part added under the condition                   |
+|  [04]   | `split("-")` and positions                                    | `capture` with names                             |
+|  [05]   | Filter in double quotes, with values of the shell inside      | Single quotes, `--arg`, `$ENV` or `getpath`      |
+|  [06]   | Token passed with `--arg`                                     | `$ENV.TOKEN`                                     |
+|  [07]   | `if … then … else empty end`, `else . end`                    | `select(…) \| …`, `select(…) \|= …`              |
+|  [08]   | `.[] \| select(.id == $id)` for each of many IDs              | `INDEX(.id)` once                                |
+|  [09]   | `[f] \| length > 0`                                           | `isempty(f) \| not`                              |
+|  [10]   | One jq process per field, or per turn of a loop               | One filter over the stream, one output           |
+|  [11]   | JSON written with `printf` or a here-document                 | `jq -n` with arguments                           |
+|  [12]   | `2>/dev/null \|\| true` behind a filter                       | `?` or `//` at the one field that can be absent  |

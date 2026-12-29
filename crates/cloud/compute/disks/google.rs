@@ -1,14 +1,14 @@
-use core::num::NonZero;
+use core::{future::ready, num::NonZero};
 
 use async_trait::async_trait;
 use google_cloud_compute_v1::model::{self, AttachedDisk, DisksResizeRequest, RegionDisksResizeRequest, disk, disks, image, instances, region_disks, snapshot};
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{self, Native, Path, current, last, marks, resource_path, zone_of};
+use zirbana_accounts::compute_engine::{self, NAME_PREFIX, Native, Path, current, last, marks, resource_path, zone_of};
 use zirbana_accounts::google::{Mutation, Project};
-use zirbana_accounts::{Discovery, Kind, Location, Lookup, Observation, Operation, ProviderError, Refusal, Submission};
+use zirbana_accounts::{Discovery, Kind, Location, Lookup, Observation, Operation, ProviderError, Refusal, Submission, observed_with};
 
-use super::{Change, Disk, DiskKind, Image, Request, Snapshot, bytes, require_stopped_machine};
-use crate::machines::google::{InstanceLookup, PROVIDER};
+use super::{Attachment, Change, Disk, DiskKind, GuestDevice, Image, Request, Snapshot, bytes, require_stopped_machine};
+use crate::machines::google::{Instances, PROVIDER};
 use crate::{hardware::architecture, machines::Machine};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -19,13 +19,20 @@ use crate::{hardware::architecture, machines::Machine};
 impl Kind<Project> for Disk {
     type Native = model::Disk;
 
-    const ENDPOINT: &'static str = "resource";
+    const ENDPOINT: &'static str = NAME_PREFIX;
 
-    fn discover<'scope>(project: &'scope Project, lookup: Option<Lookup<'_>>) -> Discovery<'scope, Self> {
-        InstanceLookup::discover(<Self as Kind<Project>>::rows(project, lookup), move |native, instances| observed(project, native, instances))
+    async fn observe(project: &Project, native: model::Disk) -> Result<Observation<Self>, ProviderError> {
+        let instances = Instances::read(project, native.users.clone()).await?;
+        observed(project, &native, &instances)
     }
 
-    async fn observe(project: &Project, native: model::Disk) -> Result<Observation<Self>, ProviderError> { observed(project, native, InstanceLookup::direct()).await }
+    fn discover<'scope>(project: &'scope Project, lookup: Option<Lookup<'_>>) -> Discovery<'scope, Self> {
+        observed_with(
+            Self::rows(project, lookup),
+            |disks| Instances::read(project, disks.iter().flatten().flat_map(|disk| &disk.users).cloned().collect()),
+            |native, instances| ready(observed(project, &native, &instances.unwrap_or_default())),
+        )
+    }
 
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let snapshot = request.source(project).await?;
@@ -73,12 +80,14 @@ fn device<'machine>(instance: &'machine model::Instance, link: &str) -> Option<&
     instance.disks.iter().find(|held| held.source.as_deref().map(resource_path) == Some(link))?.device_name.as_deref()
 }
 
-async fn observed(project: &Project, native: model::Disk, instances: InstanceLookup) -> Result<Observation<Disk>, ProviderError> {
+fn observed(project: &Project, native: &model::Disk, instances: &Instances) -> Result<Observation<Disk>, ProviderError> {
     let link = native.self_link.as_deref().map(resource_path);
-    let attached = instances.attachments(project, &native.users, |instance| device(instance, link?).map(str::to_owned)).await?;
+    let attached = instances.attachments(project, &native.users, |instance| device(instance, link?).map(str::to_owned));
+    let guest = |name: &String| GuestDevice { links: vec![format!("/dev/disk/by-id/google-{name}").into()], .. };
+    let attached = attached.into_iter().map(|held| Attachment { device: held.interface.as_ref().map(guest), ..held }).collect();
     let count = |value: Option<i64>| value?.try_into().ok().and_then(NonZero::new);
     let kind = last(native.r#type.as_deref()).map(|kind| DiskKind { name: kind, iops: count(native.provisioned_iops), throughput: count(native.provisioned_throughput) });
-    let found = native.observation(native.status == Some(disk::Status::Ready), Disk { bytes: bytes(native.size_gb), kind, attached })?;
+    let found = native.observation(native.status == Some(disk::Status::Ready), Disk { bytes: bytes(native.size_gb), kind, attached, default_interface: native.name.clone() })?;
     Ok(Observation {
         location: Location { region: found.location.region.or_else(|| last(native.region.as_deref())), ..found.location },
         failure: (native.status == Some(disk::Status::Failed)).then(|| "creating the Compute Engine disk failed".to_owned()),
@@ -102,7 +111,7 @@ pub(crate) fn performance(zone: &str, kind: Option<&DiskKind>) -> (Option<String
 impl Kind<Project> for Snapshot {
     type Native = model::Snapshot;
 
-    const ENDPOINT: &'static str = "resource";
+    const ENDPOINT: &'static str = NAME_PREFIX;
 
     async fn create(project: &Project, disk: &Observation<Disk>, owner: Uuid) -> Result<Submission, ProviderError> {
         let snapshot = model::Snapshot::new().set_source_disk(source(project, &disk.location, &disk.identity.id)?).set_labels(marks(owner));
@@ -124,7 +133,7 @@ impl Kind<Project> for Snapshot {
 impl Kind<Project> for Image {
     type Native = model::Image;
 
-    const ENDPOINT: &'static str = "resource";
+    const ENDPOINT: &'static str = NAME_PREFIX;
 
     async fn create(project: &Project, machine: &Observation<Machine>, owner: Uuid) -> Result<Submission, ProviderError> {
         require_stopped_machine(machine, PROVIDER)?;

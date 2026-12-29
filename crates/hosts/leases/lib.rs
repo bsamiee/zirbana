@@ -1,11 +1,11 @@
-#![feature(default_field_values, error_reporter, nonpoison_mutex, sync_nonpoison)]
+#![feature(error_reporter, nonpoison_mutex, sync_nonpoison)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod client;
 pub mod endpoint;
 mod errors;
-mod lease;
+pub mod pool;
 mod protocol;
 pub mod server;
 
@@ -13,4 +13,6 @@ pub mod server;
 
 pub use client::Client;
 pub use errors::{LeaseError, Refusal};
-pub use lease::{Handle, Isolation, Lease, LeaseKey, LeaseRequest, LeaseState, ReleaseMode, Status};
+pub use pool::{Member, Pool};
+pub use protocol::{Handle, Lease};
+pub use server::Broker;

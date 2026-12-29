@@ -1,6 +1,7 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod decoding;
+pub mod packages;
 pub mod places;
 pub mod samples;
 

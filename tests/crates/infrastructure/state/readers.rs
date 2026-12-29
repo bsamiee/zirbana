@@ -8,7 +8,7 @@ use rstest::rstest;
 use secrecy::ExposeSecret;
 use tokio::time::sleep;
 use zirbana_faults::{Fault, interleaved, order, paused, sweep};
-use zirbana_state::{Environment, Readers, Scope, StateFailure, StateKey, Store};
+use zirbana_state::{Environment, Scope, Sealed, StateFailure, StateKey, Store};
 use zirbana_state_tests::{Memory, holder, over};
 
 use crate::{entries, key, object_count};
@@ -20,8 +20,6 @@ const PLAINTEXT: &str = "correct horse";
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn encrypted(memory: &Memory, key: &Arc<StateKey>) -> Environment { Environment { key: Some(Arc::clone(key)), ..over(memory.clone()) } }
-
-fn shared_readers(ann: &StateKey, bob: &StateKey) -> Result<Readers, StateFailure> { format!("{}{}", ann.readers(), bob.readers()).parse() }
 
 async fn plaintext_objects(memory: &Memory) -> Result<Vec<Path>, StateFailure> {
     let read = async |path: Path| {
@@ -37,11 +35,29 @@ async fn plaintext_objects(memory: &Memory) -> Result<Vec<Path>, StateFailure> {
 #[test]
 fn only_named_readers_can_open_a_sealed_plan() -> Result<(), StateFailure> {
     let (ann, bob, eve) = (key()?, key()?, key()?);
-    let plan = shared_readers(&ann, &bob)?.seal(b"reviewed plan")?;
+    let plan = (ann.readers() | bob.readers()).seal(b"reviewed plan")?;
     for reader in [&ann, &bob] {
         assert_eq!(reader.open(&plan)?.expose_secret(), b"reviewed plan");
     }
     assert_matches!(eve.open(&plan), Err(StateFailure::Key { .. }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_value_in_open_state_has_readers_of_its_own() -> Result<(), StateFailure> {
+    let (memory, ann, bob, eve) = (Memory::default(), key()?, key()?, key()?);
+    let exchange = over(memory.clone());
+    let claim = exchange.claim::<String, Sealed<String>>(Scope::write(["bob"]), &holder("ann")).await?;
+    claim.set("bob".into(), Some(Sealed::new(&PLAINTEXT.to_owned(), Some(ann.readers() | bob.readers()))?)).await?;
+    claim.release().await?;
+    assert_eq!(plaintext_objects(&memory).await?, [], "nobody else reads it from the store");
+    let state = exchange.inspect::<String, Sealed<String>>().await?.state;
+    let sealed = state.get(&"bob".to_owned()).ok_or_else(|| StateFailure::conflict(&exchange, "lost the value"))?;
+    assert_eq!((sealed.open(Some(&ann))?.as_str(), sealed.open(Some(&bob))?.as_str()), (PLAINTEXT, PLAINTEXT));
+    for stranger in [Some(&*eve), None] {
+        assert_matches!(sealed.open(stranger), Err(StateFailure::Key { .. }));
+    }
+    assert_eq!(Sealed::new(&PLAINTEXT.to_owned(), None)?.open(None)?, PLAINTEXT, "a store without a key");
     Ok(())
 }
 
@@ -51,7 +67,7 @@ async fn a_remaining_reader_can_retry_an_interrupted_revocation(
     #[values(Fault::Unsent, Fault::Unanswered, Fault::Dropped, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault,
 ) -> Result<(), Box<dyn Error>> {
     let (ann, bob) = (key()?, key()?);
-    let readers = shared_readers(&ann, &bob)?;
+    let readers = ann.readers() | bob.readers();
     sweep(fault, 1, async |line| {
         let memory = Memory::default();
         let owner = encrypted(&memory, &ann);
@@ -133,7 +149,7 @@ async fn transferred_state_inherits_readers_from_the_destination_store(
     #[values(Fault::Unanswered, Fault::KilledBefore, Fault::KilledAfter)] fault: Fault,
 ) -> Result<(), Box<dyn Error>> {
     let (ann, bob) = (key()?, key()?);
-    let readers = shared_readers(&ann, &bob)?;
+    let readers = ann.readers() | bob.readers();
     sweep(fault, 1, async |line| {
         let (memory, plain) = (Memory::default(), over(Memory::default()));
         let staging = Environment { root: Path::from("shop/staging"), ..encrypted(&memory, &ann) };
@@ -158,7 +174,7 @@ async fn transferred_state_inherits_readers_from_the_destination_store(
 async fn new_environments_inherit_readers_only_from_accessible_environments() -> Result<(), StateFailure> {
     let (memory, ann, bob, eve) = (Memory::default(), key()?, key()?, key()?);
     let named = |name: &str, key: &Arc<StateKey>| Environment { root: Path::from("shop").join(name), ..encrypted(&memory, key) };
-    let readers = shared_readers(&ann, &bob)?;
+    let readers = ann.readers() | bob.readers();
     assert_matches!(named("staging", &ann).share::<String, String>(bob.readers(), &holder("ann")).await, Err(StateFailure::Key { .. }), "a reader cannot lock itself out");
     named("staging", &ann).share::<String, String>(&readers, &holder("ann")).await?;
     for (name, opened, expected) in [("production", &bob, &readers), ("preview", &eve, eve.readers())] {

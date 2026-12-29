@@ -3,7 +3,6 @@ use zirbana_deployment::DeploymentError;
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod interruption;
-mod readiness;
 mod services;
 mod session;
 mod stores;

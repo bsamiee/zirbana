@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
-use zirbana::daemon::{BACKUP, BACKUP_PRUNE, COLLECTOR, OUTBOX_RELAY};
+use zirbana::daemon::{BACKUP, BACKUP_PRUNE, BACKUP_SANITIZED, COLLECTOR, OUTBOX_RELAY};
 use zirbana::environment::ArchiveDeletion;
 use zirbana::machine::assets::SnapshotSource;
 use zirbana::names::Name;
@@ -12,7 +12,7 @@ use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::Route;
 use zirbana::telemetry::Collection;
 use zirbana::volume::MountPath;
-use zirbana_accounts::Recorded;
+use zirbana_accounts::ObjectReference;
 use zirbana_placement::services::{DeliveryMode, MessageBinding};
 use zirbana_provisioning::record::Request;
 use zirbana_state::{Scope, StateFailure};
@@ -20,15 +20,13 @@ use zirbana_state::{Scope, StateFailure};
 use super::{CONTAINERS, Committed, DeploymentIdentity, ReviewedRelease, Snapshot};
 use crate::application::task::{ATTEMPT, Attempt, TaskRun};
 use crate::changes::takes_object;
-use crate::continuity::{
-    DataRestoration,
-    data::Resume,
-    lost_machine::Lost,
-    service_restore::{Recovery, Restoration},
-};
-use crate::ingress::{Publication, ROUTES, dns};
-use crate::release::{Contents, RELEASE, Running};
-use crate::storage::{ATTACHMENT, Attached, Departure};
+use crate::continuity::copies::{self, Load};
+use crate::continuity::lost_machine::Lost;
+use crate::continuity::recovery::{Restoration, exchange::Progress};
+use crate::development::checkouts::Checkout;
+use crate::machines::storage::attachments::{ATTACHMENT, Attached, Departure};
+use crate::network::ingress::{Publication, ROUTES, dns};
+use crate::state::release::{Contents, RELEASE, Running};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -98,8 +96,18 @@ impl Snapshot {
             ssh_keys: rekey(self.ssh_keys, machine)?,
             volumes: self.volumes.renamed(renames)?,
             archive_owners,
-            services: crate::record::Record { instances: self.services.instances.renamed(renames) },
+            grants: rekey(self.grants, |object| object.renamed(renames))?,
+            announced: rekey(self.announced, |owner| owner.renamed(renames))?,
+            services: crate::state::record::Record { instances: self.services.instances.renamed(renames) },
             declared: self.declared.renamed(renames),
+            checkout: self
+                .checkout
+                .map(|held| {
+                    let [ports, container_ports] = [held.ports, held.container_ports].map(|ports| rekey(ports, |address| address.renamed(renames)));
+                    Ok::<_, StateFailure>(Checkout { ports: ports?, container_ports: container_ports?, ..held })
+                })
+                .transpose()?,
+            copy: self.copy.map(|copy| copy.renamed(renames)).transpose()?,
             pending: remap(self.pending, |address, release| Ok((address.renamed(renames), release.renamed(renames))))?,
             releases,
             changed_by: rekey(self.changed_by, |address| address.renamed(renames))?,
@@ -120,22 +128,23 @@ fn request(address: &Address, mut request: Request<Address>, renames: &Renames) 
         .filter(|from| takes_object(address, from))
         .filter_map(|from| {
             let key = from.to_string();
-            Recorded::deserialize(request.inputs.values.get(&key)?).ok()?;
+            ObjectReference::deserialize(request.inputs.values.get(&key)?).ok()?;
             Some((key, renames.current(from).to_string()))
         })
         .collect::<BTreeMap<_, _>>();
     request.inputs.values = rekey(request.inputs.values, |key| objects.get(&key).cloned().unwrap_or(key))?;
     request.dependencies = request.dependencies.renamed(renames);
+    request.references = request.references.renamed(renames);
     request.scope = request.scope.map(|scope| match address.root() {
         Segment::Machine(machine) if machine.as_ref() == scope.as_str() => renames.name::<{ Kind::Machine }>(machine.clone()).to_string(),
         _ => scope,
     });
     let receipt = request.receipt.as_mut();
-    let mut outputs = request.outcome.as_mut().and_then(|outcome| outcome.as_mut().ok());
+    let mut outputs = request.outcome.as_mut().and_then(|outcome| outcome.result.as_mut().ok());
     let placed = matches!(address.segments(), [Segment::Container(_)] | [Segment::Instance(_), Segment::Runtime] | [Segment::App(_), Segment::Process(_)]);
     let containers = outputs.as_mut().filter(|_| placed).and_then(|held| held.values.get_mut(CONTAINERS));
     translate(containers, |on: BTreeMap<Name, BTreeMap<String, String>>| rekey(on, |machine| renames.name::<{ Kind::Machine }>(machine)))?;
-    outputs.as_deref_mut().map(|held| crate::workloads::rename_registrations(address, held, renames)).transpose()?;
+    outputs.as_deref_mut().map(|held| crate::application::workloads::rename_registrations(address, held, renames)).transpose()?;
     let output = |name: &str| outputs.and_then(|held| held.values.get_mut(name));
     match address.segments() {
         [Segment::App(_), Segment::Release] => {
@@ -165,15 +174,11 @@ fn request(address: &Address, mut request: Request<Address>, renames: &Renames) 
         [Segment::Backup, Segment::Machine(_)] => translate(Some(&mut request.work), |lost: Lost| lost.renamed(renames))?,
         [Segment::Backup, Segment::Snapshot(_)] => {
             reference::<Restoration>(Some(&mut request.work), renames)?;
-            translate(receipt, |state: Recovery| state.renamed(renames))?;
+            translate(receipt, |progress: Progress| progress.renamed(renames))?;
         }
-        [Segment::Backup, Segment::Snapshot(_), Segment::Backup] => {
-            reference::<DataRestoration>(Some(&mut request.work), renames)?;
-            translate(receipt, |state: Resume| state.renamed(renames))?;
-        }
-        [Segment::Backup, Segment::Snapshot(_), Segment::Backup, Segment::Runtime, Segment::Backup] => {
-            reference::<DataRestoration>(Some(&mut request.work), renames)?;
-            reference::<BTreeSet<Address>>(receipt, renames)?;
+        [Segment::Backup, Segment::Order(_)] => {
+            translate(Some(&mut request.work), |load: Load| load.renamed(renames))?;
+            translate(receipt, |progress: copies::Progress| progress.renamed(renames))?;
         }
         _ => work(address, &mut request.work, renames)?,
     }
@@ -204,6 +209,7 @@ fn work(address: &Address, work: &mut Value, renames: &Renames) -> Result<(), St
                         .collect())
                 }),
                 BACKUP_PRUNE => reference::<ArchiveDeletion>(stated.get_mut("deletion"), renames),
+                BACKUP_SANITIZED => reference::<Vec<Address>>(stated.get_mut("resources"), renames),
                 COLLECTOR => reference::<Collection>(stated.get_mut("collection"), renames),
                 _ => Ok(()),
             };

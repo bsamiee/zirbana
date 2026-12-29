@@ -1,102 +1,157 @@
-use core::time::Duration;
+use core::{iter, time::Duration};
 use std::collections::BTreeSet;
+use std::error::Report;
+use std::ffi::OsStr;
 
 use backon::{ExponentialBuilder, Retryable};
+use itertools::{Either, Itertools};
+use strum::VariantNames;
+use tokio::time::timeout;
+use zirbana_terminal::process::ExitStatus;
 
 use crate::commands::{Privilege, shell};
 use crate::errors::MachineError;
 use crate::machine::Machine;
 
-// --- [VALUES] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
-const MANAGER: &str = "manager=$(command -v apt-get || command -v dnf || command -v yum || command -v apk || command -v zypper || command -v pacman)";
+#[derive(Debug, Clone, Copy, strum::EnumString, VariantNames)]
+#[strum(serialize_all = "kebab-case")]
+enum PackageManager {
+    AptGet,
+    Dnf,
+    Apk,
+    Zypper,
+    Pacman,
+}
 
-pub(super) const PACKAGE_QUERY: &str = r#"
-    export LC_ALL=C
-    query() {
-        missing=$1; shift
-        status=0; found=$("$@" 2>&1) || status=$?
-        case "$status:$found" in
-            0:*) return 0;;
-            "1:$missing") return 1;;
-            *) printf '%s\n' "$found" >&2; return 2;;
-        esac
+struct Commands {
+    list: &'static [&'static str],
+    install: &'static [&'static str],
+    remove: &'static [&'static str],
+}
+
+impl PackageManager {
+    const fn commands(self) -> Commands {
+        match self {
+            Self::AptGet => Commands {
+                list: &["dpkg-query", "--show", r"--showformat=${db:Status-Status}\t${Package}\n"],
+                install: &["sh", "-c", r#"apt-get update -qq || :; exec apt-get --no-remove install -y -qq -- "$@""#, "sh"],
+                remove: &["apt-get", "remove", "-y", "-qq", "--"],
+            },
+            Self::Dnf => Commands {
+                list: &["rpm", "--query", "--all", r"--queryformat=%{NAME}\n%{NAME}.%{ARCH}\n"],
+                install: &["dnf", "--setopt=exit_on_lock=True", "install", "-y", "-q", "--"],
+                remove: &["dnf", "--setopt=exit_on_lock=True", "remove", "-y", "-q", "--"],
+            },
+            Self::Apk => Commands { list: &["apk", "info"], install: &["apk", "add", "--no-cache", "--"], remove: &["apk", "del", "--"] },
+            Self::Zypper => Commands {
+                list: &["rpm", "--query", "--all", r"--queryformat=%{NAME}\n%{NAME}.%{ARCH}\n"],
+                install: &["zypper", "--non-interactive", "install", "--"],
+                remove: &["zypper", "--non-interactive", "remove", "--"],
+            },
+            Self::Pacman => Commands { list: &["pacman", "--query", "--quiet"], install: &["pacman", "--noconfirm", "--needed", "--sync", "--"], remove: &["pacman", "--noconfirm", "--remove", "--"] },
+        }
     }
-    case ${manager##*/} in
-        apt-get|apt)
-            packages=$(dpkg-query -W -f='${db:Status-Status} ${Package}\n') || exit
-            installed() { printf '%s\n' "$packages" | grep -Fx "installed $1" >/dev/null; };;
-        dnf|yum|zypper) installed() { query "package $1 is not installed" rpm -q -- "$1"; };;
-        apk) installed() { query '' apk info --installed -- "$1"; };;
-        pacman) installed() { query "error: package '$1' was not found" pacman -Q -- "$1"; };;
-        *) printf 'no supported package manager for %s\n' "$*" >&2; exit 127;;
-    esac"#;
+}
+
+pub(crate) struct Packages {
+    commands: Commands,
+    installed: BTreeSet<String>,
+    incomplete: BTreeSet<String>,
+}
+
+impl Packages {
+    pub(crate) async fn observe(machine: &Machine) -> Result<Self, MachineError> {
+        const FIND: &str = r#"for program do command -v -- "$program" >/dev/null || continue; printf %s "$program"; break; done"#;
+        let program = machine.exec(shell(FIND, PackageManager::VARIANTS), &[], Privilege::Root).await?;
+        let manager = str::from_utf8(&program).ok().and_then(|program| program.parse::<PackageManager>().ok());
+        let commands = manager.ok_or_else(|| machine.failed(format!("manage packages without one of {}", PackageManager::VARIANTS.iter().format(", ")), None))?.commands();
+        let packages = machine.exec(shell(r#"exec "$@""#, commands.list), &[], Privilege::Root).await?;
+        let packages = str::from_utf8(&packages).map_err(|source| machine.malformed("list of packages", Some(source.into())))?;
+        let present = packages.lines().map(|line| line.split_once('\t').unwrap_or(("installed", line))).filter(|(state, _)| !matches!(*state, "not-installed" | "config-files"));
+        let (installed, incomplete) = present.partition_map(|(state, package)| match state {
+            "installed" => Either::Left(package.to_owned()),
+            _ => Either::Right(package.to_owned()),
+        });
+        Ok(Self { commands, installed, incomplete })
+    }
+
+    pub(crate) fn present<'name>(&self, packages: impl IntoIterator<Item = &'name str>) -> impl Iterator<Item = &'name str> {
+        packages.into_iter().filter(|package| self.installed.contains(*package) || self.incomplete.contains(*package))
+    }
+
+    fn missing<'name>(&self, packages: &[&'name str]) -> impl Iterator<Item = &'name str> { packages.iter().copied().filter(|package| !self.installed.contains(*package)) }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Machine {
     pub async fn ensure_program(&self, program: &str, package: &str, within: Duration) -> Result<(), MachineError> {
-        const FIND: &str = r#"found=$(command -v -- "$1") && test "$(basename -- "$(readlink -f -- "$found")")" != busybox && echo "$found""#;
+        const FIND: &str = r#"program=$(command -v -- "$1") && test "$(basename -- "$(readlink -f -- "$program")")" != busybox"#;
         let find = async || self.run(shell(FIND, [program]), &[], Privilege::User).await;
-        if find().await?.stdout.is_empty() {
-            self.ensure_packages(&[package], within).await?;
-            self.require_success(find().await?, || format!("find `{program}` of the package `{package}`"))?;
-        }
-        Ok(())
-    }
-
-    pub async fn installed_packages(&self, packages: &[&str]) -> Result<BTreeSet<String>, MachineError> {
-        const READ: &str = r#"
-            for package do
-                installed "$package" && printf '%s\0' "$package" || case $? in 1) ;; *) exit 2;; esac
-            done"#;
-        match packages {
-            [] => Ok(BTreeSet::new()),
-            packages => {
-                let reply = self.exec(shell(&format!("{MANAGER}\n{PACKAGE_QUERY}\n{READ}"), packages), &[], Privilege::Root).await?;
-                self.nul_records::<1>("installed packages", &reply)?
-                    .into_iter()
-                    .map(|[name]| str::from_utf8(name).map(str::to_owned).map_err(|source| self.malformed("package name", Some(source.into()))))
-                    .collect()
+        match find().await?.status {
+            ExitStatus::Exited(0) => Ok(()),
+            ExitStatus::Exited(_) | ExitStatus::Signalled(_) => {
+                self.ensure_packages(&[package], within).await?;
+                self.require_success(find().await?, || format!("find `{program}` of the package `{package}`")).map(drop)
             }
         }
     }
 
-    pub async fn ensure_packages(&self, packages: &[&str], within: Duration) -> Result<(), MachineError> {
-        const INSTALL: &str = r#"
-            for package do
-                installed "$package" || case $? in 1) set -- "$@" "$package";; *) exit 2;; esac
-                shift
-            done
-            test "$#" -gt 0 || exit 0
-            case ${manager##*/} in
-                apt-get)
-                    apt-get update -qq || :
-                    exec apt-get --no-remove install -y -qq -- "$@";;
-                dnf|yum) exec "$manager" --setopt=exit_on_lock=True install -y -q -- "$@";;
-                apk) exec apk add --no-cache -- "$@";;
-                zypper) exec zypper --non-interactive install -- "$@";;
-                pacman) exec pacman --noconfirm --needed -S -- "$@";;
-            esac"#;
+    pub async fn installed_packages(&self, packages: &[&str]) -> Result<BTreeSet<String>, MachineError> {
         match packages {
-            [] => Ok(()),
-            packages => self.change_packages(&format!("{MANAGER}\n{PACKAGE_QUERY}\n{INSTALL}"), packages, &[], within).await,
+            [] => Ok(BTreeSet::new()),
+            packages => Packages::observe(self).await.map(|observed| packages.iter().filter_map(|package| observed.installed.get(*package).cloned()).collect()),
         }
     }
 
-    pub(crate) async fn change_packages(&self, script: &str, arguments: &[&str], input: &[u8], within: Duration) -> Result<(), MachineError> {
-        const RESUME: &str = r#"
+    pub async fn ensure_packages(&self, packages: &[&str], within: Duration) -> Result<(), MachineError> {
+        let install = async || {
+            let observed = Packages::observe(self).await?;
+            self.change_packages(observed.commands.install, observed.missing(packages)).await
+        };
+        match packages {
+            [] => Ok(()),
+            _ => self.wait_for_package_manager(install, within).await,
+        }
+    }
+
+    pub(crate) async fn remove_packages(&self, packages: &[&str], within: Duration) -> Result<(), MachineError> {
+        let remove = async || {
+            let observed = Packages::observe(self).await?;
+            self.change_packages(observed.commands.remove, observed.present(packages.iter().copied())).await
+        };
+        self.wait_for_package_manager(remove, within).await
+    }
+
+    async fn change_packages<'name>(&self, command: &[&'name str], packages: impl Iterator<Item = &'name str>) -> Result<(), MachineError> {
+        match packages.collect::<Vec<_>>().as_slice() {
+            [] => Ok(()),
+            packages => self.run_package_command(iter::chain(command, packages), &[]).await,
+        }
+    }
+
+    pub(crate) async fn run_package_command(&self, command: impl IntoIterator<Item: AsRef<OsStr>>, input: &[u8]) -> Result<(), MachineError> {
+        const CHANGE: &str = r#"
             export DEBIAN_FRONTEND=noninteractive
-            test -z "$(ls /var/lib/dpkg/updates 2>/dev/null)" || dpkg --configure -a </dev/null || exit"#;
-        let command = shell(&format!("{RESUME}\n{script}"), arguments);
-        let change = || self.exec(&command, input, Privilege::Root);
-        let pauses = ExponentialBuilder::default().with_jitter().with_max_delay(Duration::from_secs(10)).without_max_times().with_total_delay(Some(within));
-        change.retry(pauses).when(is_locked).await.map(drop)
+            test -z "$(ls /var/lib/dpkg/updates 2>/dev/null)" || dpkg --configure -a </dev/null || exit
+            exec "$@""#;
+        self.exec(shell(CHANGE, command), input, Privilege::Root).await.map(drop)
+    }
+
+    pub(crate) async fn wait_for_package_manager(&self, change: impl AsyncFn() -> Result<(), MachineError>, within: Duration) -> Result<(), MachineError> {
+        let mut lock = None;
+        let pauses = ExponentialBuilder::default().with_jitter().with_max_delay(Duration::from_secs(10)).without_max_times();
+        let changing = (|| change()).retry(pauses).when(is_locked).notify(|failure, _| lock = Some(Report::new(failure).to_string()));
+        let changed = timeout(within, changing).await;
+        let expired = |_| MachineError::Timeout { host: self.host().into_owned(), operation: iter::chain(["a package change".to_owned()], lock).join(" after ") };
+        changed.map_err(expired).flatten()
     }
 }
 
 fn is_locked(failure: &MachineError) -> bool {
-    const HELD: [&str; 6] =
+    const LOCKED: [&str; 6] =
         ["E: Could not get lock ", "locked by another process", " already locked by ", "Failed to obtain rpm transaction lock", "nable to lock database", "System management is locked by "];
-    matches!(failure, MachineError::Command { source, .. } if HELD.iter().any(|held| source.diagnostic.contains(held)))
+    matches!(failure, MachineError::Command { source, .. } if LOCKED.iter().any(|message| source.diagnostic.contains(message)))
 }

@@ -1,0 +1,26 @@
+[package]
+name = "zirbana-postgres-tests"
+version.workspace = true
+edition.workspace = true
+description = "PostgreSQL servers for tests, shared by a run or of a case's own"
+publish = false
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[dependencies]
+bollard.workspace = true
+secrecy.workspace = true
+sqlx = { workspace = true, features = ["postgres"] }
+tokio = { workspace = true, features = ["time"] }
+uuid = { workspace = true, features = ["v4"] }
+zirbana-docker.workspace = true
+zirbana-docker-tests.workspace = true
+zirbana-postgres = { workspace = true, features = ["docker"] }
+zirbana-registry.workspace = true
+
+[lints]
+workspace = true

@@ -7,9 +7,9 @@ use prost::{DecodeError, Message};
 use regex::{Captures, Regex};
 use serde_json::{Value, json};
 
-use crate::Protocol;
-use crate::otlp::{ExportResponse, PartialSuccess, read_json};
-use crate::signals::{Batch, Signal, excerpt};
+use crate::protocol::encoding::{excerpt, read_json};
+use crate::protocol::messages::{ExportResponse, PartialSuccess};
+use crate::{Batch, Protocol, Signal};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 

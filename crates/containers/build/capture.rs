@@ -1,29 +1,26 @@
 use core::{fmt, iter, ptr};
-use std::{
-    collections::BTreeMap,
-    io,
-    path::{Path, PathBuf},
-};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
 
-use bollard::query_parameters::RemoveImageOptions;
 use futures::{StreamExt, TryStreamExt, future, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, MediaType, Platform};
-use secrecy::SecretString;
-use uuid::Uuid;
-use zirbana_docker::{Docker, DockerError};
+use secrecy::SecretSlice;
+use zirbana_docker::{Docker, DockerError, progress::Observer};
 use zirbana_registry::layout::{Kind, Layer};
 use zirbana_registry::{Client, Layout, PinnedImage, RegistryError, platforms, tagged};
 
 use crate::buildkit::file_sync::FileTree;
-use crate::buildkit::{Builder, Observer};
+use crate::buildkit::{Builder, Files};
 use crate::ecosystems::evaluation::Evaluation;
-use crate::ecosystems::{EcosystemError, join_within};
+use crate::ecosystems::{Application, BuildInputs, EcosystemError, Inputs, join_within};
+use crate::errors::BuildError;
+use crate::image::recipe::{DEPENDENCIES, Purpose, SOURCES, file_server};
 use crate::image::{Content, Dockerfile, DockerfileFrontend, Image, ImageDefinition, tag_with_suffix};
 use crate::source::{Snapshot, SourceError, WorkingTree};
-use crate::{errors::BuildError, image::dockerfile::Recipe};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -54,7 +51,7 @@ pub struct Build<'build> {
     pub registry: &'build Client,
     pub repository: &'build Reference,
     pub destination: Destination<'build>,
-    pub secrets: &'build BTreeMap<String, SecretString> = &BTreeMap::new(),
+    pub secrets: &'build BTreeMap<String, SecretSlice<u8>> = &BTreeMap::new(),
     pub cache: Option<&'build Reference> = None,
     pub observer: Option<Observer> = None,
 }
@@ -64,7 +61,7 @@ impl fmt::Debug for Build<'_> {
 }
 
 impl Capture {
-    fn new(definition: ImageDefinition, source: Snapshot) -> Self { Self { definition: definition.normalized(), source } }
+    pub(crate) fn new(definition: ImageDefinition, source: Snapshot) -> Self { Self { definition: ImageDefinition { tree: source.tree(), ..definition }.normalized(), source } }
 
     #[must_use]
     pub const fn definition(&self) -> &ImageDefinition { &self.definition }
@@ -78,6 +75,16 @@ impl Capture {
             Destination::Engines(engines) => Ok(self.build_in_engines(engines, &target, build).await?),
             Destination::Registry(builders) => self.build_and_publish(builders, &target, build).await,
         }
+    }
+
+    pub async fn files(&self, files: Files<'_>, build: &Build<'_>, archive: &Path) -> Result<(), BuildError> {
+        let builders = match build.destination {
+            Destination::Engines(engines) => join_results(engines.iter().map(|docker| Builder::docker(docker))).await?,
+            Destination::Registry(builders) => builders.to_vec(),
+        };
+        let context = FileTree::from_snapshot(&self.source).await?;
+        let (_, builder) = Builder::select(builders.iter().enumerate(), &self.definition)?;
+        builder.files(&self.definition.published_in(build.repository).whole(), files, &self.definition, context, build, archive).await
     }
 
     // --- [REGISTRY]
@@ -106,7 +113,7 @@ impl Capture {
 
     pub async fn fetch(registry: &Client, image: &PinnedImage) -> Result<Option<Self>, BuildError> {
         match registry.referrers(image, Some(CAPTURE_MEDIA_TYPE)).await?.first() {
-            Some(capture) => Self::unpack(registry, &image.with_digest(capture.digest().clone())?).await.map(Some),
+            Some(capture) => Self::unpack(registry, &image.with_digest(capture.digest().clone())).await.map(Some),
             None => Ok(None),
         }
     }
@@ -168,7 +175,7 @@ impl Capture {
         let held = join_results::<_, _, Vec<_>>(holding).await?;
         let platforms_built = match iter::zip(engines, &held).find_map(|(&docker, image)| Some((docker, image.clone()?))) {
             Some(holder) => vec![holder],
-            None => self.build_platforms(engines, target, build).await?,
+            None => self.build_platforms(engines, build).await?,
         };
         let recipients = iter::zip(engines, held)
             .filter_map(|(docker, image)| (!matches!(platforms_built.as_slice(), [(origin, digest)] if ptr::eq(*origin, *docker) || image.as_ref() == Some(digest))).then_some(docker))
@@ -186,20 +193,13 @@ impl Capture {
         Ok(PinnedImage::new(target, layout.digest().clone(), None))
     }
 
-    async fn build_platforms<'engines>(&self, engines: &NEVec<&'engines Docker>, target: &Reference, build: &Build<'_>) -> Result<Vec<(&'engines Docker, Digest)>, BuildError> {
+    async fn build_platforms<'engines>(&self, engines: &NEVec<&'engines Docker>, build: &Build<'_>) -> Result<Vec<(&'engines Docker, Digest)>, BuildError> {
         let builders = join_results::<_, _, Vec<_>>(engines.iter().map(|docker| Builder::docker(docker))).await?;
         let files = FileTree::from_snapshot(&self.source).await?;
         let building = self.definition.each().map(async |definition| {
             let (&docker, builder) = Builder::select(iter::zip(engines, &builders), &definition)?;
-            let (name, exported) = (definition.published_in(build.repository).whole(), tag_with_suffix(target, Uuid::new_v4().simple()).whole());
-            let digest = builder.image(&name, &exported, &definition, files.clone(), build).await?;
-            let tagged = docker.tag_image(digest.as_ref(), &name).await;
-            let removed = docker.api().remove_image(&exported, None::<RemoveImageOptions>, None).await.map_err(DockerError::from);
-            match (tagged, removed) {
-                (Err(failure), Err(cleanup)) => Err(DockerError::Cleanup { failure: Box::new(failure), cleanup: Box::new(cleanup) }),
-                (tagged, removed) => tagged.and(removed),
-            }?;
-            Ok::<_, BuildError>((docker, digest))
+            let name = definition.published_in(build.repository).whole();
+            Ok::<_, BuildError>((docker, builder.image(&name, &name, &definition, files.clone(), build).await?))
         });
         join_results(building).await
     }
@@ -210,38 +210,49 @@ impl Capture {
 impl WorkingTree {
     pub async fn capture<E>(&self, image: &Image, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Capture, E>
     where E: From<EcosystemError> + From<SourceError> {
-        let Image { content, platforms, generated, labels } = image;
-        let (arguments, secrets, output) = match content {
-            Content::Application(app) => (app.arguments.clone(), app.secrets.clone(), None),
-            Content::Files { folder, from: Some(app) } => (app.arguments.clone(), app.secrets.clone(), Some(folder.as_path())),
-            Content::Dockerfile(recipe) => (recipe.arguments.clone(), recipe.secrets.clone(), None),
-            Content::Files { from: None, .. } => Default::default(),
-        };
-        secrets.iter().try_for_each(|name| (!arguments.contains_key(name)).ok_or_else(|| EcosystemError::PublicSecret { name: name.clone() }))?;
-        let files = generated.iter().map(|(path, text)| Ok((join_within("", path)?, text.as_bytes().to_vec()))).collect::<Result<BTreeMap<_, _>, EcosystemError>>()?;
-        let capture = |source: Snapshot, dockerfile, frontend, cross| {
-            let definition = ImageDefinition { tree: source.tree(), dockerfile, frontend, arguments, secrets, labels: labels.clone(), cross, platforms: platforms.clone() };
-            Capture::new(definition, source)
-        };
-        let Recipe { dockerfile, cross, paths, placeholders } = match content {
-            Content::Files { folder, from: None } => Recipe::files(folder)?,
-            Content::Files { from: Some(application), .. } | Content::Application(application) => {
-                let inputs = application.inputs(self.manifests().await?, run).await?;
-                Recipe::application(application, inputs, self.paths(), output)?
+        let (definition, generated) = (image.definition()?, image.generated_files()?);
+        let (application, folder) = match &image.content {
+            Content::Application(application) => (application, None),
+            Content::Files { folder, from: Some(application) } => (application, Some(folder.as_path())),
+            Content::Files { folder, from: None } => {
+                let folder = join_within("", folder)?;
+                let source = self.scope(BTreeSet::from([PathBuf::from(&folder)])).await?.with_files(generated).await?;
+                return Ok(Capture::new(ImageDefinition { dockerfile: file_server(Some(&folder)), cross: true, ..definition }, source));
             }
-            Content::Dockerfile(Dockerfile { path, context, target, .. }) => {
-                let path = join_within("", path)?;
-                let (parent, filename) = path.rsplit_once('/').unwrap_or(("", &path));
-                let context = PathBuf::from(context.as_ref().map(|folder| join_within("", folder)).transpose()?.unwrap_or_else(|| parent.to_owned()));
-                files.keys().try_for_each(|name| Path::new(name).starts_with(&context).ok_or_else(|| EcosystemError::OutsideContext { path: name.into(), context: context.clone() }))?;
-                let frontend = DockerfileFrontend { filename: filename.to_owned(), context, target: target.clone() };
-                let (source, dockerfile) = self.dockerfile(path.into(), frontend.context.clone(), files).await?;
-                return Ok(capture(source, dockerfile, Some(frontend), false));
-            }
+            Content::Dockerfile(dockerfile) => return self.dockerfile_context(dockerfile, definition, generated).await.map(|(definition, source)| Capture::new(definition, source)),
         };
-        let overlay = placeholders.into_iter().map(|path| (path, vec![0xFF])).chain(files).collect();
-        let source = self.scope(paths).await?.with_files(overlay).await?;
-        Ok(capture(source, dockerfile, None, cross))
+        let inputs = application.inputs(Purpose::Release, self.manifests().await?, run).await?.serving(application, folder)?;
+        let [dependencies, sources] = self.contexts(application, &inputs, generated).await?;
+        let source = self.compose(vec![(DEPENDENCIES, dependencies), (SOURCES, sources)]).await?;
+        Ok(Capture::new(ImageDefinition { dockerfile: inputs.release(&application.ecosystem.place()?), cross: inputs.recipe.native, ..definition }, source))
+    }
+
+    pub(crate) async fn contexts(&self, application: &Application, inputs: &BuildInputs, generated: BTreeMap<String, Vec<u8>>) -> Result<[Snapshot; 2], SourceError> {
+        let located = |paths: &BTreeSet<String>| paths.iter().map(PathBuf::from).collect::<BTreeSet<_>>();
+        let Inputs { paths, texts } = &inputs.dependencies;
+        let dependencies = self.scope(located(paths)).await?.with_files(texts.clone()).await?;
+        let (paths, texts) = match (&application.command, &inputs.build) {
+            (Some(_), _) => (BTreeSet::from([PathBuf::new()]), BTreeMap::new()),
+            (None, Inputs { paths, texts }) => (&inputs.source_paths(self.paths()) | &located(paths), texts.clone()),
+        };
+        let sources = self.scope(paths).await?.with_files(texts.into_iter().chain(generated).collect()).await?;
+        Ok([dependencies, sources])
+    }
+
+    pub(crate) async fn dockerfile_context<E: From<EcosystemError> + From<SourceError>>(
+        &self,
+        dockerfile: &Dockerfile,
+        definition: ImageDefinition,
+        generated: BTreeMap<String, Vec<u8>>,
+    ) -> Result<(ImageDefinition, Snapshot), E> {
+        let Dockerfile { path, context, target, .. } = dockerfile;
+        let path = join_within("", path)?;
+        let (parent, filename) = path.rsplit_once('/').unwrap_or(("", &path));
+        let context = PathBuf::from(context.as_ref().map(|folder| join_within("", folder)).transpose()?.unwrap_or_else(|| parent.to_owned()));
+        generated.keys().try_for_each(|name| Path::new(name).starts_with(&context).ok_or_else(|| EcosystemError::OutsideContext { path: name.into(), context: context.clone() }))?;
+        let frontend = DockerfileFrontend { filename: filename.to_owned(), context, target: target.clone() };
+        let (source, dockerfile) = self.dockerfile(path.into(), frontend.context.clone(), generated).await?;
+        Ok((ImageDefinition { dockerfile, frontend: Some(frontend), ..definition }, source))
     }
 }
 

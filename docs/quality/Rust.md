@@ -42,4 +42,4 @@
 - Move blocking operations off the runtime workers
 - Reserve `get_or_try_init` for repeatable work. A failed initializer leaves the cell empty even if a remote change took effect
 
-[Ownership](API.md#03-ownership) has the rules on tasks, cancellation and release.
+[Ownership](API.md#04-ownership) has the rules on tasks, cancellation and release.

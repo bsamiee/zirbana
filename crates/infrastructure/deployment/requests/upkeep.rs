@@ -8,8 +8,8 @@ use zirbana_machine::maintenance::Resolution;
 
 use super::declared;
 use crate::DeploymentError;
+use crate::controller::upkeep::{self, MaintenanceReport};
 use crate::host::{Host, Run};
-use crate::upkeep::{MaintenanceReport, Mode};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -43,11 +43,11 @@ impl Display for MaintenanceReport {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn maintain(Maintenance { environment, completed, retry }: Maintenance, lifetime: &Run, host: &Host) -> Result<(MaintenanceReport, Option<DeploymentError>), DeploymentError> {
-    let mode = match (completed, retry) {
-        (Some(id), None) => Mode::Resolve(id, Resolution::Completed),
-        (None, Some(id)) => Mode::Resolve(id, Resolution::Retry),
-        (None, None) => Mode::Follow,
+    let decision = match (completed, retry) {
+        (Some(id), None) => Some((id, Resolution::Completed)),
+        (None, Some(id)) => Some((id, Resolution::Retry)),
+        (None, None) => None,
         (Some(_), Some(_)) => return Err(DeploymentError::Reported("choose either completed or retry for the uncertain command".to_owned())),
     };
-    declared(lifetime, host, Some(&environment), async |run, document| crate::upkeep::maintain(run, document, &environment, host, mode).await).await
+    declared(lifetime, host, Some(&environment), async |run, document| upkeep::maintain(run, document, &environment, host, decision).await).await
 }

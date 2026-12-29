@@ -18,8 +18,11 @@ pub enum Annotation<'text> {
     #[serde(borrow)]
     Builder(Vec<&'text str>),
     Version,
-    Inferred,
-    Program(BTreeMap<String, BTreeMap<String, Encoding>>),
+    Tree,
+    Public,
+    Unnamed,
+    Outputs(BTreeMap<String, Outputs>),
+    Rows(&'text str),
     Children {
         kind: &'text str,
         implied: &'text str,
@@ -33,6 +36,13 @@ pub enum Annotation<'text> {
     Key(&'text str),
     Named(&'text str),
     Copied(&'text str),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Outputs {
+    pub segment: String,
+    pub fields: BTreeMap<String, Encoding>,
 }
 
 impl Transform for Annotation<'_> {

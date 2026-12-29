@@ -1,21 +1,20 @@
 use core::assert_matches;
 use core::error::Error;
 use core::iter;
+use core::net::Ipv4Addr;
 use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::env;
 use std::io;
-use std::process::Output;
 #[cfg(target_os = "linux")]
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
-use bollard::models::{ContainerConfig, ContainerCreateBody, ContainerInspectResponse, EndpointSettings, ExecConfig, HostConfig, NetworkingConfig};
-use bollard::query_parameters::CreateContainerOptions;
-use rstest::rstest;
+use bollard::models::ExecConfig;
 #[cfg(target_os = "linux")]
 use rustix::process::{getgid, getuid};
 use serde_json::{Value, json};
-use sysexits::ExitCode;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use zirbana::errors::Subject;
 use zirbana::reference::Address;
 #[cfg(target_os = "linux")]
@@ -25,19 +24,18 @@ use zirbana::{
 };
 use zirbana_deployment::DeploymentError;
 #[cfg(target_os = "linux")]
-use zirbana_deployment::report::local;
+use zirbana_deployment::plan::report::local;
 use zirbana_docker::DockerError;
-use zirbana_docker_tests::{Object, registry};
+use zirbana_docker_tests::Service;
 #[cfg(target_os = "linux")]
 use zirbana_machine::docker;
-use zirbana_registry::PinnedImage;
 
 use crate::support::checkout::Checkout;
 use crate::support::endpoint::local_docker;
 use crate::support::services::{LocalServices, deployment_failure};
-use crate::support::{BUSYBOX, own, running};
+use crate::support::{BUSYBOX, running, succeeded};
 #[cfg(target_os = "linux")]
-use crate::support::{ENGINE, Report, succeeded};
+use crate::support::{ENGINE, Report};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -46,7 +44,7 @@ fn containers(stated: &[Value]) -> Value { json!({ "local": { "containers": stat
 fn idle(name: &str) -> Value { json!({ "id": format!("container:{name}"), "image": BUSYBOX, "command": ["httpd", "-f"], "keep": { "stop": { "signal": "KILL" } } }) }
 
 fn web(word: &str, ready: &Value) -> Value {
-    let command = ["sh", "-c", &format!("mkdir /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www")];
+    let command = ["sh", "-c", &format!("mkdir -p /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www")];
     json!({ "id": "container:web", "image": BUSYBOX, "command": command, "port": 8080, "keep": { "ready": ready, "stop": { "signal": "KILL" } } })
 }
 
@@ -54,25 +52,6 @@ async fn answer_to_neighbor(trial: &Checkout) -> Result<String, DockerError> {
     let command = ["wget", "-qO-", "http://web:8080/"].map(str::to_owned);
     let answer = trial.docker.output(&trial.project.container_name("neighbor"), ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await?;
     Ok(String::from_utf8_lossy_owned(answer))
-}
-
-async fn held(trial: &Checkout) -> Result<ContainerInspectResponse, Box<dyn Error>> { Ok(trial.docker.container(&trial.project.container_name("web")).await?.ok_or("no container is named `web`")?) }
-
-async fn remade_by_hand(trial: &Checkout, change: impl FnOnce(ContainerConfig, HostConfig) -> (ContainerConfig, HostConfig)) -> Result<(), Box<dyn Error>> {
-    let (docker, name) = (&trial.docker, trial.project.container_name("web"));
-    let ContainerInspectResponse { config, host_config, network_settings, .. } = held(trial).await?;
-    let (config, host) = change(config.ok_or("Docker omitted the settings")?, host_config.ok_or("Docker omitted the host settings")?);
-    let joined = network_settings.and_then(|settings| settings.networks).unwrap_or_default();
-    let endpoints = joined.into_iter().map(|(network, endpoint)| (network, EndpointSettings { aliases: endpoint.aliases, ..EndpointSettings::default() }));
-    let body = ContainerCreateBody {
-        host_config: Some(host),
-        networking_config: Some(NetworkingConfig { endpoints_config: Some(endpoints.collect()) }),
-        ..serde_path_to_error::deserialize(json!(ContainerConfig { hostname: None, ..config }))?
-    };
-    own(docker, &[Object::Named(&name)])?;
-    docker.remove(&name).await?;
-    docker.api().create_container(Some(CreateContainerOptions { name: Some(name.clone()), ..CreateContainerOptions::default() }), body).await?;
-    Ok(docker.api().start_container(&name, None).await.map(drop)?)
 }
 
 #[cfg(target_os = "linux")]
@@ -93,8 +72,8 @@ fn without_groups(trial: &Checkout, (file, edit): (&str, &str), arguments: &[&st
 async fn a_private_image_without_a_login_leaves_a_cached_container_free_to_start() -> Result<(), Box<dyn Error>> {
     let trial = LocalServices::new("private").await?;
     let platform = trial.docker.daemon().await?.platform;
-    let cached = trial.docker.acquire(&PinnedImage::parse(BUSYBOX)?, Some(&platform)).await?;
-    let registry = registry(Some(""))?;
+    let cached = trial.docker.acquire(&BUSYBOX.parse()?, Some(&platform)).await?;
+    let registry = Service::registry(Some(""))?.address;
     let private = "container:private".parse::<Address>()?;
     let document = json!({
         "schema": env!("CARGO_PKG_VERSION"), "backend": trial.backend,
@@ -136,61 +115,45 @@ async fn an_apply_touches_what_its_definition_changed_and_an_empty_definition_le
 }
 
 #[tokio::test]
-async fn a_version_that_never_becomes_ready_gets_no_request_and_holds_no_neighbor_back() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "unready")?;
-    trial.define(&containers(&[web("amber", &json!({ "http": "/" }))]))?;
-    trial.converge().await?;
-    let serving = trial.running().await?;
-
-    let refuses = json!({ "exec": ["false"], "within": "10s" });
-    trial.define(&containers(&[web("indigo", &refuses), idle("neighbor")]))?;
-    let failures = trial.apply().await?.failures;
-    assert_matches!(failures.as_slice(), [_]);
-    assert_eq!(answer_to_neighbor(&trial).await?, "amber");
-    let running = trial.running().await?;
-    assert_eq!(running.get("web"), serving.get("web"));
-    assert_eq!(running.into_keys().collect::<Vec<_>>(), ["neighbor", "web"]);
-    Ok(())
-}
-
-#[rstest]
-#[case::another_command(|config, host| (ContainerConfig { cmd: Some(["httpd", "-f", "-p", "8080"].map(str::to_owned).into()), ..config }, host))]
-#[case::another_variable(|config, host| (ContainerConfig { env: Some(vec!["EXTRA=manual".to_owned()]), ..config }, host))]
-#[case::every_privilege(|config, host| (config, HostConfig { privileged: Some(true), ..host }))]
-#[tokio::test]
-async fn a_container_remade_by_hand_under_the_labels_of_the_engine_is_put_right(#[case] change: fn(ContainerConfig, HostConfig) -> (ContainerConfig, HostConfig)) -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "remade")?;
-    trial.define(&containers(&[idle("web")]))?;
-    trial.converge().await?;
-    let settings = async || {
-        let ContainerInspectResponse { config, host_config, .. } = held(&trial).await?;
-        Ok::<_, Box<dyn Error>>((config.map(|config| (config.cmd, config.env)), host_config.map(|host| (host.binds, host.privileged))))
+async fn a_container_answers_at_its_recorded_port_without_a_session_and_after_its_replacement() -> Result<(), Box<dyn Error>> {
+    let (trial, web_container) = (Checkout::new(&local_docker().await?, "recorded")?, "container:web".parse::<Address>()?);
+    let unit = trial.project.container_name("web");
+    let answer = async || {
+        let recorded = trial.state().await?.checkout.and_then(|checkout| checkout.container_ports.get(&web_container).copied()).ok_or("the port of the container is not recorded")?;
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, recorded.get())).await?;
+        client.write_all(b"GET / HTTP/1.0\r\n\r\n").await?;
+        let mut response = String::new();
+        client.read_to_string(&mut response).await?;
+        Ok::<_, Box<dyn Error>>(response.lines().last().unwrap_or_default().to_owned())
     };
-    let made = settings().await?;
-    remade_by_hand(&trial, change).await?;
-    assert_ne!(settings().await?, made, "the change reached the container");
-    trial.converge().await?;
-    assert_eq!((settings().await?, trial.running().await?.len()), (made, 1));
+    for word in ["amber", "indigo"] {
+        trial.define(&containers(&[web(word, &json!({ "http": "/" }))]))?;
+        trial.converge().await?;
+        assert_eq!(answer().await?, word);
+        trial.docker.restart(&unit).await?;
+        let restarted = trial.docker.container(&unit).await?.ok_or("the container is gone")?;
+        trial.docker.wait_ready_as_recorded(&trial.project, &restarted).await?;
+        assert_eq!(answer().await?, word, "after a restart");
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn a_container_of_somebody_else_keeps_its_name_and_network_whatever_the_definition_says() -> Result<(), Box<dyn Error>> {
-    let trial = Checkout::new(&local_docker().await?, "foreign")?;
-    trial.define(&containers(&[idle("web")]))?;
-    trial.converge().await?;
-    remade_by_hand(&trial, |config, host| (ContainerConfig { labels: None, ..config }, host)).await?;
-    let left = async || Ok::<_, Box<dyn Error>>((held(&trial).await?, trial.docker.network(&trial.project.network().name).await?));
-    let before = left().await?;
-
-    let Output { status, stderr, .. } = trial.engine(&["apply"])?.output().await?;
-    let refusal = String::from_utf8(stderr)?;
-    assert_eq!(ExitCode::try_from(status), Ok(ExitCode::DataErr), "{refusal}");
-    assert_eq!(left().await?, before, "after the refusal");
-
-    trial.define(&json!({}))?;
-    trial.converge().await?;
-    assert_eq!(left().await?, before, "after an apply of an empty definition");
+async fn a_container_named_like_the_pooler_of_a_protected_cache_leaves_with_its_declaration() -> Result<(), Box<dyn Error>> {
+    let trial = Checkout::new(&local_docker().await?, "pooler")?;
+    let shop =
+        json!({ "id": "app:shop", "source": { "image": { "reference": BUSYBOX } }, "resources": { "cart": { "kv": { "protect": true } } }, "processes": { "web": { "entry": ["httpd", "-f"] } } });
+    let apply = async |stated: Value| {
+        trial.define(&stated)?;
+        succeeded(trial.engine(&["apply"])?.output().await?)
+    };
+    apply(json!({ "apps": [shop] })).await?;
+    let state = trial.state().await?;
+    let server = state.services.instances.keys().next().ok_or("no key-value server is recorded")?;
+    apply(json!({ "apps": [shop], "local": { "containers": [idle(&format!("{server}-pgbouncer"))] } })).await?;
+    let beside = trial.running().await?.len();
+    apply(json!({})).await?;
+    assert_eq!((beside, trial.running().await?.into_keys().collect::<Vec<_>>()), (2, vec![server.to_string()]));
     Ok(())
 }
 

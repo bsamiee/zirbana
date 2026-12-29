@@ -18,15 +18,16 @@ use self::access::{Connect, Exec, Logs};
 use self::backups::{BackupCreate, BackupList, BackupRemove, BackupRestore, BackupTest};
 use self::daemons::{Daemon, DaemonAction};
 use self::databases::Reindex;
-use self::development::{Config, Generate, Prune, Rebind, Up};
+use self::development::{Config, CopyData, Generate, Prune, Rebind, Up};
 use self::releases::{Apply, Delivery, Destroy, Plan, Repeat, Rollback};
 use self::state::{Adopt, Inspect, Move, Repair, Revisions, Settle, Share, Unlock};
 use self::telemetry::{Cost, Evaluation, Metrics, Probe, Query, ReleaseImport, Retention, Thresholds};
-use crate::delivery;
-use crate::disclosure::Printable;
+use crate::definition::disclosure::Printable;
+use crate::definition::{Definition, EvaluationError, Source};
 use crate::host::{Host, Run};
-use crate::runs::RunReport;
-use crate::{Cancel, Definition, DeploymentError, Language};
+use crate::releases::delivery;
+use crate::releases::runs::RunReport;
+use crate::{Cancel, DeploymentError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -40,7 +41,6 @@ pub mod development;
 pub mod drift;
 pub mod installation;
 pub mod previews;
-mod progress;
 pub mod queues;
 pub mod releases;
 mod results;
@@ -113,11 +113,12 @@ pub enum Project {
 }
 
 impl Project {
-    pub async fn resolve(self, directory: &Path) -> Result<PathBuf, DeploymentError> {
+    pub async fn resolve(self, directory: &Path, definition: &Source) -> Result<PathBuf, DeploymentError> {
+        let folder = fs_err::tokio::canonicalize(directory).await.map_err(|source| DeploymentError::from(source).during("resolve the project directory"))?;
         match self {
-            Self::Required => Language::project_root(directory).await,
-            Self::Optional => Language::project_at(directory).await.map(|(root, _)| root),
-            Self::Directory => fs_err::tokio::canonicalize(directory).await.map_err(DeploymentError::from),
+            Self::Required => definition.root(&folder).await?.ok_or_else(|| EvaluationError::Missing.into()),
+            Self::Optional => definition.root(&folder).await.map(|root| root.unwrap_or(folder)),
+            Self::Directory => Ok(folder),
         }
     }
 }
@@ -157,7 +158,7 @@ impl<R: Request> dyn Reply<R> + '_ {
     }
 }
 
-#[derive(Debug, Clone, Copy, DeserializeFromStr, JsonSchema)]
+#[derive(Debug, Clone, Copy, Serialize, DeserializeFromStr, JsonSchema)]
 #[schemars(with = "String", description = "An RFC 3339 timestamp or Unix seconds")]
 pub struct Moment(pub Timestamp);
 
@@ -192,7 +193,7 @@ macro_rules! report_variants {
             $(
                 #[serde(untagged)]
                 #[schemars(skip)]
-                $recorded(&'answer crate::runs::Rendered),
+                $recorded(&'answer crate::releases::runs::Rendered),
             )?
         }
 
@@ -322,13 +323,15 @@ operations! {
     }
     requests {
         "init" Create installation::Init => installation::init, installation::Installation, "Discover apps and write a backend definition" {Directory} <Typed>;
-        "up" Change Up => development::up, crate::development::Followed<'item>, "Run the apps and their services locally, and follow edits" [Held];
+        "up" Change Up => development::up, crate::development::Update<'item>, "Run the apps and their services locally, and follow edits" [Held];
+        "copy" Replace CopyData => development::copy, crate::development::copies::Copied,
+            "Start this checkout with the data of another checkout, which goes on running, or with the sanitized data of an environment" <Typed>;
         "config" Read Config => development::config, development::Evaluated<'item>, "Print the evaluated definition as JSON" {development::config_project};
         "generate" Change Generate => development::generate, zirbana_configuration::Written, "Write each app's typed interface and list the files" <Typed>;
         "prune" Replace Prune => development::prune, crate::development::cleanup::Removed, "Remove what ended sessions, expired containers, deleted checkouts and unused engines left" {Directory};
         "rebind" Replace Rebind => development::rebind, crate::development::checkouts::Rebound,
             "Give up a Docker engine that is gone, with its data, and bind the checkout to the one in use" {development::rebind_project} <Typed>;
-        "plan" Change Plan => releases::plan, crate::report::Plan, "Show placement, observed resources and proposed changes without applying them" => Plan(SuggestedArguments);
+        "plan" Change Plan => releases::plan, crate::plan::report::Plan, "Show placement, observed resources and proposed changes without applying them" => Plan(SuggestedArguments);
         "apply" Replace Apply => releases::apply, releases::ApplyReport<'item>, "Apply the definition or a saved plan locally or on the environment's machines" <Report>;
         "rollback" Change Rollback => releases::rollback, releases::RollbackReport<'item>, "Plan the return to an earlier release of the apps, or restore it" <Report>;
         "repeat" Change Repeat => releases::repeat, releases::RepeatReport<'item>, "Show the last run of a task that failed or was lost, or run it again with the release of its app" <Report>;
@@ -354,20 +357,20 @@ operations! {
         "controller update" Change controller::Operation<{ controller::Action::Update }> => controller::operate, crate::controller::Status,
             "Request that installed controllers activate this released engine" <Typed>;
         "controller remove" Change controller::Remove => controller::remove, crate::controller::Status, "Withdraw a machine’s controller and remove its service" <Partial>;
-        "rotate" Change rotation::Rotate => rotation::rotate, rotation::Rotated, "Replace credentials and move their consumers before retiring the former values";
-        "maintain" Change upkeep::Maintenance => upkeep::maintain, crate::upkeep::MaintenanceReport, "Apply pending host updates during the declared maintenance window" <Partial>;
+        "rotate" Change rotation::Rotate => rotation::rotate, rotation::RotateReport<'item>, "Show which programs new credentials replace, or issue them and retire the former ones" <Report>;
+        "maintain" Change upkeep::Maintenance => upkeep::maintain, crate::controller::upkeep::MaintenanceReport, "Apply pending host updates during the declared maintenance window" <Partial>;
         "workload run" Run workloads::StartWorkload => workloads::start, workloads::WorkloadReceipt, "Request an on-demand process or container" <Typed>;
         "workload runs" Read workloads::WorkloadRuns => workloads::history, workloads::WorkloadHistory, "Read scheduled and requested workload runs" <Typed>;
         "preview list" Read previews::List => previews::list, previews::Listed, "List the environment's preview releases" <Typed>;
         "preview remove" Replace previews::Remove => previews::remove, previews::Removed, "Remove a named preview and its resources";
-        "release resume" Change previews::Resume => previews::resume, crate::rollback::Resumed, "Allow delivery to release again after a rollback" <Typed>;
-        "drift" Read drift::Drift => drift::observe, crate::drift::Report, "Compare declared, recorded and observed resources and report differences";
-        "inventory" Read drift::Inventory => drift::inventory, crate::drift::Inventory, "List objects visible in the environment's configured accounts";
+        "release resume" Change previews::Resume => previews::resume, crate::releases::rollback::Resumed, "Allow delivery to release again after a rollback" <Typed>;
+        "drift" Read drift::Drift => drift::observe, crate::plan::drift::Report, "Compare declared, recorded and observed resources and report differences";
+        "inventory" Read drift::Inventory => drift::inventory, crate::plan::drift::Inventory, "List objects visible in the environment's configured accounts";
         "reindex" Change Reindex => databases::reindex, databases::Rebuilt, "Rebuild the PostgreSQL indexes built before an update of their extension, beside reads and writes";
         "backup create" Create BackupCreate => backups::create, crate::continuity::Backups, "Archive databases, key-value stores, volumes or buckets";
         "backup list" Read BackupList => backups::list, crate::continuity::Backups,
             "List archives for the environment, including databases removed from the definition" <Typed> => BackupList(SuggestedArguments);
-        "backup test" Create BackupTest => backups::test, backups::Verification, "Rehearse a database, key-value, volume or bucket restore in temporary storage" <Typed>;
+        "backup test" Create BackupTest => backups::test, crate::continuity::rehearsal::Rehearsal, "Rehearse a database, key-value, volume or bucket restore in temporary storage" <Typed>;
         "backup remove" Change BackupRemove => backups::remove, backups::RemoveReport<'item>, "Plan the removal of one archive by its ID or remove it" <Report>;
         "backup restore" Change BackupRestore => backups::restore, backups::RestoreReport<'item>,
             "Review or restore database, key-value, volume, or bucket archives, or return a hosted PostgreSQL server to a provider backup or time" <Report>;
@@ -386,7 +389,8 @@ operations! {
         "queue resolve" Change queues::QueueResolve => queues::resolve, queues::QueueReport<bool>, "Requeue or discard a message set aside by the outbox relay" <Partial>;
         "queue version" Change queues::QueueVersion => queues::version, queues::QueueReport<i64>, "Assign started jobs to a worker version" <Partial>;
         "delivery" Replace Delivery => releases::deliver, delivery::Report<'item>, "Deliver an exact GitHub revision and reconcile preview lifetimes" [Each] {Optional} <Report>;
-        "metrics" Create Metrics => telemetry::sample, crate::metrics::Collection, "Sample hosts, containers, daemons, databases, queues, routes, certificates and declared Prometheus endpoints";
+        "metrics" Create Metrics => telemetry::sample, crate::observation::metrics::Collection,
+            "Sample hosts, containers, daemons, databases, queues, routes, certificates and declared Prometheus endpoints";
         "cost" Read Cost => telemetry::cost, crate::observation::cost::Report<'item>, "Report provider catalog tariffs and optional account billing evidence";
         "telemetry query" Read Query => telemetry::query, telemetry::QueryReport<'item>,
             "Read retained OpenTelemetry evidence or project a service or error report" {telemetry::query_project} <Report>;
@@ -406,6 +410,5 @@ operations! {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use progress::{Phase, Progress};
 pub(crate) use report_variants;
-pub use results::{AllWorkloads, CapturedStream, CapturedText, Diagnostic, Execution, Failure, Interruption, OperationResult, Position, SuggestedArguments, SuggestedRemoval, invoke};
+pub use results::{AllWorkloads, CapturedStream, CapturedText, Execution, Failure, Interruption, OperationResult, SuggestedArguments, SuggestedRemoval, invoke};

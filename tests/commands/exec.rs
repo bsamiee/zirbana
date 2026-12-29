@@ -1,32 +1,35 @@
 use core::net::{Ipv4Addr, SocketAddr};
 use core::{assert_matches, error::Error, time::Duration};
 use std::ffi::OsStr;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixListener;
 use std::process::{Command, Output, Stdio};
 
 use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process};
+use serde_json::{Value, json};
 use sysexits::ExitCode;
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStdin};
 use tokio::time::timeout;
 use zirbana::{literal, reference::LOCAL};
+use zirbana_deployment::host::ownership::checkout;
 use zirbana_deployment::host::paths::{EngineHome, Location};
-use zirbana_deployment::ownership::checkout;
 use zirbana_filesystem::locks::{Access, Lock};
 
-use super::{CommandOutput, ProcessFifo, Project};
+use super::{CommandOutput, Project, WITHIN, given_time};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const APPS: &str = r#"apps: [
-    { id: "app:web", source: { node: { path: "./web" } }, settings: { logLevel: "info", stripeKey: { secret: {} } } },
-    { id: "app:worker", source: { node: { path: "./worker" } } },
-]"#;
-
 const SECRET: &str = "ZIRBANA_APP_WEB__STRIPE_KEY";
+
+fn apps() -> io::Result<Project> {
+    Project::declaring(&json!({ "apps": [
+        { "id": "app:web", "source": { "node": { "path": "./web" } }, "settings": { "logLevel": "info", "stripeKey": { "secret": {} } } },
+        { "id": "app:worker", "source": { "node": { "path": "./worker" } } }
+    ] }))
+}
 
 fn shell(project: &Project, script: &str) -> Command {
     let mut command = project.engine(&["exec", "app:web", "--", "sh", "-c", script]);
@@ -35,16 +38,16 @@ fn shell(project: &Project, script: &str) -> Command {
 }
 
 fn package() -> io::Result<Project> {
-    let project = Project::declaring(APPS)?;
+    let project = apps()?;
     fs_err::write(project.path("web/package.json"), "{}")?;
     Ok(project)
 }
 
 async fn started(command: Command) -> io::Result<(Child, ChildStdin)> {
     let mut engine = tokio::process::Command::from(command).process_group(0).kill_on_drop(true).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-    let input = engine.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
-    let output = engine.stdout.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
-    timeout(ProcessFifo::TIMEOUT, output.read_u8()).await??;
+    let input = engine.stdin.take().ok_or(ErrorKind::BrokenPipe)?;
+    let output = engine.stdout.as_mut().ok_or(ErrorKind::BrokenPipe)?;
+    timeout(WITHIN, output.read_u8()).await??;
     Ok((engine, input))
 }
 
@@ -61,7 +64,7 @@ fn variable<'output>(output: &'output Output, name: &str) -> Option<&'output OsS
 #[case::failure("exit 7", 7)]
 #[case::signal("kill -TERM $$", 128 + Signal::TERM.as_raw())]
 fn exec_ends_as_its_command_ended_with_its_bytes_on_their_streams(#[case] end: &str, #[case] status: i32) -> io::Result<()> {
-    let project = Project::declaring(APPS)?;
+    let project = apps()?;
     let bytes = 300_000;
     let output = shell(&project, &format!(r"head -c {bytes} /dev/zero; printf 'end\377\n'; printf 'said\001\r\n' >&2; {end}")).output()?;
     let printed = core::iter::repeat_n(0, bytes).chain(*b"end\xff\n").collect::<Vec<_>>();
@@ -75,32 +78,46 @@ fn exec_ends_as_its_command_ended_with_its_bytes_on_their_streams(#[case] end: &
 #[case::hangup(Signal::HUP, "printf .; exec cat", 128 + Signal::HUP.as_raw())]
 #[tokio::test]
 async fn a_signal_reaches_the_command_which_decides_how_it_ends(#[case] signal: Signal, #[case] script: &str, #[case] status: i32) -> io::Result<()> {
-    let project = Project::declaring(APPS)?;
+    let project = apps()?;
     let (engine, _input) = started(shell(&project, script)).await?;
-    let pid = engine.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or(io::ErrorKind::NotFound)?;
+    let pid = engine.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or(ErrorKind::NotFound)?;
     kill_process(pid, signal)?;
-    let answer = timeout(ProcessFifo::TIMEOUT, engine.wait_with_output()).await??;
+    let answer = timeout(WITHIN, engine.wait_with_output()).await??;
     assert_eq!(answer.status.code(), Some(status), "{signal:?}: {answer:?}");
     Ok(())
 }
 
 #[tokio::test]
 async fn an_open_exec_outlives_the_time_its_preparation_may_take() -> io::Result<()> {
-    let project = Project::declaring(APPS)?;
-    let deadline = Duration::from_secs(3);
-    let mut command = shell(&project, "printf .; exec cat");
-    command.env("ZIRBANA_TIMEOUT", format!("{}s", deadline.as_secs()));
-    let (mut engine, input) = started(command).await?;
-    let early = timeout(deadline, engine.wait()).await;
+    let project = apps()?;
+    let preparing = async |limit: Duration| {
+        let mut command = project.engine_within(limit, &["exec", "app:web", "--", "sh", "-c", "printf .; exec cat"]);
+        command.env(SECRET, "sk-1");
+        match started(command).await {
+            Ok((engine, input)) => Ok(Some((limit, engine, input))),
+            Err(ended) if ended.kind() == ErrorKind::UnexpectedEof => Ok(None),
+            Err(failed) => Err(failed),
+        }
+    };
+    let (limit, mut engine, input) = given_time(preparing).await?;
+    let early = timeout(limit, engine.wait()).await;
     drop(input);
-    let status = timeout(ProcessFifo::TIMEOUT, engine.wait()).await??;
-    assert_matches!((early, ExitCode::try_from(status)), (Err(_), Ok(ExitCode::Ok)), "{status}");
+    let status = timeout(WITHIN, engine.wait()).await??;
+    assert_matches!((early, ExitCode::try_from(status)), (Err(_), Ok(ExitCode::Ok)), "{status} with a limit of {limit:?}");
+    Ok(())
+}
+
+#[test]
+fn a_command_runs_without_the_secret_that_only_a_file_of_its_app_holds() -> io::Result<()> {
+    let project = Project::declaring(&json!({ "apps": [{ "id": "app:web", "source": { "node": { "path": "./web" } }, "files": { "/etc/web/key": { "secret": { "name": "UNSET_KEY" } } } }] }))?;
+    let output = project.engine(&["exec", "app:web", "--", "sh", "-c", "printf ran"]).output()?;
+    assert_eq!((output.status.code(), output.stdout.as_slice()), (Some(0), b"ran".as_slice()), "{output:?}");
     Ok(())
 }
 
 #[test]
 fn a_command_keeps_its_status_when_nobody_reads_it() -> io::Result<()> {
-    let project = Project::declaring(APPS)?;
+    let project = apps()?;
     let (reader, writer) = io::pipe()?;
     drop(reader);
     let answer = shell(&project, "yes | head -n 100000; exit 3").stdout(writer).stderr(Stdio::piped()).spawn()?.wait_with_output()?;
@@ -112,7 +129,7 @@ fn a_command_keeps_its_status_when_nobody_reads_it() -> io::Result<()> {
 
 #[test]
 fn a_command_gets_the_settings_of_its_app_and_of_no_other() -> io::Result<()> {
-    let project = Project::declaring(APPS)?;
+    let project = apps()?;
     let value = OsStr::from_bytes(b"value-\xff-raw");
     let inherited = ["ZIRBANA_APP_WORKER__TOKEN", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_PROTOCOL"];
     let output = project.engine(&["exec", "app:web", "--", "env"]).envs(inherited.map(|name| (name, "other"))).env(SECRET, value).env("OTEL_SERVICE_NAME", "worker").env("EDITOR", "vi").output()?;
@@ -128,14 +145,14 @@ fn a_command_gets_the_settings_of_its_app_and_of_no_other() -> io::Result<()> {
 
 #[test]
 fn a_local_command_cannot_inherit_inputs_declared_only_in_a_named_environment() -> io::Result<()> {
-    let project = Project::declaring(
-        r#"apps: [{ id: "app:web", source: { node: { path: "web" } } }],
-        environments: [{
-            id: "environment:production",
-            telemetry: { endpoint: "https://collector.example.org", headers: { authorization: "PRODUCTION_HEADER" } },
-            daemons: [{ id: "daemon:sync", command: ["/bin/sh"], env: { TOKEN: { namedSecret: { name: "PRODUCTION_TOKEN" } } } }]
-        }]"#,
-    )?;
+    let project = Project::declaring(&json!({
+        "apps": [{ "id": "app:web", "source": { "node": { "path": "web" } } }],
+        "environments": [{
+            "id": "environment:production",
+            "telemetry": { "endpoint": "https://collector.example.org", "headers": { "authorization": "PRODUCTION_HEADER" } },
+            "daemons": [{ "id": "daemon:sync", "command": ["/bin/sh"], "env": { "TOKEN": { "secret": { "name": "PRODUCTION_TOKEN" } } } }]
+        }]
+    }))?;
     let command = ["exec", "app:web", "--", "sh", "-c", r#"touch "$EDITOR" ${PRODUCTION_HEADER:+"$PRODUCTION_HEADER"} ${PRODUCTION_TOKEN:+"$PRODUCTION_TOKEN"}"#];
     let header = project.path("header");
     let token = project.path("token");
@@ -146,7 +163,7 @@ fn a_local_command_cannot_inherit_inputs_declared_only_in_a_named_environment() 
 
 #[rstest]
 fn a_command_that_cannot_get_its_settings_never_starts(#[values("app:web", "app:ghost")] app: &str) -> io::Result<()> {
-    let project = Project::declaring(APPS)?;
+    let project = apps()?;
     let started = project.path("started");
     let answer = project.engine(&["exec", app, "--", "touch"]).arg(&started).output()?;
     assert_matches!((ExitCode::try_from(answer.status), fs_err::exists(started)?), (Ok(ExitCode::DataErr), false), "{app}: {answer:?}");
@@ -156,32 +173,29 @@ fn a_command_that_cannot_get_its_settings_never_starts(#[values("app:web", "app:
 // --- [DEPENDENCIES]
 
 #[test]
-fn exec_uses_a_peers_fixed_port_without_starting_its_database() -> io::Result<()> {
-    let project = Project::declaring(
-        r#"apps: [
-            { id: "app:worker", source: { node: { path: "worker" } }, resources: { api: { process: "app:web/process:web" } } },
-            { id: "app:web", source: { node: { path: "web" } }, resources: { db: { postgres: {} } },
-              processes: { web: { port: 8080, env: { DATABASE_URL: { connectionField: { key: "db", field: "poolUrl" } } } } } }
-        ]"#,
-    )?;
+fn exec_gives_a_peer_one_lasting_address_without_starting_its_database() -> io::Result<()> {
+    let project = Project::declaring(&json!({ "apps": [
+        { "id": "app:worker", "source": { "node": { "path": "worker" } }, "resources": { "api": { "process": "app:web/process:web" } } },
+        {
+            "id": "app:web", "source": { "node": { "path": "web" } }, "resources": { "db": { "postgres": {} } },
+            "processes": { "web": { "port": 8080, "env": { "DATABASE_URL": { "output": { "from": "app:web/database:db", "field": "poolUrl" } } } } }
+        }
+    ] }))?;
     let docker = UnixListener::bind(project.docker())?;
     docker.set_nonblocking(true)?;
     let command = ["--timeout", "5s", "exec", "app:worker", "--", "sh", "-c", r#"echo "$ZIRBANA_API_HOST:$ZIRBANA_API_PORT""#];
-    let answer = CommandOutput::capture(&mut project.engine(&command))?;
+    let answers = [CommandOutput::capture(&mut project.engine(&command))?, CommandOutput::capture(&mut project.engine(&command))?];
+    let [first, second] = answers.each_ref().map(|answer| answer.stdout.trim().parse::<SocketAddr>().ok());
     let contacted = docker.accept().map(drop).map_err(|error| error.kind());
-    assert_eq!(
-        (answer.status, answer.stdout.trim().parse::<SocketAddr>(), contacted),
-        (Ok(ExitCode::Ok), Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, 8080))), Err(io::ErrorKind::WouldBlock)),
-        "{answer:?}"
-    );
+    assert_eq!((first.map(|address| address.ip()), second, contacted), (Some(Ipv4Addr::LOCALHOST.into()), first, Err(ErrorKind::WouldBlock)), "{answers:?}");
     Ok(())
 }
 
-#[test]
-fn a_command_without_services_starts_beside_a_run_that_holds_the_checkout() -> Result<(), Box<dyn Error>> {
+#[tokio::test]
+async fn a_command_without_services_starts_beside_a_run_that_holds_the_checkout() -> Result<(), Box<dyn Error>> {
     let project = package()?;
     let generated = project.engine(&["generate"]).output()?;
-    let _claim = project.claim(LOCAL)?;
+    let _claim = project.claim(LOCAL).await?;
     let answer = shell(&project, "touch started").output()?;
     assert_eq!(
         (ExitCode::try_from(generated.status), ExitCode::try_from(answer.status), fs_err::exists(project.path("web/started"))?),
@@ -204,11 +218,11 @@ fn a_command_without_services_starts_before_the_run_that_holds_the_checkout_has_
 // --- [WORKING_DIRECTORY]
 
 #[rstest]
-#[case::one_process_that_serves(r#"web: { port: 8080 }, work: { entry: ["true"], run: "release" }"#, 8080)]
-#[case::no_process_that_serves(r#"work: { entry: ["true"] }"#, 3000)]
-#[case::two_processes_that_serve("web: { port: 8080 }, admin: { port: 9090 }", 3000)]
-fn a_command_starts_in_the_folder_of_its_app_with_the_port_the_app_serves_on(#[case] processes: &str, #[case] port: u16) -> io::Result<()> {
-    let project = Project::declaring(&format!(r#"apps: [{{ id: "app:web", source: {{ node: {{ path: "./web" }} }}, processes: {{ {processes} }} }}]"#))?;
+#[case::one_process_that_serves(json!({ "web": { "port": 8080 }, "work": { "entry": ["true"], "run": "release" } }), 8080)]
+#[case::no_process_that_serves(json!({ "work": { "entry": ["true"] } }), 3000)]
+#[case::two_processes_that_serve(json!({ "web": { "port": 8080 }, "admin": { "port": 9090 } }), 3000)]
+fn a_command_starts_in_the_folder_of_its_app_with_the_port_the_app_serves_on(#[case] processes: Value, #[case] port: u16) -> io::Result<()> {
+    let project = Project::declaring(&json!({ "apps": [{ "id": "app:web", "source": { "node": { "path": "./web" } }, "processes": processes }] }))?;
     let mut command = project.engine(&["exec", "app:web", "--", "env"]);
     let answer = command.current_dir(project.path("worker")).env("PORT", "3000").env("PWD", project.folder.path()).output()?;
     let folder = fs_err::canonicalize(project.path("web"))?;

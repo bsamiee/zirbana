@@ -7,7 +7,6 @@ use futures::future::join_all;
 use futures::{StreamExt, stream};
 use zirbana::environment::Environment;
 use zirbana::names::Name;
-use zirbana::project::Document;
 use zirbana::reference::ProcessReference;
 use zirbana::route::Addressed;
 use zirbana_docker::containers::{has_ended, is_completed, names};
@@ -18,16 +17,18 @@ use zirbana_state::records::Revision;
 
 use self::process::Launch;
 use crate::DeploymentError;
-use crate::ownership::{WorkloadLabel, has_same_owner, labelled};
+use crate::host::ownership::{Component, WorkloadLabel, has_same_owner, labelled};
 use crate::state::Claim;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+pub(crate) mod archives;
 pub(crate) mod configuration;
 pub(crate) mod container;
 pub(crate) mod image;
 pub(crate) mod process;
 pub(crate) mod task;
+pub(crate) mod workloads;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,7 +38,6 @@ pub(crate) struct AppHost<'run> {
     pub daemon: &'run Daemon,
     pub project: &'run Project,
     pub observed: &'run Observation,
-    pub document: &'run Document,
     pub environment: Option<&'run Environment>,
     pub bound: NonZero<usize>,
     pub claim: &'run Claim,
@@ -61,7 +61,10 @@ pub(crate) fn launching(seen: Observation, serving: BTreeSet<String>) -> Observa
 }
 
 pub(crate) fn application(held: &ContainerSummary) -> Option<Name> {
-    ProcessReference::from_hostname(labelled(held.labels.as_ref(), WorkloadLabel::Application)?).ok().map(|process| process.app.name().clone())
+    match Component::read(held.labels.as_ref())? {
+        Component::Process { process, .. } => Some(process.app.into()),
+        Component::Container(_) | Component::Service { .. } | Component::Ingress | Component::Tunnel(_) => None,
+    }
 }
 
 impl AppHost<'_> {
@@ -78,24 +81,20 @@ impl AppHost<'_> {
         let Self { docker, project, observed, claim, .. } = self;
         let (listed, claim) = (docker.project_containers(project).await?, claim.id().to_string());
         let is_unit = |held: &&ContainerSummary| names(held).any(|name| units.contains(name));
-        let made = listed.iter().filter(is_unit).filter(|held| labelled(held.labels.as_ref(), WorkloadLabel::Claim) == Some(&claim)).map(|held| (held, is_serving));
-        let found = observed.listed.iter().filter(is_unit).map(|held| (held, false));
-        let withdrawn = join_all(
-            made.chain(found)
-                .filter_map(|(held, leaves)| Some((held.id.as_deref()?, leaves)))
-                .map(async |(id, leaves)| if leaves { docker.withdraw(project, id).await } else { docker.settle(project, id, Handover::RollBack).await }),
-        );
-        DeploymentError::all(withdrawn.await.into_iter().filter_map(Result::err).map(DeploymentError::from))
+        let returning = async |id| docker.settle(project, id, Handover::RollBack).await;
+        let made = listed.iter().filter(is_unit).filter(|held| labelled(held.labels.as_ref(), WorkloadLabel::Claim) == Some(&claim)).filter_map(|held| held.id.as_deref());
+        let withdrawn = join_all(made.map(async |id| if is_serving { docker.withdraw(project, id).await } else { returning(id).await })).await;
+        let returned = join_all(observed.listed.iter().filter(is_unit).filter_map(|held| held.id.as_deref()).map(returning)).await;
+        DeploymentError::all(withdrawn.into_iter().chain(returned).filter_map(Result::err).map(DeploymentError::from))
     }
 
     pub(crate) async fn retire<'held>(self, launched: &[&Launch], containers: impl IntoIterator<Item = &'held ContainerSummary>, retains: bool) -> Result<(), DeploymentError> {
         let Self { docker, project, bound, .. } = self;
-        let wanted = launched.iter().filter(|launch| launch.is_continuous()).map(|launch| launch.name.as_str()).collect::<BTreeSet<_>>();
+        let wanted = launched.iter().map(|launch| launch.name.as_str()).collect::<BTreeSet<_>>();
         let owner = project.labels();
         let is_obsolete = |held: &&ContainerSummary| {
-            let labels = held.labels.as_ref();
-            labelled(labels, WorkloadLabel::Application).is_some()
-                && has_same_owner(labels, Some(&owner))
+            application(held).is_some()
+                && has_same_owner(held.labels.as_ref(), Some(&owner))
                 && project.runs_currently(held)
                 && !names(held).any(|name| wanted.contains(name))
                 && !launched.iter().any(|launch| launch.predecessor == held.id)

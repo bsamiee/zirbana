@@ -7,3 +7,4 @@ mod process;
 mod pty;
 mod raw_mode;
 mod standard_streams;
+mod status_lines;

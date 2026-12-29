@@ -1,4 +1,5 @@
-use core::{cell::LazyCell, future::ready, mem, num::NonZero, time::Duration};
+use core::mem::{self, discriminant};
+use core::{cell::LazyCell, future::ready, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::{Arc, nonpoison::Mutex};
 
@@ -9,12 +10,13 @@ use serde_json::value::{RawValue, to_raw_value};
 use tokio::{sync::watch, time::Instant};
 use uuid::Uuid;
 
+use crate::delivery::SignalResult;
 use crate::errors::JobsError;
 use crate::job::{DeadLetter, DeadLetterCause, DeadLetterFilter, Envelope, JobStatus, Lease, NewJob, PendingEffect, Replay};
-use crate::worker::state_machine::{DeliveryChange, LeaseRequest, LeaseStatus, Leased, Recorded, ScheduleState, truncate_interval};
+use crate::schedule::{PositiveDuration, truncate_interval};
+use crate::store::{DeliveryChange, LeaseRequest, LeaseStatus, Leased, ScheduleState, StepRequest, Store};
+use crate::worker::workflow::{Answer, Operation};
 use crate::worker::{Worker, WorkerConfig};
-use crate::workflow::{Answer, OperationKind, SignalResult, StepRequest};
-use crate::{schedule::PositiveDuration, worker::driver::Store};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,7 +31,7 @@ impl MemoryQueue {
     pub fn worker(&self, config: WorkerConfig) -> Worker { Worker::spawn(self.clone(), self.locked(|state, _| state.changed.subscribe()), config) }
 
     #[must_use]
-    pub fn send(&self, job: NewJob) -> Uuid { self.locked(|state, now| state.send(job, now)) }
+    pub fn send<M>(&self, job: NewJob<M>) -> Uuid { self.locked(|state, now| state.send(job.untyped(), now)) }
 
     pub fn signal(&self, name: String, payload: &impl Serialize) -> Result<usize, JobsError> {
         let payload = to_raw_value(payload)?;
@@ -42,9 +44,7 @@ impl MemoryQueue {
     #[must_use]
     pub fn cancel(&self, id: Uuid) -> bool {
         self.locked(|state, now| {
-            let waiting = state.waiting.extract_if(.., |_, job| job.id == id).next().map(|(_, job)| job);
-            let job = waiting.or_else(|| state.held.extract_if((id, Uuid::nil())..=(id, Uuid::max()), |_, _| true).next().map(|(_, held)| held.job));
-            match job {
+            match state.withdraw(id) {
                 None => return false,
                 Some(job) if job.steps.values().any(Record::is_pending) => state.fail(job, DeadLetterCause::Cancelled, now),
                 Some(job) => state.close(&job, JobStatus::Cancelled { at: now.wall }, now.at),
@@ -56,18 +56,8 @@ impl MemoryQueue {
     #[must_use]
     pub fn status(&self, id: Uuid) -> Option<JobStatus> {
         self.locked(|state, now| {
-            state
-                .closed
-                .get(&id)
-                .cloned()
-                .or_else(|| {
-                    state.dead.get(&id).map(|dead| match dead.cause {
-                        DeadLetterCause::Cancelled => JobStatus::Cancelled { at: dead.finished.wall },
-                        cause => JobStatus::Failed { at: dead.finished.wall, cause, failure: dead.job.failure.clone() },
-                    })
-                })
-                .or_else(|| state.held.range((id, Uuid::nil())..=(id, Uuid::max())).next().map(|(_, held)| JobStatus::Pending { leased: held.until > now.at }))
-                .or_else(|| state.waiting.keys().any(|(_, job)| *job == id).then_some(JobStatus::Pending { leased: false }))
+            let open = || state.open.get(&id).map(|job| JobStatus::Pending { leased: job.holder.is_some() && job.visible > now.at });
+            state.closed.get(&id).cloned().or_else(|| state.dead.get(&id).map(DeadJob::status)).or_else(open)
         })
     }
 
@@ -116,8 +106,9 @@ impl MemoryQueue {
     #[must_use]
     pub fn route_to_version(&self, version: &str) -> usize {
         self.locked(|state, _| {
-            let jobs = state.waiting.values_mut().chain(state.held.values_mut().map(|held| &mut held.job));
-            let changed = jobs
+            let changed = state
+                .open
+                .values_mut()
                 .filter(|job| job.attempt > 0 || job.run_version.is_some() || !job.steps.is_empty())
                 .filter_map(|job| {
                     let target = (!job.routed || job.run_version.as_deref() != Some(version)).then(|| version.to_owned())?;
@@ -152,24 +143,7 @@ impl Store for MemoryQueue {
         ready(self.locked(|state, now| state.enqueue_scheduled(name, due, now)))
     }
 
-    fn record_step(&self, step: &StepRequest) -> impl Future<Output = Recorded> + Send { ready(self.locked(|state, now| state.record_step(step, now.at))) }
-}
-
-#[derive(Debug, Default)]
-struct State {
-    retention: Duration,
-    changed: watch::Sender<()>,
-    paused: bool,
-    waiting: BTreeMap<(Instant, Uuid), Job>,
-    held: BTreeMap<(Uuid, Uuid), LeasedJob>,
-    dead: BTreeMap<Uuid, DeadJob>,
-    closed: BTreeMap<Uuid, JobStatus>,
-    expiring: BTreeSet<(Instant, Uuid)>,
-    keys: BTreeMap<String, Uuid>,
-    key_expiries: BTreeMap<(Instant, Uuid), String>,
-    signals: BTreeMap<String, (Instant, Box<RawValue>)>,
-    versions: Vec<(String, Instant)>,
-    schedules: BTreeMap<String, Timestamp>,
+    fn record_step(&self, step: &StepRequest) -> impl Future<Output = Result<Answer, JobsError>> + Send { ready(self.locked(|state, now| state.record_step(step, now.at))) }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -183,18 +157,28 @@ struct Job {
     id: Uuid,
     sent: NewJob,
     enqueued: Moment,
-    attempt: u32,
-    failure: Option<String>,
-    run_version: Option<String>,
-    routed: bool,
-    steps: BTreeMap<(Option<Uuid>, Uuid), Record>,
+    visible: Instant,
+    holder: Option<Holder> = None,
+    attempt: u32 = 0,
+    failure: Option<String> = None,
+    run_version: Option<String> = None,
+    routed: bool = false,
+    steps: BTreeMap<(Option<Uuid>, Uuid), Record> = BTreeMap::new(),
 }
 
 #[derive(Debug)]
-struct LeasedJob {
-    job: Job,
-    until: Instant,
+struct Holder {
+    delivery: Uuid,
     version: Option<String>,
+}
+
+#[derive(Debug)]
+struct Record {
+    delivery: Uuid,
+    operation: Operation,
+    deadline: Option<Instant>,
+    result: Option<Box<RawValue>> = None,
+    receipt: Option<String> = None,
 }
 
 #[derive(Debug)]
@@ -202,76 +186,75 @@ struct DeadJob {
     job: Job,
     finished: Moment,
     cause: DeadLetterCause,
-    released_at: Option<Timestamp>,
-}
-
-#[derive(Debug)]
-struct Record {
-    delivery: Uuid,
-    operation: crate::Operation,
-    deadline: Option<Instant>,
-    result: Option<Box<RawValue>>,
-    external: bool,
-    receipt: Option<String>,
+    released_at: Option<Timestamp> = None,
 }
 
 impl Record {
-    const fn is_pending(&self) -> bool { self.external && self.result.is_none() }
+    const fn is_pending(&self) -> bool { matches!(self.operation, Operation::Effect { .. }) && self.result.is_none() }
+
+    fn is_answered_by(&self, signal: &str, now: Instant) -> bool { self.result.is_none() && matches!(&self.operation, Operation::Wait { name, .. } if name == signal) && self.deadline >= Some(now) }
+
+    fn resolve(&self, result: Option<&RawValue>, signals: &BTreeMap<String, (Instant, Box<RawValue>)>, now: Instant) -> Result<Option<Box<RawValue>>, JobsError> {
+        let is_due = self.deadline.is_some_and(|due| due <= now);
+        Ok(match &self.operation {
+            Operation::Step { .. } | Operation::Effect { .. } | Operation::Completion => result.map(ToOwned::to_owned),
+            Operation::Sleep { .. } => is_due.then(|| RawValue::TRUE.to_owned()),
+            Operation::Wait { name, .. } => {
+                let received = signals.get(name).filter(|(sent, _)| self.deadline >= Some(*sent)).map(|(_, payload)| SignalResult::Signal(payload.clone()));
+                received.or_else(|| is_due.then_some(SignalResult::Timeout)).map(|received| to_raw_value(&received)).transpose()?
+            }
+        })
+    }
 }
 
 impl Job {
-    fn awaits(&self, signal: &str, now: Instant) -> bool {
-        self.steps.values().any(|record| record.result.is_none() && record.operation.kind == OperationKind::Wait && record.operation.name == signal && record.deadline >= Some(now))
-    }
-
     fn pending_effects(&self) -> impl Iterator<Item = PendingEffect> {
-        self.steps.iter().filter(|(_, record)| record.is_pending()).map(|(&(parent, key), record)| PendingEffect { key, name: record.operation.name.clone(), parent, receipt: record.receipt.clone() })
+        let pending = self.steps.iter().filter(|(_, record)| record.is_pending());
+        pending.map(|(&(parent, key), record)| PendingEffect { key, name: record.operation.name().to_owned(), parent, receipt: record.receipt.clone() })
     }
 
-    fn unread(&self, delivery: Uuid, parent: Option<Uuid>) -> bool {
+    fn has_unread(&self, delivery: Uuid, parent: Option<Uuid>) -> bool {
         self.steps.range((parent, Uuid::nil())..=(parent, Uuid::max())).any(|(_, record)| record.delivery != delivery || record.result.is_none())
     }
-}
 
-impl LeasedJob {
-    fn record(&mut self, step: &StepRequest, signal: Option<&(Instant, Box<RawValue>)>, now: Instant) -> Result<(Answer, Option<Instant>), JobsError> {
-        let StepRequest { lease, id, operation, parent, result, delay, external, receipt } = step;
-        let index = (*parent, *id);
-        let previous = self.job.steps.get(&index);
-        let changed = match previous {
-            Some(record) => record.external != *external,
-            None => operation.kind == OperationKind::Step && self.job.steps.values().any(|record| record.is_pending() && record.delivery != lease.delivery && record.operation == *operation),
-        };
-        if changed || result.is_some() && previous.is_none_or(|record| record.result.is_none()) && self.job.unread(lease.delivery, Some(*id)) {
-            return Err(JobsError::ChangedStep { id: lease.id, name: operation.name.clone() });
+    fn admits(&self, StepRequest { lease, id, operation, parent, result, .. }: &StepRequest) -> bool {
+        match self.steps.get(&(*parent, *id)) {
+            Some(record) => discriminant(&record.operation) == discriminant(operation) && (record.result.is_some() || result.is_none() || !self.has_unread(lease.delivery, Some(*id))),
+            None => operation.suspends() || !self.steps.values().any(|record| record.is_pending() && record.delivery != lease.delivery && record.operation.name() == operation.name()),
         }
-        let previously_opened = previous.is_some();
-        let record = self.job.steps.entry(index).or_insert_with(|| {
-            if !self.job.routed {
-                self.job.run_version.clone_from(&self.version);
-            }
-            Record { delivery: lease.delivery, operation: operation.clone(), deadline: delay.map(|delay| now + delay), result: None, external: *external, receipt: None }
-        });
-        if record.result.is_none() && receipt.is_some() {
-            record.receipt.clone_from(receipt);
+    }
+
+    fn record(&mut self, step: &StepRequest, signals: &BTreeMap<String, (Instant, Box<RawValue>)>, now: Instant) -> Result<Answer, JobsError> {
+        let StepRequest { lease, id, operation, parent, result, receipt } = step;
+        self.admits(step).ok_or_else(|| JobsError::ChangedStep { id: lease.id, name: operation.name().to_owned() })?;
+        let place = (*parent, *id);
+        let is_known = self.steps.contains_key(&place);
+        if !is_known && !self.routed {
+            self.run_version = self.holder.as_ref().and_then(|holder| holder.version.clone());
         }
+        let record = self.steps.entry(place).or_insert_with(|| Record { delivery: lease.delivery, operation: operation.clone(), deadline: operation.delay().map(|delay| now + delay), .. });
         record.delivery = lease.delivery;
-        let is_due = record.deadline.is_some_and(|due| due <= now);
-        record.result = match (record.result.take(), operation.kind) {
-            (Some(recorded), _) => Some(recorded),
-            (None, OperationKind::Step) => result.clone(),
-            (None, OperationKind::Sleep) => is_due.then(|| to_raw_value(&true)).transpose()?,
-            (None, OperationKind::Wait) => {
-                let received = signal.filter(|(sent, _)| record.deadline >= Some(*sent)).map(|(_, payload)| SignalResult::Signal(payload.clone()));
-                received.or_else(|| is_due.then_some(SignalResult::Timeout)).map(|received| to_raw_value(&received)).transpose()?
-            }
-        };
-        let pending_receipt = record.receipt.as_ref().filter(|_| record.is_pending()).cloned();
-        Ok((step.answer(record.result.clone(), previously_opened, pending_receipt), record.deadline))
+        if record.result.is_none() {
+            record.result = record.resolve(result.as_deref(), signals, now)?;
+            record.receipt = receipt.clone().or_else(|| record.receipt.take());
+        }
+        let answer = step.answer(record.result.clone(), is_known, record.receipt.clone().filter(|_| record.is_pending()));
+        if let (Answer::Suspended, Some(deadline)) = (&answer, record.deadline) {
+            (self.visible, self.holder, self.attempt) = (deadline, None, self.attempt - 1);
+        }
+        Ok(answer)
     }
 }
 
 impl DeadJob {
+    fn status(&self) -> JobStatus {
+        match self.cause {
+            DeadLetterCause::Cancelled => JobStatus::Cancelled { at: self.finished.wall },
+            cause @ (DeadLetterCause::Failed | DeadLetterCause::Attempts | DeadLetterCause::Diverged | DeadLetterCause::Invalid) =>
+                JobStatus::Failed { at: self.finished.wall, cause, failure: self.job.failure.clone() },
+        }
+    }
+
     fn letter(&self) -> DeadLetter {
         let Self { job: job @ Job { id, sent, enqueued, attempt, failure, .. }, finished, cause, released_at } = self;
         DeadLetter {
@@ -291,6 +274,23 @@ impl DeadJob {
     }
 }
 
+#[derive(Debug, Default)]
+struct State {
+    retention: Duration,
+    changed: watch::Sender<()>,
+    paused: bool,
+    open: BTreeMap<Uuid, Job>,
+    visible: BTreeSet<(Instant, Uuid)>,
+    dead: BTreeMap<Uuid, DeadJob>,
+    closed: BTreeMap<Uuid, JobStatus>,
+    expiring: BTreeSet<(Instant, Uuid)>,
+    keys: BTreeMap<String, Uuid>,
+    key_expiries: BTreeMap<(Instant, Uuid), String>,
+    signals: BTreeMap<String, (Instant, Box<RawValue>)>,
+    versions: Vec<(String, Instant)>,
+    schedules: BTreeMap<String, Timestamp>,
+}
+
 impl State {
     // --- [JOBS]
 
@@ -301,7 +301,7 @@ impl State {
             None => Uuid::now_v7(),
         };
         let visible = now.at + sent.delay.map_or(Duration::ZERO, PositiveDuration::get);
-        self.enqueue(visible, Job { id, sent, enqueued: now, attempt: 0, failure: None, run_version: None, routed: false, steps: BTreeMap::new() });
+        self.enqueue(Job { id, sent, enqueued: now, visible, .. });
         id
     }
 
@@ -318,16 +318,25 @@ impl State {
         Ok(ScheduleState { last: due.or(last), clock: now.wall })
     }
 
-    fn enqueue(&mut self, visible: Instant, job: Job) {
-        self.waiting.insert((visible, job.id), job);
+    fn insert(&mut self, job: Job) {
+        self.visible.insert((job.visible, job.id));
+        self.open.insert(job.id, job);
+    }
+
+    fn enqueue(&mut self, job: Job) {
+        self.insert(Job { holder: None, ..job });
         self.changed.send_replace(());
+    }
+
+    fn withdraw(&mut self, id: Uuid) -> Option<Job> {
+        let job = self.open.remove(&id)?;
+        self.visible.remove(&(job.visible, id));
+        Some(job)
     }
 
     fn release_key(&mut self, job: &Job, now: Instant) {
         job.sent.key.iter().for_each(|key| match job.sent.key_retention {
-            Some(duration) => {
-                self.key_expiries.extend(now.checked_add(duration.get()).map(|at| ((at, job.id), key.clone())));
-            }
+            Some(duration) => self.key_expiries.extend(now.checked_add(duration.get()).map(|at| ((at, job.id), key.clone()))),
             None => _ = self.keys.remove(key),
         });
     }
@@ -340,7 +349,7 @@ impl State {
 
     fn fail(&mut self, job: Job, cause: DeadLetterCause, finished: Moment) {
         self.release_key(&job, finished.at);
-        self.dead.insert(job.id, DeadJob { job, finished, cause, released_at: None });
+        self.dead.insert(job.id, DeadJob { job, finished, cause, .. });
     }
 
     fn replay(&mut self, id: Uuid, occurrence: Timestamp, now: Instant) -> Replay {
@@ -355,7 +364,7 @@ impl State {
                 if let Some(at) = job.sent.key_retention.and_then(|duration| finished.at.checked_add(duration.get())) {
                     self.key_expiries.remove(&(at, id));
                 }
-                self.enqueue(now, Job { attempt: 0, failure: None, ..job });
+                self.enqueue(Job { visible: now, attempt: 0, failure: None, ..job });
                 Replay::Queued
             }
         }
@@ -372,21 +381,18 @@ impl State {
     // --- [LEASES]
 
     fn lease(&mut self, deliveries: &[Uuid], config: &WorkerConfig, now: Moment) -> Leased {
-        let (version, deadline) = (config.version.as_deref(), now.at + config.lease.get());
-        self.renew_worker_version(version, deadline);
+        let version = config.version.as_deref();
+        self.renew_worker_version(version, now.at + config.lease.get());
         let envelopes = deliveries.iter().map_while(|&delivery| self.lease_one(delivery, config, now)).collect();
-        let next = self.next_eligible(version).map(|(at, ..)| at);
-        let refresh = version.map_or_else(|| self.versions.iter().map(|(_, until)| *until).min(), |_| Some(now.at + config.lease.get() / 2));
-        Leased { envelopes, deadline, next_poll: next.into_iter().chain(refresh).min() }
+        let next = self.next_eligible(version).map(|(at, _)| at);
+        let versions = self.versions.iter().map(|(_, until)| *until).filter(|_| version.is_none());
+        Leased { envelopes, next_visible: next.into_iter().chain(versions).min() }
     }
 
     fn lease_one(&mut self, delivery: Uuid, config: &WorkerConfig, now: Moment) -> Option<Envelope> {
         let job = loop {
-            let (at, id, holder) = self.next_eligible(config.version.as_deref()).filter(|(at, ..)| *at <= now.at)?;
-            let job = match holder {
-                Some(holder) => self.held.remove(&(id, holder))?.job,
-                None => self.waiting.remove(&(at, id))?,
-            };
+            let (_, id) = self.next_eligible(config.version.as_deref()).filter(|(at, _)| *at <= now.at)?;
+            let job = self.withdraw(id)?;
             if job.attempt < config.retry.attempts.get() {
                 break job;
             }
@@ -394,12 +400,12 @@ impl State {
         };
         let lease = Lease { id: job.id, delivery, attempt: NonZero::<u32>::MIN.saturating_add(job.attempt) };
         let envelope = Envelope { lease, enqueued: job.enqueued.wall, position: None, headers: job.sent.headers.clone(), payload: job.sent.payload.clone() };
-        let job = Job { attempt: lease.attempt.get(), routed: false, ..job };
-        self.held.insert((job.id, delivery), LeasedJob { job, until: now.at + config.lease.get(), version: config.version.clone() });
+        let holder = Some(Holder { delivery, version: config.version.clone() });
+        self.insert(Job { visible: now.at + config.lease.get(), holder, attempt: lease.attempt.get(), routed: false, ..job });
         Some(envelope)
     }
 
-    fn next_eligible(&self, version: Option<&str>) -> Option<(Instant, Uuid, Option<Uuid>)> {
+    fn next_eligible(&self, version: Option<&str>) -> Option<(Instant, Uuid)> {
         if self.paused {
             return None;
         }
@@ -408,9 +414,7 @@ impl State {
             let run = job.run_version.as_deref();
             run.is_some() && run == version || !job.routed && is_newest && run.is_none_or(|run| self.versions.iter().all(|(present, _)| present != run))
         };
-        let waiting = self.waiting.iter().find(|(_, job)| is_ready(job)).map(|(&(at, id), _)| (at, id, None));
-        let held = self.held.iter().filter(|(_, held)| is_ready(&held.job)).map(|(&(id, delivery), held)| (held.until, id, Some(delivery)));
-        held.chain(waiting).min()
+        self.visible.iter().find(|(_, id)| self.open.get(id).is_some_and(is_ready)).copied()
     }
 
     fn renew_worker_version(&mut self, version: Option<&str>, until: Instant) {
@@ -421,70 +425,56 @@ impl State {
         }
     }
 
+    fn held(&mut self, lease: &Lease) -> Option<Job> {
+        self.open.get(&lease.id)?.holder.as_ref().filter(|holder| holder.delivery == lease.delivery)?;
+        self.withdraw(lease.id)
+    }
+
     fn update(&mut self, lease: &Lease, change: &DeliveryChange, config: &WorkerConfig, now: Moment) -> LeaseStatus {
-        let Entry::Occupied(mut held) = self.held.entry((lease.id, lease.delivery)) else { return LeaseStatus::Lost };
+        let Some(job) = self.held(lease) else { return LeaseStatus::Lost };
         match change {
             DeliveryChange::Renew => {
                 let until = now.at + config.lease.get();
-                held.get_mut().until = until;
+                self.insert(Job { visible: until, ..job });
                 self.renew_worker_version(config.version.as_deref(), until);
             }
-            DeliveryChange::Release => {
-                let job = held.remove().job;
-                self.enqueue(now.at, Job { attempt: job.attempt - 1, ..job });
-            }
-            DeliveryChange::Retry { delay, reason } => {
-                let job = held.remove().job;
-                self.enqueue(now.at + *delay, Job { failure: reason.clone(), ..job });
-            }
-            DeliveryChange::Dead { cause, reason } => {
-                let job = held.remove().job;
-                self.fail(Job { failure: reason.clone(), ..job }, *cause, now);
-            }
-            DeliveryChange::Done if held.get().job.unread(lease.delivery, None) => {
-                let job = held.remove().job;
+            DeliveryChange::Release => self.enqueue(Job { visible: now.at, attempt: job.attempt - 1, ..job }),
+            DeliveryChange::Retry { delay, reason } => self.enqueue(Job { visible: now.at + *delay, failure: reason.clone(), ..job }),
+            DeliveryChange::Dead { cause, reason } => self.fail(Job { failure: reason.clone(), ..job }, *cause, now),
+            DeliveryChange::Done if job.has_unread(lease.delivery, None) => {
                 self.fail(Job { failure: None, ..job }, DeadLetterCause::Diverged, now);
                 return LeaseStatus::Diverged;
             }
-            DeliveryChange::Done => {
-                let job = held.remove().job;
-                self.close(&job, JobStatus::Completed { at: now.wall }, now.at);
-            }
+            DeliveryChange::Done => self.close(&job, JobStatus::Completed { at: now.wall }, now.at),
         }
         LeaseStatus::Applied
     }
 
     // --- [WORKFLOWS]
 
-    fn record_step(&mut self, step: &StepRequest, now: Instant) -> Recorded {
-        let lease = step.lease;
-        if step.operation.kind == OperationKind::Wait {
-            self.delete_expired_signals(now);
-        }
-        let Entry::Occupied(mut held) = self.held.entry((lease.id, lease.delivery)) else { return Err(lease.lost()) };
-        let signal = self.signals.get(&step.operation.name);
-        let (recorded, deadline) = held.get_mut().record(step, signal, now)?;
-        if let (Answer::Settled, Some(visible)) = (&recorded, deadline) {
-            let job = held.remove().job;
-            self.enqueue(visible, Job { attempt: job.attempt - 1, ..job });
-        }
-        Ok(recorded)
+    fn record_step(&mut self, step: &StepRequest, now: Instant) -> Result<Answer, JobsError> {
+        self.delete_expired_signals(now);
+        let mut job = self.held(&step.lease).ok_or_else(|| step.lease.lost())?;
+        let recorded = job.record(step, &self.signals, now);
+        self.insert(job);
+        self.changed.send_if_modified(|()| matches!(recorded, Ok(Answer::Suspended)));
+        recorded
     }
 
     fn signal(&mut self, name: String, payload: Box<RawValue>, now: Instant) -> usize {
         self.delete_expired_signals(now);
         let Entry::Vacant(signal) = self.signals.entry(name) else { return 0 };
-        let woken = self.waiting.extract_if((now, Uuid::max()).., |_, job| job.awaits(signal.key(), now)).map(|(_, job)| job).collect::<Vec<_>>();
+        let is_woken = |job: &&Job| job.holder.is_none() && job.steps.values().any(|record| record.is_answered_by(signal.key(), now));
+        let later = self.visible.range((now, Uuid::max())..).filter_map(|(_, id)| self.open.get(id));
+        let woken = later.filter(is_woken).map(|job| job.id).collect::<Vec<_>>();
         signal.insert((now, payload));
-        let count = woken.len();
-        woken.into_iter().for_each(|job| self.enqueue(now, job));
-        count
+        woken.iter().for_each(|&id| self.withdraw(id).into_iter().for_each(|job| self.enqueue(Job { visible: now, ..job })));
+        woken.len()
     }
 
     fn delete_expired_signals(&mut self, now: Instant) {
-        let unfinished = self.waiting.values().chain(self.held.values().map(|held| &held.job));
         let replayable = self.dead.values().filter(|dead| dead.cause != DeadLetterCause::Cancelled).map(|dead| &dead.job);
-        let oldest = LazyCell::new(|| unfinished.chain(replayable).map(|job| job.enqueued.at).min().unwrap_or(now));
+        let oldest = LazyCell::new(|| self.open.values().chain(replayable).map(|job| job.enqueued.at).min().unwrap_or(now));
         self.signals.retain(|_, (sent, _)| now.saturating_duration_since(*sent) <= self.retention || oldest.saturating_duration_since(*sent) <= self.retention);
     }
 }

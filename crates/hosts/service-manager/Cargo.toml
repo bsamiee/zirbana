@@ -19,12 +19,6 @@ name = "service-manager"
 path = "../../../tests/crates/hosts/service-manager/main.rs"
 required-features = ["manager"]
 
-[[test]]
-name = "host"
-path = "../../../tests/crates/hosts/service-manager/host/main.rs"
-required-features = ["manager"]
-test = false
-
 [features]
 default = ["manager"]
 manager = [
@@ -62,7 +56,7 @@ schema = ["dep:schemars", "zirbana-terminal?/schema"]
 [dependencies]
 async-trait = { workspace = true, optional = true }
 backon = { workspace = true, optional = true }
-croner = { workspace = true, optional = true }
+croner = { workspace = true, features = ["serde"], optional = true }
 derive_more = { workspace = true, features = ["display"] }
 fs-err = { workspace = true, optional = true }
 futures = { workspace = true, features = ["alloc"], optional = true }
@@ -80,7 +74,7 @@ rustix = { workspace = true, features = ["process"], optional = true }
 schemars = { workspace = true, features = ["derive", "std"], optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
-serde_with = { workspace = true, optional = true }
+serde_with = { workspace = true, features = ["base64"], optional = true }
 sha2 = { workspace = true, optional = true }
 strum = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }

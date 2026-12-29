@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use itertools::chain;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, types::Json};
 use uuid::Uuid;
@@ -71,7 +72,51 @@ impl RelayProgress {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct Participant<'copy> {
+    pub live: RelayProgress,
+    pub restored: Option<&'copy RelayProgress>,
+}
+
+impl Participant<'_> {
+    fn proposed(&self) -> &RelayProgress { self.restored.unwrap_or(&self.live) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+pub enum Conflict<'name> {
+    #[display("the archive predates live relay receipts or pruned outbox messages")]
+    Outdated,
+    #[display("the archive cannot reconcile relay receipts for {queue}")]
+    Unreconciled { queue: &'name str },
+    #[display("the archive omits a receipt for {queue} on {receiver}")]
+    Omitted { queue: &'name str, receiver: &'name str },
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn conflicts<'name>(databases: &'name BTreeMap<String, Participant<'_>>) -> Vec<(&'name str, Conflict<'name>)> {
+    let senders = databases.iter().flat_map(|(database, participant)| {
+        let origins = participant.restored.into_iter().flat_map(move |restored| [participant.live.origin, restored.origin]).flatten();
+        origins.map(move |origin| (origin, (database.as_str(), participant.proposed())))
+    });
+    let senders = &senders.collect::<BTreeMap<_, _>>();
+    let conflicts = databases.iter().flat_map(move |(database, participant)| {
+        let proposed = participant.proposed();
+        let outdated = participant.restored.filter(|restored| restored.behind(&participant.live)).map(|_| (database.as_str(), Conflict::Outdated));
+        let unreconciled = proposed.outgoing.iter().filter_map(move |(queue, sent)| {
+            let receiver = sent.destination.as_ref().and_then(|destination| databases.get(destination));
+            let is_restored = participant.restored.or_else(|| receiver?.restored).is_some();
+            (is_restored && proposed.crosses(queue, sent, receiver.map(Participant::proposed))).then_some((database.as_str(), Conflict::Unreconciled { queue }))
+        });
+        let omitted = proposed.receipts.iter().filter_map(move |(&origin, queues)| senders.get(&origin).map(|&(sender, copy)| (origin, sender, copy, queues)));
+        let omitted = omitted.flat_map(move |(origin, sender, copy, queues)| {
+            queues.iter().filter(move |&(queue, &position)| !copy.covers(origin, queue, database, position)).map(move |(queue, _)| (sender, Conflict::Omitted { queue, receiver: database }))
+        });
+        chain!(outdated, unreconciled, omitted)
+    });
+    conflicts.collect()
+}
 
 fn omits(held: &[[i64; 2]], expected: &[[i64; 2]], pruned: i64) -> bool {
     expected.iter().any(|&[first, last]| {

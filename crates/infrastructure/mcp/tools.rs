@@ -11,8 +11,8 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use zirbana::quantities::Duration;
 use zirbana_deployment::host::{Host, Run};
+use zirbana_deployment::releases::runs::RunReport;
 use zirbana_deployment::requests::{self, Answers, Command, Effect, Failure, Operation, OperationResult, Request, ToolCall, Visitor};
-use zirbana_deployment::runs::RunReport;
 use zirbana_deployment::{DeploymentError, FailureClass};
 use zirbana_terminal::capture::Capture;
 
@@ -29,6 +29,8 @@ pub(crate) struct Scope {
     pub(crate) directory: Option<PathBuf>,
     #[schemars(description = "Give up after this time. A session that already runs stays")]
     pub(crate) within: Option<Duration>,
+    #[schemars(description = "Compiled definition to use in place of the directory's own, as `config` returns it. Its paths start in the directory, and `next` does not repeat it")]
+    pub(crate) definition: Option<JsonObject>,
 }
 
 #[derive(JsonSchema)]
@@ -49,7 +51,7 @@ impl<Input: DeserializeOwned> Arguments<Input> {
             let known = properties.into_iter().flat_map(JsonObject::keys).format_with(", ", |name, out| out(&format_args!("`{name}`")));
             Err(format!("`{tool}` takes no `{unknown}`. It takes {known}"))
         })?;
-        let scope = ["directory", "within"].into_iter().filter_map(|field| arguments.remove_entry(field)).collect();
+        let scope = ["directory", "within", "definition"].into_iter().filter_map(|field| arguments.remove_entry(field)).collect();
         Ok(Self { scope: deserialize(scope)?, request: deserialize(arguments)? })
     }
 }
@@ -68,7 +70,7 @@ impl Visitor for ToolRegistration {
                 let down = Tool::new("down", about, JsonObject::new()).with_input_schema::<Scope>().with_output_schema::<OperationResult<Stopped, ToolCall>>().with_annotations(hints);
                 self.0.add_route(route(down, Connection::stop_session));
                 tool.description = Some(format!("{}. Answers once they run, follows edits and holds them until `down`, the next call for this directory, or the end of this server", R::ABOUT).into());
-                route(tool, Connection::start_session::<R>)
+                route(tool, Connection::start_session)
             }
             Answers::Once | Answers::Each => operation(tool, async |request: R, run, host, _| {
                 requests::invoke(request, &run, &host).await.map_or_else(|(error, partial)| ToolOutcome::Failed { error: *error, partial }, ToolOutcome::answered)

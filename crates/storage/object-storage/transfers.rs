@@ -7,12 +7,11 @@ use aws_s3_transfer::types::{ChecksumStrategy, ObjectLockMode};
 use aws_s3_transfer::{io::InputStream, operation::download::DownloadOutput};
 use aws_sdk_s3::operation::{complete_multipart_upload::CompleteMultipartUploadError, get_object::GetObjectError, head_object::HeadObjectError, put_object::PutObjectError};
 use aws_sdk_s3::{error::SdkError, primitives::DateTime, types::ObjectLockRetentionMode};
-use futures::future::OptionFuture;
 use http::StatusCode;
 use tokio::runtime::{Handle, RuntimeFlavor};
-use zirbana_accounts::{ProviderError, Refusal, aws_sdk, present};
+use zirbana_accounts::{Answer, ProviderError, Refusal, aws_sdk, present};
 
-use crate::objects::Capability;
+use crate::buckets::Enforcement;
 use crate::s3::ObjectStorage;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -35,10 +34,9 @@ pub enum Uploaded {
 
 impl ObjectStorage {
     pub async fn upload(&self, bucket: &str, key: &str, file: &Path, Upload { content_type, metadata, create_only, lock }: Upload<'_>) -> Result<Uploaded, ProviderError> {
-        (lock.is_none() || self.supports(Capability::ObjectLock)).ok_or_else(|| self.provider.refuse(key, Refusal::Unsupported("it cannot lock an object version")))?;
-        let conditional = self.supports(Capability::ConditionalWrite);
-        let probe = (create_only && !conditional).then(|| self.head_object(bucket, key, None));
-        if OptionFuture::from(probe).await.transpose()?.flatten().is_some() {
+        (lock.is_none() || self.capabilities.object_lock).ok_or_else(|| self.provider.refuse(key, Refusal::Unsupported("it cannot lock an object version")))?;
+        let is_conditional = create_only && self.capabilities.conditional_writes != Enforcement::Unsupported;
+        if create_only && !is_conditional && self.head_object(bucket, key, None).await?.is_some() {
             return Ok(Uploaded::Held);
         }
         let failed = self.failed("upload the object");
@@ -49,7 +47,7 @@ impl ObjectStorage {
         let transfer = metadata
             .iter()
             .fold(request, |request, (name, value)| request.metadata(*name, value))
-            .set_if_none_match((create_only && conditional).then(|| "*".to_owned()))
+            .set_if_none_match(is_conditional.then(|| "*".to_owned()))
             .set_object_lock_mode(mode.map(|mode| ObjectLockMode::from(mode.as_str())))
             .set_object_lock_retain_until_date(until)
             .set_checksum_strategy(until.map(|_| ChecksumStrategy::default()))
@@ -62,11 +60,11 @@ impl ObjectStorage {
             _ => failed(error).unconfirmed(),
         });
         match uploaded {
-            Ok(stored) => match (stored.version_id.filter(|id| !id.is_empty() && self.supports(Capability::Versions)), is_locked) {
-                (version, true) if version.as_deref().is_none_or(|id| id == "null") => Err(ProviderError::incomplete(self.provider, key).unconfirmed()),
-                (version, _) => Ok(Uploaded::Stored { version }),
+            Ok(object) => match object.version_id.filter(|id| !id.is_empty() && self.capabilities.keeps_versions()) {
+                version if is_locked && version.as_deref().is_none_or(|id| id == "null") => Err(ProviderError::incomplete(self.provider, key).unconfirmed()),
+                version => Ok(Uploaded::Stored { version }),
             },
-            Err(error) if create_only && conditional && error.status() == Some(StatusCode::PRECONDITION_FAILED) => Ok(Uploaded::Held),
+            Err(error) if is_conditional && error.status() == Some(StatusCode::PRECONDITION_FAILED) => Ok(Uploaded::Held),
             Err(error) => Err(error),
         }
     }
@@ -89,7 +87,7 @@ impl ObjectStorage {
             [response::<HeadObjectError>, response::<GetObjectError>, response::<PutObjectError>, response::<CompleteMultipartUploadError>].into_iter().find_map(|read| read(cause))
         }) {
             None => ProviderError::sdk(provider, operation)(error),
-            status => ProviderError::Sdk { provider, operation, status, after: None, source: Box::new(error) },
+            status => Answer { status, ..Answer::default() }.error(provider, operation, error),
         }
     }
 

@@ -123,16 +123,18 @@ fn a_schedule_its_manager_cannot_state_is_refused(#[case] manager: Manager, #[ca
 }
 
 #[rstest]
-#[case::kept_running(None, json!([["/opt/bin/export"], true, {"SuccessfulExit": false}, 1, "backup"]))]
+#[case::kept_running(None, &["/opt/bin/export"], json!([true, {"SuccessfulExit": false}, 1, "backup"]))]
 #[case::on_a_schedule(
-    Some(Schedule { timing: Timing::Interval(HOURLY), within: Duration::from_millis(1_500) }),
-    json!([["/usr/bin/perl", "-e", "alarm shift; exec { $ARGV[0] } @ARGV or die $!", "2", "/opt/bin/export"], false, {"SuccessfulExit": false, "AfterInitialDemand": true}, 1, "backup"])
+    Some(Schedule { timing: Timing::Interval(HOURLY), within: Duration::from_millis(1_500) }), &["1.5", "/opt/bin/export"],
+    json!([false, {"SuccessfulExit": false, "AfterInitialDemand": true}, 1, "backup"])
 )]
-fn a_job_starts_repeats_and_ends_as_its_service_states(#[case] schedule: Option<Schedule>, #[case] want: Value) -> Result<(), Box<dyn Error>> {
+fn a_job_starts_repeats_and_ends_as_its_service_states(#[case] schedule: Option<Schedule>, #[case] words: &[&str], #[case] want: Value) -> Result<(), Box<dyn Error>> {
     let (user, stop) = (Some("backup".to_owned()), Stop { signal: None, within: Duration::ZERO });
     let stated = Service { schedule, user, stop, ..service("export", Scope::System, &["/opt/bin/export"]) };
     let files = services(Manager::Launchd, Path::new("/Users/dev")).files(&stated)?;
     let list = property_list(&files, "/Library/LaunchDaemons/example.export.plist")?;
-    assert_eq!(serde_json::to_value(["ProgramArguments", "RunAtLoad", "KeepAlive", "ExitTimeOut", "UserName"].map(|key| list.get(key)))?, want);
+    assert_eq!(serde_json::to_value(["RunAtLoad", "KeepAlive", "ExitTimeOut", "UserName"].map(|key| list.get(key)))?, want);
+    let command = list.get("ProgramArguments").and_then(Value::as_array).ok_or("the job has no command")?;
+    assert!(command.iter().filter_map(Value::as_str).collect::<Vec<_>>().ends_with(words), "{command:?}");
     Ok(())
 }

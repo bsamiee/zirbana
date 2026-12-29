@@ -7,7 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { decodeInteger, encodeNumber } from '#exchange';
-import type { OperationResult, Operations, Progress } from '#operations';
+import type { Backend, OperationResult, Operations, Progress } from '#operations';
 import { isResult, OperationError, readProgress } from '#reply';
 import manifest from 'zirbana/package.json' with { type: 'json' };
 
@@ -42,6 +42,8 @@ interface RunOptions {
 }
 
 interface OperationOptions extends RunOptions {
+    /** Compiled definition to use in place of the one in `directory`, as the operation `config` returns it. */
+    readonly definition?: Backend | undefined;
     readonly onProgress?: ((progress: Progress) => void | Promise<void>) | undefined;
 }
 
@@ -102,9 +104,9 @@ class Engine {
     }
 
     async invoke<Call extends Invocation>(...args: Call): Promise<OperationResult<Operations[Call[0]]['output']>> {
-        const [name, input, { signal, timeout, onProgress } = {}] = args;
+        const [name, input, { signal, timeout, definition, onProgress } = {}] = args;
         signal?.throwIfAborted();
-        const request = JSON.stringify(input, encodeNumber);
+        const request = [input, definition].filter((value) => value !== undefined).map((value) => JSON.stringify(value, encodeNumber)).join('\n');
         const child = this.start(['--progress', onProgress === undefined ? 'none' : 'json', 'internal', 'operation', name], { timeout });
         const ended = once(child, 'close');
         using _stopping = signal && addAbortListener(signal, () => { child.kill(); });

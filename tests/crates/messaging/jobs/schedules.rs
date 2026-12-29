@@ -21,8 +21,8 @@ pub async fn replicas_send_missed_times_once(store: &impl Store, missed: MissedT
     let first = store.worker(daily(&[5])?);
     if missed != MissedTimes::Skip {
         let initial = work(&first).await?;
-        assert_eq!(initial.decode::<Timestamp>()?, ago(5), "initial run uses the newest occurrence");
-        first.complete(initial.lease.completion(Outcome::Completed)).await?;
+        assert_eq!(initial.envelope().decode::<Timestamp>()?, ago(5), "initial run uses the newest occurrence");
+        initial.complete(Outcome::Completed).await?;
     }
     first.close().await?;
 
@@ -31,8 +31,8 @@ pub async fn replicas_send_missed_times_once(store: &impl Store, missed: MissedT
     let collect_times = async |replica: &Worker| {
         let mut times = Vec::new();
         while let Some(job) = timeout(Duration::from_secs(1), work(replica)).await.ok().transpose()? {
-            times.push(job.decode::<Timestamp>()?);
-            replica.complete(job.lease.completion(Outcome::Completed)).await?;
+            times.push(job.envelope().decode::<Timestamp>()?);
+            job.complete(Outcome::Completed).await?;
         }
         Ok::<_, Failed>(times)
     };

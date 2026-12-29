@@ -13,10 +13,9 @@ use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::timeout;
 use uuid::Uuid;
-use zirbana_docker_tests::Object;
+use zirbana_docker_tests::{Object, Service};
 
 use crate::support::machine::{Machine, WITHIN, internet, with};
-use crate::support::registry::started;
 use crate::support::{BUSYBOX, Report, own, succeeded, unique};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -39,7 +38,7 @@ async fn released(machine: &Machine) -> Result<Uuid, Box<dyn Error>> { Ok(machin
 
 #[tokio::test]
 async fn a_staged_build_uses_the_apps_installed_compiler_to_place_its_reader() -> Result<(), Box<dyn Error>> {
-    let (machine, page) = (Machine::start("build-typescript").await?, unique("page"));
+    let (machine, page) = (Machine::with_engine("build-typescript").await?, unique("page"));
     let serve = json!({ "entry": ["node", "src/server.ts"], "port": 8080, "keep": { "ready": { "http": "/" } } });
     let app = json!({ "id": "app:web", "source": { "node": { "path": "web" } }, "settings": { "page": page }, "processes": { "serve": serve } });
     machine.define(&json!([app]), &machine.routed("app:web/process:serve"))?;
@@ -66,7 +65,7 @@ createServer((_, response) => response.end(resources().page)).listen(8080);"#,
 
 #[tokio::test]
 async fn a_registry_gives_a_runner_without_the_source_a_saved_build_and_an_older_release() -> Result<(), Box<dyn Error>> {
-    let (machine, repository, first) = (Machine::start("build-registry").await?, started().await?, unique("page"));
+    let (machine, repository, first) = (Machine::with_engine("build-registry").await?, Reference::with_tag(Service::registry(None)?.address, unique("apps"), String::new()), unique("page"));
     own(&machine.docker, &[Object::Image(&format!("{}/{}", repository.registry(), repository.repository()))])?;
     define(&machine, Some(&repository))?;
     write(&machine.author, &first).await?;
@@ -86,13 +85,16 @@ async fn a_registry_gives_a_runner_without_the_source_a_saved_build_and_an_older
 }
 
 #[tokio::test]
-async fn a_runner_without_a_registry_builds_only_the_reviewed_dockerfile_context_with_its_private_package() -> Result<(), Box<dyn Error>> {
-    let (machine, page, footer) = (Machine::start("build-capture").await?, unique("page"), unique("footer"));
-    let mount = "SITE_PACKAGE";
+async fn a_runner_without_a_registry_builds_only_the_reviewed_dockerfile_context_with_its_argument_and_private_package() -> Result<(), Box<dyn Error>> {
+    let (machine, page, footer) = (Machine::with_engine("build-capture").await?, unique("page"), unique("footer"));
+    let (mount, entry) = ("SITE_PACKAGE", "PACKAGE_ARCHIVE");
     let mounted = format!("/run/secrets/{mount}");
     let app = json!({
         "id": "app:web",
-        "source": { "dockerfile": { "path": "Dockerfile", "context": "public", "secrets": [mount] } },
+        "source": { "dockerfile": {
+            "path": "Dockerfile", "context": "public",
+            "env": { "ORIGIN": { "output": { "from": "route:example.org", "field": "url" } } }, "secrets": { mount: { "base64": { "value": { "secret": { "name": entry } } } } }
+        } },
         "processes": { "serve": { "port": 8080, "keep": { "ready": { "http": "/" } } } }
     });
     let video = json!({ "id": "app:video", "source": { "files": { "folder": "video" } }, "processes": { "serve": {} } });
@@ -101,7 +103,9 @@ async fn a_runner_without_a_registry_builds_only_the_reviewed_dockerfile_context
         r#"FROM {BUSYBOX}
 WORKDIR /www
 COPY index.html .
-RUN --mount=type=secret,id={mount},required=true base64 -d {mounted} | tar -xOf - footer >> index.html
+RUN --mount=type=secret,id={mount},required=true tar -xOf {mounted} footer >> index.html
+ARG ORIGIN
+RUN printf %s "$ORIGIN" >> index.html
 CMD ["httpd", "-f", "-p", "8080"]"#
     );
     write(&machine.author, &page).await?;
@@ -120,13 +124,13 @@ CMD ["httpd", "-f", "-p", "8080"]"#
     archive.append_data(&mut header, "footer", footer.as_bytes())?;
     let package = BASE64_STANDARD.encode(archive.into_inner()?);
     let plan = machine.path("plan.json");
-    let run = async |mut command: Command| -> Result<_, Box<dyn Error>> { Ok(timeout(WITHIN, command.arg(&plan).envs(internet()).env(mount, &package).output()).await??) };
+    let run = async |mut command: Command| -> Result<_, Box<dyn Error>> { Ok(timeout(WITHIN, command.arg(&plan).envs(internet()).env(entry, &package).output()).await??) };
     let saved = run(machine.engine(&["plan", "production", "app:web", "--out"])).await?;
     saved.status.exit_ok().map_err(|error| format!("{error}: {}", String::from_utf8_lossy(&saved.stderr)))?;
     let replay = || run(machine.elsewhere(&["apply", "--json", "--plan"]));
-    let before = machine.state().await?.basis()?;
+    let before = machine.state().await?.fingerprint()?;
     let (refused, changes) = machine.changes(replay()).await?;
-    assert_eq!((ExitCode::try_from(refused.status), changes, machine.state().await?.basis()?), (Ok(ExitCode::DataErr), Vec::new(), before), "{}", String::from_utf8_lossy(&refused.stderr));
+    assert_eq!((ExitCode::try_from(refused.status), changes, machine.state().await?.fingerprint()?), (Ok(ExitCode::DataErr), Vec::new(), before), "{}", String::from_utf8_lossy(&refused.stderr));
 
     fs_err::write(machine.runner.path().join("public/index.html"), &page)?;
     let applied = replay().await?;
@@ -137,13 +141,13 @@ CMD ["httpd", "-f", "-p", "8080"]"#
     let records = [fs_err::read(plan)?, serde_json::to_vec(&machine.state().await?)?, serde_json::to_vec(&image.config.ok_or("no image configuration")?)?];
     let printed = [&saved, &refused, &applied].into_iter().flat_map(|output| [&output.stdout, &output.stderr]);
     let exposed = printed.chain(&records).any(|bytes| bytes.windows(package.len()).any(|window| window == package.as_bytes()));
-    assert_eq!((machine.served("example.org").await?, exposed), (format!("{page}{footer}"), false));
+    assert_eq!((machine.served("example.org").await?, exposed), (format!("{page}{footer}http://example.org"), false));
     Ok(())
 }
 
 #[tokio::test]
 async fn a_rollback_keeps_the_live_page_when_its_target_was_forgotten_and_restores_a_retained_image() -> Result<(), Box<dyn Error>> {
-    let (machine, [first, second, third]) = (Machine::start("build-rollback").await?, [(); 3].map(|()| unique("page")));
+    let (machine, [first, second, third]) = (Machine::with_engine("build-rollback").await?, [(); 3].map(|()| unique("page")));
     define(&machine, None)?;
     write(&machine.author, &first).await?;
     machine.converge().await?;

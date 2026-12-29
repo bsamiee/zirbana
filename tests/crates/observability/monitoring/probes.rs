@@ -40,12 +40,12 @@ fn answers() -> Router {
 }
 
 fn certificate(expires: i32) -> Result<(CertificateDer<'static>, ServerConfig), Failure> {
-    let mut stated = CertificateParams::new(["localhost".to_owned()])?;
-    stated.not_after = rcgen::date_time_ymd(expires, 1, 1);
+    let mut parameters = CertificateParams::new(["localhost".to_owned()])?;
+    parameters.not_after = rcgen::date_time_ymd(expires, 1, 1);
     let key = KeyPair::generate()?;
-    let held = stated.self_signed(&key)?.der().clone();
+    let certificate = parameters.self_signed(&key)?.der().clone();
     let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider())).with_safe_default_protocol_versions()?.with_no_client_auth();
-    Ok((held.clone(), config.with_single_cert(vec![held], PrivateKeyDer::try_from(key.serialize_der())?)?))
+    Ok((certificate.clone(), config.with_single_cert(vec![certificate], PrivateKeyDer::try_from(key.serialize_der())?)?))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -69,7 +69,8 @@ async fn a_check_reports_the_answer_or_the_step_that_failed(#[case] endpoint: &s
     let endpoint = endpoint.replace("HOST", served.trim_start_matches("http://"));
     let limit = if failure == Some("timeout") { Duration::from_millis(300) } else { PATIENCE };
     let check = Probe::new(PROBE, Target::try_from(endpoint.parse::<Url>()?)?, &[], PATIENCE)?.timeout(limit).check().await;
-    assert_eq!((&check.endpoint, check.status, check.failure.as_ref().map(|found| found.kind.as_str())), (&endpoint, status, failure), "{check:?}");
+    let kind = check.failure.as_ref().map(|refusal| refusal.kind.to_string());
+    assert_eq!((&check.endpoint, check.status, kind.as_deref()), (&endpoint, status, failure), "{check:?}");
     Ok(())
 }
 

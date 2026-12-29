@@ -1,6 +1,6 @@
 use core::error::Error;
 use core::net::{IpAddr, SocketAddr};
-use core::{fmt, iter, ops::RangeInclusive, time::Duration};
+use core::{fmt, iter, ops::RangeInclusive, str::FromStr, time::Duration};
 use std::{collections::BTreeMap, error::Report, io, sync::Arc};
 
 use futures::future::OptionFuture;
@@ -10,7 +10,7 @@ use jiff::Timestamp;
 use reqwest::header::{CONTENT_TYPE, HeaderMap};
 use reqwest::{Client, ClientBuilder, Method, StatusCode, Url, redirect::Policy, tls::TlsInfo};
 use rustls_platform_verifier::Verifier;
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use tokio::net::{TcpStream, lookup_host};
 use tokio::time::{Instant, sleep, timeout};
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
@@ -92,15 +92,44 @@ pub struct Check<'name> {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Failure {
-    pub kind: String,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    pub kind: FailureKind,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+pub enum FailureKind {
+    #[display("{}", _0.as_str())]
+    Status(StatusCode),
+    Transport(TransportFailure),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::Display, strum::EnumString)]
+#[strum(serialize_all = "lowercase")]
+pub enum TransportFailure {
+    Timeout,
+    Dns,
+    Connect,
+    Tls,
+    Request,
+    Body,
+}
+
+impl FromStr for FailureKind {
+    type Err = strum::ParseError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> { text.parse().map(Self::Status).or_else(|_| text.parse().map(Self::Transport)) }
+}
+
+impl Serialize for FailureKind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_str(self) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckResult {
     pub started: Timestamp,
     pub elapsed: Duration,
-    pub failure: Option<String>,
+    pub failure: Option<FailureKind>,
     pub certificate_expires: Option<Timestamp>,
 }
 
@@ -112,7 +141,7 @@ impl From<ProbeIdentity<'_>> for BTreeMap<String, String> {
 
 impl From<&Check<'_>> for CheckResult {
     fn from(check: &Check<'_>) -> Self {
-        Self { started: check.started, elapsed: check.elapsed, failure: check.failure.as_ref().map(|failure| failure.kind.clone()), certificate_expires: check.certificate_expires }
+        Self { started: check.started, elapsed: check.elapsed, failure: check.failure.as_ref().map(|failure| failure.kind), certificate_expires: check.certificate_expires }
     }
 }
 
@@ -154,7 +183,7 @@ impl<'name> Probe<'name> {
                 (format!("tls://{address}"), Connection::Socket(address, Some((Arc::new(tls_config(certificates)?), name))))
             }
         };
-        Ok(Self { identity, endpoint, connection, interval: Interval::new(interval)?, timeout: interval })
+        Ok(Self { identity, endpoint, connection, interval: interval.try_into()?, timeout: interval })
     }
 
     #[must_use]
@@ -163,7 +192,7 @@ impl<'name> Probe<'name> {
     pub async fn check(&self) -> Check<'name> {
         let clock = Instant::now();
         let mut check = Check { probe: self.identity, endpoint: self.endpoint.clone(), started: Timestamp::now(), .. };
-        let expired = |_| Err(Failure { kind: "timeout".to_owned(), message: format!("no complete answer within {}", format_duration(self.timeout)) });
+        let expired = |_| Err(Failure { kind: FailureKind::Transport(TransportFailure::Timeout), message: format!("no complete answer within {}", format_duration(self.timeout)) });
         let failure = timeout(self.timeout, self.connection.attempt(&mut check)).await.unwrap_or_else(expired).err();
         Check { elapsed: clock.elapsed(), failure, ..check }
     }
@@ -192,7 +221,7 @@ impl Connection {
                 check.status = Some(status.as_u16());
                 check.peer = response.remote_addr().map(|peer| peer.ip());
                 check.certificate_expires = response.extensions().get::<TlsInfo>().and_then(TlsInfo::peer_certificate).and_then(certificate_expiry);
-                expected.contains(&status).ok_or_else(|| Failure { kind: status.as_str().to_owned(), message: status.to_string() })?;
+                expected.contains(&status).ok_or_else(|| Failure { kind: FailureKind::Status(status), message: status.to_string() })?;
                 let media = response.headers().get(CONTENT_TYPE).and_then(|header| header.to_str().ok()).and_then(|text| text.split(';').next());
                 let is_event_stream = media.is_some_and(|name| name.trim().eq_ignore_ascii_case("text/event-stream"));
                 let mut read = 0;
@@ -204,11 +233,11 @@ impl Connection {
                 }
             }
             Self::Socket(address, tls) => {
-                let addresses = lookup_host(address.to_string()).await.map_err(|source| Failure::new("dns", source))?.collect::<Vec<_>>();
-                let stream = connect(&addresses).await.map_err(|source| Failure::new("connect", source))?;
+                let addresses = lookup_host(address.to_string()).await.map_err(|source| Failure::new(TransportFailure::Dns, source))?.collect::<Vec<_>>();
+                let stream = connect(&addresses).await.map_err(|source| Failure::new(TransportFailure::Connect, source))?;
                 check.peer = stream.peer_addr().ok().map(|peer| peer.ip());
                 let handshake = tls.as_ref().map(|(config, name)| TlsConnector::from(Arc::clone(config)).connect(name.clone(), stream));
-                let secured = OptionFuture::from(handshake).await.transpose().map_err(|source| Failure::new("tls", source))?;
+                let secured = OptionFuture::from(handshake).await.transpose().map_err(|source| Failure::new(TransportFailure::Tls, source))?;
                 check.certificate_expires = secured.as_ref().and_then(|tls_stream| tls_stream.get_ref().1.peer_certificates()).and_then(<[_]>::first).and_then(certificate_expiry);
             }
         }
@@ -218,53 +247,20 @@ impl Connection {
 
 // --- [RESULTS]
 
-#[cfg(feature = "opentelemetry")]
-impl Check<'_> {
-    #[must_use]
-    pub fn to_batch(&self) -> zirbana_telemetry::Batch {
-        use opentelemetry::KeyValue;
-        use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
-        use opentelemetry_proto::tonic::logs::v1::{LogRecord, SeverityNumber};
-        use opentelemetry_semantic_conventions::attribute::{ERROR_TYPE, HTTP_REQUEST_METHOD, HTTP_RESPONSE_STATUS_CODE, NETWORK_PEER_ADDRESS, TLS_SERVER_NOT_AFTER, URL_FULL};
-        use zirbana_telemetry::signals::{log_record, resource_logs, unix_nanos};
-        use zirbana_telemetry::{Batch, ServiceIdentity};
-
-        let Self { probe, endpoint, started, elapsed, method, status, peer, certificate_expires, failure } = self;
-        let (severity, cause) = match failure {
-            Some(failure) => (SeverityNumber::Error, Some(KeyValue::new(ERROR_TYPE, failure.kind.clone()))),
-            None => (SeverityNumber::Info, None),
-        };
-        let attributes = [
-            Some(KeyValue::new(URL_FULL, endpoint.clone())),
-            Some(KeyValue::new("probe.location", probe.location.to_owned())),
-            Some(KeyValue::new("probe.duration", elapsed.as_secs_f64())),
-            method.clone().map(|method| KeyValue::new(HTTP_REQUEST_METHOD, method)),
-            status.map(|status| KeyValue::new(HTTP_RESPONSE_STATUS_CODE, i64::from(status))),
-            peer.map(|peer| KeyValue::new(NETWORK_PEER_ADDRESS, peer.to_string())),
-            certificate_expires.map(|expires| KeyValue::new(TLS_SERVER_NOT_AFTER, expires.to_string())),
-            cause,
-        ];
-        let completed = started.saturating_add(*elapsed).unwrap_or(*started);
-        let record = LogRecord { observed_time_unix_nano: unix_nanos(completed), ..log_record(*started, severity, "probe", self.to_string(), attributes.into_iter().flatten()) };
-        let service = ServiceIdentity::new(probe.namespace, probe.environment, probe.name);
-        Batch::Logs(ExportLogsServiceRequest { resource_logs: vec![resource_logs(service.attributes(), vec![record])] })
-    }
-}
-
 impl Failure {
-    fn new(kind: &str, source: impl Error) -> Self { Self { kind: kind.to_owned(), message: Report::new(source).to_string() } }
+    fn new(kind: TransportFailure, source: impl Error) -> Self { Self { kind: FailureKind::Transport(kind), message: Report::new(source).to_string() } }
 }
 
 impl From<reqwest::Error> for Failure {
     fn from(source: reqwest::Error) -> Self {
         let mut causes = iter::successors(source.source(), |&cause| cause.source());
-        let is_handshake = causes.any(|cause| cause.downcast_ref::<io::Error>().and_then(io::Error::get_ref).is_some_and(|held| held.is::<io::Error>() || held.is::<rustls::Error>()));
+        let is_handshake = causes.any(|cause| cause.downcast_ref::<io::Error>().and_then(io::Error::get_ref).is_some_and(|inner| inner.is::<io::Error>() || inner.is::<rustls::Error>()));
         let kind = match &source {
-            _ if source.is_dns() => "dns",
-            _ if source.is_connect() && is_handshake => "tls",
-            _ if source.is_connect() => "connect",
-            _ if source.is_decode() || source.is_body() => "body",
-            _ => "request",
+            _ if source.is_dns() => TransportFailure::Dns,
+            _ if source.is_connect() && is_handshake => TransportFailure::Tls,
+            _ if source.is_connect() => TransportFailure::Connect,
+            _ if source.is_decode() || source.is_body() => TransportFailure::Body,
+            _ => TransportFailure::Request,
         };
         Self::new(kind, source.without_url())
     }

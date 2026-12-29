@@ -7,9 +7,9 @@ use zirbana::reference::LOCAL;
 
 use super::declared;
 use crate::DeploymentError;
+use crate::definition::target::Target;
 use crate::host::{Host, Run};
-use crate::plan::Target;
-use crate::runs::{self, RunReport};
+use crate::releases::runs::{self, RunReport};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

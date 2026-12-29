@@ -1,10 +1,12 @@
 use core::time::Duration;
 
 use serde::Serialize;
-use sqlx::{FromRow, PgConnection, postgres::types::Oid};
+use sqlx::{FromRow, PgConnection, postgres::types::Oid, types::Json};
 
-use crate::connection::{Server, execute, execute_formatted, milliseconds};
+use crate::databases::Claim;
 use crate::errors::PostgresError;
+use crate::ownership::OwnershipComment;
+use crate::server::{Server, execute, milliseconds};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,8 +33,16 @@ pub struct VacuumPriority {
 
 impl Server<'_> {
     pub async fn extension_indexes(&self, database: &str) -> Result<Vec<ExtensionIndex>, PostgresError> {
-        let indexes = sqlx::query_as(include_str!("maintenance/extension_indexes.sql"));
-        self.with_cluster(database, None, async |connection| Ok(indexes.fetch_all(connection).await?)).await
+        const INDEXES: &str = concat!(
+            include_str!("maintenance/extension_indexes.sql"),
+            "select index::regclass::text as name, array_agg(name order by name) as extensions, bytes, bool_or(is_outdated) as is_outdated
+            from dependent group by index, bytes order by is_outdated desc, bytes desc, name"
+        );
+        let listing = self.with_cluster(database, None, async |connection| {
+            let (_, mark) = OwnershipComment::read(&mut *connection, (database, self.owner)).await?;
+            Ok(sqlx::query_as(INDEXES).bind(Json(mark.unwrap_or_default().extensions)).fetch_all(connection).await?)
+        });
+        listing.await
     }
 
     pub async fn vacuum_priorities(&self, database: &str) -> Result<Vec<VacuumPriority>, PostgresError> {
@@ -44,17 +54,39 @@ impl Server<'_> {
     }
 
     pub async fn rebuild_indexes(&self, database: &str, indexes: &[String]) -> Result<(), PostgresError> {
-        self.with_cluster(database, None, async |connection| rebuild(connection, database, indexes).await).await
+        let rebuilding = self.with_cluster(database, None, async |connection| {
+            match OwnershipComment::read(&mut *connection, (database, self.owner)).await? {
+                (Claim::Own, _) => record_builds(&mut *connection, (database, self.owner)).await?,
+                (Claim::Nobody | Claim::Another, _) => (),
+            }
+            rebuild(connection, database, indexes).await
+        });
+        rebuilding.await
     }
 
     pub async fn repack(&self, database: &str, table: &str, index: Option<&str>, lock_timeout: Duration) -> Result<(), PostgresError> {
-        let statement = sqlx::query_scalar("SELECT concat('REPACK (CONCURRENTLY, ANALYZE) ', $1::text::regclass, ' USING INDEX ' || quote_ident($2::text))").bind(table).bind(index);
         let repacking = self.with_cluster(database, None, async |connection| {
-            execute(connection, format!("SET lock_timeout = {}", milliseconds(lock_timeout))).await?;
-            Ok(execute_formatted(connection, statement).await?)
+            execute(&mut *connection, format!("SET lock_timeout = {}", milliseconds(lock_timeout))).await?;
+            for statement in sqlx::query_scalar(include_str!("maintenance/repack.sql")).bind(table).bind(index).fetch_all(&mut *connection).await? {
+                change(connection, database, statement).await?;
+            }
+            Ok(())
         });
         repacking.await
     }
+}
+
+pub(crate) async fn record_builds(connection: &mut PgConnection, (database, owner): (&str, &str)) -> Result<(), sqlx::Error> {
+    const BUILDS: &str = concat!(
+        include_str!("maintenance/extension_indexes.sql"),
+        "select coalesce(jsonb_object_agg(oid, jsonb_build_object('version', extversion, 'outdated_files',
+            array(select file from dependent where dependent.extension = oid and is_outdated order by file))), '{}') from pg_extension"
+    );
+    let (_, mark) = OwnershipComment::read(&mut *connection, (database, owner)).await?;
+    let mark = mark.unwrap_or_default();
+    let Json(extensions) = sqlx::query_scalar(BUILDS).bind(Json(&mark.extensions)).fetch_one(&mut *connection).await?;
+    let recorded = OwnershipComment { extensions, ..mark.clone() };
+    if recorded == mark { Ok(()) } else { recorded.write(connection, database).await }
 }
 
 pub(crate) async fn refresh_collations(connection: &mut PgConnection, database: &str) -> Result<(), PostgresError> {

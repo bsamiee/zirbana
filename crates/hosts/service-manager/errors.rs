@@ -32,6 +32,12 @@ pub enum ServiceError {
     Unowned { service: String, prefix: String },
     #[error("other files override {service}: {}", .paths.iter().map(|path| path.display()).format(", "))]
     Overridden { service: ServiceId, paths: NEVec<PathBuf> },
+    #[error("a file that no service of its scope recorded is at `{}`, where {service} states its own", .path.display())]
+    ForeignFile { service: ServiceId, path: PathBuf },
+    #[error("{} cannot share `{}`: they state different files or run in different scopes", .services.iter().format(" and "), .path.display())]
+    ContestedFile { path: PathBuf, services: [ServiceId; 2] },
+    #[error("`{service}` ended while it reloaded its files{}", if let ProcessState::Ended(status) = process { format!(" ({status})") } else { String::new() })]
+    ReloadEnded { service: String, process: ProcessState },
     #[error("these services start after each other: {}", .services.iter().format(", "))]
     DependencyCycle { services: Vec<String> },
     #[error("`{service}` was given more than once")]

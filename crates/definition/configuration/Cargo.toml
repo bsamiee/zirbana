@@ -19,7 +19,7 @@ name = "configuration"
 path = "../../../tests/crates/definition/configuration/main.rs"
 
 [features]
-postgres = ["dep:zirbana-postgres"]
+postgres = ["dep:nonempty-collections", "dep:zirbana-postgres"]
 
 [dependencies]
 cargo_metadata.workspace = true
@@ -30,6 +30,8 @@ globset.workspace = true
 heck.workspace = true
 hex.workspace = true
 itertools = { workspace = true, features = ["use_std"] }
+nonempty-collections = { workspace = true, optional = true }
+petgraph = { workspace = true, features = ["graphmap", "std"] }
 schemars = { workspace = true, features = ["derive", "std"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -48,7 +50,9 @@ zirbana-terminal.workspace = true
 [dev-dependencies]
 rstest.workspace = true
 serde_path_to_error.workspace = true
+sqlx = { workspace = true, features = ["postgres"] }
 tempfile.workspace = true
+zirbana-postgres-tests.workspace = true
 
 [lints]
 workspace = true

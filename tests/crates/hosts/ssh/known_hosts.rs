@@ -7,8 +7,8 @@ use proptest::{property_test, sample::select};
 use rstest::rstest;
 use russh::keys::PublicKeyBase64;
 use tempfile::{NamedTempFile, TempDir};
-use tokio::runtime::Runtime;
-use zirbana_ssh::{SshError, host_keys::HostKeyPolicy};
+use zirbana_faults::ran;
+use zirbana_ssh::{SshError, host_keys::HostKeys};
 
 use super::key;
 
@@ -60,11 +60,11 @@ fn host_keys_authorities_and_revocations_match_openssh(
     if hashed {
         Command::new("ssh-keygen").args(["-H", "-f"]).arg(&file).output()?.status.exit_ok()?;
     }
-    let policy = HostKeyPolicy { accepts_new: true, ..HostKeyPolicy::default() };
-    let loaded = Runtime::new()?.block_on(policy.with_known_hosts([folder.path().join("absent"), file.clone()], host.into(), NonZero::try_from(port)?))?;
+    let port = NonZero::try_from(port)?;
+    let loaded = ran(async { Ok(HostKeys::read([folder.path().join("absent"), file.clone()], host.into(), port).await?) })?;
     let groups = [("", loaded.keys), ("@cert-authority", loaded.authorities), ("@revoked", loaded.revoked)];
     let keys = groups.into_iter().flat_map(|(marker, keys)| keys.into_iter().map(move |key| (marker.to_owned(), key.public_key_base64()))).collect::<BTreeSet<_>>();
-    prop_assert_eq!(keys, openssh_keys(&file, &host.to_ascii_lowercase(), port)?);
+    prop_assert_eq!(keys, openssh_keys(&file, &host.to_ascii_lowercase(), port.get())?);
 }
 
 #[rstest]
@@ -81,8 +81,7 @@ fn host_keys_authorities_and_revocations_match_openssh(
 async fn malformed_entries_fail_only_when_they_affect_trust(#[case] contents: &str, #[case] expected_line: Option<usize>) -> Result<(), Box<dyn Error>> {
     let file = NamedTempFile::new()?;
     fs_err::write(file.path(), contents.replace("<key>", &key(1).public_key().to_openssh()?))?;
-    let policy = HostKeyPolicy { accepts_new: true, ..HostKeyPolicy::default() };
-    let rejected_line = match policy.with_known_hosts([file.path().to_owned()], "box.example".into(), const { NonZero::new(2222).unwrap() }).await {
+    let rejected_line = match HostKeys::read([file.path().to_owned()], "box.example".into(), const { NonZero::new(2222).unwrap() }).await {
         Ok(_) => Ok(None),
         Err(SshError::KnownHostsLine { line, .. }) => Ok(Some(line)),
         Err(error) => Err(error),

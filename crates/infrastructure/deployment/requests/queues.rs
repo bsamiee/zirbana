@@ -14,9 +14,9 @@ use zirbana_jobs::{DeadLetterCause, DeadLetterFilter, InitialPosition, JobStatus
 use super::{Moment, declared};
 use crate::DeploymentError;
 use crate::continuity::Database;
+use crate::definition::target::Target;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
-use crate::plan::Target;
 use crate::services::postgres::queues::operator::{Queues, Selection};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -76,7 +76,7 @@ pub struct QueueDead {
     pub key: Option<String>,
     #[arg(long, help = "Read dead letters for this consumer group")]
     pub group: Option<String>,
-    #[arg(long, help = "Filter by cause (cancelled, failed, attempts or diverged)")]
+    #[arg(long, help = "Filter by cause (cancelled, failed, attempts, diverged or invalid)")]
     pub cause: Option<DeadLetterCause>,
     #[arg(long, value_name = "TIME/UUID", help = "Continue after this finished time and job UUID")]
     pub after: Option<After>,

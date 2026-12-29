@@ -1,6 +1,6 @@
 # [ZIRBANA]
 
-`Zirbana` gives a .NET app typed connections to its PostgreSQL database, cache, bucket and queues, and sends jobs inside the app's own transactions. [Zirbana](https://github.com/bsamiee/zirbana) runs the app: a team declares its backend in `backend.ts` or `backend.py`, starts it on a laptop and deploys it to Linux machines.
+`Zirbana` gives a .NET app typed connections to its PostgreSQL database, cache, bucket and queues, and sends jobs inside the app's own transactions. [Zirbana](https://github.com/bsamiee/zirbana) runs the app: a team declares its backend in `backend.ts`, `backend.py` or `backend.cs`, starts it on a laptop and deploys it to Linux machines.
 
 Download the [installation bundle](https://github.com/bsamiee/zirbana/blob/main/README.md#01-start). Add `<add key="local" value="vendor/zirbana" />` to `packageSources` in the repository's `NuGet.Config` and keep the packages in that repository. Replace `Shop` with the project folder.
 
@@ -16,7 +16,7 @@ To handle jobs, test against real databases or run commands, use [Zirbana.Engine
 
 ## [01]-[READ]
 
-Declare the app in `backend.ts` with the [`zirbana` package of npm](https://github.com/bsamiee/zirbana/blob/main/sdks/typescript/zirbana/README.md), or in [Python](https://github.com/bsamiee/zirbana/blob/main/sdks/python/zirbana/README.md).
+Declare the app in `backend.ts` with the [`zirbana` package of npm](https://github.com/bsamiee/zirbana/blob/main/sdks/typescript/zirbana/README.md), or in [C#](https://github.com/bsamiee/zirbana/blob/main/sdks/dotnet/Zirbana.Definition/README.md) or [Python](https://github.com/bsamiee/zirbana/blob/main/sdks/python/zirbana/README.md).
 
 ```ts
 import { app, backend, dotnet, postgres, queue } from 'zirbana';
@@ -35,7 +35,7 @@ export default backend('studio', shop);
 using Npgsql;
 using Zirbana.ShopApp;
 
-await using NpgsqlDataSource source = NpgsqlDataSource.Create(Resources.Db.Read().PoolConnectionString);
+await using NpgsqlDataSource source = NpgsqlDataSource.Create((string)Resources.Db.Read().PoolConnectionString);
 await using NpgsqlCommand command = source.CreateCommand("SELECT current_database()");
 Console.WriteLine(await command.ExecuteScalarAsync());
 ```
@@ -48,6 +48,7 @@ zirbana exec app:shop -- dotnet run
 
 - `PoolConnectionString` suits most queries. `ConnectionString` is a direct connection, for `LISTEN`, advisory locks and other session state
 - `ReadConnectionString` signs in with a role that can only read
+- Each of them is a `Secret`, which prints as `<hidden>`. Cast it to `string` where a driver takes it
 - `Resources.Load()` reads everything the app declares, so a program can refuse to start without it
 - `Resources.Db.Read(name => configuration[name])` reads from the configuration of ASP.NET Core
 
@@ -62,7 +63,7 @@ using Npgsql;
 using Zirbana;
 using Zirbana.ShopApp;
 
-await using NpgsqlDataSource source = NpgsqlDataSource.Create(Resources.Db.Read().PoolConnectionString);
+await using NpgsqlDataSource source = NpgsqlDataSource.Create((string)Resources.Db.Read().PoolConnectionString);
 await using NpgsqlConnection connection = await source.OpenConnectionAsync();
 await using NpgsqlTransaction transaction = await connection.BeginTransactionAsync();
 
@@ -78,8 +79,9 @@ internal sealed record Order(string Id);
 - Without an open transaction, the job is sent at once and stays when a later statement fails
 - With Entity Framework Core, pass `context.Database.GetDbConnection()` after `BeginTransactionAsync`
 - Payloads keep the property names of C#, here `Id`. Pass `JsonSerializerOptions.Web` for a handler that expects `id`
-- With an object schema in `message`, the sender is a `MessageConnection<QueueSenderConnection, ReceiptsMessage>`
-- Pass the generated `ReceiptsMessage` to `SendAsync`
+- With a schema in `message`, the sender is a `QueueSenderConnection<ReceiptsMessage>`, and `SendAsync` takes the generated `ReceiptsMessage`
+- Payloads that the schema refuses throw a `JsonException` with path and reason before PostgreSQL sees them, as for a `null` in a list of text
+- Libraries take an `IJobSender<ReceiptsMessage>`, which a queue, its sender and a stream implement
 - Trimmed apps and those compiled ahead of time pass the options of their own `JsonSerializerContext`, such as `ShopJson.Default.Options`
 - Queues reserve `Key` while a job is unfinished. `KeyRetention` extends it after completion, failure or cancellation, even past payload expiry
 - Duplicate sends return the original job ID in the receiving database

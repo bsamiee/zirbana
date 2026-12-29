@@ -5,7 +5,7 @@ use itertools::Itertools;
 use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde::de::value::{MapAccessDeserializer, MapDeserializer, SeqDeserializer};
-use serde::de::{DeserializeOwned, Error, Expected, IntoDeserializer, MapAccess, Unexpected, Visitor};
+use serde::de::{DeserializeOwned, DeserializeSeed, Error, Expected, IntoDeserializer, MapAccess, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, forward_to_deserialize_any};
 use serde_path_to_error::Track;
 use serde_untagged::UntaggedEnumVisitor;
@@ -165,6 +165,24 @@ impl<'de, T: DeserializeOwned> DeserializeAs<'de, NEVec<T>> for OneOrMore {
 pub(crate) enum Either<A, B> {
     Short(A),
     Full(B),
+}
+
+pub(crate) struct Peeked<Fields> {
+    pub first: Option<String>,
+    pub rest: Fields,
+}
+
+impl<'de, Fields: MapAccess<'de>> MapAccess<'de> for Peeked<Fields> {
+    type Error = Fields::Error;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
+        match self.first.take() {
+            Some(key) => seed.deserialize(key.into_deserializer()).map(Some),
+            None => self.rest.next_key_seed(seed),
+        }
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> { self.rest.next_value_seed(seed) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

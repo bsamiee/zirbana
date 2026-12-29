@@ -29,7 +29,7 @@ namespace Zirbana.Operations
         public static implicit operator Optional<T>(T value) => new(value);
     }
 
-    internal sealed class OptionalConverter<T> : JsonConverter<Optional<T>>
+    public sealed class OptionalConverter<T> : JsonConverter<Optional<T>>
     {
         public override Optional<T> Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
             => new(JsonSerializer.Deserialize(ref reader, options.GetTypeInfo<T>())!);
@@ -38,7 +38,7 @@ namespace Zirbana.Operations
             => JsonSerializer.Serialize(writer, value.Value, options.GetTypeInfo<T>());
     }
 
-    internal abstract class AlternativeClassifier<T> : JsonTypeClassifierFactory<T>
+    public abstract class AlternativeClassifier<T> : JsonTypeClassifierFactory<T>
     {
         protected abstract Type? Select(JsonElement value);
 
@@ -78,7 +78,7 @@ namespace Zirbana
     public sealed partial class Engine
     {
         public async Task<OperationResult<TOutput>> InvokeAsync<TInput, TOutput>(
-            Operation<TInput, TOutput> operation, TInput input, IProgress<Progress>? progress = null, CancellationToken cancellationToken = default)
+            Operation<TInput, TOutput> operation, TInput input, IProgress<Progress>? progress = null, Backend? definition = null, CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
             ProcessStartInfo command = Command("--progress", progress is null ? "none" : "json", "internal", "operation", operation.Name);
@@ -104,6 +104,11 @@ namespace Zirbana
                 {
                     await using System.IO.Stream writer = engine.StandardInput.BaseStream;
                     await JsonSerializer.SerializeAsync(writer, input, OperationJson.Default.Options.GetTypeInfo<TInput>(), cancellationToken).ConfigureAwait(false);
+                    if (definition is not null)
+                    {
+                        await writer.WriteAsync("\n"u8.ToArray(), cancellationToken).ConfigureAwait(false);
+                        await JsonSerializer.SerializeAsync(writer, definition, OperationJson.Default.Options.GetTypeInfo<Backend>(), cancellationToken).ConfigureAwait(false);
+                    }
                 }
                 catch (Exception cause) when (cause is IOException || cause is OperationCanceledException && cancellationToken.IsCancellationRequested)
                 {
@@ -146,44 +151,40 @@ namespace Zirbana
                     diagnostics.AppendLine(line);
                     continue;
                 }
-                if (progress is null) continue;
-                Progress change;
-                RunFollowInput? next;
+                JsonElement change;
                 try
                 {
-                    change = JsonSerializer.Deserialize(line.AsSpan(OperationJson.ProgressPrefix.Length), OperationJson.Default.Progress) ?? throw new JsonException();
-                    next = change switch
-                    {
-                        ProgressRun run => Advance(run.Id, run.Environment),
-                        ProgressRunEvent and ({ Attempt: 0 } or { Address: null } or { At: null } or { Phase: null }) => throw new JsonException(),
-                        ProgressRunEvent entry => Advance(entry.Id, entry.Environment, entry.Sequence),
-                        _ => follow,
-                    };
+                    change = JsonElement.Parse(line.AsSpan(OperationJson.ProgressPrefix.Length));
                 }
-                catch (Exception source) when (source is JsonException or NotSupportedException)
+                catch (JsonException)
                 {
-                    progress = null;
                     continue;
                 }
+                string? kind = change.GetProperty("kind").GetString();
+                if (kind is "run") follow = new() { Id = change.GetProperty("id").GetGuid(), Environment = change.GetProperty("environment").GetString(), After = follow?.After };
                 try
                 {
-                    progress.Report(change);
-                    follow = next;
+                    if (Read(change) is { } known) progress.Report(known);
+                    if (kind is "runEvent" && follow is { } run && change.GetProperty("id").GetGuid() == run.Id
+                        && change.GetProperty("sequence").GetUInt64() is var sequence && sequence == run.After.GetValueOrDefault() + 1)
+                        follow = run with { After = sequence };
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
-                    if (follow is null && next is { } run) follow = run with { After = null };
-                    progress = null;
                 }
             }
             return (diagnostics.ToString(), follow);
 
-            RunFollowInput Advance(Guid id, string environment, ulong? sequence = null)
+            static Progress? Read(JsonElement change)
             {
-                if (environment is null || sequence is 0 || follow is { } prior &&
-                    (prior.Id != id || (prior.Environment ?? "local") != environment || sequence is { } next && next - 1 != prior.After.GetValueOrDefault()))
-                    throw new JsonException();
-                return new() { Id = id, Environment = environment, After = sequence ?? follow?.After };
+                try
+                {
+                    return change.Deserialize(OperationJson.Default.Progress);
+                }
+                catch (Exception source) when (source is JsonException or NotSupportedException)
+                {
+                    return null;
+                }
             }
         }
     }

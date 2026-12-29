@@ -1,19 +1,12 @@
-#[cfg(feature = "ssh")]
 use core::error::Error;
 use core::iter;
-#[cfg(feature = "ssh")]
-use std::collections::{BTreeMap, BTreeSet};
 use std::{ffi::OsStr, io, os::unix::ffi::OsStrExt, process::Command};
 
 use rstest::rstest;
 use semver::Version;
-#[cfg(feature = "ssh")]
 use zirbana_machine::Machine;
 use zirbana_machine::docker::Daemon::{Answering, Running, Stopped};
-#[cfg(feature = "ssh")]
-use zirbana_machine::docker::Registries;
 use zirbana_machine::docker::{Change, Daemon, GROUP, Installation, Membership, with_group};
-#[cfg(feature = "ssh")]
 use zirbana_ssh_tests::with_host;
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -37,7 +30,6 @@ fn docker_preparation_orders_the_missing_prerequisites(
     Ok(())
 }
 
-#[cfg(feature = "ssh")]
 #[rstest]
 #[case::calendar_release(["1000", "trial docker", "trial docker", "Docker version 19.03.15, build 99e3ed8", "", "Docker version 19.03.15, build 99e3ed8", "active\nactive"], Version::new(19, 3, 15),
     Running, Membership::Effective)]
@@ -57,31 +49,6 @@ async fn an_installation_is_read_from_every_form_docker_states_itself_in(
     let reply = move |_: &str| (0, facts.map(|fact| [fact, "\0"].concat()).concat().into_bytes());
     with_host(reply, async |client| {
         assert_eq!(Installation::observe(&Machine::from(client), GROUP).await?, Installation { release: Some(release), cli: true, daemon, membership });
-        Ok(())
-    })
-    .await
-}
-
-#[cfg(feature = "ssh")]
-#[rstest]
-#[case::neither(r#"{"docker.io":{"Secure":true}}"#, "", &["registry.internal:5000"], &["images.acme.test"])]
-#[case::http_alone(r#"{"docker.io":{"Secure":true},"registry.internal:5000":{"Secure":false}}"#, "", &[], &["images.acme.test"])]
-#[case::certificate_of_a_former_authority(r#"{"registry.internal:5000":{"Secure":false}}"#, "/etc/docker/certs.d/images.acme.test/ca.crt\0file\0Zm9ybWVy\0", &[], &["images.acme.test"])]
-#[case::certificate_alone(r#"{"registry.internal:5000":{"Secure":true}}"#, "/etc/docker/certs.d/images.acme.test/ca.crt\0file\0YXV0aG9yaXR5\0", &["registry.internal:5000"], &[])]
-#[case::both(r#"{"registry.internal:5000":{"Secure":false}}"#, "/etc/docker/certs.d/images.acme.test/ca.crt\0file\0YXV0aG9yaXR5\0", &[], &[])]
-#[tokio::test]
-async fn a_docker_lacks_the_registries_it_would_reach_otherwise_than_stated(
-    #[case] known: &'static str,
-    #[case] certificates: &'static str,
-    #[case] http: &[&str],
-    #[case] authorities: &[&str],
-) -> Result<(), Box<dyn Error>> {
-    let reply = move |command: &str| (0, if command.contains("IndexConfigs") { known } else { certificates }.as_bytes().to_vec());
-    let named = |hosts: &[&str]| hosts.iter().map(|host| (*host).to_owned()).collect::<BTreeSet<_>>();
-    let trusted = |hosts: &[&str]| hosts.iter().map(|host| ((*host).to_owned(), "authority".to_owned())).collect::<BTreeMap<_, _>>();
-    let stated = Registries { http: named(&["registry.internal:5000"]), authorities: trusted(&["images.acme.test"]) };
-    with_host(reply, async |client| {
-        assert_eq!(stated.missing(&Machine::from(client)).await?, Registries { http: named(http), authorities: trusted(authorities) });
         Ok(())
     })
     .await

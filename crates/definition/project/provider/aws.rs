@@ -51,7 +51,10 @@ pub struct Launch {
 }
 
 #[record(PartialOrd, Ord)]
-#[schemars(rename = "aws.Rds", description = "Amazon RDS for PostgreSQL in an AWS region. New servers require databases without extensions, schema files, queues or streams.")]
+#[schemars(
+    rename = "aws.Rds",
+    description = "Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, and require databases without schema files, queues or streams."
+)]
 pub struct Rds {
     #[schemars(description = "The AWS region.")]
     pub region: ProviderName,

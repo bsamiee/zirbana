@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
 use async_trait::async_trait;
-use bollard::models::{ContainerCreateBody, ContainerSummaryStateEnum, HostConfig, Mount, MountType};
+use bollard::models::{ContainerCreateBody, ContainerSummaryStateEnum, ExecConfig, HostConfig, Mount, MountType};
 use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, ListImagesOptions, ListNetworksOptions, ListVolumesOptions};
 use http::{Method, StatusCode, Uri, header::HOST};
 use itertools::Itertools;
@@ -30,18 +30,20 @@ use zirbana::route::Ingress;
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Loss, Outcome, Reply, Request, Shelf, connected};
 use zirbana_code_hosts::{CommitState, DeploymentState};
 use zirbana_code_hosts_tests::{CodeHosts, State, TOKEN, committed, git, pull};
-use zirbana_deployment::drift;
-use zirbana_deployment::ownership::NAMESPACE;
+use zirbana_deployment::host::ownership::NAMESPACE;
+use zirbana_deployment::plan::drift;
 use zirbana_deployment::requests::previews::Removed;
 use zirbana_deployment::retirement::report::{self, Settlement, Target};
 use zirbana_docker::Label;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker_tests::Object;
 use zirbana_faults::{Fault, Line};
+use zirbana_placement::catalog::REGION;
 
 use super::release::Trial;
 use crate::support::machine::{WITHIN, with};
 use crate::support::names::{Names, is_proxied, text};
+use crate::support::stores::archive_store;
 use crate::support::{own, succeeded};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -138,9 +140,16 @@ impl Delivery<'_> {
 
     fn command(&self, event: &str, number: Option<u64>) -> Result<Command, Box<dyn Error>> {
         let payload = self.trial.machine.path("event.json");
-        fs_err::write(&payload, json!({ "number": number }).to_string())?;
+        let head = number.and_then(|number| self.hosts.state().pulls.get(&number)?.front()?.get("head").cloned());
+        fs_err::write(&payload, json!({ "number": number, "pull_request": { "head": head } }).to_string())?;
         let mut command = self.trial.machine.elsewhere(&["delivery", "--json"]);
-        command.env("GITHUB_EVENT_NAME", event).env("GITHUB_EVENT_PATH", payload).env("GITHUB_REF", "refs/heads/main").env("GITHUB_REPOSITORY", "acme/shop").env("GITHUB_TOKEN", TOKEN);
+        command
+            .envs([("GITHUB_ACTIONS", "true"), ("GITHUB_SERVER_URL", "https://github.com"), ("GITHUB_REPOSITORY", "acme/shop"), ("GITHUB_RUN_ID", "173"), ("GITHUB_RUN_ATTEMPT", "1")])
+            .envs([("GITHUB_EVENT_NAME", event), ("GITHUB_REF", "refs/heads/main"), ("GITHUB_TOKEN", TOKEN)])
+            .env("GITHUB_REPOSITORY_ID", REPOSITORY.to_string())
+            .env("GITHUB_SHA", git(&self.hosts.repository("acme/shop"), &["rev-parse", "main"])?)
+            .env("GITHUB_EVENT_PATH", payload)
+            .env("GITHUB_STEP_SUMMARY", self.trial.machine.path("step-summary"));
         command
             .env("ZIRBANA_DELIVERY_ENVIRONMENT", "production")
             .env("ZIRBANA_DELIVERY_PREVIEW", "staging")
@@ -157,27 +166,16 @@ impl Delivery<'_> {
 
     async fn delivered(&self, event: &str, number: Option<u64>) -> Result<(), Box<dyn Error>> { succeeded(self.run(event, number).await?).map(drop) }
 
-    fn action(&self, number: u64, head: &str, attempt: u32) -> Outcome<Command> {
-        let mut command = self.command(PULL, Some(number))?;
-        command
-            .env("GITHUB_ACTIONS", "true")
-            .env("GITHUB_SERVER_URL", "https://github.com")
-            .env("GITHUB_RUN_ID", "173")
-            .env("GITHUB_RUN_ATTEMPT", attempt.to_string())
-            .env("ZIRBANA_DELIVERY_REVISION", head);
-        Ok(command)
-    }
-
-    async fn plan(&self, number: u64, head: &str, attempt: u32) -> Outcome<(Command, String)> {
+    async fn plan(&self, number: u64, attempt: u32) -> Outcome<(Command, String)> {
         let output = self.trial.machine.path(&format!("outputs-{attempt}"));
         let summary = self.trial.machine.path(&format!("summary-{attempt}"));
-        let mut plan = self.action(number, head, attempt)?;
-        plan.arg("plan").env("GITHUB_OUTPUT", &output).env("GITHUB_STEP_SUMMARY", &summary);
+        let mut plan = self.command(PULL, Some(number))?;
+        plan.arg("plan").env("GITHUB_RUN_ATTEMPT", attempt.to_string()).env("GITHUB_OUTPUT", &output).env("GITHUB_STEP_SUMMARY", &summary);
         succeeded(timeout(WITHIN, plan.output()).await??)?;
         let outputs = fs_err::read_to_string(&output)?;
-        let basis = outputs.lines().find_map(|line| line.strip_prefix("basis=")).ok_or("the plan did not publish its basis")?;
-        let mut deploy = self.action(number, head, attempt)?;
-        deploy.env("ZIRBANA_DELIVERY_PLAN_BASIS", basis);
+        let basis = outputs.strip_prefix("basis<<EOF\n").and_then(|value| value.strip_suffix("\nEOF\n")).ok_or("the plan did not publish its basis")?;
+        let mut deploy = self.command(PULL, Some(number))?;
+        deploy.env("GITHUB_RUN_ATTEMPT", attempt.to_string()).env("ZIRBANA_DELIVERY_PLAN_BASIS", basis);
         Ok((deploy, fs_err::read_to_string(summary)?))
     }
 
@@ -242,6 +240,14 @@ impl Delivery<'_> {
             served.insert(unit, (container, page));
         }
         Ok(served)
+    }
+
+    async fn query(&self, environment: &str, statement: &str) -> Result<String, Box<dyn Error>> {
+        let served = self.served().await?;
+        let (server, _) = served.iter().find(|(unit, _)| unit.starts_with(environment) && unit.ends_with("main-app-shop-db")).map(|(_, held)| held).ok_or("the shop has a database server")?;
+        let command = ["psql", "-U", "postgres", "-d", "shop_db", "-v", "ON_ERROR_STOP=1", "-XqAtc", statement].map(str::to_owned);
+        let printed = self.trial.machine.docker.output(server, ExecConfig { cmd: Some(command.into()), ..ExecConfig::default() }).await?;
+        Ok(String::from_utf8(printed)?.trim_end().to_owned())
     }
 
     async fn volumes(&self) -> Result<BTreeSet<String>, Box<dyn Error>> {
@@ -311,14 +317,14 @@ fn interrupted_preview_jobs_recover_github_writes_without_repeating_the_rollout(
     delivering("previews-replay", None, None, async |delivery| {
         let head = delivery.push("seven", "seven")?;
         delivery.states(7, [(&head, Some(REPOSITORY), json!({}))]);
-        let mut first = delivery.action(7, &head, 1)?;
+        let mut first = delivery.command(PULL, Some(7))?;
         let summary = delivery.trial.machine.path("summary-1");
         first.arg("plan").env("GITHUB_OUTPUT", delivery.trial.machine.path("outputs-1")).env("GITHUB_STEP_SUMMARY", &summary);
         delivery.lost_reply(&mut first).await?;
         let original = fs_err::read_to_string(summary)?;
         assert_matches!(delivery.hosts.state().comments.get(&7).map(Vec::as_slice), Some([comment]) if comment.get("body").and_then(Value::as_str) == Some(original.as_str()));
         delivery.hosts.state().stale_reads = 2;
-        let (mut deploy, replay) = delivery.plan(7, &head, 2).await?;
+        let (mut deploy, replay) = delivery.plan(7, 2).await?;
         assert_eq!(replay, original);
 
         delivery.lost_reply(&mut deploy).await?;
@@ -360,7 +366,7 @@ fn preview_removal_reports_completed_work_while_github_is_unavailable() -> Resul
     delivering("previews-removal", None, None, async |delivery| {
         let head = delivery.push("seven", "seven")?;
         delivery.states(7, [(&head, Some(REPOSITORY), json!({}))]);
-        let (mut deploy, _) = delivery.plan(7, &head, 1).await?;
+        let (mut deploy, _) = delivery.plan(7, 1).await?;
         succeeded(timeout(WITHIN, deploy.output()).await??)?;
         let deployment = delivery.deployment()?;
         let remove = async || {
@@ -674,6 +680,30 @@ fn a_preview_runs_on_under_the_next_name_of_its_production_and_ends_with_its_pul
 }
 
 #[test]
+fn a_preview_that_cannot_use_the_proxy_of_the_others_leaves_it() -> Outcome {
+    delivering("previews-joined", None, Some("app:web/process:serve"), async |delivery| {
+        let docker = &delivery.trial.machine.docker;
+        let seven = delivery.push("seven", "seven")?;
+        delivery.states(7, [(&seven, Some(REPOSITORY), json!({}))]);
+        delivery.delivered(PULL, Some(7)).await?;
+        let served = delivery.served().await?;
+        let (proxy, _) = served.iter().find_map(|(unit, container)| unit.starts_with("preview.ingress/").then_some(container)).ok_or_else(|| format!("no proxy serves the preview: {served:?}"))?;
+        let networks = async || -> Outcome<BTreeSet<String>> {
+            let settings = docker.container(proxy).await?.and_then(|container| container.network_settings);
+            Ok(settings.and_then(|settings| settings.networks).into_iter().flatten().map(|(name, _)| name).collect())
+        };
+        let joined = networks().await?;
+
+        zirbana_docker_tests::docker(&["exec", proxy, "sh", "-c", "mv \"$(command -v wget)\" /wget"], "")?;
+        let eight = delivery.push("eight", "eight")?;
+        delivery.states(8, [(&eight, Some(REPOSITORY), json!({}))]);
+        let failed = timeout(2 * WITHIN, delivery.command(PULL, Some(8))?.output()).await??;
+        assert_eq!((failed.status.success(), networks().await?), (false, joined), "a proxy that does not answer cannot serve another preview: {failed:?}");
+        Ok(())
+    })
+}
+
+#[test]
 fn a_preview_stays_online_when_the_proxy_drops_the_name_a_killed_delivery_was_publishing() -> Outcome {
     delivering("previews-named", None, Some("app:web/process:serve"), async |delivery| {
         let names = delivery.names.ok_or("the routed preview needs DNS")?;
@@ -715,6 +745,57 @@ fn a_preview_stays_online_when_the_proxy_drops_the_name_a_killed_delivery_was_pu
 
         close(7, &seven).await?;
         assert_eq!((names.records().await, delivery.served().await?), (Vec::new(), BTreeMap::new()), "the name of the closed preview and what served it");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_preview_starts_once_with_the_sanitized_rows_of_production_and_repeats_none_of_its_payments() -> Outcome {
+    const CUSTOMERS: &str = "SELECT id, email, tier FROM customers";
+    const PAYMENTS: &str = "SELECT count(*) FROM jobs.job";
+    let resources = json!({ "db": { "postgres": { "structure": "./sql", "copies": { "sanitize": "./sanitize" } } }, "payments": { "queue": { "retention": "3d" } } });
+    let ready = json!({ "exec": ["/static-web-server", "--version"] });
+    let shop = json!({ "id": "app:shop", "source": { "files": { "folder": "shop" } }, "resources": resources, "processes": { "serve": { "keep": { "ready": ready } } } });
+    delivering("previews-copied", Some(shop), None, async |delivery| {
+        let (_storage, endpoint, [login, _]) = archive_store("archives", false).await?;
+        let repository = delivery.hosts.repository("acme/shop");
+        let declared = fs_err::read_to_string(repository.join("backend.ts"))?;
+        let mut document = declared.trim_start_matches("export default ").trim_end().trim_end_matches(';').parse::<Value>()?;
+        let production = document.pointer_mut("/environments/0").and_then(Value::as_object_mut).ok_or("a definition states production")?;
+        production.insert("backup".to_owned(), json!({ "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": REGION } } }));
+        let preview_policy = json!({ "environment": "environment:staging", "lifetime": "7d", "data": "environment:production" });
+        let document = with(document, &json!({ "delivery": { "github.delivery": { "production": "environment:production", "preview": preview_policy } } }));
+        let files = [
+            ("backend.ts", format!("export default {document};\n")),
+            ("shop/index.html", "shop".to_owned()),
+            ("shop/sql/customers.sql", "CREATE TABLE customers (id bigint PRIMARY KEY, email text NOT NULL);\n".to_owned()),
+            ("shop/sanitize/customers.sql", "UPDATE customers SET email = format('customer-%s@example.test', id);\n".to_owned()),
+        ];
+        let files = files.each_ref().map(|(path, contents)| (*path, contents.as_str()));
+        committed(&repository, &files, &[])?;
+        committed(delivery.trial.machine.author.path(), &files, &[])?;
+        let deliver = async |event: &str, number: Option<u64>| succeeded(timeout(WITHIN, delivery.command(event, number)?.envs(login).output()).await??).map(drop);
+        deliver("push", None).await?;
+        delivery.query("production/", "INSERT INTO customers VALUES (1, 'ada@shop.example'); SELECT jobs.send('shop_payments', '{}')").await?;
+        for sanitized in [None, Some("--sanitized")] {
+            succeeded(timeout(WITHIN, delivery.trial.machine.engine(&["backup", "create", "--json", "production"]).args(sanitized).envs(login).output()).await??)?;
+        }
+
+        delivery.push("seven", "seven")?;
+        let head = committed(&repository, &[("shop/sql/customers.sql", "CREATE TABLE customers (id bigint PRIMARY KEY, email text NOT NULL, tier text);\n")], &[])?;
+        delivery.states(7, [(&head, Some(REPOSITORY), json!({}))]);
+        deliver(PULL, Some(7)).await?;
+        let loaded = [delivery.query(&preview(7), CUSTOMERS).await?, delivery.query(&preview(7), PAYMENTS).await?];
+        assert_eq!(loaded, ["1|customer-1@example.test|", "0"], "customers with the column of the pull request, and jobs left to run");
+
+        delivery.query(&preview(7), "UPDATE customers SET tier = 'gold'").await?;
+        let head = committed(&repository, &[("public/index.html", "seven again")], &[])?;
+        delivery.states(7, [(&head, Some(REPOSITORY), json!({}))]);
+        deliver(PULL, Some(7)).await?;
+        let pushed = (delivery.pages(Some(7)).await?, delivery.query(&preview(7), CUSTOMERS).await?);
+        assert_eq!(pushed, (["shop", "seven again", "seven again"].map(str::to_owned).into(), "1|customer-1@example.test|gold".to_owned()), "pages and customers after a later push");
+        let original = [delivery.query("production/", "SELECT email FROM customers").await?, delivery.query("production/", PAYMENTS).await?];
+        assert_eq!(original, ["ada@shop.example", "1"], "production keeps its rows and its payment");
         Ok(())
     })
 }

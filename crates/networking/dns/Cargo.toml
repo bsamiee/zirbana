@@ -15,24 +15,9 @@ doctest = false
 bench = false
 
 [[test]]
-name = "route53"
-path = "../../../tests/crates/networking/dns/route53.rs"
-required-features = ["aws"]
-
-[[test]]
-name = "host"
-path = "../../../tests/crates/networking/dns/host/main.rs"
-test = false
-required-features = ["aws"]
-
-[[test]]
-name = "records"
-path = "../../../tests/crates/networking/dns/records.rs"
-
-[[test]]
-name = "providers"
-path = "../../../tests/crates/networking/dns/providers.rs"
-required-features = ["azure", "cloudflare", "digitalocean", "google"]
+name = "dns"
+path = "../../../tests/crates/networking/dns/main.rs"
+required-features = ["aws", "azure", "cloudflare", "digitalocean", "google"]
 
 [features]
 aws = ["dep:aws-sdk-route53", "zirbana-accounts/aws-dns"]
@@ -60,7 +45,6 @@ serde.workspace = true
 serde_json.workspace = true
 serde_with.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time"] }
 uuid = { workspace = true, features = ["serde"] }
 
 zirbana-accounts.workspace = true

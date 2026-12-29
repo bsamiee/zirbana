@@ -90,10 +90,10 @@ begin
                 order by e.stream_position desc limit 1 for no key update skip locked) latest)) returning j.ordering_key
     ), fed as (
         insert into jobs.job (id, queue, message, headers, visible_at, enqueued_at, stream_group, stream_position, ordering_key)
-            select md5(concat_ws('/', u.id, u.position, held.name))::uuid, u.stream, u.payload, u.headers,
+            select md5(concat_ws('/', clock.origin, u.id, u.position, held.name))::uuid, u.stream, u.payload, u.headers,
                    case when u.is_behind or u.key in (select b.ordering_key from blocking b) then 'infinity' else clock.at + (u.position - first) * interval '1 microsecond' end,
                    u.sent_at, held.name, u.position, u.key
-            from unread u cross join (select jobs.now() as at) clock order by u.position
+            from unread u cross join (select i.origin, jobs.now() as at from jobs.installation i) clock order by u.position
     )
     update jobs.consumer_group g
         set position = advanced.position, unfinished_from = unfinished, dropped_records = g.dropped_records + (advanced.position - held.position - advanced.retained)
@@ -119,7 +119,7 @@ begin
         return 'busy';
     end if;
     if exists (select from jobs.job j where j.queue = move_group.stream and j.stream_group = move_group.group_name
-                 and j.outcome >= 'cancelled' and (j.outcome >= 'failed' and j.dead_letter_released_at is null or exists (select from jobs.pending_effects(j.id)))
+                 and jobs.is_unresolved(j)
                  and j.stream_position >= coalesce(move_group.target, 0)) then
         return 'held_dead_letters';
     end if;

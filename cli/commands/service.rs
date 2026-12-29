@@ -1,21 +1,30 @@
 use core::num::NonZero;
-use std::os::fd::AsFd;
 use std::{io, path::PathBuf, process::ExitCode};
 
 use clap::{ArgAction, Subcommand};
 use futures::FutureExt;
 use jiff::SignedDuration;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use rustix::process::setsid;
 use tokio::signal::unix::SignalKind;
 use uuid::Uuid;
 use zirbana::{app::process::Ready, decoding::read};
-use zirbana_deployment::requests::{Operation, releases::Apply};
-use zirbana_deployment::{DeploymentError, Exchange, controller, development::sessions, machines::daemons::wait_ready, monitoring, plan::Target, runs, worker};
+use zirbana_deployment::DeploymentError;
+use zirbana_deployment::controller::{self, worker};
+use zirbana_deployment::definition::Definition;
+use zirbana_deployment::definition::target::Target;
+use zirbana_deployment::development::fixtures::holder;
+use zirbana_deployment::development::sessions::SessionProcess;
+use zirbana_deployment::host::{Run, duty};
+use zirbana_deployment::machines::daemons::wait_ready;
+use zirbana_deployment::observation::monitoring;
+use zirbana_deployment::releases::runs;
+use zirbana_deployment::requests::Operation;
+use zirbana_deployment::requests::releases::Apply;
 use zirbana_jobs::bindings::serve;
-use zirbana_leases::{LeaseKey, server::report_ready};
+use zirbana_leases::server::report_ready;
 use zirbana_service_manager::supervision::Stop;
-use zirbana_terminal::process::{detach, raise_file_limit, wait_for_signal};
 use zirbana_terminal::program::Runtime;
+use zirbana_terminal::signals::wait_for_signal;
 use zirbana_terminal::standard_streams::{Reader, Writer};
 
 use super::{blocked, current_engine};
@@ -26,7 +35,7 @@ use crate::errors::CliError;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ServiceCommand {
-    #[command(about = "Count the connections holding each session key and remove a key's objects once its last closes")]
+    #[command(about = "Lease sessions and fixtures to connections and remove what the last one leaves")]
     Leases {
         #[arg(long, help = "Use this Docker Engine socket")]
         docker_socket: PathBuf,
@@ -39,7 +48,7 @@ pub(crate) enum ServiceCommand {
         #[arg(long, env = "ZIRBANA_REAPER", default_value_t = true, action = ArgAction::Set, help = "Run a container holding the Docker socket that removes session objects once this process is gone")]
         reaper: bool,
     },
-    #[command(about = "Hold a session for the caller's test runner until standard input closes and answer its fixture requests")]
+    #[command(about = "Lease fixtures over standard streams until standard input closes")]
     Hold,
     #[command(about = "Deliver leased work and accept handler outcomes over standard streams")]
     Work,
@@ -52,7 +61,7 @@ pub(crate) enum ServiceCommand {
     },
     #[command(about = "Relay committed outbox rows or archive the PostgreSQL databases of this machine")]
     Maintain {
-        #[arg(long, env = worker::VARIABLE, hide_env_values = true)]
+        #[arg(long, env = duty::VARIABLE, hide_env_values = true)]
         encoded: String,
     },
     #[command(about = "Operate an environment from its installed controller configuration")]
@@ -72,24 +81,25 @@ impl ServiceCommand {
                 raise_file_limit()?;
                 Runtime::Pool { shutdown: <Stop>::GRACE }
             }
+            Self::Leases { .. } => Runtime::Pool { shutdown: <Stop>::GRACE },
             _ => Runtime::Current,
         };
         blocked(runtime, async {
             match self {
                 Self::Leases { docker_socket, daemon, grace, idle, reaper } => {
                     let prepare = || {
-                        detach()?;
+                        setsid().map_err(io::Error::from).map_err(CliError::during("detach the process from its terminal"))?;
                         raise_file_limit()?;
                         Ok::<_, CliError>((project.home()?, current_engine()?, wait_for_signal([SignalKind::terminate(), SignalKind::hangup()])?))
                     };
                     let (home, engine, stopped) = prepare().inspect_err(report_startup_failure)?;
-                    Box::pin(sessions::serve(&home, &engine, (docker_socket, daemon), (grace.unsigned_abs(), idle.unsigned_abs()), reaper, io::stdout(), stopped.map(drop))).await?;
+                    let process = SessionProcess::new(&home, &engine, &docker_socket, daemon).map_err(CliError::during("find the session process of this home")).inspect_err(report_startup_failure)?;
+                    Box::pin(process.serve(grace.unsigned_abs(), idle.unsigned_abs(), reaper, io::stdout(), stopped.map(drop))).await?;
                 }
                 Self::Hold => {
                     let _interrupts = wait_for_signal([SignalKind::interrupt()])?;
-                    let holder = LeaseKey::of_caller().map_err(|source| DeploymentError::Session { exchange: Exchange::Start, source })?;
                     let streams = tokio::io::join(Reader::stdin()?, Writer::stdout()?);
-                    Box::pin(sessions::attach(&project.host()?, &holder, streams)).await?;
+                    Box::pin(holder::serve(&Run::new("hold", project.started), &project.host().await?, streams)).await?;
                 }
                 Self::Work => {
                     let stopped = wait_for_signal([SignalKind::interrupt(), SignalKind::terminate()])?;
@@ -100,7 +110,7 @@ impl ServiceCommand {
                     Box::pin(worker::maintain(&project.run("maintain")?, &encoded, &mut OutputFormat::default())).await?;
                 }
                 Self::Controller { configuration } => {
-                    let ended = Box::pin(controller::serve(&project.run("controller")?, &project.host()?, &configuration)).await?;
+                    let ended = Box::pin(controller::serve(&project.run("controller")?, &project.host().await?, &configuration)).await?;
                     return Ok(match ended {
                         controller::Exit::Stop => ExitCode::SUCCESS,
                         controller::Exit::Restart => sysexits::ExitCode::TempFail.into(),
@@ -108,14 +118,9 @@ impl ServiceCommand {
                 }
                 Self::AlertRequest { path } => monitoring::request(&path, Reader::stdin()?, Writer::stdout()?).await?,
                 Self::Run { environment, id } => {
-                    let document = {
-                        let mut input = tokio::fs::File::from(io::stdin().as_fd().try_clone_to_owned().map_err(CliError::during("open the retained operation input"))?);
-                        let mut bytes = Vec::new();
-                        input.read_to_end(&mut bytes).await.map_err(CliError::during("read retained operation input"))?;
-                        input.rewind().await.map_err(CliError::during("rewind retained operation input"))?;
-                        read(&bytes).map_err(DeploymentError::from)?
-                    };
-                    Box::pin(runs::work(&project.run(Apply::NAME)?, &document, &environment, id, &project.host()?)).await?;
+                    let (run, host) = (project.run(Apply::NAME)?, project.host().await?);
+                    let definition = Definition::load(&run, &host).await?;
+                    Box::pin(runs::work(&run, definition.document(), &environment, id, &host)).await?;
                 }
                 Self::Operation { name } => {
                     let result = RegisteredCommand::invoke(project, &name).await;
@@ -128,6 +133,8 @@ impl ServiceCommand {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn raise_file_limit() -> Result<(), CliError> { rlimit::increase_nofile_limit(u64::MAX).map(drop).map_err(CliError::during("raise the open-file limit")) }
 
 fn parse_readiness(text: &str) -> Result<Ready<NonZero<u16>>, Box<dyn core::error::Error + Send + Sync>> {
     read::<Ready>(text.as_bytes())?.at(None).ok_or_else(|| "its request names no port to ask".into())

@@ -4,18 +4,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use futures::future::OptionFuture;
+use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use serde::Serialize;
 use validated::Validated;
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
-use zirbana_machine::files::Entry;
+use zirbana_machine::files::{Entry, Node};
 use zirbana_terminal::process::ExitStatus;
 
 use crate::errors::ServiceError;
 use crate::manager::ServiceManager;
-use crate::service::{FileKind, Service, ServiceId};
+use crate::service::{FileKind, Service, ServiceId, grouped};
 use crate::supervision::{Field, Manager, Scope};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -88,6 +89,8 @@ impl ServiceStatus {
 #[derive(Debug, Default)]
 pub struct Observation {
     pub files: BTreeMap<PathBuf, Entry>,
+    pub program_files: BTreeMap<PathBuf, Node<[u8; 32]>>,
+    pub records: BTreeMap<PathBuf, Entry>,
     pub services: BTreeMap<ServiceId, ServiceStatus>,
     pub digests: BTreeMap<PathBuf, [u8; 32]>,
     pub open_file_limit: Option<u64>,
@@ -115,7 +118,7 @@ impl ServiceManager {
             let programs = wanted().filter_map(|service| self.program_path(service).ok()).map(PathBuf::from).filter(|program| program.is_absolute()).collect();
             let sources = wanted().filter_map(|service| service.upload.clone()).collect();
             let digested = async |machine: &Machine, privilege: Privilege, files: BTreeSet<PathBuf>| {
-                let reading = (!files.is_empty()).then(|| machine.digests(files.iter().map(PathBuf::as_path), false, privilege));
+                let reading = (!files.is_empty()).then(|| machine.digests(files.iter().map(PathBuf::as_path), privilege));
                 OptionFuture::from(reading).await.transpose().map(Option::unwrap_or_default)
             };
             let (files, supervisor, held, stated) = tokio::join!(
@@ -135,7 +138,7 @@ impl ServiceManager {
                 }
             };
             let loaded = loaded.into_iter().map(|(name, status)| (ServiceId::new(name, scope), status)).collect();
-            Ok::<_, ServiceError>(Observation { files, services: loaded, digests, open_file_limit, offline })
+            Ok::<_, ServiceError>(Observation { files, services: loaded, digests, open_file_limit, offline, ..Observation::default() })
         };
         let (in_user, in_system) = tokio::join!(Box::pin(observing(Scope::User)), Box::pin(observing(Scope::System)));
         let both = |user: Observation, system: Observation| Observation {
@@ -144,7 +147,15 @@ impl ServiceManager {
             digests: iter::chain(user.digests, system.digests).collect(),
             open_file_limit: user.open_file_limit,
             offline: iter::chain(user.offline, system.offline).collect(),
+            ..Observation::default()
         };
-        Validated::from(in_user).map2(Validated::from(in_system), both).ok()
+        let observation = Validated::from(in_user).map2(Validated::from(in_system), both).ok()?;
+        let declared = services.iter().map(|service| self.program_files(service).map(|files| files.into_keys().map(move |path| (service.id.scope, path))));
+        let declared = declared.flatten_ok().collect::<Result<BTreeSet<_>, _>>()?;
+        let claims = self.claims(&observation.files, &observation.program_files);
+        let paths = declared.iter().map(|(scope, path)| (*scope, path)).chain(claims.paths());
+        let paths = grouped::<_, _, BTreeSet<_>>(paths.map(|(scope, path)| (scope, [path.as_path()])));
+        let (records, program_files) = self.read_claims(paths).await?;
+        Ok(Observation { program_files, records, ..observation })
     }
 }

@@ -11,19 +11,21 @@ use zirbana::hosting::{HostedService, ResourceKind, ServiceKind};
 use zirbana::literal;
 use zirbana::machine::{Identity, Machine, Reach};
 use zirbana::names::{Name, VariableName};
+use zirbana::program::ProgramKind;
 use zirbana::project::Document;
-use zirbana::reference::{Address, Segment};
+use zirbana::reference::Segment;
 use zirbana::telemetry::AlertReceiver;
+use zirbana::values::View;
 use zirbana_placement::placement::Intent;
 use zirbana_placement::services::{Instance, ServicePlacement, hosted_service};
 
-use super::credentials::{CLOUDFLARE, ROOT_KEY, Secret, app_secret, machine_variable};
+use super::credentials::{Cloudflare, Login, ROOT_KEY, Secret, machine_variable};
+use super::providers::Place;
 use super::{AccountError, Accounts, Secrets};
-use crate::ingress::{dns, edge};
+use crate::network::ingress::{dns, edge};
 use crate::observation::{self, collection};
 use crate::plan::Planner;
 use crate::state::Snapshot;
-use crate::values;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -85,7 +87,11 @@ fn machine_keys(environment: &Environment) -> impl Iterator<Item = (&Machine, Se
 }
 
 fn suppliers(document: &Document, environment: &Environment, scope: Scope<'_>) -> BTreeSet<(Secret, Subject)> {
-    let networks = environment.networks.iter().filter_map(|network| Some((Secret::from(network.provider.as_ref()?), Subject::from(&network.id))));
+    let networks = environment.networks.iter().filter_map(|network| {
+        let provider = network.provider.as_ref()?;
+        Some((Place::from(provider).secret(provider.credential_scope())?, Subject::from(&network.id)))
+    });
+    let hosted = |offering: &HostedService| Place::from(offering).secret(offering.terms().credential);
     let copies = |backups: &Backups| (Secret::from(&backups.store), Subject::from(&environment.id));
     let deletion = |backups: &Backups| Some((Secret::for_store(&backups.store, Some(&backups.deletion.as_ref()?.credential)), Subject::from(&environment.id)));
     let operated: Vec<_> = match scope {
@@ -97,14 +103,14 @@ fn suppliers(document: &Document, environment: &Environment, scope: Scope<'_>) -
             let relational = ServiceKind::Resource(ResourceKind::Postgres);
             let stated = environment.instances.iter().filter_map(|instance| instance.hosted.as_ref()).filter(|offering| offering.terms().serves == relational);
             let offerings = hosted_service(document, environment, relational).into_iter().chain(stated);
-            offerings.map(|offering| (Secret::from(offering), Subject::from(&environment.id))).chain(networks).chain(environment.backup.iter().map(copies)).collect()
+            offerings.filter_map(|offering| Some((hosted(offering)?, Subject::from(&environment.id)))).chain(networks).chain(environment.backup.iter().map(copies)).collect()
         }
         Scope::Deploy(offerings) => {
-            let services = offerings.into_iter().map(|(name, offering)| (Secret::from(offering), Subject::from(Segment::Instance(name.clone()))));
+            let services = offerings.into_iter().filter_map(|(name, offering)| Some((hosted(offering)?, Subject::from(Segment::Instance(name.clone())))));
             let rehearsal = environment.monitoring.as_ref().is_some_and(|monitoring| monitoring.rehearsals.is_some());
             let scheduled = environment.backup.iter().filter(|backups| rehearsal || backups.schedule.is_some() || backups.lock.is_some()).map(copies);
             let retention = environment.backup.iter().filter(|backup| backup.deletion.as_ref().is_some_and(|policy| policy.on.is_some())).filter_map(deletion);
-            let mesh = document.network.iter().map(|mesh| (Secret::from(mesh), Subject::Backend));
+            let mesh = document.network.iter().filter_map(|mesh| Some((Place::from(mesh).secret(mesh.credential_scope())?, Subject::Backend)));
             services.chain(scheduled).chain(retention).chain(mesh).chain(networks).collect()
         }
     };
@@ -120,40 +126,41 @@ fn suppliers(document: &Document, environment: &Environment, scope: Scope<'_>) -
     });
     let (routes, _) = environment.addressed_routes(&document.apps);
     let zones = environment.served_zones(routes.iter().map(|(_, route)| route)).into_iter().chain(dns::adopted(environment).map(|(_, zone, _)| zone));
-    let zones = zones.filter_map(|zone| Some((Secret::of_zone(zone)?, Subject::from(zone.id()))));
-    let tunnels = edge::tunnels(environment).into_iter().map(|(address, (_, tunnel))| (Secret::credential(tunnel.credential.as_ref(), CLOUDFLARE), Subject::from(address)));
+    let zones = zones.filter_map(|zone| Some((Place::of_zone(zone)?.secret(zone.credential_scope())?, Subject::from(zone.id()))));
+    let tunnels = edge::tunnels(environment).into_iter().map(|(address, (_, tunnel))| (Secret::credential(tunnel.credential.as_ref(), Cloudflare::SETS), Subject::from(address)));
     capacities.chain(assets).chain(zones).chain(tunnels).chain(operated).collect()
 }
 
 // --- [APPLICATION]
 
 pub(crate) fn application_names(document: &Document) -> BTreeSet<VariableName> {
-    let apps = document.apps.iter().flat_map(|app| {
-        let owner = Address::from(&app.id);
-        let settings = app.secrets().map(move |(key, name)| app_secret(&app.id, key, name));
-        let variables = app.env.values().chain(app.processes.values().flat_map(|process| process.env.values()));
-        let runtime = variables.flat_map(move |value| values::secret_names(document, &owner, value));
-        settings.chain(runtime).chain(app.source.build_secrets().iter().cloned())
-    });
     let environments = &document.environments;
-    let services = iter::once(None).chain(environments.iter().map(Some)).flat_map(|named| values::services(document, named));
-    let runtime = services.flat_map(|(owner, _, value)| values::secret_names(document, &owner, value));
+    let views = iter::once(None).chain(environments.iter().map(Some)).map(|environment| View { document, environment });
+    let received = views.flat_map(View::programs).flat_map(|program| program.secrets().map(|(name, _)| name.clone()).collect::<Vec<_>>());
     let headers = document.telemetry.iter().chain(environments.iter().filter_map(|named| named.telemetry.as_ref())).flat_map(|telemetry| telemetry.headers.values());
     let alerts = environments.iter().flat_map(|named| &named.receivers).flat_map(AlertReceiver::variables);
-    apps.chain(runtime).chain(headers.chain(alerts).cloned()).collect()
+    received.chain(headers.chain(alerts).cloned()).collect()
 }
 
 pub(crate) fn application(document: &Document, environment: Option<&Environment>, building: impl Fn(&Name) -> bool) -> BTreeSet<(Secret, Subject)> {
-    let apps = document.apps.iter().filter(|app| environment.is_none_or(|named| named.runs(&app.id)));
-    let builds = apps.clone().filter(|app| building(app.id.name()));
-    let builds = builds.flat_map(|app| app.source.build_secrets().iter().map(move |name| (Secret::Named(name.clone()), Subject::from(&app.id))));
+    let view = View { document, environment };
+    let apps = document.apps.iter().filter(|app| view.runs(app));
+    let programs = view.programs();
+    let read = programs.iter().flat_map(|program| {
+        let secrets = program.secrets();
+        match program.kind {
+            ProgramKind::Process(..) | ProgramKind::Container(_) | ProgramKind::Daemon(_) => secrets.map(|(name, reader)| (Secret::Named(name.clone()), Subject::from(reader))).collect(),
+            ProgramKind::Build(app) if building(app.id.name()) => secrets.map(|(name, _)| (Secret::Named(name.clone()), Subject::from(&app.id))).collect(),
+            ProgramKind::Build(_) | ProgramKind::Command(_) => Vec::new(),
+        }
+    });
     let collector = environment.is_some_and(collection::requested).then_some(Subject::Backend);
     let store = environment.and_then(|named| named.collection.as_ref()?.store.as_ref());
     let exporters = apps.filter(|app| store.is_none() && !matches!(app.source, Source::Files(_))).map(|app| Subject::from(&app.id));
     let headers = observation::settings(document, environment).into_iter().flat_map(|telemetry| telemetry.headers.values());
     let headers = headers.flat_map(|name| exporters.clone().chain(collector.clone()).map(move |reader| (Secret::Named(name.clone()), reader)));
     let alerts = environment.into_iter().flat_map(|named| named.alert_receivers().flat_map(AlertReceiver::variables).map(move |name| (Secret::Named(name.clone()), Subject::from(&named.id))));
-    values::required(document, environment).chain(builds).chain(headers).chain(alerts).collect()
+    read.chain(headers).chain(alerts).collect()
 }
 
 pub(crate) fn build_registry(source: &Source, publishes: bool) -> bool {
@@ -175,7 +182,7 @@ pub(crate) async fn deployment(planner: &Planner<'_>, candidates: &Intent, store
         .apps
         .iter()
         .filter(|app| environment.runs(&app.id))
-        .filter(|app| restored(app.id.name()).map_or_else(|| build_registry(&app.source, publishes), |(contents, _)| contents.repository.is_some()))
+        .filter(|app| restored(app.id.name()).map_or_else(|| build_registry(&app.source, publishes), |release| release.contents.repository.is_some()))
         .map(|app| Subject::from(&app.id))
         .filter(&concerns)
         .collect::<Vec<_>>();

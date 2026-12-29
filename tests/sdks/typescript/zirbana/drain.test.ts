@@ -32,7 +32,7 @@ await test('SIGTERM drains workers, and a late worker cannot intercept the secon
         });
         child.stderr.pipe(process.stderr, { end: false });
         assert.deepEqual(await once(child, 'close'), interrupt ? [null, interrupt] : [0, null]);
-        if (!interrupt) assert.deepEqual((await answers()).slice(1), [['shutdown'], [{ complete: { id: 'a', delivery: 'a1', outcome: 'completed' } }]]);
+        if (!interrupt) assert.deepEqual((await answers()).slice(1), [['shutdown'], [{ complete: { delivery: 'a1', outcome: 'completed' } }]]);
     })));
 });
 

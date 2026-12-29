@@ -1,11 +1,11 @@
 use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use core::{assert_matches, error::Error};
+use core::{assert_matches, error::Error, time::Duration};
 use std::io::ErrorKind;
 
 use rstest::rstest;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, copy, empty, repeat};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use zirbana_faults::abandoned;
 use zirbana_ssh::{SshError, forwarding::Target};
 use zirbana_ssh_tests::Container;
@@ -16,6 +16,7 @@ use super::{DEADLINE, read};
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const LOOPBACK: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+const STALL: Duration = Duration::from_millis(500);
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -66,6 +67,27 @@ async fn closing_or_dropping_a_remote_forward_ends_relays_and_releases_the_addre
             };
             assert_eq!((local.read(&mut [0]).await?, remote.read(&mut [0]).await?), (0, 0), "both peers see EOF");
         }
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn a_dropped_stream_delivers_what_was_written() -> Result<(), Box<dyn Error>> {
+    let (_container, client) = Container::start().await?;
+    timeout(DEADLINE, async {
+        let listener = TcpListener::bind(LOOPBACK).await?;
+        let forward = client.forward_remote(LOOPBACK.into(), Some(listener.local_addr()?.into())).await?;
+        let mut remote = client.direct(forward.address().clone()).await?;
+        let (mut local, _) = listener.accept().await?;
+        let (chunk, mut written) = (vec![0; 1 << 15], 0);
+        while let Ok(accepted) = timeout(STALL, remote.write(&chunk)).await {
+            written += accepted?;
+        }
+        drop(remote);
+        local.write_all(b"unread").await?;
+        sleep(STALL).await;
+        assert_eq!(local.read_to_end(&mut Vec::new()).await?, written, "bytes a receiver that fell behind still reads");
         Ok(())
     })
     .await?

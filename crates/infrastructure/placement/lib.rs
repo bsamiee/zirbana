@@ -9,6 +9,7 @@ pub mod errors;
 pub mod network;
 pub mod placement;
 pub mod postgres;
+pub mod reach;
 pub mod resources;
 pub mod scheduling;
 pub mod selection;

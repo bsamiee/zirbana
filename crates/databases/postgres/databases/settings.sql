@@ -1,7 +1,7 @@
 with declared as materialized (
     select lower(key) as name, value, coalesce(vartype = 'string', false) as is_text,
            case when p.name is null then strpos(key, '.') > 0
-                else context in ('superuser', 'user') and 'NO_RESET' <> all (pg_settings_get_flags(p.name)) end as is_usable
+                else (context = 'user' or context = 'superuser' and has_parameter_privilege(p.name, 'SET')) and 'NO_RESET' <> all (pg_settings_get_flags(p.name)) end as is_usable
     from jsonb_each_text($1) left join pg_settings p on lower(p.name) = lower(key)
 ), wanted as materialized (
     select name, is_text, is_usable, case when is_usable then set_config(name, value, true) end as value from declared

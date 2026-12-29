@@ -10,6 +10,7 @@ use crate::catalog::{IMAGES, ServiceEngine};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::VariantArray)]
 pub enum EngineRole {
+    Editor,
     Migrator,
     Mover,
     Reader,
@@ -29,6 +30,7 @@ pub(crate) fn max_login_length() -> usize { MAX_IDENTIFIER_LENGTH - EngineRole::
 #[must_use]
 pub fn engine_role(login: &str, role: EngineRole) -> String {
     match role {
+        EngineRole::Editor => RoleNames::derived(login).editor,
         EngineRole::Migrator => RoleNames::derived(login).owner,
         EngineRole::Mover => format!("{login}_mover"),
         EngineRole::Reader => RoleNames::derived(login).reader,

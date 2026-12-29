@@ -33,10 +33,12 @@ pub struct Postgres {
     #[schemars(description = "Desired schema, specified by a SQL folder path or a schema configuration with allowed changes.", with = "Option<Either<Folder, Structure>>")]
     #[serde_as(deserialize_as = "Option<FolderOrStructure>")]
     pub structure: Option<Structure> = None,
-    #[schemars(description = "Folder of named SQL statements relative to the Node or Python app. Generation describes them in an isolated PostgreSQL database.")]
+    #[schemars(description = "Folder of named SQL statements relative to the app. Generation describes them in an isolated PostgreSQL database and writes a typed function for each.")]
     pub queries: Option<Folder> = None,
     #[schemars(description = "Limits for this database's use of its PostgreSQL server.")]
     pub limits: Limits = Limits { .. },
+    #[schemars(description = "How to make a sanitized copy of this database. State `{}` to copy it unchanged. Omit to keep its rows where they are, so a copy starts with the schema and seeds.")]
+    pub copies: Option<Copies> = None,
     #[serde(flatten)]
     pub options: ResourceOptions = ResourceOptions { .. },
 }
@@ -48,6 +50,16 @@ impl Postgres {
         let repeated = repeated.map(|name| at.key("extensions").refuse(format!("`{name}` is listed more than once. State one version of it, or none")));
         repeated.chain(check_settings(at.key("settings"), &self.settings)).collect()
     }
+}
+
+#[record(Default)]
+#[schemars(rename = "PostgresCopies", description = "What a sanitized copy of a database, from which a checkout or preview starts, leaves out and changes.")]
+pub struct Copies {
+    #[schemars(description = "Tables whose rows stay behind, such as `audit.*`. The copy has them empty.")]
+    pub omit: BTreeSet<TablePattern> = BTreeSet::new(),
+    #[schemars(description = "Folder of SQL files relative to the application source. They run in name order in an isolated server before `omit` empties its tables, \
+        as an administrator from whom row-level security hides nothing.")]
+    pub sanitize: Option<Folder> = None,
 }
 
 #[record(Default, Copy, PartialOrd, Ord)]
@@ -79,6 +91,7 @@ impl TryFrom<u8> for Percent {
 
 text! {
     ExtensionName(named "the name of an extension such as `vector` or `uuid-ossp`: at most 63 characters, with no `/` and single hyphens between other characters", EXTENSION, MAX_IDENTIFIER_LENGTH);
+    TablePattern(named "a table such as `public.sessions` or tables such as `audit.*`: schema and name, where `*` stands for any characters", r"[^.\x00]+\.[^.\x00]+") like "audit.*";
     ExtensionVersion(named "the version of an extension such as `0.8.1`: any text with no `/` and single hyphens between other characters", EXTENSION);
 }
 

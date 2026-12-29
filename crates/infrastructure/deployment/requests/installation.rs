@@ -1,4 +1,4 @@
-use core::{fmt, iter, num::NonZero};
+use core::{fmt, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::io::{self, Write};
@@ -8,18 +8,25 @@ use std::path::{Path, PathBuf};
 use clap::ValueEnum;
 use heck::ToKebabCase;
 use itertools::{Either, Itertools};
+use nonempty_collections::NEVec;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
 use tempfile::Builder;
 use zirbana::machine::Ssh;
 use zirbana::names::{self, Domain, Folder, Name, UserName};
 use zirbana::reference::LOCAL;
-use zirbana_build::{Application, Content, Dockerfile, Ecosystem, WorkingTree};
+use zirbana_build::{Application, Content, Ecosystem, WorkingTree};
 use zirbana_filesystem::existing;
 
+use crate::DeploymentError;
+use crate::definition::Language;
 use crate::host::{Host, Run};
-use crate::{DeploymentError, Language};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod builders;
+mod csharp;
+mod rust;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -28,7 +35,7 @@ use crate::{DeploymentError, Language};
 pub struct Init {
     #[arg(long, help = "Backend name, using the directory name when omitted")]
     pub name: Option<Name>,
-    #[arg(long, value_enum, help = "Definition language, using Python for a Python-only project")]
+    #[arg(long, value_enum, help = "Definition language, using the one that all discovered projects share when omitted")]
     pub language: Option<Language>,
     #[arg(long, help = "Select an app by its project folder or manifest path within the directory")]
     pub app: Option<Folder>,
@@ -50,6 +57,7 @@ pub struct Init {
 #[serde(rename_all = "camelCase")]
 pub struct Installation {
     pub file: PathBuf,
+    pub excluded: BTreeSet<PathBuf>,
     pub backend: Name,
     pub apps: BTreeMap<Name, PathBuf>,
     pub skipped: BTreeMap<PathBuf, String>,
@@ -60,10 +68,35 @@ pub struct Installation {
 impl fmt::Display for Installation {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(out, "Wrote {}", self.file.display())?;
+        self.excluded.iter().try_for_each(|project| writeln!(out, "  excluded it from the build of {}", project.display()))?;
         self.apps.iter().try_for_each(|(name, source)| writeln!(out, "  {name} from {}", source.display()))?;
         self.skipped.iter().try_for_each(|(path, reason)| writeln!(out, "  skipped {}: {reason}", path.display()))?;
         self.domain.iter().try_for_each(|domain| writeln!(out, "Point {domain} at the deployment machine before applying"))
     }
+}
+
+struct Starter {
+    backend: Name,
+    apps: Vec<StarterApp>,
+    remote: Option<Remote>,
+}
+
+impl Starter {
+    fn definition(&self, language: Language, folder: &Path) -> String {
+        match language {
+            Language::TypeScript => builders::TYPESCRIPT.definition(self),
+            Language::Python => builders::PYTHON.definition(self),
+            Language::CSharp => csharp::definition(self, folder),
+            Language::Rust => rust::definition(self),
+        }
+    }
+}
+
+struct StarterApp {
+    id: Name,
+    source: Content,
+    entry: Option<NEVec<String>>,
+    port: Option<NonZero<u16>>,
 }
 
 struct Remote {
@@ -95,7 +128,7 @@ pub(super) async fn init(request: Init, run: &Run, host: &Host) -> Result<Instal
         .bounded(async || {
             let directory = root.clone();
             let folder = tokio::task::spawn_blocking(move || vacant(directory)).await.map_err(io::Error::from)??;
-            let projects = WorkingTree::read(root).await?.discover(selected).await?;
+            let projects = WorkingTree::read(root, None).await?.discover(selected).await?;
             Ok::<_, DeploymentError>((folder, projects))
         })
         .await?;
@@ -114,14 +147,16 @@ pub(super) async fn init(request: Init, run: &Run, host: &Host) -> Result<Instal
             .iter()
             .map(|(_, candidate)| match candidate.content {
                 Content::Application(Application { ecosystem: Ecosystem::Python { .. }, .. }) => Language::Python,
-                Content::Application(_) | Content::Dockerfile(_) | Content::Files { .. } => Language::TypeScript,
+                Content::Application(Application { ecosystem: Ecosystem::Dotnet { .. }, .. }) => Language::CSharp,
+                Content::Application(Application { ecosystem: Ecosystem::Rust { .. }, .. }) => Language::Rust,
+                Content::Application(Application { ecosystem: Ecosystem::Node { .. }, .. }) | Content::Dockerfile(_) | Content::Files { .. } => Language::TypeScript,
             })
             .all_equal_value()
             .unwrap_or(Language::TypeScript)
     });
     let backend = name.map_or_else(|| project_name(filename(root).unwrap_or_default()), Ok)?;
-    let mut apps = BTreeMap::<Name, PathBuf>::new();
-    let declarations = found
+    let mut sources = BTreeMap::<Name, PathBuf>::new();
+    let apps = found
         .into_iter()
         .map(|(path, candidate)| {
             let label = match &candidate.content {
@@ -129,25 +164,27 @@ pub(super) async fn init(request: Init, run: &Run, host: &Host) -> Result<Instal
                 _ => path.parent().and_then(filename).unwrap_or(backend.as_ref()),
             };
             let base = project_name(label)?;
-            let id = apps.get_key_value(&base).map_or(Ok(base), |(taken, _)| {
-                (2..=apps.len() + 1)
+            let id = sources.get_key_value(&base).map_or(Ok(base), |(taken, _)| {
+                (2..=sources.len() + 1)
                     .filter_map(|index| Name::try_new(format!("{taken}-{index}")).or_else(|_| Name::try_new(format!("app-{index}"))).ok())
-                    .find(|id| !apps.contains_key(id))
+                    .find(|id| !sources.contains_key(id))
                     .ok_or_else(|| refused(format!("could not name the app at `{}`", path.display())))
             })?;
-            let entry = candidate.entry.map(|entry| ("entry".to_owned(), json!(entry)));
-            let process = Map::from_iter(iter::chain(entry, port.map(|port| ("port".to_owned(), json!(port)))));
-            let options = (!process.is_empty()).then(|| ("processes", json!({ "web": process }).to_string()));
-            let (builder, source) = source(language, candidate.content);
-            let declaration = call(language, "app", [quote(id.as_ref()), source], options);
-            apps.insert(id, path);
-            Ok::<_, DeploymentError>((builder, declaration))
+            sources.insert(id.clone(), path);
+            Ok::<_, DeploymentError>(StarterApp { id, source: candidate.content, entry: candidate.entry, port })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let text = render(language, &backend, &declarations, remote.as_ref());
-    let file = tokio::task::spawn_blocking(move || write(&folder, language, &text)).await.map_err(io::Error::from)??;
-    let (environment, domain) = remote.map_or((None, None), |Remote { environment, domain, .. }| (Some(environment), domain));
-    Ok(Installation { file, backend, apps, skipped, environment, domain })
+    let starter = Starter { backend, apps, remote };
+    let written = tokio::task::spawn_blocking(move || {
+        let excluded = match language {
+            Language::CSharp => csharp::exclude(folder.path())?,
+            Language::TypeScript | Language::Python | Language::Rust => BTreeSet::new(),
+        };
+        write(&folder, language, &starter.definition(language, folder.path())).map(|file| (file, excluded, starter))
+    });
+    let (file, excluded, starter) = written.await.map_err(io::Error::from)??;
+    let (environment, domain) = starter.remote.map_or((None, None), |Remote { environment, domain, .. }| (Some(environment), domain));
+    Ok(Installation { file, excluded, backend: starter.backend, apps: sources, skipped, environment, domain })
 }
 
 fn filename(path: &Path) -> Option<&str> { path.file_name().and_then(std::ffi::OsStr::to_str) }
@@ -155,67 +192,6 @@ fn filename(path: &Path) -> Option<&str> { path.file_name().and_then(std::ffi::O
 fn project_name(text: &str) -> Result<Name, DeploymentError> {
     let name = text.rsplit('/').next().unwrap_or_default().to_kebab_case();
     Name::try_new(name).or_else(|_| Name::derived(&zirbana::literal!(Name, "app"), text, None)).map_err(DeploymentError::from)
-}
-
-// --- [DECLARATIONS]
-
-fn source(language: Language, content: Content) -> (&'static str, String) {
-    let (builder, path, binary) = match content {
-        Content::Application(Application { ecosystem: Ecosystem::Node { folder, .. }, .. }) => ("node", folder, None),
-        Content::Application(Application { ecosystem: Ecosystem::Python { folder }, .. }) => ("python", folder, None),
-        Content::Application(Application { ecosystem: Ecosystem::Rust { folder, binary }, .. }) => ("rust", folder, binary),
-        Content::Application(Application { ecosystem: Ecosystem::Dotnet { project }, .. }) => ("dotnet", project, None),
-        Content::Dockerfile(Dockerfile { path, .. }) => ("dockerfile", path, None),
-        Content::Files { folder, .. } => ("files", folder, None),
-    };
-    let source = quote(format!("./{}", path.display()));
-    (builder, call(language, builder, [source], binary.map(|binary| ("bin", quote(binary)))))
-}
-
-fn call<'key>(language: Language, builder: &str, arguments: impl IntoIterator<Item = String>, values: impl IntoIterator<Item = (&'key str, String)>) -> String {
-    let (open, separator, close) = match language {
-        Language::TypeScript => ("{ ", ": ", " }"),
-        Language::Python => ("", "=", ""),
-    };
-    let mut values = values.into_iter().peekable();
-    let options = values.peek().is_some().then(|| {
-        let fields = values.format_with(", ", |(key, value), out| out(&format_args!("{key}{separator}{value}")));
-        format!("{open}{fields}{close}")
-    });
-    format!("{builder}({})", iter::chain(arguments, options).format(", "))
-}
-
-fn quote(text: impl Into<String>) -> String { Value::String(text.into()).to_string() }
-
-fn render(language: Language, backend: &Name, apps: &[(&str, String)], remote: Option<&Remote>) -> String {
-    let zone_builder = match language {
-        Language::TypeScript => "externalZone",
-        Language::Python => "external_zone",
-    };
-    let routed = remote.and_then(|remote| remote.domain.as_ref());
-    let imports = iter::chain(["app", "backend", "local"], apps.iter().map(|&(builder, _)| builder))
-        .chain(remote.into_iter().flat_map(|_| ["environment", "machine", "ssh"]))
-        .chain(routed.into_iter().flat_map(|_| ["ingress", zone_builder]))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .format(", ");
-    let (imports, binding, export, end) = match language {
-        Language::TypeScript => (format!("import {{ {imports} }} from 'zirbana';"), "const server = ", "export default ", ";"),
-        Language::Python => (format!("from zirbana import {imports}"), "server = ", "project = ", ""),
-    };
-    let machine = remote.map_or_else(String::new, |Remote { ssh, .. }| {
-        let options = iter::once(("host", quote(ssh.host.as_ref()))).chain(ssh.user.as_ref().map(|user| ("user", quote(user.as_ref())))).chain(ssh.port.map(|port| ("port", port.to_string())));
-        let access = call(language, "ssh", [], options);
-        format!("{binding}machine(\"server\", {access}){end}\n\n")
-    });
-    let environment = remote.map(|Remote { environment, domain, .. }| {
-        let destination = domain.as_ref().map(|domain| ("zone", format!("{zone_builder}({})", quote(domain.as_ref()))));
-        let declarations = iter::chain([quote(environment.as_ref()), "server".to_owned()], domain.as_ref().map(|_| "ingress(server)".to_owned()));
-        call(language, "environment", declarations, destination)
-    });
-    let declarations = apps.iter().map(|(_, text)| text.as_str()).chain(["local()"]).chain(environment.as_deref());
-    let declared = declarations.format_with("", |text, out| out(&format_args!("    {text},\n")));
-    format!("{imports}\n\n{machine}{export}backend(\n    {},\n{declared}){end}\n", quote(backend.as_ref()))
 }
 
 // --- [DESTINATION]

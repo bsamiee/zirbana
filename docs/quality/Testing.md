@@ -15,30 +15,35 @@ Use [Rust benchmarks](../benchmarks/rust.md) for performance measurements.
 
 ## [02]-[COMMANDS]
 
-Host suites use a real Docker Engine with API 1.57 or later. All other Cargo tests are portable.
+Each package has one test target. Its `host` module holds the cases that need a real Docker Engine with API 1.57 or later, or the services of this machine. In `zirbana-cli`, the target `commands` runs the executable, and the target `host` takes definitions, plans, applies and sessions to a real Docker Engine. [Nextest](../../.config/nextest.toml) leaves the host cases out by default and runs them alone with `--profile host`, from the same build.
 
 For `-p`, select the package whose manifest declares the `[[test]]` target. The [test packages](../../tests/crates/) for the project model, placement, provisioning, state, jobs, SSH and backup own their portable targets. For example, use `zirbana-project-tests` for the project model. The accounts, Docker and code host test packages supply fixtures. Select the product package for those suites.
 
-| [INDEX] | [SCOPE]                     | [COMMAND]                                                                                |
-| :-----: | :-------------------------- | :--------------------------------------------------------------------------------------- |
-|  [01]   | Portable tests of a package | `cargo nextest run -p <package> --all-features`                                          |
-|  [02]   | All portable tests          | `cargo nextest run --workspace --all-features --no-fail-fast`                            |
-|  [03]   | Host suite of the engine    | `cargo nextest run -p zirbana-cli --test host --profile host --no-fail-fast`             |
-|  [04]   | Host cases by name          | `cargo nextest run -p zirbana-cli --test host --profile host -E 'test(<name>)'`          |
-|  [05]   | Host suite of a package     | `cargo nextest run -p <package> --test host --profile host --all-features`               |
-|  [06]   | All host suites             | `cargo nextest run --workspace --test host --profile host --all-features --no-fail-fast` |
-|  [07]   | Lint                        | `cargo clippy --workspace --all-targets --all-features --keep-going`                     |
-|  [08]   | Lint of the host suites     | `cargo clippy --workspace --test host --all-features --keep-going`                       |
-|  [09]   | Python and .NET SDKs        | `pytest`                                                                                 |
-|  [10]   | Python lint and types       | `ruff check` and `ty check`                                                              |
-|  [11]   | TypeScript SDK              | `node --test tests/sdks/typescript/zirbana/*.test.ts`                                    |
-|  [12]   | TypeScript lint and types   | `oxlint` and `tsc -p sdks/typescript/zirbana --noEmit`                                   |
+| [INDEX] | [SCOPE]                     | [COMMAND]                                                                        |
+| :-----: | :-------------------------- | :------------------------------------------------------------------------------- |
+|  [01]   | Portable tests of a package | `cargo nextest run -p <package> --all-features`                                  |
+|  [02]   | All portable tests          | `cargo nextest run --workspace --all-features`                                   |
+|  [03]   | Host suite of a package     | `cargo nextest run -p <package> --all-features --profile host`                   |
+|  [04]   | All host suites             | `cargo nextest run --workspace --all-features --profile host`                    |
+|  [05]   | Host cases by name          | `cargo nextest run -p <package> --all-features --profile host -E 'test(<name>)'` |
+|  [06]   | Lint                        | `cargo clippy --workspace --all-targets --all-features --keep-going`             |
+|  [07]   | Python and .NET SDKs        | `pytest`                                                                         |
+|  [08]   | Python lint and types       | `ruff check` and `ty check`                                                      |
+|  [09]   | TypeScript SDK              | `node --test tests/sdks/typescript/zirbana/*.test.ts`                            |
+|  [10]   | TypeScript lint and types   | `oxlint` and `tsc -p sdks/typescript/zirbana --noEmit`                           |
 
 - Cargo skips targets with unmet `required-features` in a bulk run. Select the features of the target when narrowing a run
-- Host targets specify `test = false` in their manifests. Select them explicitly with `--test host`
-- Host suites of `hosts/ssh` and `storage/backup` belong to `zirbana-ssh-tests` and `zirbana-backup-tests`
+- Host suites of `hosts/ssh`, `infrastructure/state`, `messaging/jobs` and `storage/backup` belong to their test packages, such as `zirbana-ssh-tests`
 - [Nextest](../../.config/nextest.toml) sets the host profile's process limits, timeouts and groups for cases that share public ports
-- Set a property test's sample count with `--config 'env.PROPTEST_CASES="<count>"'` after `cargo nextest run`
+- Take an image from a catalog with `zirbana_docker_tests::image`, which pulls it once for all cases
+- Images that only fixtures use are in [`images.toml`](../../tests/crates/containers/docker/images.toml)
+- [`images.sh`](../../tests/crates/containers/docker/images.sh) pulls the images of the engine's host suite before its first case
+- `Service` starts a registry, an object store or a stand-in for a cloud. `own` and `unique_name` give Docker objects that go away with the case
+- Connect to the Docker Engine at `engine_socket`, which is the one the `docker` command uses
+- Cases on what an app can do with a service lease it through [`zirbana-fixtures`](../../crates/definition/fixtures/README.md), as an app's tests do
+- [`server.sh`](../../tests/crates/databases/postgres/server.sh) starts one PostgreSQL server for the cases of a run
+- Cases create their own databases and roles there. One that changes the server itself starts an `OwnServer`
+- `--config 'env.PROPTEST_CASES="<count>"'` after `cargo nextest run` sets the sample count of property tests that state none
 
 ## [03]-[SANDBOXES]
 

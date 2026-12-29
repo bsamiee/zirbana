@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use jiff::Timestamp;
 use zirbana_jobs::Cron;
 
+use crate::file::{FileMode, FilePath};
 use crate::names::text;
 use crate::quantities::Duration;
 use crate::schema::record;
@@ -27,18 +28,12 @@ impl Upkeep {
     pub const fn is_empty(&self) -> bool { self.packages.is_empty() && self.files.is_empty() && self.sysctls.is_empty() && !self.firewall }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(description = "Contents and POSIX mode of a host file. Keep secrets in secret sources.")]
+#[record]
+#[schemars(description = "Contents and mode of a host file. Keep secrets in secret sources.")]
 pub struct HostFile {
     pub content: String,
-    #[schemars(range(max = 511), description = "POSIX permission bits as a whole number. Defaults to 420 (0644).")]
-    #[serde(default = "HostFile::default_mode")]
-    pub mode: u16 = Self::default_mode(),
-}
-
-impl HostFile {
-    const fn default_mode() -> u16 { 0o644 }
+    #[schemars(description = "Permissions. Defaults to `0644`.")]
+    pub mode: FileMode = FileMode::PUBLIC,
 }
 
 #[record]
@@ -61,8 +56,6 @@ impl Maintenance {
 
 text! {
     Package(named "a native package name, beginning with an ASCII letter or digit", "[a-zA-Z0-9][a-zA-Z0-9._+-]*");
-    FilePath(named "an absolute file path without empty components, dot components or NUL")
-        where |text: &str| !text.contains('\0') && text.strip_prefix('/').is_some_and(|path| path.split('/').all(|part| !matches!(part, "" | "." | "..")));
     KernelSetting(named "a kernel setting such as `vm.swappiness` or `net/ipv4/ip_forward`", "[a-zA-Z0-9_][a-zA-Z0-9_./-]*")
         where |key: &str| key.split('/').all(|part| !matches!(part, "" | "." | ".."));
     KernelValue(named "a kernel setting's single-line value", r"[^\x00-\x1f]+");

@@ -1,8 +1,10 @@
+use core::cell::Cell;
 use core::future::pending;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use futures::future::{OptionFuture, join_all};
+use futures::future::OptionFuture;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use tokio::sync::RwLock;
 use tokio::task::yield_now;
 use tokio_util::sync::CancellationToken;
@@ -140,15 +142,14 @@ pub async fn sweep<E>(fault: Fault, width: usize, run: impl AsyncFn(&Arc<Line>) 
             })
             .map_err(|source| Broken { line, source })
     };
-    let width = width.max(1);
-    let mut positions = 0..;
-    let mut reached = 0;
-    loop {
-        let trials = join_all(positions.by_ref().take(width).map(run_at)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        reached += trials.iter().filter(|&&intercepted| intercepted).count();
-        if trials.last().is_some_and(|&intercepted| !intercepted) {
-            assert_ne!(reached, 0, "no request was intercepted by {fault:?}");
-            return Ok(reached);
-        }
-    }
+    let ended = Cell::new(false);
+    let trials = stream::iter((0..).take_while(|_| !ended.get())).map(run_at).buffer_unordered(width.max(1));
+    let reached = trials
+        .try_fold(0, async |reached, intercepted| {
+            ended.update(|ended| ended || !intercepted);
+            Ok(reached + usize::from(intercepted))
+        })
+        .await?;
+    assert_ne!(reached, 0, "no request was intercepted by {fault:?}");
+    Ok(reached)
 }

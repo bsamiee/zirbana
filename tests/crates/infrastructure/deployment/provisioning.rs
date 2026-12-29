@@ -1,11 +1,13 @@
 use core::error::Error;
-use core::future::ready;
+use core::future::pending;
+use core::num::NonZero;
+use core::time::Duration;
 use core::{assert_matches, mem};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::nonpoison::{Mutex, MutexGuard};
-use std::{env, io};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -18,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::net::UnixListener;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::{Uuid, uuid};
 use zirbana::decoding::read;
@@ -29,18 +33,20 @@ use zirbana::reference::{Address, Kind, Segment};
 use zirbana_accounts::ProviderError;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::accounts::AccountError;
-use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::host::{Engine, Host, Run};
-use zirbana_deployment::inspection::{Decision, decide, repair};
-use zirbana_deployment::plan::{Proposal, Target, inspect};
-use zirbana_deployment::rollout::Applied;
+use zirbana_deployment::definition::target::Target;
+use zirbana_deployment::host::paths::{EngineHome, Location};
+use zirbana_deployment::host::{Host, Run};
+use zirbana_deployment::inspection::{self, Decision, decide, repair};
+use zirbana_deployment::plan::{Proposal, inspect};
+use zirbana_deployment::releases::Applied;
 use zirbana_deployment::state::{ClaimStore, Snapshot};
-use zirbana_provisioning::execution::{ChangeError, Fault, Outputs};
+use zirbana_provisioning::errors::{ChangeError, Fault};
 use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::{Files, Scope, StateFailure};
 
-use super::environments::holder;
+use super::environments::{holder, host};
 use super::retirement::joined;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -69,36 +75,118 @@ impl Volume {
     fn visible(&self, created: Timestamp) -> Value { json!({"name": self.name, "content_type": self.content_type, "config": self.config, "created_at": created, "description": ""}) }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Power {
+    Stopped,
+    Running,
+    Frozen,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Instance {
+    devices: Value,
+    power: Power,
+}
+
+impl Instance {
+    fn visible(&self, name: &str) -> Value {
+        let Self { devices, power } = self;
+        let status_code = match power {
+            Power::Stopped => 102,
+            Power::Running => 103,
+            Power::Frozen => 110,
+        };
+        let config = json!({"volatile.uuid": name, "user.owning-request": ELSEWHERE});
+        let settings = json!({"architecture": "x86_64", "config": config, "devices": devices, "description": "", "ephemeral": false, "profiles": [], "stateful": false});
+        let state =
+            json!({"name": name, "type": "virtual-machine", "location": "none", "status": format!("{power:?}"), "status_code": status_code, "expanded_config": config, "expanded_devices": devices});
+        joined(&settings, &state)
+    }
+
+    fn edited(&self, stated: &Value) -> Self {
+        let power = match stated.get("action").and_then(Value::as_str) {
+            Some("stop") => Power::Stopped,
+            Some("start") => Power::Running,
+            _ => self.power,
+        };
+        Self { devices: stated.get("devices").unwrap_or(&self.devices).clone(), power }
+    }
+}
+
+enum Reply {
+    Lost,
+    Never,
+    Made(Box<dyn FnOnce() + Send>),
+}
+
+impl Reply {
+    fn made() -> Self { Self::Made(Box::new(|| ())) }
+}
+
 struct Incus {
     volume: Result<Value, StatusCode>,
+    instances: BTreeMap<String, Instance>,
     sought: BTreeSet<String>,
     writes: Vec<(Method, Uri, Bytes)>,
+    replies: VecDeque<Reply>,
 }
 
 impl Incus {
-    fn answer(&mut self, method: Method, uri: Uri, body: Bytes) -> Response {
+    fn volume(&self) -> Result<Value, StatusCode> {
+        let volume = self.volume.clone()?;
+        let holds = |held: &Instance| held.devices.as_object().is_some_and(|devices| devices.values().any(|device| device.get("source") == volume.get("name")));
+        let users = self.instances.iter().filter(|(_, held)| holds(held)).map(|(name, _)| format!("/1.0/instances/{name}?project=studio")).collect::<Vec<_>>();
+        Ok(joined(&volume, &json!({"used_by": users})))
+    }
+
+    fn change(&mut self, name: &str, body: &[u8]) -> Result<Value, StatusCode> {
+        let stated = read::<Value>(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let held = self.instances.get_mut(name).ok_or(StatusCode::NOT_FOUND)?;
+        *held = held.edited(&stated);
+        Ok(Value::Null)
+    }
+
+    fn answer(&mut self, method: Method, uri: Uri, body: &Bytes) -> Option<Response> {
         let address = uri.to_string();
-        let path = address.strip_prefix("/1.0/").and_then(|path| path.strip_suffix("?project=studio")).unwrap_or_default().split('/').collect::<Vec<_>>();
+        let path = address.strip_prefix("/1.0/").and_then(|path| path.split('?').next()).unwrap_or_default().split('/').collect::<Vec<_>>();
         let read = match (method, path.as_slice()) {
             (Method::GET, ["resources"]) => Ok(json!({"cpu": {"architecture": "x86_64", "total": 8}, "memory": {"total": 34_359_738_368_u64, "used": 1_073_741_824}})),
             (Method::GET, ["projects", "studio", "state"]) => Ok(json!({"resources": {}})),
             (Method::GET, ["storage-pools", "fast", "volumes", "custom", name]) => {
                 self.sought.insert((*name).to_owned());
-                self.volume.clone()
+                self.volume()
             }
             (Method::GET, ["storage-pools", "fast", "volumes", "custom", _, "snapshots", _]) => Err(StatusCode::NOT_FOUND),
-            (Method::GET, _) if address == format!("{VOLUMES}?project=studio&recursion=1") => self.volume.clone().map(|volume| json!([volume])),
+            (Method::GET, _) if address == format!("{VOLUMES}?project=studio&recursion=1") => self.volume().map(|volume| json!([volume])),
+            (Method::GET, ["instances"]) => Ok(self.instances.iter().map(|(name, held)| held.visible(name)).collect()),
+            (Method::GET, ["instances", name]) => self.instances.get(*name).map(|held| held.visible(name)).ok_or(StatusCode::NOT_FOUND),
             (Method::GET, _) => Err(StatusCode::NOT_IMPLEMENTED),
             (change, _) => {
-                self.writes.push((change, uri, body));
-                let lost = stream::iter([Err::<Bytes, _>(io::Error::from(io::ErrorKind::ConnectionReset))]);
-                return (StatusCode::ACCEPTED, Body::from_stream(lost)).into_response();
+                let ordered = read::<Volume>(body).map(|volume| volume.visible(CREATED)).map_err(|_| StatusCode::BAD_REQUEST);
+                self.writes.push((change, uri, body.clone()));
+                match self.replies.pop_front().unwrap_or(Reply::Lost) {
+                    Reply::Never => return None,
+                    Reply::Lost => {
+                        let lost = stream::iter([Err::<Bytes, _>(io::Error::from(io::ErrorKind::ConnectionReset))]);
+                        return Some((StatusCode::ACCEPTED, Body::from_stream(lost)).into_response());
+                    }
+                    Reply::Made(meanwhile) => {
+                        meanwhile();
+                        match path.as_slice() {
+                            ["instances", name, ..] => self.change(name, body),
+                            _ => {
+                                self.volume = ordered;
+                                self.volume.clone()
+                            }
+                        }
+                    }
+                }
             }
         };
-        match read {
+        Some(match read {
             Ok(metadata) => ([(header::ETAG, "\"v1\"")], json!({"type": "sync", "metadata": metadata}).to_string()).into_response(),
             Err(status) => (status, json!({"type": "error", "error_code": status.as_u16(), "error": status.canonical_reason()}).to_string()).into_response(),
-        }
+        })
     }
 }
 
@@ -110,6 +198,7 @@ struct Studio {
     host: Host,
     environment: Name,
     disk: Address,
+    cancellation: CancellationToken,
     _peer: AbortOnDropHandle<io::Result<()>>,
     _home: TempDir,
 }
@@ -137,28 +226,37 @@ impl Studio {
 
     fn new() -> Result<Self, Box<dyn Error>> {
         let home = TempDir::new_in("/tmp")?;
-        let host = Host {
-            root: home.path().to_owned(),
-            secret_root: None,
-            sql: None,
-            home: home.path().to_owned(),
-            path: env::var_os("PATH").unwrap_or_default(),
-            engine: Engine::read(env::current_exe()?)?,
-            started: Timestamp::now(),
-        };
-        let incus = Arc::new(Mutex::new(Incus { volume: Err(StatusCode::NOT_FOUND), sought: BTreeSet::new(), writes: Vec::new() }));
+        let host = host(home.path())?;
+        let incus = Arc::new(Mutex::new(Incus { volume: Err(StatusCode::NOT_FOUND), instances: BTreeMap::new(), sought: BTreeSet::new(), writes: Vec::new(), replies: VecDeque::new() }));
         let endpoint = Arc::clone(&incus);
         let project = Self::declaring(home.path(), Some(&json!({"size": "20GiB"})))?;
-        let router = Router::new().fallback(move |method, uri, body| ready(endpoint.lock().answer(method, uri, body)));
+        let router = Router::new().fallback(move |method, uri, body: Bytes| {
+            let answer = endpoint.lock().answer(method, uri, &body);
+            async move {
+                match answer {
+                    Some(response) => response,
+                    None => pending().await,
+                }
+            }
+        });
         let peer = AbortOnDropHandle::new(tokio::spawn(axum::serve(UnixListener::bind(home.path().join("incus.socket"))?, router).into_future()));
-        Ok(Self { incus, project, host, environment: literal!(Name, "production"), disk: Segment::Disk(literal!(Name, "data")).into(), _peer: peer, _home: home })
+        Ok(Self {
+            incus,
+            project,
+            host,
+            environment: literal!(Name, "production"),
+            disk: Segment::Disk(literal!(Name, "data")).into(),
+            cancellation: CancellationToken::new(),
+            _peer: peer,
+            _home: home,
+        })
     }
 
     fn peer(&self) -> MutexGuard<'_, Incus> { self.incus.lock() }
 
     async fn apply(&self, project: &Project) -> Result<Applied, DeploymentError> {
         let proposal = Proposal::prepare(&Run::new("plan", Timestamp::now()), project.document(), &self.environment, &BTreeSet::new(), &self.host).await?;
-        Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()))).await
+        Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()).with_cancellation(self.cancellation.clone()).with_parallel(NonZero::new(2)))).await
     }
 
     async fn repair(&self) -> Result<Vec<(Address, Result<(), String>)>, DeploymentError> {
@@ -170,23 +268,49 @@ impl Studio {
         decide(&Run::new("state settle", Timestamp::now()), self.project.document(), &self.host, &self.environment, request, object).await
     }
 
-    fn store(&self) -> ClaimStore { ClaimStore::new(Files::new(EngineHome::User(&self.host.home).path(Location::Directory(Directory::Store))), &self.project.document().backend, None) }
+    fn folder(&self) -> PathBuf { EngineHome::User(&self.host.home).path(Location::Store) }
+
+    fn store(&self) -> ClaimStore { ClaimStore::new(Files::new(self.folder()), &self.project.document().backend, None) }
 
     async fn state(&self) -> Result<Snapshot, Box<dyn Error>> { Ok(self.store().read(&self.environment).await?) }
 
-    async fn attached(&self, disk: &str, machine: &str) -> Result<(), Box<dyn Error>> {
-        let address = format!("{disk}/attachment").parse::<Address>()?;
+    async fn attached(&self, disk: &str, machine: &str, server: &str) -> Result<(), Box<dyn Error>> {
+        let place = json!({"machine": machine, "object": {"identity": {"id": server, "immutable": server}, "owner": ELSEWHERE}, "interface": null});
+        self.completed(&format!("{disk}/attachment"), json!(machine), Outputs::default().with("attachment", &place)?).await
+    }
+
+    async fn owned(&self, address: &str, work: Value, identity: &Value) -> Result<(), Box<dyn Error>> {
+        self.completed(address, work, Outputs::default().with("object", &json!({"identity": identity, "owner": ELSEWHERE}))?).await
+    }
+
+    async fn ledger(&self, declared: &str, work: Value, instances: BTreeMap<String, Instance>) -> Result<Value, Box<dyn Error>> {
+        let ledger = Volume { name: "ledger".to_owned(), content_type: "block".to_owned(), config: Config { owner: ELSEWHERE, size: "20GiB".to_owned() } };
+        let identity = json!({"id": "fast/ledger", "immutable": format!("fast/ledger@{CREATED}")});
+        self.peer().volume = Ok(ledger.visible(CREATED));
+        self.peer().instances = instances;
+        self.owned("disk:data", work, &identity).await?;
+        self.owned(&format!("machine:{declared}"), Value::Null, &json!({"id": declared, "immutable": declared})).await?;
+        self.attached("disk:data", "machine:old", "old").await?;
+        Ok(identity)
+    }
+
+    async fn completed(&self, address: &str, work: Value, outputs: Outputs) -> Result<(), Box<dyn Error>> {
+        let address = address.parse::<Address>()?;
         let mut record = Record::default();
-        record.intend(&address, Action::Update, json!(machine), Value::Null, None)?;
-        record.complete(Outputs::default().with("attachment", &json!({"machine": machine, "object": {"identity": {"id": "studio", "immutable": "studio"}}, "interface": null}))?);
+        record.intend(&address, Action::Update, work, Value::Null, None)?;
+        record.complete(outputs);
+        self.record(address, record).await
+    }
+
+    async fn record(&self, address: Address, record: Record<Address>) -> Result<(), Box<dyn Error>> {
         let claim = self.store().open(&self.environment, Scope::everything(), &holder()).await?;
         let recorded = claim.update(|state| Ok::<_, StateFailure>(state.records.insert(address, record))).await;
         Ok(claim.release().await.and(recorded.map(drop))?)
     }
 
     async fn recorded(&self) -> Result<Request<Address>, Box<dyn Error>> {
-        let Record { standing, latest, .. } = self.state().await?.record(&self.disk).cloned().ok_or("missing disk request")?;
-        Ok(latest.or(standing).ok_or("missing disk request")?)
+        let Record { current, latest, .. } = self.state().await?.record(&self.disk).cloned().ok_or("missing disk request")?;
+        Ok(latest.or(current).ok_or("missing disk request")?)
     }
 
     async fn pending(&self, request: &Request<Address>) -> Result<(), Box<dyn Error>> {
@@ -261,7 +385,7 @@ async fn only_the_recovered_disk_releases_its_snapshot() -> Result<(), Box<dyn E
     studio.peer().volume = Ok(disk.visible(CREATED));
     assert_eq!(studio.repair().await?, [(studio.disk.clone(), Ok(()))]);
     let recovered = studio.recorded().await?;
-    assert_eq!((recovered.id, matches!(recovered.outcome, Some(Ok(_)))), (pending.id, true));
+    assert_eq!((recovered.id, recovered.outputs().is_some()), (pending.id, true));
 
     studio.peer().volume = Ok(disk.visible(CREATED + SignedDuration::from_secs(1)));
     let changed = studio.apply(&studio.project).await?;
@@ -274,9 +398,9 @@ async fn only_the_recovered_disk_releases_its_snapshot() -> Result<(), Box<dyn E
     let applied = studio.apply(&studio.project).await?;
     unconfirmed(Ok(applied), &snapshot)?;
     assert_matches!(studio.peer().writes.as_slice(), [_, _, (Method::POST, at, _)] if at == format!("{VOLUMES}/{}/snapshots?project=studio", disk.name).as_str());
-    let Some(Ok(Outputs { values, .. })) = recovered.outcome else { return Err("the recovered disk has no outputs".into()) };
+    let outputs = recovered.outputs().ok_or("the recovered disk has no outputs")?;
     let ordered = studio.state().await?.record(&snapshot).and_then(|record| record.latest.clone()).ok_or("missing snapshot request")?;
-    let object = values.get("object").ok_or("the recovered disk has no identity")?;
+    let object = outputs.values.get("object").ok_or("the recovered disk has no identity")?;
     assert_eq!(ordered.inputs.values.get(&studio.disk.to_string()), Some(object), "the snapshot takes the identity its disk handed over");
 
     unconfirmed(studio.apply(&studio.project).await, &snapshot)?;
@@ -299,7 +423,7 @@ async fn a_repair_settles_a_lost_resize_by_what_was_sent_and_not_by_a_later_decl
     assert_matches!(refusal(studio.apply(&studio.project).await, &studio.disk)?, DeploymentError::Change(ChangeError { fault: Fault::Open, .. }));
     studio.peer().volume = Ok(Volume { config: Config { size: "37GiB".to_owned(), ..disk.config }, ..disk }.visible(CREATED));
     let (repaired, settled) = (studio.repair().await?, studio.recorded().await?);
-    assert_eq!((repaired, settled.id, matches!(settled.outcome, Some(Ok(_)))), (vec![(studio.disk.clone(), Ok(()))], resize.id, true), "the disk holds the 37 GiB it was sent");
+    assert_eq!((repaired, settled.id, settled.outputs().is_some()), (vec![(studio.disk.clone(), Ok(()))], resize.id, true), "the disk holds the 37 GiB it was sent");
     assert_eq!(studio.peer().writes.len(), 2, "a repair orders nothing");
     Ok(())
 }
@@ -311,18 +435,108 @@ async fn an_operator_decides_a_lost_order_and_the_next_apply_follows_the_decisio
     assert_matches!(studio.decide(Uuid::from_u128(1), None).await, Err(DeploymentError::Unsupported { .. }));
     assert_eq!(studio.recorded().await?, lost);
     let absent = studio.decide(lost.id, None).await?;
-    assert_eq!((&absent.address, absent.pending, matches!(studio.recorded().await?.outcome, Some(Err(_)))), (&studio.disk, None, true));
+    assert_eq!((&absent.address, absent.pending, studio.recorded().await?.outcome.is_some_and(|outcome| outcome.result.is_err())), (&studio.disk, None, true));
 
     studio.peer().writes.clear();
+    studio.peer().sought.clear();
     let (second, disk) = studio.lost_reply().await?;
     assert_ne!(second.id, lost.id, "an absent order goes out again as a request of its own");
     let missing = studio.decide(second.id, Some("fast/elsewhere")).await?;
     assert!(missing.pending.is_some(), "an object its supplier does not show leaves the request open: {missing}");
+    assert_eq!(studio.recorded().await?, second, "an ID its supplier does not show is not recorded");
     studio.peer().volume = Ok(disk.visible(CREATED));
     let named = studio.decide(second.id, Some(&format!("fast/{}", disk.name))).await?;
     let settled = studio.recorded().await?;
-    assert_eq!((named.pending, settled.id, matches!(settled.outcome, Some(Ok(_)))), (None, second.id, true));
+    assert_eq!((named.pending, settled.id, settled.outputs().is_some()), (None, second.id, true));
     assert_eq!(studio.peer().writes.len(), 1, "a decision orders nothing");
+    Ok(())
+}
+
+#[rstest]
+#[case::shown(|disk: Volume| Ok(disk.visible(CREATED)), Some(true))]
+#[case::unreadable(|_| Err(StatusCode::FORBIDDEN), None)]
+#[tokio::test]
+async fn an_order_is_not_given_up_where_its_supplier_shows_the_disk_or_cannot_be_asked(
+    #[case] listing: fn(Volume) -> Result<Value, StatusCode>,
+    #[case] succeeded: Option<bool>,
+) -> Result<(), Box<dyn Error>> {
+    let studio = Studio::new()?;
+    let (lost, disk) = studio.lost_reply().await?;
+    studio.peer().volume = listing(disk);
+    let decided = studio.decide(lost.id, None).await?;
+    let recorded = studio.recorded().await?;
+    assert_eq!((recorded.id, recorded.outcome.map(|outcome| outcome.result.is_ok())), (lost.id, succeeded), "the next apply would order a second disk: {decided}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_archive_request_whose_store_is_gone_closes_as_absent() -> Result<(), Box<dyn Error>> {
+    let studio = Studio::new()?;
+    let address = "app:shop/database:db/backup".parse::<Address>()?;
+    let mut record = Record::default();
+    let submission = json!({"database": {"instance": "primary", "name": "shop_db"}, "store": {"aws.s3": {"bucket": "archives"}}});
+    let request = record.intend(&address, Action::Run, Value::Null, submission, None)?;
+    studio.record(address.clone(), record).await?;
+    assert_matches!(studio.decide(request, Some("archives/shop_db")).await, Err(_), "an archive is found by its request, so nobody can name another");
+    let closed = studio.decide(request, None).await?;
+    assert_eq!((&closed.address, closed.pending), (&address, None));
+    assert_eq!(studio.state().await?.record(&address).and_then(Record::open), None, "the next capture orders anew");
+    Ok(())
+}
+
+// --- [PREVIEWS]
+
+#[tokio::test]
+async fn the_state_of_a_preview_is_read_and_unlocked_by_its_name() -> Result<(), Box<dyn Error>> {
+    let studio = Studio::new()?;
+    let (document, preview, machine) = (studio.project.document(), literal!(Name, "pr-7-1f3a"), literal!(Name, "web"));
+    let root = object_store::path::Path::from(document.backend.as_ref()).join(".previews").join(preview.as_ref());
+    let recorded = zirbana_state::Environment { store: Arc::new(Files::new(studio.host.home.join(".zirbana/store"))), root, .. };
+    let claim = recorded.claim::<Address, Snapshot>(Scope::everything(), &holder()).await?;
+    let mut state = Snapshot::default();
+    state.hosts.insert(machine.clone(), "the key it presented".to_owned());
+    claim.set(Segment::Machine(machine).into(), Some(state.clone())).await?;
+
+    let run = Run::new("state", Timestamp::now());
+    let observed = inspection::inspect(&run, document, &studio.host, &preview).await?;
+    assert_eq!((observed.state.map(|record| record.contents.hosts.clone()), observed.holders), (Some(state.hosts), vec![holder()]));
+    let unlocked = inspection::unlock(&run, document, &studio.host, preview, &[]).await?;
+    assert_eq!(unlocked.removed, [holder()]);
+    Ok(())
+}
+
+// --- [CANCELLATION]
+
+#[tokio::test]
+async fn a_cancelled_apply_records_the_disk_under_way_and_orders_nothing_after_it() -> Result<(), Box<dyn Error>> {
+    let studio = Studio::new()?;
+    let cancellation = studio.cancellation.clone();
+    studio.peer().replies = [Reply::Made(Box::new(move || cancellation.cancel()))].into();
+    let applied = studio.apply(&studio.project).await?;
+    let request = studio.recorded().await?;
+    assert!(request.outputs().is_some(), "the supplier answered request {} after the cancellation", request.id);
+    assert_matches!(studio.peer().writes.as_slice(), [(Method::POST, at, _)] if at == format!("{VOLUMES}?project=studio").as_str());
+    let snapshot = Segment::Snapshot(literal!(Name, "first")).into();
+    assert_eq!(applied.outcome.withheld.get(&snapshot), Some(&BTreeMap::new()), "the snapshot waits for the next run");
+    Ok(())
+}
+
+#[rstest]
+#[case::while_it_applies(|_: &CancellationToken| ())]
+#[case::while_a_cancelled_run_finishes(CancellationToken::cancel)]
+#[tokio::test]
+async fn an_apply_that_lost_its_claim_waits_for_no_answer(#[case] meanwhile: fn(&CancellationToken)) -> Result<(), Box<dyn Error>> {
+    let studio = Studio::new()?;
+    let disks = ["disk:data", "disk:index"].map(|id| json!({"id": id, "on": "machine:web", "detached": true, "size": "20GiB"}));
+    let project = Studio::reading(&json!({"id": "environment:production", "machines": [Studio::machine(&studio.host.home, "machine:web")], "disks": disks}))?;
+    let (cancellation, store) = (studio.cancellation.clone(), studio.folder());
+    let losing = move || {
+        meanwhile(&cancellation);
+        drop(fs_err::remove_dir_all(store));
+    };
+    studio.peer().replies = [Reply::Never, Reply::Made(Box::new(losing))].into();
+    let applied = timeout(Duration::from_secs(5), studio.apply(&project)).await;
+    assert_eq!((applied.is_ok(), studio.peer().writes.len()), (true, 2), "the run ends while its supplier still owes an answer");
     Ok(())
 }
 
@@ -422,7 +636,7 @@ async fn one_change_at_a_time_acts_on_a_machine(#[case] disks: &[(&str, Option<&
     let declared = disks.iter().map(|(id, _, on)| json!({"id": id, "on": on, "size": "1GiB"})).collect::<Vec<_>>();
     let project = Studio::reading(&json!({"id": "environment:production", "machines": machines, "disks": declared}))?;
     for (disk, from) in disks.iter().filter_map(|(disk, from, _)| Some((disk, (*from)?))) {
-        studio.attached(disk, from).await?;
+        studio.attached(disk, from, "studio").await?;
     }
     let plan = Box::pin(inspect(&Run::new("plan", Timestamp::now()), project.document(), &Target::Named(studio.environment.clone()), &BTreeSet::new(), &studio.host, false)).await?;
     let changes = plan.changes.ok_or("the plan names no changes")?;
@@ -436,8 +650,8 @@ async fn one_change_at_a_time_acts_on_a_machine(#[case] disks: &[(&str, Option<&
         let attachment = format!("{disk}/attachment").parse::<Address>()?;
         let release = attachment.child(Segment::Release);
         assert!(changes.iter().any(|change| change.address == release && change.action.is_change()), "{attachment} needs a physical detach");
-        assert!(changes.iter().any(|change| change.address == source && change.dependencies.contains(&release)), "{source} starts after {release}");
-        assert!(changes.iter().any(|change| change.address == attachment && change.dependencies.contains(&release)), "{attachment} moves after {release}");
+        assert!(changes.iter().any(|change| change.address == source && change.dependencies.contains_key(&release)), "{source} starts after {release}");
+        assert!(changes.iter().any(|change| change.address == attachment && change.dependencies.contains_key(&release)), "{attachment} moves after {release}");
     }
     Ok(())
 }
@@ -445,7 +659,7 @@ async fn one_change_at_a_time_acts_on_a_machine(#[case] disks: &[(&str, Option<&
 #[tokio::test]
 async fn a_disk_stated_as_detached_leaves_its_machine_before_that_machine_starts() -> Result<(), Box<dyn Error>> {
     let studio = Studio::new()?;
-    studio.attached("disk:data", "machine:web").await?;
+    studio.attached("disk:data", "machine:web", "studio").await?;
     let plan = Box::pin(inspect(&Run::new("plan", Timestamp::now()), studio.project.document(), &Target::Named(studio.environment.clone()), &BTreeSet::new(), &studio.host, false)).await?;
     let changes = plan.changes.ok_or("the plan names no changes")?;
     let attachment = "disk:data/attachment".parse::<Address>()?;
@@ -454,7 +668,55 @@ async fn a_disk_stated_as_detached_leaves_its_machine_before_that_machine_starts
     let release = attachment.child(Segment::Release);
     let machine = "machine:web".parse::<Address>()?;
     assert!(changes.iter().any(|change| change.address == release && change.action.is_change()));
-    assert!(changes.iter().any(|change| change.address == attachment && change.dependencies.contains(&release)));
-    assert!(changes.iter().any(|change| change.address == machine && change.dependencies.contains(&release)));
+    assert!(changes.iter().any(|change| change.address == attachment && change.dependencies.contains_key(&release)));
+    assert!(changes.iter().any(|change| change.address == machine && change.dependencies.contains_key(&release)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disk_left_on_a_server_nobody_declares_moves_once_a_person_detached_it() -> Result<(), Box<dyn Error>> {
+    let studio = Studio::new()?;
+    let running = |devices: Value| Instance { devices, power: Power::Running };
+    let (empty, holding) = (running(json!({})), running(json!({"ledger": {"type": "disk", "pool": "fast", "source": "ledger"}})));
+    let [old, web] = ["old", "web"].map(str::to_owned);
+    studio.ledger(&web, Value::Null, BTreeMap::from([(old.clone(), holding.clone()), (web.clone(), empty.clone())])).await?;
+    let machine = Studio::machine(&studio.host.home, "machine:web");
+    let project = Studio::reading(&json!({"id": "environment:production", "machines": [machine], "disks": [{"id": "disk:data", "on": "machine:web", "size": "20GiB"}]}))?;
+
+    let refused = studio.apply(&project).await?;
+    assert!(refused.plan.is_partial(), "the plan names the disk that cannot leave: {}", refused.plan);
+    assert_matches!(refusal(Ok(refused), &studio.disk)?, DeploymentError::Reported(_));
+    assert_eq!(studio.peer().writes, [], "nothing changes at the supplier while the disk is held");
+
+    studio.peer().instances.insert(old.clone(), empty.clone());
+    studio.peer().replies = [Reply::made()].into();
+    drop(studio.apply(&project).await?);
+    let peer = studio.peer();
+    assert_eq!((&peer.instances, peer.writes.len()), (&BTreeMap::from([(old, empty), (web, holding)]), 1), "one change attaches the free disk to its new machine");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disk_whose_detach_got_no_answer_has_left_before_its_server_starts_again() -> Result<(), Box<dyn Error>> {
+    let studio = Studio::new()?;
+    let old = "old".to_owned();
+    let holding = Instance { devices: json!({"ledger": {"type": "disk", "pool": "fast", "source": "ledger"}}), power: Power::Frozen };
+    let disk = studio.ledger(&old, json!({"filesystem": "ext4"}), BTreeMap::from([(old.clone(), holding)])).await?;
+    let mount = json!({"path": "/var/lib/zirbana/disks/ledger", "uuid": ELSEWHERE, "format": "ext4"});
+    let mounted = json!({"disk": disk, "machine": {"id": old, "immutable": old}, "mount": mount, "device_bytes": 21_474_836_480_u64, "capacity_bytes": 21_474_836_480_u64});
+    studio.completed("disk:data/filesystem", Value::Null, Outputs::default().with("mount", &mounted)?).await?;
+    let machine = Studio::machine(&studio.host.home, "machine:old");
+    let leaving = json!({"id": "disk:data", "on": "machine:old", "size": "20GiB", "filesystem": "ext4", "detached": true});
+    let project = Studio::reading(&json!({"id": "environment:production", "machines": [machine], "disks": [leaving]}))?;
+
+    studio.peer().replies = [Reply::made(), Reply::Lost].into();
+    unconfirmed(studio.apply(&project).await, &"disk:data/attachment/release".parse()?)?;
+    studio.peer().replies = [Reply::made(), Reply::made()].into();
+    drop(studio.apply(&project).await?);
+    let peer = studio.peer();
+    let sent = peer.writes.iter().map(|(_, at, _)| at.path()).collect::<Vec<_>>();
+    let [power, devices] = ["/1.0/instances/old/state", "/1.0/instances/old"];
+    assert_eq!(sent, [power, devices, devices, power], "the server stops once, the detach goes out again, and only then the server starts");
+    assert_eq!(peer.instances, BTreeMap::from([(old, Instance { devices: json!({}), power: Power::Running })]));
     Ok(())
 }

@@ -101,7 +101,7 @@ impl Connector {
                 self.is_direct.get_or_init(|| true);
                 Ok(Some(channel))
             }
-            Err(refusal @ SshError::ChannelOpen { .. }) if known.is_none() && !refusal.is_resource_shortage() => {
+            Err(refusal @ SshError::ChannelOpen { .. }) if known.is_none() => {
                 if !refusal.is_retryable() {
                     self.is_direct.get_or_init(|| false);
                 }

@@ -1,6 +1,6 @@
 // Written by `cargo xtask generate` from `crates/definition/project/resource/connection.rs`. Change that file in place of this one.
 
-use crate::reading::{Secret, Value, Variables, record};
+use crate::reading::{DatabaseUrl, Secret, Value, Variables, record};
 
 record! {
     /// PostgreSQL database.
@@ -11,13 +11,15 @@ record! {
         password: Secret = "PASSWORD",
         database: String = "DATABASE",
         /// Direct connection, for session state, `LISTEN` and advisory locks.
-        url: Secret = "URL",
+        url: DatabaseUrl = "URL",
         /// Connection through the transaction pool, for request handlers and workers.
-        pool_url: Secret = "POOL_URL",
+        pool_url: DatabaseUrl = "POOL_URL",
         /// Connection of a role that only reads, to the reader endpoint or the primary.
-        read_url: Secret = "READ_URL",
+        read_url: DatabaseUrl = "READ_URL",
         /// Whether the server proves its name with a certificate.
         tls: bool = "TLS",
+        /// File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate.
+        authority: Option<String> = "AUTHORITY",
     }
 
     /// Bucket behind the S3 API.
@@ -29,6 +31,8 @@ record! {
         secret_access_key: Secret = "SECRET_ACCESS_KEY",
         /// Whether the server proves its name with a certificate.
         tls: bool = "TLS",
+        /// File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate.
+        authority: Option<String> = "AUTHORITY",
         force_path_style: bool = "FORCE_PATH_STYLE",
         /// When an S3 client sends a checksum, `WHEN_REQUIRED` or `WHEN_SUPPORTED`.
         request_checksum_calculation: String = "REQUEST_CHECKSUM_CALCULATION",
@@ -45,6 +49,8 @@ record! {
         url: Secret = "URL",
         /// Whether the server proves its name with a certificate.
         tls: bool = "TLS",
+        /// File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate.
+        authority: Option<String> = "AUTHORITY",
     }
 
     /// Keys and channels that stay until they are deleted or expire.
@@ -58,6 +64,8 @@ record! {
         url: Secret = "URL",
         /// Whether the server proves its name with a certificate.
         tls: bool = "TLS",
+        /// File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate.
+        authority: Option<String> = "AUTHORITY",
     }
 
     /// Queue of this app alone, which sends and receives.
@@ -65,9 +73,9 @@ record! {
         /// Service that holds the messages, such as `postgres`.
         store: String = "STORE",
         /// Direct connection, for session state, `LISTEN` and advisory locks.
-        url: Secret = "URL",
+        url: DatabaseUrl = "URL",
         /// Connection through the transaction pool, for request handlers and workers.
-        pool_url: Secret = "POOL_URL",
+        pool_url: DatabaseUrl = "POOL_URL",
         name: String = "NAME",
         /// Whether the server proves its name with a certificate.
         tls: bool = "TLS",
@@ -78,9 +86,9 @@ record! {
         /// Service that holds the messages, such as `postgres`.
         store: String = "STORE",
         /// Direct connection, for session state, `LISTEN` and advisory locks.
-        url: Secret = "URL",
+        url: DatabaseUrl = "URL",
         /// Connection through the transaction pool, for request handlers and workers.
-        pool_url: Secret = "POOL_URL",
+        pool_url: DatabaseUrl = "POOL_URL",
         name: String = "NAME",
         /// Whether the server proves its name with a certificate.
         tls: bool = "TLS",
@@ -91,9 +99,9 @@ record! {
         /// Service that holds the messages, such as `postgres`.
         store: String = "STORE",
         /// Direct connection, for session state, `LISTEN` and advisory locks.
-        url: Secret = "URL",
+        url: DatabaseUrl = "URL",
         /// Connection through the transaction pool, for request handlers and workers.
-        pool_url: Secret = "POOL_URL",
+        pool_url: DatabaseUrl = "POOL_URL",
         name: String = "NAME",
         /// Whether the server proves its name with a certificate.
         tls: bool = "TLS",
@@ -104,9 +112,9 @@ record! {
         /// Service that holds the messages, such as `postgres`.
         store: String = "STORE",
         /// Direct connection, for session state, `LISTEN` and advisory locks.
-        url: Secret = "URL",
+        url: DatabaseUrl = "URL",
         /// Connection through the transaction pool, for request handlers and workers.
-        pool_url: Secret = "POOL_URL",
+        pool_url: DatabaseUrl = "POOL_URL",
         name: String = "NAME",
         /// Name of this app, which starts the name of each of its subscriptions.
         app: String = "APP",
@@ -159,5 +167,14 @@ record! {
         host: String = "HOST",
         port: core::num::NonZero<u16> = "PORT",
         url: String = "URL",
+    }
+
+    /// Process of an app that runs for a test.
+    pub struct Endpoint {
+        host: String = "HOST",
+        port: core::num::NonZero<u16> = "PORT",
+        url: String = "URL",
+        /// Address with a host name of its own, which keeps its cookies apart from those of another lease.
+        public_url: String = "PUBLIC_URL",
     }
 }

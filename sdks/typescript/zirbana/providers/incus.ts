@@ -2,7 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#values";
+import { build, type Declared } from "#values";
 
 export type Endpoint = {
     readonly unix: string;
@@ -22,8 +22,7 @@ export type Launch = {
     readonly remote?: string;
 };
 
-/** Virtual machine in an Incus project. Without `launch`, the plan reads its capacity and creates nothing. */
-export type Machine = {
+export type MachineOptions = {
     readonly cpus?: number;
     readonly credential?: string;
     readonly endpoint: Endpoint;
@@ -37,9 +36,10 @@ export type Machine = {
 };
 
 /** Virtual machine in an Incus project. Without `launch`, the plan reads its capacity and creates nothing. */
-function machine(options: Machine): {
-    readonly "incus.machine": Machine;
-};
+export interface Machine extends Declared<"incus.machine"> {}
+
+/** Virtual machine in an Incus project. Without `launch`, the plan reads its capacity and creates nothing. */
+function machine(options: MachineOptions): Machine;
 function machine(...stated: unknown[]): unknown {
     return build({"builder":"incus.machine","kind":"Capacity","tag":"incus.machine"}, stated);
 }

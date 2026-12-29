@@ -1,243 +1,208 @@
-use core::pin::pin;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::OsStringExt;
-use std::path::{Component, Path};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
-use futures::{TryStreamExt, future, stream};
-use itertools::{Either, Itertools};
-use serde::{Serialize, de::DeserializeOwned};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use itertools::Itertools;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use zirbana_terminal::process::ExitStatus;
 
-use super::{DirectoryChange, Mount};
+use super::Mount;
 use crate::commands::{Privilege, shell};
+use crate::facts::storage::mount_table;
+use crate::files::Entry;
 use crate::{Machine, MachineError};
 
-// --- [VALUES] --------------------------------------------------------------------------
+// --- [TYPES] ---------------------------------------------------------------------------
 
-const DIRECTORIES: &str = r#"
-    set -e
-    export TZ=UTC
-    mount=$1 uuid=$2 format=$3 catalog=$4
-    refuse() { printf '%s: %s\n' "$mount" "$1" >&2; exit 1; }
-    cd -P -- "$mount"
-    test "$PWD" = "$mount" || refuse "the mount path is redirected"
-    exec 9<.
-    flock 9
-    attached() {
-        test . -ef "$mount" || refuse "the mount changed"
-        device=$(blkid -c /dev/null -t "UUID=$uuid" -o device)
-        source=$(findmnt --noheadings --output SOURCE --types "$format" --mountpoint "$mount")
-        test "$device" -ef "$source" || refuse "the device differs from filesystem $uuid"
-        expected_device=$(stat -Lc %r -- "$device")
-        test "$expected_device" = "$(stat -c %d .)" || refuse "filesystem $uuid is covered by another mount"
+#[derive(Serialize, Deserialize)]
+struct Record<T> {
+    identity: String,
+    owner: T,
+}
+
+#[derive(Debug)]
+struct Child {
+    is_directory: bool,
+    identity: String,
+}
+
+#[derive(Debug)]
+pub struct Directories<'mount, T> {
+    machine: &'mount Machine,
+    mount: &'mount Mount,
+    catalog: &'mount Path,
+    device: String,
+    owners: BTreeMap<String, T>,
+    identities: BTreeMap<String, String>,
+    children: BTreeMap<OsString, Child>,
+    mounts: BTreeSet<PathBuf>,
+}
+
+impl<'mount, T: Serialize + DeserializeOwned> Directories<'mount, T> {
+    async fn read(machine: &'mount Machine, mount: &'mount Mount, catalog: &'mount Path) -> Result<Self, MachineError> {
+        const CHILDREN: &str = r#"
+            export TZ=UTC
+            exec find "$1" -mindepth 1 -maxdepth 1 -exec stat --printf='%n\0%F\0%i %w\0' -- {} +"#;
+        let refuse = |reason: &str| machine.failed(format!("open the directories of `{}`: {reason}", mount.path.display()), None);
+        let folder = mount.path.join(catalog);
+        let (device, mounts, children, records) = tokio::join!(
+            mount.device(machine),
+            mount_table(machine),
+            machine.exec(shell(CHILDREN, [&mount.path]), &[], Privilege::Root),
+            machine.read_folders([folder.as_path()], "", Privilege::Root)
+        );
+        let (device, mounts, children) = (device?, mounts?, children?);
+        let is_attached = mounts.get(&mount.path).is_some_and(|mounted| mounted.root == "/" && mounted.majmin == device.number && mounted.fs_type == mount.format.to_string());
+        is_attached.ok_or_else(|| refuse("another filesystem is mounted there"))?;
+        let children = machine.nul_records("directories of a mount", &children)?.into_iter().map(|[path, kind, identity]| {
+            let name = Path::new(OsStr::from_bytes(path)).file_name().unwrap_or_default().to_owned();
+            (name, Child { is_directory: kind == b"directory", identity: String::from_utf8_lossy(identity).into_owned() })
+        });
+        let children = children.collect::<BTreeMap<_, _>>();
+        children.get(catalog.as_os_str()).is_none_or(|child| child.is_directory).ok_or_else(|| refuse("its catalog is no directory"))?;
+        let records = records?.into_iter().filter_map(|(path, entry)| match entry {
+            Entry::File(record) => Some((path.file_name()?.to_owned(), record)),
+            Entry::Link(_) => None,
+        });
+        let records = records.filter(|(name, _)| !name.as_bytes().starts_with(b".")).map(|(name, record)| {
+            let name = name.into_string().map_err(|_| machine.malformed("directory name", None))?;
+            let Record { owner, identity } = machine.decode::<Record<T>>(&name, &record)?;
+            Ok::<_, MachineError>(((name.clone(), owner), (name, identity)))
+        });
+        let (owners, identities) = records.process_results(|records| records.unzip())?;
+        let mounts = mounts.into_keys().filter(|path| *path != mount.path && path.starts_with(&mount.path)).collect();
+        Ok(Self { machine, mount, catalog, device: device.number, owners, identities, children, mounts })
     }
-    isolated() {
-        for child do
-            directory=${mount%/}/$child/ awk '
-                {
-                    target = $5 "/"
-                    gsub(/\\040/, " ", target)
-                    gsub(/\\011/, "\t", target)
-                    gsub(/\\012/, "\n", target)
-                    gsub(/\\134/, "\\\\", target)
-                }
-                index(target, ENVIRON["directory"]) == 1 { exit 1 }
-            ' /proc/self/mountinfo || refuse "cannot isolate $child from other mounts"
-        done
+
+    // --- [OWNERS]
+
+    #[must_use]
+    pub const fn owners(&self) -> &BTreeMap<String, T> { &self.owners }
+
+    pub fn untracked(&self) -> impl Iterator<Item = &OsStr> {
+        let visible = self.children.keys().map(OsString::as_os_str).filter(|name| !name.as_bytes().starts_with(b"."));
+        visible.filter(|name| name.to_str().is_none_or(|name| !self.owners.contains_key(name)))
     }
-    directory() {
-        test ! -L "$1" || refuse "$1 is a symbolic link"
-        test ! -e "$1" || test -d "$1" || refuse "$1 is not a directory"
+
+    // --- [ACCESS]
+
+    pub fn path(&self, name: &str) -> Result<PathBuf, MachineError> {
+        match self.find(name)? {
+            (Some(identity), Some(child)) if child.identity == *identity => Ok(self.mount.path.join(name)),
+            (Some(_), Some(_)) => Err(self.refused(name, "it replaced the recorded directory")),
+            (Some(_), None) => Err(self.refused(name, "it is missing")),
+            (None, _) => Err(self.refused(name, "it has no owner")),
+        }
     }
-    read_owner() {
-        test ! -L "$1" || refuse "$1 is a symbolic link"
-        test -f "$1" || refuse "$1 is not a regular file"
-        { IFS= read -r original; IFS= read -r held; } <"$1"
-        test -n "$original" && test -n "$held" || refuse "$1 has no directory identity"
+
+    pub async fn create(&self, name: &str, owner: &T) -> Result<PathBuf, MachineError> {
+        const CREATE: &str = r#"
+            test ! -e "$name" && test ! -L "$name" && test ! -e "$record" || refuse 'the name is taken'
+            mkdir -p -- "$catalog"
+            rm -rf -- "$new"
+            mkdir -- "$new"
+            identity=$(identify "$new")
+            save
+            mv -T -- "$new" "$name""#;
+        match self.find(name)? {
+            (None, None) => self.change(name, CREATE, "", Some(owner)).await,
+            (Some(_), _) | (None, Some(_)) => Err(self.refused(name, "the name is taken")),
+        }
     }
-    attached
-    directory "$catalog"
-    isolated "$catalog"
-    for entry in "$catalog"/*; do
-        directory "$entry"
-        receipt=$entry/owner
-        test -e "$receipt" || test -L "$receipt" || continue
-        read_owner "$receipt"
-        printf '%s\0%s\n%s\0' "${entry##*/}" "$original" "$held"
-    done
-    for child in *; do
-        test -e "$child" || test -L "$child" || continue
-        test -e "$catalog/$child/owner" || printf '%s\0' "$child"
-    done | xargs -0r stat --printf='%n\0%i %w\n\0' --
-    printf '\0'
-    IFS= read -r action
-    case $action in inspect) exit 0;; esac
-    IFS= read -r name
-    IFS= read -r record
-    IFS= read -r expected
-    IFS= read -r previous
-    attached
-    entry=$catalog/$name
-    receipt=$entry/owner next=$entry/next pending=$entry/pending retired=$entry/retired
-    directory "$catalog"
-    directory "$entry"
-    isolated "$catalog" "$name"
-    location=
-    for path in "$name" "$pending" "$retired"; do
-        directory "$path"
-        test -d "$path" || continue
-        test -z "$location" || refuse "conflicting directories for $name"
-        location=$path
-    done
-    identity() {
-        actual=$(stat -c '%i %w' -- "$1")
-        case $actual in *' -') refuse "$1 has no creation time";; esac
-        test -z "$original" || test "$actual" = "$original" || refuse "$1 replaced the recorded directory"
+
+    pub async fn keep(&self, name: &str, owner: &T) -> Result<PathBuf, MachineError> {
+        const KEEP: &str = r#"
+            current=$name
+            test -e "$name" || current=$new
+            test -d "$current" || refuse 'it is missing'
+            test "$(identify "$current")" = "$identity" || refuse 'it replaced the recorded directory'
+            mkdir -p -- "$catalog"
+            save
+            test "$current" = "$name" || mv -T -- "$current" "$name""#;
+        match self.find(name)? {
+            (Some(identity), _) | (None, Some(Child { is_directory: true, identity })) => self.change(name, KEEP, identity, Some(owner)).await,
+            (None, Some(Child { is_directory: false, .. }) | None) => Err(self.refused(name, "it is no directory")),
+        }
     }
-    original= held=
-    case $previous in
-        "") test ! -e "$receipt" && test ! -L "$receipt" || refuse "$name acquired an owner";;
-        *)
-            read_owner "$receipt"
-            test "$expected" = "$original" && test "$previous" = "$held" || refuse "$name changed ownership"
-            test -z "$location" || identity "$location";;
-    esac
-    move() {
-        mv -nT -- "$1" "$2"
-        test ! -e "$1" || refuse "$2 is occupied"
-        sync -- . "$entry"
+
+    // --- [REMOVAL]
+
+    pub fn require_removable(&self, name: &str) -> Result<(), MachineError> {
+        match self.find(name)? {
+            (Some(identity), Some(child)) if child.identity != *identity => Err(self.refused(name, "it replaced the recorded directory")),
+            (Some(_), _) | (None, None) => Ok(()),
+            (None, Some(_)) => Err(self.refused(name, "it has no owner")),
+        }
     }
-    case $action in
-        read)
-            test -n "$original" || refuse "$name has no owner"
-            test "$location" = "$name" || refuse "$name is not available"
-            exit 0;;
-        remove|preview)
-            test -n "$location$original" || exit 0
-            test -n "$original" || refuse "$name has no owner"
-            test "$action" = remove || exit 0
-            case $location in
-                "") ;;
-                "$retired") sync -- . "$entry";;
-                *) move "$location" "$retired"; identity "$retired";;
-            esac
-            test -z "$location" || rm -rf --one-file-system -- "$retired"
-            sync -- "$entry"
-            rm -f -- "$next"
-            rm -- "$receipt"
-            sync -- "$entry"
-            rmdir -- "$entry"
-            sync -- "$catalog"
-            exit 0;;
-        create)
-            test -z "$expected" || refuse "$name was already occupied"
-            case $location in
-                "") ;;
-                "$pending") rmdir -- "$pending";;
-                *) refuse "$name is occupied";;
-            esac
-            mkdir -m 700 -p -- "$catalog" "$entry"
-            mkdir -- "$pending"
-            sync -- "$pending" "$entry" "$catalog" .
-            location=$pending
-            identity "$location";;
-        keep)
-            case $location in
-                "$name") ;;
-                "$pending") test -n "$original" || refuse "$name has no owner";;
-                "$retired") refuse "$name is being removed";;
-                *) refuse "$name is missing";;
-            esac
-            test -n "$original" || {
-                identity "$location"
-                test "$actual" = "$expected" || refuse "$name changed before enrollment"
-                mkdir -m 700 -p -- "$catalog" "$entry"
-                sync -- "$entry" "$catalog" .
-            };;
-        *) refuse "unknown directory operation";;
-    esac
-    test "$held" = "$record" || {
-        rm -f -- "$next"
-        printf '%s\n%s\n' "$actual" "$record" >"$next"
-        sync -- "$next"
-        mv -T -- "$next" "$receipt"
+
+    pub async fn remove(&self, name: &str) -> Result<(), MachineError> {
+        const REMOVE: &str = r#"
+            test ! -e "$name" || {
+                test "$(identify "$name")" = "$identity" || refuse 'it replaced the recorded directory'
+                mv -T -- "$name" "$old"
+                sync -- .
+            }
+            rm -rf --one-file-system -- "$old" "$new"
+            rm -f -- "$record""#;
+        self.require_removable(name)?;
+        match self.identities.get(name) {
+            Some(identity) => self.change(name, REMOVE, identity, None).await.map(drop),
+            None => Ok(()),
+        }
     }
-    sync -- "$entry" .
-    test "$location" != "$pending" || move "$pending" "$name""#;
+
+    // --- [CHANGES]
+
+    fn find(&self, name: &str) -> Result<(Option<&String>, Option<&Child>), MachineError> {
+        (!name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\0', '\n'])).ok_or_else(|| self.machine.malformed("managed directory name", None))?;
+        let path = self.mount.path.join(name);
+        self.mounts.iter().all(|mounted| !mounted.starts_with(&path)).ok_or_else(|| self.refused(name, "another filesystem is mounted in it"))?;
+        Ok((self.identities.get(name), self.children.get(OsStr::new(name))))
+    }
+
+    async fn change(&self, name: &str, change: &str, identity: &str, owner: Option<&T>) -> Result<PathBuf, MachineError> {
+        const REFUSED: ExitStatus = ExitStatus::Exited(66);
+        const NAMES: &str = r#"
+            refuse() { printf '%s' "$1" >&2; exit 66; }
+            identify() { TZ=UTC stat --printf='%i %w' -- "$1"; }
+            save() {
+                case $identity in *' -') refuse 'the filesystem reports no creation time';; esac
+                (umask 077 && printf '{"identity":"%s","owner":%s}' "$identity" "$owner" >"$draft")
+                sync -- "$draft"
+                mv -fT -- "$draft" "$record"
+                sync -- "$catalog"
+            }
+            set -e
+            test "$(mountpoint -d -- "$1")" = "$2" || refuse 'another filesystem is mounted there'
+            cd -- "$1"
+            catalog=./$3 name=./$4 identity=$5 owner=$6
+            record=$catalog/$4 draft=$catalog/.$4.record new=$catalog/.$4.new old=$catalog/.$4.old"#;
+        let owner = serde_json::to_string(&owner).map_err(|source| self.machine.malformed(name, Some(source.into())))?;
+        let words = [self.mount.path.as_os_str(), OsStr::new(&self.device), self.catalog.as_os_str(), OsStr::new(name), OsStr::new(identity), OsStr::new(&owner)];
+        let output = self.machine.run(shell(&format!("{NAMES}\n{change}\nsync -- . \"$catalog\""), words), &[], Privilege::Root).await?;
+        match output.status {
+            REFUSED => Err(self.refused(name, &String::from_utf8_lossy(&output.stderr))),
+            _ => self.machine.require_success(output, || format!("change the directory `{name}`")).map(|_| self.mount.path.join(name)),
+        }
+    }
+
+    fn refused(&self, name: &str, reason: &str) -> MachineError { self.machine.failed(format!("use the directory `{name}` in `{}`: {reason}", self.mount.path.display()), None) }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Mount {
-    pub async fn directories<T, R, E>(
-        &self,
-        machine: &Machine,
-        catalog: &Path,
-        decide: impl AsyncFnOnce(&BTreeMap<String, T>, &BTreeSet<OsString>) -> Result<(R, DirectoryChange<T>), E>,
-    ) -> Result<R, E>
+    pub async fn directories<T, R, E>(&self, machine: &Machine, catalog: &Path, work: impl AsyncFnOnce(&Directories<'_, T>) -> Result<R, E>) -> Result<R, E>
     where
         T: Serialize + DeserializeOwned,
         E: From<MachineError>,
     {
         matches!(catalog.components().next(), Some(Component::Normal(part)) if part == catalog.as_os_str() && part.as_encoded_bytes().starts_with(b"."))
             .ok_or_else(|| machine.malformed("hidden directory catalog name", None))?;
-        let command = shell(DIRECTORIES, [self.path.as_path(), Path::new(&self.uuid.to_string()), Path::new(&self.format.to_string()), catalog]);
-        let mut process = machine.hold(command, Privilege::Root).await?.fail_on_exit_status();
-        let decision = async {
-            let missing = || machine.malformed("directory catalog", None);
-            let receipts = stream::try_unfold(BufReader::new(&mut process).split(0), async |mut fields| {
-                let key = fields.next_segment().await?.ok_or_else(missing)?;
-                let [_, ..] = key.as_slice() else { return Ok::<_, MachineError>(None) };
-                let raw = fields.next_segment().await?.ok_or_else(missing)?;
-                let receipt = String::from_utf8(raw).map_err(|source| machine.malformed("directory receipt", Some(source.into())))?;
-                Ok(Some(((OsString::from_vec(key), receipt), fields)))
-            })
-            .try_collect::<BTreeMap<_, _>>()
-            .await?;
-            let (untracked, records) = receipts
-                .iter()
-                .map(|(name, entry)| {
-                    let (_, encoded) = entry.split_once('\n').ok_or_else(missing)?;
-                    match encoded {
-                        "" => Ok::<_, MachineError>(Either::Left(name.clone())),
-                        _ => {
-                            let name = name.to_str().ok_or_else(|| machine.malformed("directory name", None))?;
-                            let bytes = STANDARD.decode(encoded).map_err(|source| machine.malformed(name, Some(source.into())))?;
-                            Ok(Either::Right((name.to_owned(), machine.decode(name, &bytes)?)))
-                        }
-                    }
-                })
-                .process_results(|entries| entries.partition_map(core::convert::identity))?;
-            let choosing = async { decide(&records, &untracked).await };
-            let (result, change) = match future::select(pin!(process.read_u8()), pin!(choosing)).await {
-                future::Either::Left((ended, _)) => return Err(ended.map_or_else(MachineError::from, |_| machine.malformed("directory lock", None)).into()),
-                future::Either::Right((choice, _)) => choice?,
-            };
-            Ok::<_, E>((result, change.request(machine, &receipts)?))
-        }
-        .await;
-        let request = decision.as_ref().map_or("", |(_, request)| request.as_str());
-        let completed = process.success(request.as_bytes()).await;
-        let (result, _) = decision?;
-        completed?;
-        Ok(result)
-    }
-}
-
-impl<T: Serialize> DirectoryChange<T> {
-    fn request(&self, machine: &Machine, receipts: &BTreeMap<OsString, String>) -> Result<String, MachineError> {
-        let (action, name, record) = match self {
-            Self::Inspect => return Ok("inspect\n".to_owned()),
-            Self::Read { name } => ("read", name, None),
-            Self::Create { name, record } => ("create", name, Some(record)),
-            Self::Keep { name, record } => ("keep", name, Some(record)),
-            Self::PreviewRemoval { name } => ("preview", name, None),
-            Self::Remove { name } => ("remove", name, None),
-        };
-        (!name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\0', '\n'])).ok_or_else(|| machine.malformed("managed directory name", None))?;
-        let bytes = record.map(serde_json::to_vec).transpose().map_err(|source| machine.malformed(name, Some(source.into())))?.unwrap_or_default();
-        let previous = receipts.get(OsStr::new(name)).map_or("\n", String::as_str);
-        Ok(format!("{action}\n{name}\n{}\n{previous}\n", STANDARD.encode(bytes)))
+        let lock = Path::new("/run/lock").join(format!("{}-{}.lock", env!("CARGO_PKG_NAME"), self.uuid));
+        let locked = async { work(&Directories::read(machine, self, catalog).await?).await };
+        machine.while_locked(&lock, Privilege::Root, locked, E::from).await
     }
 }

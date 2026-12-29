@@ -1,21 +1,22 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub(crate) mod dockerfile;
+pub(crate) mod recipe;
 
-use core::cmp::Ordering;
 use core::fmt::Display;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gix::ObjectId;
-use nonempty_collections::NEVec;
+use gix::hash::Kind;
+use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
-use zirbana_registry::{canonical_digest, platforms, tagged};
+use zirbana_registry::{platforms, sha256, tagged};
 
-use crate::ecosystems::{Application, VariableName};
+use crate::ecosystems::{Application, EcosystemError, VariableName, join_within};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -26,6 +27,17 @@ pub enum Content {
     Files { folder: PathBuf, from: Option<Application> },
 }
 
+impl Content {
+    fn values(&self) -> (BTreeMap<VariableName, String>, BTreeSet<VariableName>) {
+        match self {
+            Self::Application(Application { arguments, secrets, .. })
+            | Self::Files { from: Some(Application { arguments, secrets, .. }), .. }
+            | Self::Dockerfile(Dockerfile { arguments, secrets, .. }) => (arguments.clone(), secrets.clone()),
+            Self::Files { from: None, .. } => <_>::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dockerfile {
     pub path: PathBuf,
@@ -33,6 +45,13 @@ pub struct Dockerfile {
     pub target: Option<String> = None,
     pub arguments: BTreeMap<VariableName, String> = BTreeMap::new(),
     pub secrets: BTreeSet<VariableName> = BTreeSet::new(),
+    pub develop: Option<DevelopmentStage> = None,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DevelopmentStage {
+    pub target: Option<String> = None,
+    pub sync: BTreeMap<PathBuf, String> = BTreeMap::new(),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -49,6 +68,28 @@ pub struct Image {
     pub platforms: NEVec<Platform>,
     pub generated: BTreeMap<String, String> = BTreeMap::new(),
     pub labels: BTreeMap<String, String> = BTreeMap::new(),
+}
+
+impl Image {
+    #[must_use]
+    pub const fn reloads(&self) -> bool {
+        match &self.content {
+            Content::Application(_) => true,
+            Content::Dockerfile(Dockerfile { develop, .. }) => develop.is_some(),
+            Content::Files { .. } => false,
+        }
+    }
+
+    pub(crate) fn definition(&self) -> Result<ImageDefinition, EcosystemError> {
+        let (arguments, secrets) = self.content.values();
+        secrets.iter().find(|name| arguments.contains_key(*name)).map_or(Ok(()), |name| Err(EcosystemError::PublicSecret { name: name.clone() }))?;
+        let (tree, platforms) = (ObjectId::null(Kind::default()), self.platforms.clone());
+        Ok(ImageDefinition { tree, dockerfile: String::new(), arguments, secrets, labels: self.labels.clone(), cross: false, platforms, .. })
+    }
+
+    pub(crate) fn generated_files(&self) -> Result<BTreeMap<String, Vec<u8>>, EcosystemError> {
+        self.generated.iter().map(|(path, text)| Ok((join_within("", Path::new(path))?, text.as_bytes().to_vec()))).collect()
+    }
 }
 
 #[serde_as]
@@ -70,24 +111,11 @@ impl ImageDefinition {
     #[must_use]
     pub fn digest(&self) -> Digest { identity(self) }
 
-    pub(crate) fn normalized(mut self) -> Self {
-        self.platforms
-            .iter_mut()
-            .filter(|platform| platform.variant().is_some())
-            .filter(|platform| platforms::compare(&platforms::new(platform.os().clone(), platform.architecture().clone(), None), platform) == Some(Ordering::Equal))
-            .for_each(|platform| {
-                platform.set_variant(None);
-            });
-        self.platforms.sort_by(|left, right| {
-            platforms::display(left)
-                .to_string()
-                .cmp(&platforms::display(right).to_string())
-                .then_with(|| left.os_version().cmp(right.os_version()))
-                .then_with(|| left.os_features().cmp(right.os_features()))
-                .then_with(|| left.features().cmp(right.features()))
-        });
-        self.platforms.dedup();
-        self
+    pub(crate) fn normalized(self) -> Self {
+        let mut platforms = self.platforms.into_nonempty_iter().map(platforms::normalized).collect::<NEVec<_>>();
+        platforms.sort_by_key(|platform| (platforms::display(platform).to_string(), platform.os_version().clone(), platform.os_features().clone(), platform.features().clone()));
+        platforms.dedup();
+        Self { platforms, ..self }
     }
 
     pub(crate) fn each(&self) -> impl Iterator<Item = Self> { self.platforms.iter().map(|platform| Self { platforms: NEVec::new(platform.clone()), ..self.clone() }) }
@@ -99,6 +127,6 @@ impl ImageDefinition {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[expect(clippy::expect_used, reason = "Definitions, scopes and evaluations hold text, lists and maps of text, flags and platforms alone")]
-pub(crate) fn identity(value: &impl Serialize) -> Digest { canonical_digest(value).expect("canonical JSON of text") }
+pub(crate) fn identity(value: &impl Serialize) -> Digest { sha256(&serde_jcs::to_vec(value).expect("canonical JSON of text")) }
 
 pub(crate) fn tag_with_suffix(reference: &Reference, suffix: impl Display) -> Reference { tagged(reference, &format!("{}-{suffix}", reference.tag().unwrap_or("cache")).replace(['/', ','], "-")) }

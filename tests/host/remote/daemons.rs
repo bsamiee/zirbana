@@ -26,14 +26,14 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::Project;
 use zirbana::reference::{Address, Id, Kind};
-use zirbana_deployment::drift::Reading;
-use zirbana_deployment::host::SYSTEM;
+use zirbana_deployment::changes::comparison::Reading;
+use zirbana_deployment::controller::upkeep::MaintenanceReport;
 use zirbana_deployment::host::paths::RESOURCE_PREFIX;
+use zirbana_deployment::host::{SYSTEM, ownership};
 use zirbana_deployment::machines::daemons::{manager, service, service_prefix};
-use zirbana_deployment::ownership;
-use zirbana_deployment::upkeep::MaintenanceReport;
 use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
+use zirbana_machine::files::Content;
 use zirbana_machine::maintenance::PackageCommand;
 use zirbana_placement::resources::resolved;
 use zirbana_placement::services::NativeNames;
@@ -45,7 +45,7 @@ use zirbana_service_manager::{ProcessState, Schedule, Service, ServiceId, Timing
 use zirbana_ssh::authentication::Auth;
 use zirbana_ssh_tests::Container;
 
-use crate::support::{ENGINE, home, machine, succeeded, unique};
+use crate::support::{ENGINE, Report, home, machine, succeeded, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -99,7 +99,7 @@ async fn isolate(host: &machine::Machine) -> Result<(), Box<dyn Error>> {
 }
 
 async fn maintenance_host(upgrade: &str, daemons: &[Value]) -> Result<machine::Machine, Box<dyn Error>> {
-    let host = machine::Machine::start("upkeep").await?;
+    let host = machine::Machine::with_engine("upkeep").await?;
     window(&host, Timestamp::now() - SignedDuration::from_hours(2), "24h", daemons)?;
     host.converge().await?;
     isolate(&host).await?;
@@ -203,10 +203,10 @@ async fn retrying_a_lost_exit_cannot_replay_a_later_invocation_of_the_same_upgra
 }
 
 #[tokio::test]
-async fn an_independent_reboot_after_a_release_restores_only_the_surviving_daemon() -> Result<(), Box<dyn Error>> {
+async fn an_independent_reboot_after_a_release_restores_each_surviving_daemon_that_can_start() -> Result<(), Box<dyn Error>> {
     let blocker = format!("{RESOURCE_PREFIX}other.service");
     let upgrade = format!("touch /run/reboot-required && systemd-run --unit={blocker} --service-type=exec -- tail -f /dev/null");
-    let names = [literal!(Name, "retained"), literal!(Name, "withdrawn")];
+    let names = [literal!(Name, "overridden"), literal!(Name, "retained"), literal!(Name, "withdrawn")];
     let daemons = names.each_ref().map(|name| json!({ "id": format!("daemon:{name}"), "command": ["tail", "-f", "/dev/null"] }));
     let host = maintenance_host(&upgrade, &daemons).await?;
     let prefix = service_prefix(&host.project);
@@ -228,20 +228,27 @@ async fn an_independent_reboot_after_a_release_restores_only_the_surviving_daemo
 
     host.exec(&["systemctl", "stop", &blocker])?;
     host.reconnect()?;
-    let [survivor, _] = daemons;
-    let [retained, _] = names;
-    window(&host, opens, "24h", core::slice::from_ref(&survivor))?;
+    let [first, second, _] = daemons;
+    let [overridden, retained, _] = names;
+    let survivors = [first, second];
+    window(&host, opens, "24h", &survivors)?;
     host.converge().await?;
-    window(&host, opens, "1h", &[survivor])?;
+    window(&host, opens, "1h", &survivors)?;
     isolate(&host).await?;
-    host.exec(&["systemctl", "stop", &format!("{prefix}{retained}.service")])?;
+    let settings = format!("/etc/systemd/system/{prefix}{overridden}.service.d");
+    let units = [&overridden, &retained].map(|name| format!("{prefix}{name}.service"));
+    host.exec(&["sh", "-c", r#"systemctl stop "$2" "$3" && mkdir "$1" && printf '[Service]\nNice=1\n' > "$1/nice.conf" && systemctl daemon-reload"#, "sh", &settings, &units[0], &units[1]])?;
     assert!(active()?.is_empty());
     host.exec(&["sh", "-c", "cat /proc/sys/kernel/random/uuid > /run/boot-id && mount --bind /run/boot-id /proc/sys/kernel/random/boot_id"])?;
 
+    let incomplete = deferred(&mut host.elsewhere(&MAINTAIN)).await?;
+    assert_eq!((&incomplete.pending, active()?), (&waiting.pending, BTreeSet::from([retained.clone()])), "{incomplete}");
+
+    host.exec(&["sh", "-c", r#"rm -r "$1" && systemctl daemon-reload"#, "sh", &settings])?;
     let restored = resume(&mut host.elsewhere(&MAINTAIN)).await?;
     let [completed] = restored.hosts.as_array().ok_or_else(|| restored.to_string())?;
     assert_eq!((restored.open, completed.rebooted, &restored.pending), (false, true, &None), "{restored}");
-    assert_eq!(active()?, BTreeSet::from([retained]));
+    assert_eq!(active()?, BTreeSet::from([overridden, retained]));
     Ok(())
 }
 
@@ -249,7 +256,7 @@ async fn an_independent_reboot_after_a_release_restores_only_the_surviving_daemo
 
 #[tokio::test]
 async fn a_stopped_daemon_drifts_until_manual_start_has_been_applied() -> Result<(), Box<dyn Error>> {
-    let host = machine::Machine::start("startup").await?;
+    let host = machine::Machine::with_engine("startup").await?;
     let agent = Id::<{ Kind::Daemon }>::parse_name("agent")?;
     let address = Address::from(&agent);
     let process = Difference::Process.to_string();
@@ -272,8 +279,43 @@ async fn a_stopped_daemon_drifts_until_manual_start_has_been_applied() -> Result
 }
 
 #[tokio::test]
+async fn a_daemon_takes_a_renewed_certificate_while_it_runs_and_leaves_no_copy_behind() -> Result<(), Box<dyn Error>> {
+    const SERVE: &str = "load() { cat /etc/shop/tls.pem /etc/shop/tls.key > /run/loaded.next; mv /run/loaded.next /run/loaded; }; trap load HUP; load; while :; do sleep 1 & wait; done";
+    let host = machine::Machine::with_engine("certificate").await?;
+    let declare = |setting: Option<&str>| {
+        let renewed = |name: &str| json!({ "content": { "secret": { "name": name } }, "change": "reload" });
+        let files = json!({ "/etc/shop/broker.conf": setting, "/etc/shop/tls.pem": renewed("TLS_CERTIFICATE"), "/etc/shop/tls.key": renewed("TLS_KEY") });
+        let daemon = setting.map(|_| json!({ "id": "daemon:broker", "command": ["sh", "-c", SERVE], "files": files }));
+        host.define(&json!([]), &json!({ "daemons": daemon.as_slice() }))
+    };
+    let apply = async |generation: &str| {
+        let mut command = host.engine(&["apply", "--json", "production"]);
+        command.envs(machine::internet()).env("TLS_CERTIFICATE", format!("certificate {generation}\n")).env("TLS_KEY", format!("key {generation}\n"));
+        Report::read(&timeout(machine::WITHIN, command.output()).await??)?.whole()
+    };
+    let unit = format!("{}broker.service", service_prefix(&host.project));
+    let running = || host.exec(&["systemctl", "show", "--property=MainPID", "--value", &unit]);
+    let loaded = |generation: &str| host.exec(&["timeout", "20", "sh", "-c", "until grep -q \"key $1\" /run/loaded; do sleep 0.1; done; cat /run/loaded", "sh", generation]);
+
+    declare(Some("one"))?;
+    apply("first").await?;
+    let started = running()?;
+    assert_eq!(loaded("first")?, "certificate first\nkey first");
+    assert_eq!(host.exec(&["stat", "-c", "%n %U %a", "/etc/shop/broker.conf", "/etc/shop/tls.key"])?, "/etc/shop/broker.conf root 644\n/etc/shop/tls.key root 600");
+    apply("second").await?;
+    assert_eq!((loaded("second")?.as_str(), running()?), ("certificate second\nkey second", started.clone()), "the daemon goes on with the renewed pair");
+    declare(Some("two"))?;
+    apply("second").await?;
+    assert_ne!(running()?, started, "a file without a `change` restarts it");
+    declare(None)?;
+    apply("second").await?;
+    assert_eq!(host.exec(&["sh", "-c", "find /etc/shop -type f 2>/dev/null || :"])?, "", "files that nothing declares");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_missing_host_program_withholds_its_dependent_but_releases_an_independent_daemon() -> Result<(), Box<dyn Error>> {
-    let host = machine::Machine::start("unavailable").await?;
+    let host = machine::Machine::with_engine("unavailable").await?;
     let daemon = Id::<{ Kind::Daemon }>::parse_name;
     let (source, dependent, neighbor) = (daemon("source")?, daemon("reader")?, daemon("exporter")?);
     let declare = |program: &str, lines: &str| {
@@ -306,14 +348,14 @@ async fn a_missing_host_program_withholds_its_dependent_but_releases_an_independ
     assert_eq!([retained, waiting], [original, reader], "{partial:?}");
     assert_ne!(new_pid, pid, "{partial:?}");
     assert_ne!(updated, request, "{partial:?}");
-    let waiting_for = partial.withheld.get(&dependent.to_string());
-    assert_eq!((partial.status.map(ExitCode::try_from), waiting_for), (Some(Ok(ExitCode::Unavailable)), Some(&BTreeSet::from([source.to_string()]))), "{partial:?}");
+    let waiting_for = partial.withheld.get(&dependent.to_string()).map(|needs| needs.keys().cloned().collect::<Vec<_>>());
+    assert_eq!((partial.status.map(ExitCode::try_from), waiting_for), (Some(Ok(ExitCode::Unavailable)), Some(vec![source.to_string()])), "{partial:?}");
     Ok(())
 }
 
 #[tokio::test]
 async fn a_host_edit_matching_the_pending_daemon_environment_still_differs_from_the_installed_settings() -> Result<(), Box<dyn Error>> {
-    let host = machine::Machine::start("variables").await?;
+    let host = machine::Machine::with_engine("variables").await?;
     let (daemon, key) = ("agent", "REGION");
     let address = format!("daemon:{daemon}").parse::<Address>()?;
     let field = Difference::Variable(key.to_owned()).to_string();
@@ -405,7 +447,7 @@ async fn a_review_and_a_status_read_the_units_of_a_host_by_the_names_an_apply_gi
     let running = status().await?;
     assert_matches!((original, running.process), (ProcessState::Running { pid: before }, ProcessState::Running { pid: after }) if before != after);
     let override_file = running.fragment.ok_or("no loaded unit")?.with_added_extension("d").join("site.conf");
-    services.machine.write(&override_file, b"[Service]\nEnvironment=REGION=west\n", 0o644, Privilege::Root).await?;
+    services.machine.place([(override_file.as_path(), Content::file(b"[Service]\nEnvironment=REGION=west\n", 0o644))], Privilege::Root).await?;
     container.exec(&["systemctl", "daemon-reload"])?;
     assert!(status().await?.drop_ins.contains(&override_file));
     for name in ["agent", BACKUP, "absent"] {

@@ -1,9 +1,8 @@
-use futures::TryFutureExt;
 use reqwest::Method;
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Owner, ProviderError, cloudflare::Client};
+use zirbana_accounts::{Owner, Provider, ProviderError, cloudflare::Client};
 
 use crate::hostnames::hostname;
 
@@ -24,17 +23,17 @@ impl CacheRules {
     pub const fn new(client: Client, zone: String) -> Self { Self { client, zone } }
 
     pub async fn respect_origin(&self, host: &str, owner: Uuid) -> Result<(), ProviderError> {
-        let host = hostname(host)?;
-        self.publish(&host, owner).or_else(|_| self.publish(&host, owner)).await
+        let host = hostname(host, Provider::Cloudflare)?;
+        reconcile(async || self.publish(&host, owner).await).await
     }
 
     pub async fn withdraw(&self, host: &str, owner: Uuid) -> Result<(), ProviderError> {
-        let reference = reference(&hostname(host)?, owner);
+        let reference = reference(&hostname(host, Provider::Cloudflare)?, owner);
         let remove = async || match self.ruleset().await?.as_ref() {
             Some(set) if let Some((current, _)) = set.find(&reference) => self.client.delete(["zones", &self.zone, "rulesets", &set.id, "rules", &current.id]).await,
             _ => Ok(()),
         };
-        remove().or_else(|_| remove()).await
+        reconcile(remove).await
     }
 
     async fn ruleset(&self) -> Result<Option<Ruleset>, ProviderError> { self.client.find(["zones", &self.zone, "rulesets", "phases", PHASE, "entrypoint"]).await }
@@ -50,7 +49,6 @@ impl CacheRules {
             expression: format!(r#"http.host wildcard "{host}""#),
             action_parameters: json!({
                 "cache": true,
-                "origin_cache_control": true,
                 "edge_ttl": { "mode": "bypass_by_default" },
                 "browser_ttl": { "mode": "respect_origin" },
                 "vary": { "default": { "action": "passthrough" } }
@@ -104,5 +102,12 @@ struct Rule {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+async fn reconcile(change: impl AsyncFn() -> Result<(), ProviderError>) -> Result<(), ProviderError> {
+    match change().await {
+        Err(error) if !error.is_rejected() => change().await.map_err(ProviderError::unconfirmed),
+        result => result,
+    }
+}
 
 fn reference(host: &str, owner: Uuid) -> String { Uuid::new_v5(&owner, host.as_bytes()).to_string() }

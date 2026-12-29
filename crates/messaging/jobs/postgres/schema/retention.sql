@@ -32,22 +32,14 @@ create or replace function jobs.delete_expired(out deleted_jobs int, out deleted
 declare
     clock constant timestamptz := jobs.now();
 begin
-    delete from jobs.worker_version v where v.present_until < clock;
+    delete from jobs.worker_version v using jobs.queue q where q.name = v.queue and v.present_until < clock - q.retention;
     delete from jobs.draining_worker w where w.shutdown_until <= clock;
     delete from jobs.key_claim c using (
         select c.queue, c.key from jobs.key_claim c where c.expires_at <= statement_timestamp() order by c.expires_at limit 1000 for update skip locked
     ) due where (c.queue, c.key) = (due.queue, due.key);
     get diagnostics deleted_keys = row_count;
-    with finished as (select j.id from jobs.queue q cross join lateral (
-                          select j.id from jobs.job j where j.queue = q.name and j.outcome < 'failed'
-                             and j.finished_at <= statement_timestamp() - case when q.stream then interval '1 minute' else q.retention end
-                             and (j.outcome = 'done' or not exists (select from jobs.pending_effects(j.id)))
-                          order by j.finished_at limit 1000 for update skip locked) j),
-         dead as (select j.id from jobs.queue q cross join lateral (
-                      select j.id from jobs.job j where j.queue = q.name and j.outcome >= 'failed' and j.dead_letter_released_at is not null
-                          and not jobs.retained_dead(j.id, j.outcome, j.finished_at, j.dead_letter_released_at, q.retention)
-                      order by j.finished_at limit 1000 for update skip locked) j)
-    delete from jobs.job j where j.id = any(array(table finished union all table dead));
+    delete from jobs.job j where j.id = any(array(select e.id from jobs.queue q cross join lateral (
+        select e.id from jobs.job e where e.queue = q.name and jobs.is_expired(e, q) order by e.finished_at limit 1000 for update skip locked) e));
     get diagnostics deleted_jobs = row_count;
     with due as (select s.queue, s.name, s.sent_at + q.retention as ends_at, q.retention from jobs.signal s join jobs.queue q on q.name = s.queue
                  where s.expires_at < clock order by s.expires_at limit 1000 for update of s skip locked),
@@ -60,8 +52,7 @@ begin
                  where o.acknowledged_at is not null and (o.acknowledged_at at time zone 'UTC') + coalesce(o.retention, '0') < statement_timestamp() at time zone 'UTC'
                  order by (o.acknowledged_at at time zone 'UTC') + coalesce(o.retention, '0') limit 1000 for update skip locked),
          gone as (delete from jobs.outbox o using due d where o.id = d.id returning o.queue, o.position, o.accepted_position),
-         pruned as (update jobs.queue q set pruned_through = greatest(q.pruned_through, g.position),
-                      pruned_accepted_position = case when q.pruned_through = 0 or q.pruned_accepted_position is not null then greatest(q.pruned_accepted_position, g.accepted, 0) end
+         pruned as (update jobs.queue q set pruned_through = greatest(q.pruned_through, g.position), pruned_accepted_position = greatest(q.pruned_accepted_position, g.accepted)
                     from (select queue, max(position) as position, max(accepted_position) as accepted from gone group by queue) g where q.name = g.queue)
     select count(*) into deleted_messages from gone;
     with due as (select h.name as stream, r.position from jobs.stream h join jobs.queue q on q.name = h.name cross join lateral (
@@ -106,6 +97,6 @@ begin
     end;
     return case when most >= 1000 or appended > 0 and exists (select from jobs.stream_buffer) then interval '0'
                 when exists (select from jobs.queue q cross join lateral (
-                    select from jobs.job j where j.queue = q.name and j.outcome < 'failed' and j.finished_at > statement_timestamp() - idle limit 1) j) then interval '1 second'
+                    select from jobs.job j where j.queue = q.name and not jobs.is_unresolved(j) and j.finished_at > statement_timestamp() - idle limit 1) j) then interval '1 second'
                 else idle end;
 end $$;

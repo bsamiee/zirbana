@@ -1,5 +1,5 @@
-use core::{assert_matches, net::Ipv4Addr, pin::pin, slice::from_ref, time::Duration};
-use std::{collections::BTreeSet, path::Path, sync::Arc};
+use core::{assert_matches, net::Ipv4Addr, num::NonZero, pin::pin, slice::from_ref, time::Duration};
+use std::{collections::BTreeSet, sync::Arc};
 
 use bollard::models::{ContainerInspectResponse, Mount, MountType};
 use futures::{Stream, TryStreamExt};
@@ -9,15 +9,16 @@ use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::{io::AsyncReadExt, net::TcpStream, time::timeout};
-use zirbana_docker::client::hosts::SYSTEM_SOCKET;
+use zirbana_docker::containers::ports::{PublishedPort, publish};
 use zirbana_docker::containers::{id_of, is_running, name_of};
 use zirbana_docker::projects::replacement::{Handover, Retention};
 use zirbana_docker::{ConflictOwner, ContainerSpec, Docker, DockerError, Host, NotReady, Project};
 use zirbana_docker::{containers::exec::Limits, containers::files::Upload, containers::health::Probe};
 use zirbana_docker::{projects::Observation, projects::plan::Plan};
+use zirbana_docker_tests::engine_socket;
 use zirbana_faults::{Fault, Line, wire};
 
-use crate::{BOUND, ENDING, ORDERS, Outcome, PORT, STORED, at_each_write, changes, check, cut, echoed, echoing, engine, orders, port, project, refusal, shell, shown, until_killed, with_settings};
+use super::{BOUND, ENDING, ORDERS, Outcome, PORT, STORED, at_each_write, changes, check, cut, echoed, echoing, engine, orders, port, project, refusal, shell, shown, until_killed, with_settings};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -26,6 +27,7 @@ const WEB_AND_STORE: &[&str] = &["web", "store"];
 const STORE: &[&str] = &["store"];
 const REVISION: &str = "/settings/revision";
 const SCRATCH: &str = "/scratch/orders";
+const WRITTEN: &str = "/settings/written";
 
 struct Deployment {
     engine: Docker,
@@ -182,6 +184,48 @@ async fn recovery_keeps_one_revision_serving_after_auto_removal(#[values(WEB, ST
     at_each_write(fault, trial).await
 }
 
+#[rstest]
+#[case::beside(WEB, false)]
+#[case::in_turn(WEB_AND_STORE, false)]
+#[case::in_turn_and_removing_itself(STORE, true)]
+#[tokio::test]
+async fn recovery_returns_to_the_earlier_versions_after_a_failed_replacement_stopped_at_any_write(
+    #[case] names: &'static [&'static str],
+    #[case] auto_remove: bool,
+    #[values(Fault::KilledAfter, Fault::Unanswered)] fault: Fault,
+) -> Outcome<()> {
+    let trial = async |line: &Arc<Line>| {
+        let trial = Deployment { auto_remove, ..Deployment::new(names)? };
+        trial.converge(&trial.engine, "first").await?;
+        let mut specs = trial.specs("second")?;
+        specs.last_mut().ok_or("a trial has a container")?.probe = Probe { check: Some(check("false")), within: Duration::from_secs(1), .. };
+        let (docker, _wire) = cut(trial.home.path(), line)?;
+        drop(until_killed(line, trial.apply(&docker, &specs, BTreeSet::new())).await?);
+        if line.lives() {
+            docker.finished().await;
+        }
+        let left = trial.held().await?;
+        trial.recover().await?;
+        assert_eq!(trial.held().await?, trial.serving("first", &[]), "recovery after {line} from {left:?}");
+        Ok(())
+    };
+    at_each_write(fault, trial).await
+}
+
+#[tokio::test]
+async fn a_rollback_of_a_kept_set_goes_on_after_any_interrupted_write() -> Outcome<()> {
+    let trial = async |line: &Arc<Line>| {
+        let trial = Deployment { retention: Retention::Keep, ..Deployment::new(WEB_AND_STORE)? };
+        let [_, second] = trial.install_pair().await?;
+        let (docker, _wire) = cut(trial.home.path(), line)?;
+        drop(until_killed(line, docker.settle(&trial.project, &second, Handover::RollBack)).await?);
+        trial.recover().await?;
+        assert_eq!(trial.held().await?, trial.serving("first", &[]), "recovery after {line}");
+        Ok(())
+    };
+    at_each_write(Fault::KilledAfter, trial).await
+}
+
 #[tokio::test]
 async fn rollback_restores_the_bind_mount_at_the_failed_upload_path() -> Outcome<()> {
     let trial = Deployment { auto_remove: true, ..Deployment::new(STORE)? };
@@ -217,6 +261,24 @@ async fn a_successor_survives_its_predecessor_exiting_during_startup() -> Outcom
     ended?;
     replaced.map_err(shown)?;
     assert_eq!(trial.held().await?, trial.serving("second", &[]));
+    Ok(())
+}
+
+#[rstest]
+#[case::beside(WEB)]
+#[case::in_turn(STORE)]
+#[tokio::test]
+async fn a_replacement_dropped_before_its_successor_is_ready_goes_back_in_the_background(#[case] names: &'static [&'static str]) -> Outcome<()> {
+    let trial = Deployment::new(names)?;
+    trial.converge(&trial.engine, "first").await?;
+    let unready = trial.specs("second")?.into_iter().map(|spec| ContainerSpec { probe: Probe { check: Some(check("false")), within: ENDING, .. }, ..spec }).collect::<Vec<_>>();
+    let mut starts = pin!(changes(&trial.engine, &trial.project, &["start"]));
+    tokio::select! {
+        replaced = trial.apply(&trial.engine, &unready, BTreeSet::new()) => return Err(format!("the replacement ended first: {replaced:?}").into()),
+        started = trial.successor(&mut starts) => drop(started?),
+    }
+    timeout(ENDING, trial.engine.finished()).await?;
+    assert_eq!(trial.held().await?, trial.serving("first", &[]));
     Ok(())
 }
 
@@ -260,6 +322,20 @@ async fn a_successor_starts_once_even_when_its_address_changes() -> Outcome<()> 
     Ok(())
 }
 
+#[tokio::test]
+async fn a_plan_made_before_its_containers_went_away_replaces_one_and_keeps_the_other_removed() -> Outcome<()> {
+    let trial = Deployment::new(WEB_AND_STORE)?;
+    trial.converge(&trial.engine, "first").await?;
+    let observed = trial.engine.observe_project(&trial.project, BOUND).await.map_err(shown)?;
+    let plan = Plan::new(&trial.project, &[trial.spec("web", "second")?], &[], &observed)?;
+    for held in &observed.containers {
+        trial.engine.remove(id_of(held)?).await?;
+    }
+    trial.engine.apply_plan(&trial.project, plan, BOUND).await.map_err(shown)?;
+    assert_eq!(trial.held().await?, [(Some("web"), "second".to_owned(), true)]);
+    Ok(())
+}
+
 // --- [HANDOVER]
 
 #[tokio::test]
@@ -268,7 +344,7 @@ async fn a_successor_that_exits_before_automatic_restart_keeps_its_predecessor_s
     trial.converge(&trial.engine, "first").await?;
     let line = Arc::new(Line::new(Fault::Held, 0));
     let socket = trial.home.path().join("engine");
-    let _wire = wire::http(&socket, Path::new(SYSTEM_SOCKET), &line, |_, uri| uri.path().ends_with("/update"))?;
+    let _wire = wire::http(&socket, engine_socket()?, &line, |_, uri| uri.path().ends_with("/update"))?;
     let docker = Docker::connect(Host::socket(&socket))?;
     let next = trial.spec("web", "second")?;
     let mut replacing = pin!(docker.converge(&next));
@@ -341,19 +417,47 @@ async fn candidates_that_never_become_ready_leave_their_predecessors_serving(#[c
     last.probe = Probe { check: Some(check("false")), within: Duration::from_secs(2), .. };
     let unready = last.name.clone();
     if auto_remove {
-        trial.engine.upload(&unready, &[Upload { path: SCRATCH.to_owned(), ..orders() }]).await?;
+        trial.engine.upload(&unready, &[SCRATCH, WRITTEN].map(|path| Upload { path: path.to_owned(), ..orders() })).await?;
     }
     let refused = refusal(trial.apply(&trial.engine, &specs, BTreeSet::new()).await)?;
     assert_matches!(refused, DockerError::NotReady { name, .. } if name == unready);
     assert_eq!(trial.held().await?, trial.serving("first", &[]));
     if auto_remove {
-        for (path, content) in [(REVISION, b"first".as_slice()), (SCRATCH, ORDERS)] {
+        for (path, content) in [(REVISION, b"first".as_slice()), (SCRATCH, ORDERS), (WRITTEN, ORDERS)] {
             assert_eq!(trial.engine.read_file(&trial.project.namespace, &unready, path, Limits { .. }).await?.as_deref(), Some(content), "{path} of the earlier version");
         }
     }
     trial.converge_without_writes("first").await?;
     trial.converge(&trial.engine, "second").await?;
     assert_eq!(trial.held().await?, trial.serving("second", &[]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_port_nobody_chose_stays_with_its_container_over_a_restart() -> Outcome<()> {
+    let trial = Deployment::new(WEB)?;
+    let spec = trial.spec("web", "first")?;
+    let id = trial.engine.converge(&spec).await.map_err(shown)?;
+    let assigned = port(&trial.engine, &id).await?;
+    trial.engine.stop(&id).await?;
+    trial.engine.launch(&id).await?;
+    assert_eq!(port(&trial.engine, &id).await?, assigned);
+    assert_eq!(trial.engine.converge(&spec).await.map_err(shown)?, id, "the assigned number is no change of the container");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_predecessor_that_stopped_for_its_port_answers_to_its_alias_after_a_failed_successor() -> Outcome<()> {
+    let trial = Deployment::new(WEB)?;
+    let joining = json!({ "NetworkingConfig": { "EndpointsConfig": { (trial.project.network().name): {} } } });
+    let neighbor = trial.engine.converge(&with_settings(echoing(&trial.project, "neighbor"), joining)?).await.map_err(shown)?;
+    let first = trial.engine.converge(&trial.spec("web", "first")?).await.map_err(shown)?;
+    let taken = PublishedPort::tcp(PORT, Ipv4Addr::LOCALHOST.into(), NonZero::new(port(&trial.engine, &first).await?));
+    let mut second = ContainerSpec { probe: Probe { check: Some(check("false")), within: Duration::from_secs(2), .. }, ..trial.spec("web", "second")? };
+    second.body.host_config.get_or_insert_default().port_bindings = Some(publish([taken]));
+    assert_matches!(refusal(trial.engine.converge(&second).await)?, DockerError::NotReady { name, .. } if name == second.name);
+    assert_eq!(trial.held().await?, [(None, String::new(), false), (Some("web"), "first".to_owned(), true)], "the first version runs again");
+    trial.engine.output(&neighbor, shell(&format!("nc -z web {PORT}"))).await.map_err(|failure| format!("`web` runs and its neighbor cannot reach it by name: {failure:?}"))?;
     Ok(())
 }
 

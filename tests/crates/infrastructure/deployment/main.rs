@@ -1,4 +1,4 @@
-#![feature(default_field_values, error_reporter, nonpoison_mutex, sync_nonpoison)]
+#![feature(default_field_values, deref_patterns, error_reporter, nonpoison_mutex, sync_nonpoison, type_changing_struct_update)]
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use core::num::{NonZero, TryFromIntError};
@@ -8,7 +8,9 @@ use std::{io, net::TcpListener};
 
 use aws_credential_types::provider::error::CredentialsError;
 use bollard::models::Volume;
+use http::StatusCode;
 use jiff::Timestamp;
+use nonempty_collections::nev;
 use proptest::array::{uniform2, uniform4};
 use proptest::collection::{btree_map, btree_set};
 use proptest::prelude::{ProptestConfig, Strategy, any, prop_assert, prop_assert_eq, prop_oneof};
@@ -18,30 +20,43 @@ use rand::{SeedableRng, rngs::StdRng};
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
-use zirbana::diagnostics::SourcePosition;
-use zirbana::errors::{InvalidValue, Site};
+use zirbana::diagnostics::Position;
+use zirbana::errors::InvalidValue;
 use zirbana::reference::{Address, Segment};
 use zirbana::{decoding::read, literal, names::Name, project::Document};
-use zirbana_accounts::{Provider, ProviderError};
-use zirbana_deployment::accounts::{AccountError, credentials::Secret};
-use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Loss, Record, Retained, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
-use zirbana_deployment::requests::{self, SuggestedCall, releases::Destroy};
+use zirbana_accounts::{Answer, Provider, ProviderError};
+use zirbana_deployment::accounts::AccountError;
+use zirbana_deployment::accounts::credentials::Secret;
+use zirbana_deployment::definition::EvaluationError;
+use zirbana_deployment::releases::runs::RunHandle;
+use zirbana_deployment::requests::releases::Destroy;
+use zirbana_deployment::requests::{self, SuggestedCall};
 use zirbana_deployment::retirement::{Difference, RemovalError, Selection};
-use zirbana_deployment::runs::RunHandle;
-use zirbana_deployment::{Cancel, DefinitionError, DeploymentError, FailureClass, RecordError, site_configuration};
-use zirbana_docker::{DockerError, containers::ports};
+use zirbana_deployment::state::record::{CredentialKind, CredentialRequest, Instance, Loss, Record, Retained, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
+use zirbana_deployment::{Cancel, DeploymentError, FailureClass, RecordError};
+use zirbana_docker::{Conflict, ConflictOwner, DockerError, Owner, containers::ports};
 use zirbana_placement::catalog::Generated;
-use zirbana_provisioning::execution::{ChangeError, Fault, Pending};
+use zirbana_provisioning::errors::{ChangeError, Fault, Pending, Unusable};
 use zirbana_state::{KeyFault, StateFailure};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod accounts;
-mod edits;
+mod aliases;
+mod cleanup;
+mod connections;
+mod containers;
+mod daemons;
+mod definition;
 mod environments;
+mod fixtures;
 mod guest;
+#[cfg(target_os = "linux")]
+mod host;
 mod ownership;
 mod peering;
+mod plan;
+mod progress;
 mod provisioning;
 mod releases;
 mod retirement;
@@ -114,6 +129,8 @@ fn formed(secret: Generated, text: &SecretString) -> bool {
     text.expose_secret().len() == length && text.expose_secret().chars().all(class)
 }
 
+fn answered(status: StatusCode) -> Box<dyn Error + Send + Sync> { Answer { status: Some(status), ..Answer::default() }.error(Provider::Aws, "read an object", "the store answered no object").into() }
+
 fn volume(created: Option<Timestamp>) -> Volume { Volume { created_at: created.map(|created| created.to_string()), ..Volume::default() } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -160,7 +177,11 @@ fn a_share_keeps_a_credential_of_the_kind_its_app_asks_for(
     let record = Record { instances: BTreeMap::from([(server.clone(), held.clone())]) };
     let mut record = draw_credentials(record, &server, asked.iter().map(|(share, kind)| (*share, *kind)), StdRng::seed_from_u64(seed));
     let mut after = record.instances.remove(&server).ok_or(Failure::Missing("the server"))?;
-    for (share, kind) in asked.iter().filter(|(share, kind)| held.shares.get(**share).map(CredentialKind::from) != Some(**kind)) {
+    let drawn = asked.iter().filter(|(share, kind)| held.shares.get(**share).map(CredentialKind::from) != Some(**kind)).collect::<Vec<_>>();
+    let credentials = serde_json::to_value(core::mem::take(&mut after.credentials))?;
+    let identified = credentials.get("data").and_then(serde_json::Value::as_object).into_iter().flat_map(|data| data.keys().map(String::as_str)).collect::<BTreeSet<_>>();
+    prop_assert_eq!(identified, drawn.iter().map(|(share, _)| **share).collect(), "the data behind each new credential gets an identity");
+    for (share, kind) in drawn {
         let is_formed = match (after.shares.remove(*share), kind) {
             (Some(ShareCredentials::Login { password }), CredentialKind::Login) => formed(Generated::Password, &password),
             (Some(ShareCredentials::Key { id, secret }), CredentialKind::Key) => formed(Generated::AccessKeyId, &id) && formed(Generated::SecretAccessKey, &secret),
@@ -170,24 +191,6 @@ fn a_share_keeps_a_credential_of_the_kind_its_app_asks_for(
         after.shares.extend(held.shares.get(*share).map(|earlier| ((*share).to_owned(), earlier.clone())));
     }
     prop_assert_eq!((serde_json::to_value(&after)?, record.is_empty()), (before, true), "every other credential stays");
-}
-
-#[test]
-fn a_file_server_publishes_no_password_and_refuses_a_secret_setting() -> Result<(), Failure> {
-    let declared = |settings: &str| {
-        let version = env!("CARGO_PKG_VERSION");
-        let app = format!(r#"{{"id":"app:docs","source":{{"files":{{"folder":"public"}}}},"resources":{{"db":{{"postgres":{{}}}}}},"settings":{{{settings}}}}}"#);
-        read::<Document>(format!(r#"{{"schema":"{version}","backend":"tools","apps":[{app}]}}"#).as_bytes())?.apps.pop().ok_or(Failure::Missing("the app"))
-    };
-    let values = || Ok::<_, InvalidValue>([("ZIRBANA_DB_HOST".parse()?, "db.internal".into()), ("ZIRBANA_DB_PASSWORD".parse()?, "q8Lr2V".into()), ("ZIRBANA_DB_URL".parse()?, "q8Lr2V".into())]);
-    let published = read::<BTreeMap<String, String>>(&site_configuration(&declared(r#""title":"public website""#)?, None, values()?)?)?;
-    assert_eq!(published, BTreeMap::from([("ZIRBANA_DB_HOST".to_owned(), "db.internal".to_owned()), ("ZIRBANA_TITLE".to_owned(), "public website".to_owned())]));
-
-    let private = declared(r#""privateKey":{"secret":{}}"#)?;
-    let setting = Site::from(&private.id).keys(&["settings", "privateKey"]);
-    let refused = site_configuration(&private, None, values()?);
-    assert_matches!(refused, Err(DeploymentError::Refused { refusals, .. }) if refusals.iter().all(|refusal| refusal.at == setting));
-    Ok(())
 }
 
 // --- [PORTS]
@@ -212,22 +215,14 @@ fn a_wanted_port_moves_only_when_docker_a_stranger_or_a_neighbor_has_it(
         Some(parsed(stated).map(|slot| (slot, native)))
     });
     let before = before.collect::<Result<BTreeMap<_, _>, _>>()?;
-    let mut record = Record::default();
-    for ((name, port), native) in &before {
-        record.instances.entry(name.clone()).or_default().ports.insert(*port, *native);
-    }
     let asked = wanted.into_iter().map(parsed).collect::<Result<BTreeSet<_>, _>>()?;
 
-    let reserve = async |port: Option<NonZero<u16>>| match port {
-        Some(port) => ports::reserve(port).map(|held| held.map(|held| (port, held))),
-        None => ports::unused(&BTreeSet::new()).next().transpose(),
-    };
+    let reserve = async |port| ports::reserve([port]);
     let (published, refused) = (among(&[Holder::Published, Holder::Refused]), among(&[Holder::Refused]));
-    let (assigned, replaced, _) = futures::executor::block_on(assign_ports(record, asked.iter().map(|(name, port)| (name, *port)), &published, &refused, reserve))?;
-    let after = assigned.instances.iter().flat_map(|(name, held)| held.ports.iter().map(move |(port, native)| ((name.clone(), *port), *native))).collect::<BTreeMap<_, _>>();
-    prop_assert_eq!(after.keys().collect::<BTreeSet<_>>(), before.keys().chain(&asked).collect::<BTreeSet<_>>(), "each recorded or wanted slot has a port");
+    let (assigned, _) = futures::executor::block_on(assign_ports(&before, asked.iter().cloned(), &published, &refused, ports::lasting(&BTreeSet::new()), reserve))?;
+    prop_assert_eq!(assigned.keys().collect::<BTreeSet<_>>(), asked.iter().collect::<BTreeSet<_>>(), "each wanted slot has a port");
+    let after = before.clone().into_iter().chain(assigned).collect::<BTreeMap<_, _>>();
     let moved = before.iter().filter(|(slot, native)| after.get(*slot) != Some(*native)).map(|(slot, native)| (slot.clone(), *native)).collect::<BTreeMap<_, _>>();
-    prop_assert_eq!(&replaced, &moved, "the caller learns every slot that moved, with its earlier port");
 
     let sharing = |ports: &BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, native: &NonZero<u16>| ports.iter().filter(|(_, held)| *held == native).map(|(slot, _)| slot.clone()).collect::<BTreeSet<_>>();
     for slot in &asked {
@@ -249,7 +244,7 @@ fn a_failed_reply_keeps_the_run_and_definition_position() -> Result<(), Failure>
     let id = uuid::Uuid::from_u128(1);
     let line = NonZero::<u32>::MIN;
     let source = read::<Document>(b"null").err().ok_or(Failure::Missing("malformed definition error"))?;
-    let malformed = DefinitionError::Malformed { source, position: Some(SourcePosition("backend.ts".into(), line)) };
+    let malformed = EvaluationError::Malformed { source, position: Some(Position { file: "backend.ts".into(), line }) };
     let retained = requests::Failure { run: Some(RunHandle { environment: literal!(Name, "production"), id }), ..requests::Failure::new(&malformed.into(), None, None) };
     let worker = DeploymentError::RunFailed { id, failure: Box::new(retained) };
     let error = DeploymentError::all([worker, io::Error::from(io::ErrorKind::BrokenPipe).into()]).err().ok_or(Failure::Missing("reply error"))?;
@@ -265,7 +260,7 @@ fn a_failed_reply_keeps_the_run_and_definition_position() -> Result<(), Failure>
 #[case::another_run_came_first(Fault::Stale, FailureClass::Retry)]
 #[case::another_holder_took_the_claim(Fault::Unrecorded(Box::new(StateFailure::Ended { environment: "production".to_owned() })), FailureClass::Retry)]
 #[case::the_supplier_refused(Fault::Rejected("no such size".to_owned()), FailureClass::Refused)]
-#[case::the_engine_lost_an_input(Fault::Unusable { name: "disk".to_owned(), source: None }, FailureClass::Defect)]
+#[case::the_engine_lost_an_input(Fault::Unusable { name: "disk".to_owned(), source: Unusable::Missing }, FailureClass::Defect)]
 #[case::nobody_knows_its_outcome(Fault::Unresolved("the supplier gave no answer".to_owned()), FailureClass::Refused)]
 fn what_stopped_a_change_decides_whether_a_later_run_continues_it(#[case] fault: Fault, #[case] want: FailureClass) {
     let machine = Address::from(Segment::Machine(literal!(Name, "web")));
@@ -328,6 +323,8 @@ fn a_docker_fence_cannot_retry_with_an_excluded_reader() {
 #[rstest]
 #[case::its_token_was_refused(ProviderError::sdk(Provider::Aws, "issue credentials")(CredentialsError::not_loaded("the login ended")).into(), FailureClass::Forbidden)]
 #[case::its_connection_was_lost("connection reset by peer".into(), FailureClass::Unavailable)]
+#[case::it_was_asked_too_often(answered(StatusCode::TOO_MANY_REQUESTS), FailureClass::Retry)]
+#[case::it_failed(answered(StatusCode::INTERNAL_SERVER_ERROR), FailureClass::Unavailable)]
 fn an_unread_state_says_whether_a_credential_or_time_helps(
     #[case] cause: Box<dyn Error + Send + Sync>,
     #[case] class: FailureClass,
@@ -339,6 +336,14 @@ fn an_unread_state_says_whether_a_credential_or_time_helps(
 ) {
     let failure = failed(cause);
     assert_eq!(failure.class(), class, "{failure}");
+}
+
+#[rstest]
+#[case::a_session(ConflictOwner::Session(Owner { home: "ann".to_owned(), session: "shop".to_owned(), engine: "1.4.2".to_owned() }), FailureClass::Retry)]
+#[case::a_stranger(ConflictOwner::Container(None), FailureClass::Refused)]
+fn a_name_is_worth_another_try_while_a_session_has_it(#[case] owner: ConflictOwner, #[case] class: FailureClass) {
+    let taken = DockerError::Conflict(nev![Conflict { name: "shop.web".to_owned(), owner }]);
+    assert_eq!(DeploymentError::from(taken).class(), class);
 }
 
 // --- [VOLUMES]

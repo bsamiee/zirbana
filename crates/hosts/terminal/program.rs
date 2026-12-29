@@ -1,6 +1,6 @@
 use core::time::Duration;
 use std::error::Report;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, Write};
 use std::process::{self, Termination};
 
 use clap::Parser;
@@ -9,7 +9,9 @@ use sysexits::ExitCode;
 use tokio::runtime::Builder;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::{LevelFilter, ParseError};
+use tracing_subscriber::fmt::MakeWriter;
 
+use crate::process::ignore_closed;
 use crate::raw_mode::{TerminalError, during};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -55,7 +57,7 @@ pub fn run<Arguments: Parser, Success: Termination, Error: Failure>(operation: i
             drop(usage.print());
             ExitCode::Usage.report()
         }
-        Err(help) => ignore_broken_pipe(help.print()).map_err(during("write standard output")).map_or_else(|error| report(&error), |()| process::ExitCode::SUCCESS),
+        Err(help) => ignore_closed(help.print()).map_err(during("write standard output")).map_or_else(|error| report(&error), |()| process::ExitCode::SUCCESS),
     }
 }
 
@@ -65,10 +67,8 @@ fn report(failure: &impl Failure) -> process::ExitCode {
     failure.exit_code().report()
 }
 
-pub fn log(level: LevelFilter, directives: Option<&str>) -> Result<(), ParseError> {
+pub fn log(level: LevelFilter, directives: Option<&str>, writer: impl for<'event> MakeWriter<'event> + Send + Sync + 'static) -> Result<(), ParseError> {
     let filter = EnvFilter::builder().with_default_directive(level.into()).parse(directives.unwrap_or_default())?;
-    tracing_subscriber::fmt().with_env_filter(filter).with_writer(io::stderr).with_ansi(false).log_internal_errors(false).init();
+    tracing_subscriber::fmt().with_env_filter(filter).with_writer(writer).with_ansi(false).log_internal_errors(false).init();
     Ok(())
 }
-
-pub fn ignore_broken_pipe(written: io::Result<()>) -> io::Result<()> { written.or_else(|source| (source.kind() == ErrorKind::BrokenPipe).ok_or(source)) }

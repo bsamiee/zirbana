@@ -35,7 +35,7 @@ pub async fn point(token: &str, owner: Uuid, address: &str) -> Result<Publicatio
     let desired = vec![RecordSet::parse("www.example.com", "A", Ttl::Seconds(300), [address])?];
 
     let stored = fs::read(FILE).ok().map(|held| serde_json::from_slice::<Publication>(&held)).transpose()?;
-    let resumed = stored.as_ref().is_some_and(|last| last.previous != last.desired);
+    let resumed = stored.as_ref().is_some_and(|last| last.previous() != last.desired());
     let publication = match stored {
         Some(unfinished) if resumed => unfinished,
         Some(finished) => finished.next(desired),
@@ -50,7 +50,7 @@ pub async fn point(token: &str, owner: Uuid, address: &str) -> Result<Publicatio
 }
 ```
 
-Create `owner` once and keep it. `Publication` holds the records you published last as `previous` and those you want as `desired`. Store it before you send anything, as the function does. Without it, the package no longer knows which records are yours.
+Create `owner` once and keep it. `Publication::previous()` returns the records you published last and `desired()` returns the records you want. Store it before you send anything, as the function does. Without it, the package no longer knows which records are yours.
 
 If the program dies or a call fails, call `point` again. It finishes the stored change, and the call after that takes a new address. Call `next` on a finished publication alone, or you lose track of records. An empty `desired` deletes them.
 
@@ -74,9 +74,11 @@ Account types are in [`zirbana-accounts`](../../cloud/accounts/README.md). Witho
 
 `RecordSet::parse` reads `A`, `AAAA`, `CAA`, `CNAME`, `HTTPS`, `MX`, `NS`, `PTR`, `SRV`, `SVCB` and `TXT` values as a zone file writes them. `zone_values` gives each value in that form. DNSSEC records are not supported.
 
-Before an address is known, call `ZoneClient::check_ttl` to find out whether the provider can serve the requested lifetime. Cloudflare and DigitalOcean require at least 30 seconds for an explicit TTL. Cloudflare also accepts `Ttl::Automatic`. A TTL above 2147483647 seconds is invalid for any provider.
+Before an address is known, call `ZoneClient::check_ttl` to find out whether the provider can serve the requested lifetime. DigitalOcean requires at least 30 seconds. Cloudflare accepts `Ttl::Automatic` or 60 to 86,400 seconds. The minimum on Cloudflare Enterprise is 30 seconds. A TTL above 2147483647 seconds is invalid for any provider.
 
 ## [03]-[OTHER_RECORDS]
+
+Cloud DNS uses the project’s change quotas. Route 53 and Cloudflare also limit the size of each change. When the records at one name exceed a transaction limit, the client refuses the whole publication before the first write. At Cloudflare, a proxy at one address applies to both address families. A publication that would leave them with different proxy settings is refused.
 
 Records at other names or of other types are never changed. At Cloudflare and DigitalOcean, values of one name and type can have different TTLs, so state a set for each TTL in `previous`.
 
@@ -98,11 +100,11 @@ If you lower the TTL before a move, wait until the old, longer one has passed. A
 
 ## [05]-[FAILURES]
 
-`ZoneClient::settle` uses one deadline to reread managed records, submit changes and confirm propagation. A zero budget returns `Refused` without sending a request. If the deadline passes after `apply` starts, submitted changes may still take effect. `settle` returns the last confirmation error if available, otherwise `Unconfirmed`.
+`ZoneClient::probe` asks the authoritative servers once. `confirm` waits for the provider’s receipts and then for the records to reach those servers. `ZoneClient::settle` uses one deadline to reread managed records, submit changes and confirm propagation. A zero budget returns `Refused` without sending a request. If the deadline passes after `apply` starts, submitted changes may still take effect. `settle` returns the last confirmation error if available, otherwise `Unconfirmed`.
 
 If `is_rejected()` is true, nothing was written. After any other error, some records can be written, so plan again with `resumed`:
 - `Unconfirmed` lists the records still awaiting proof and any objections from name servers
-- `Partial` names in `standing` the records that are written
+- `Partial` lists the records already written in `completed` and retains receipts for submitted changes
 - `Stale` means that a record changed after `plan`. Read the new plan before you send it
 
 Changing a name between `CNAME` and another type leaves it empty for a moment at Azure and DigitalOcean. If the program dies then, the name stays empty until you call again.
@@ -111,7 +113,7 @@ Changing a name between `CNAME` and another type leaves it empty for a moment at
 
 To delete a stored change that is unfinished, plan its `withdrawn()` with `resumed`. It takes away the earlier and the new records, whichever stand.
 
-If you want other records before a stored change is finished, plan it with `resumed` and ask the plan for `is_begun`. While that is `false`, put the new values in `desired` of the stored publication. Otherwise `settle` first, and call `next` on what it returns.
+If you want other records before a stored change is finished, plan it with `resumed` and ask the plan for `is_begun`. While that is `false`, call `revised` with the new values on the stored publication. Otherwise `settle` first, and call `next` on what it returns.
 
 ## [06]-[ZONES]
 

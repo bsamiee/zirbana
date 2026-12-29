@@ -1,6 +1,6 @@
 # [COMPUTE]
 
-`zirbana-compute` orders and manages servers, disks, snapshots, images and reserved addresses at AWS, Azure, Google Cloud, DigitalOcean, Hostinger and Incus. Before an order, it reads what a size costs and how many your quota still allows.
+`zirbana-compute` orders and manages servers, disks, snapshots, images and reserved addresses at AWS, Azure, Google Cloud, DigitalOcean, Hostinger and Incus. Before an order, it reads what a machine, disk, snapshot, image or address costs and how many your quota still allows.
 
 Every kind has the operations of [`zirbana-accounts`](../accounts/README.md): find, create, adopt, change and remove. That package also says how to sign in. This one needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml).
 
@@ -35,7 +35,7 @@ pub async fn builder(token: &str, public_key: &str, owner: Uuid) -> Result<Optio
         return Err(error);
     }
     for _ in 0..60 {
-        match machines.made(&request, owner).await? {
+        match machines.recover(&request, owner).await? {
             Some(machine) if machine.observed.power == PowerState::Running => return Ok(Some(machine)),
             _ => sleep(Duration::from_secs(5)).await,
         }
@@ -44,7 +44,7 @@ pub async fn builder(token: &str, public_key: &str, owner: Uuid) -> Result<Optio
 }
 ```
 
-Save `owner` before the call, and use a new one for each server. The Droplet has the tag `owning-request:<owner>`, so after a crash `made` finds it. Do not order again while it finds nothing: DigitalOcean would sell a second server. After `None`, look for the tag in the console. [Lost replies](../accounts/README.md#04-lost_replies) has the rule for each supplier.
+Save `owner` before the call, and use a new one for each server. The Droplet has the tag `owning-request:<owner>`, so after a crash `recover` finds it. Do not order again while it finds nothing: DigitalOcean would sell a second server. After `None`, look for the tag in the console. [Lost replies](../accounts/README.md#04-lost_replies) has the rule for each supplier.
 
 Log in with `public_key` as the `user` of the launch settings, who has `sudo` without a password. On Hostinger the key is for `root`. `port` moves SSH to another port at the first boot, which on Hostinger takes a `Launch::post_install_script` of yours. SSH answers some time after the machine runs.
 
@@ -68,21 +68,28 @@ Credentials need these rights to do everything here:
 | [INDEX] | [PROVIDER]   | [RIGHTS]                                                                                                          |
 | :-----: | :----------- | :---------------------------------------------------------------------------------------------------------------- |
 |  [01]   | AWS          | `ec2:Describe*`, `ec2:CreateTags` and the EC2 actions of the changes you use                                      |
-|  [02]   | AWS          | For offers `pricing:GetProducts`, for quotas `servicequotas:GetServiceQuota` and `GetAWSDefaultServiceQuota`      |
+|  [02]   | AWS          | For offers `pricing:GetProducts`, for quotas `servicequotas:ListServiceQuotas` and `ListAWSDefaultServiceQuotas`  |
 |  [03]   | Azure        | `Contributor` on the resource group, `Reader` on the subscription                                                 |
 |  [04]   | Google Cloud | `roles/compute.instanceAdmin.v1`, for addresses also `roles/compute.publicIpAdmin`                                |
-|  [05]   | Google Cloud | For quotas of newer machine families `roles/monitoring.viewer`                                                    |
+|  [05]   | Google Cloud | For quotas of newer machine families `roles/cloudquotas.viewer` and `roles/monitoring.viewer`                     |
 |  [06]   | DigitalOcean | Token with full access, or the scopes of each kind with `tag`, `account`, `actions`, `limits`, `sizes`, `regions` |
 |  [07]   | Hostinger    | Any API token. It can buy whatever its user can                                                                   |
 |  [08]   | Incus        | Certificate for the project. A restricted one suffices                                                            |
 
-On Google Cloud, the APIs of Compute Engine, Cloud Billing and Cloud Monitoring must be enabled in the project. A project with OS Login also needs that API, and `roles/compute.osAdminLogin` for `sudo`.
+On Google Cloud, the APIs of Compute Engine, Cloud Billing, Cloud Quotas and Cloud Monitoring must be enabled in the project. A project with OS Login also needs that API, and `roles/compute.osAdminLogin` for `sudo`.
 
 ## [03]-[PRICE_AND_QUOTA]
 
-`create`, `Resize` and `Grow` cost money, and nothing compares them with a price or your quota. This function says whether one more machine of a size can be ordered. `Order` also stands for a disk, a snapshot or an address. It also needs `jiff = "1"`.
+`create`, `Resize` and `Grow` cost money, and nothing compares them with a price or your quota. This function says whether one more machine of a size can be ordered.
+
+```toml
+[dependencies]
+futures = "0.3"
+jiff = "1"
+```
 
 ```rust
+use futures::TryStreamExt;
 use jiff::Timestamp;
 use zirbana_accounts::ProviderError;
 use zirbana_compute::machines::Size;
@@ -92,35 +99,48 @@ use zirbana_compute::quotas::{Order, charges};
 pub async fn can_order(account: &dyn Catalog, size: &Size) -> Result<bool, ProviderError> {
     let now = Timestamp::now();
     let offer = account.offer(size, now).await?;
-    let quotas = account.quotas(Order::Machine(size), now).await?.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let quotas = account.quotas(Order::Machine(size), now).try_collect::<Vec<_>>().await?;
     let reservations = account.reservations(size, now).await?;
     let charges = charges([(size.to_string(), quotas.as_slice(), reservations.as_slice())]);
     Ok(!offer.is_unavailable() && charges.iter().all(|charge| charge.required.values().sum::<u64>() <= charge.remaining))
 }
 ```
 
-`charges` adds up all orders you give it. A machine that a free slot of a reservation fits takes the slot, and only the quotas that the reservation does not already fill. DigitalOcean publishes no limit for snapshots, so an order of one reads no quota.
+`Order` also stands for a disk, a snapshot, an image or an address, in `quotas` and in `Catalog::estimate`. `offering` reads offer, quotas and reservations of a machine at once and names in `Offer::notes` what it could not read.
 
-`Offer::prices` are public prices on demand for Linux. Boot disk, public address, traffic and discounts of your account are not in them. `is_unavailable` says that an order would fail. `notes` and `price_warnings` name what the provider left out, so an offer without a price is not free of charge. `disk_price` prices a disk of one kind and size, and is `None` where more than the size decides the price. Hostinger sells prepaid terms and reports no quotas.
+`charges` adds up all orders you give it. A machine that a free slot of a reservation fits takes the slot, and only the quotas that the reservation does not already fill. An order reads no quota where the supplier publishes none, such as for snapshots at DigitalOcean. A kind of disk or machine whose quota is unknown is an error, never an empty answer.
+
+`Estimate` holds public prices on demand for Linux, without tax, traffic and the discounts of your account. `prices` are what the supplier's list names for the order, `warnings` what the list leaves out. `total` is the one price of the order, and `None` as soon as a part is missing:
+- Disks with IOPS or throughput of their own, Hyperdisks and Ultra disks show the price of their capacity alone
+- Snapshots and images are billed by the bytes they store, so their price is one per GiB or GB
+- Reserved addresses at DigitalOcean are free while a Droplet has them, and Google Cloud lists one rate in use and one without a machine
+
+A machine's estimate contains its boot disk only at DigitalOcean and Hostinger, where `Catalog::boot_disk` returns `None`. AWS, Azure and Google Cloud bill the disk beside the machine. There it returns the order to price, or the reason why the disk has no price yet: without a size it takes that of its image. `is_unavailable` says that an order would fail. Hostinger sells prepaid terms and reports no quotas, and Incus has no prices.
+
+Each account reads price lists, sizes and limits once and keeps them. Open a new account for a new answer.
 
 ## [04]-[CHANGES]
 
 - `Power::Off` asks the guest to stop. `Power::Cut` does not wait for it and can lose what it has not written
-- `Resize` needs a stopped machine. On AWS and Google Cloud, any stop erases the local SSDs
+- `Resize` needs a stopped machine. A stop erases the local SSDs of a machine whose `ephemeral_data` is true, and empties the temporary disk of an Azure size with `temporary_disk`
+- `machines::Capabilities::resizes` is false for Hostinger, which sells a larger plan as an order of its own. `compare` then refuses `Resize`
 - `Grow` enlarges a disk. Extend partition and filesystem in the guest afterwards
 - `Attach` and `Detach` move a disk. Unmount it in the guest before you detach it
 - `Placement::accepts` compares the disk identity and location with the target and its occupied slots. Use it before stopping a source server
-- `Attachment::guest_device` returns serials and Linux links for a block disk. Use a link if the guest or provider omits the serial
+- `Attachment::device` holds serials and Linux links of a block disk in the guest. Use a link if the guest or provider omits the serial
 - `Assign` and `Move` give a reserved address to a machine. Except on DigitalOcean, it replaces the address the machine was launched with
+- `Address::replaces` names the address of the launch while Azure has yet to remove it. `compare` asks for the change again until it is gone
+- `addresses::Change::between` lists the changes that move an address: one on AWS and DigitalOcean, two on Azure and Google Cloud
 - `Placement::interface` names the place on the machine. For a disk it is the whole name of the device, as `data/logs` is another one than `data`
 - For an address it is a network interface, or on Azure one IP configuration of it. Leave it out for the primary interface
 - `Snapshot` copies a disk, `Image` the boot disk of a stopped machine. New disks are raw devices without a filesystem
-- To copy a snapshot, pass its `Recorded` value in `disks::Request`. Each provider calls `source` before creation to resolve a ready snapshot
+- To copy a snapshot, pass its `ObjectReference` in `disks::Request`. Each provider calls `source` before creation to resolve a ready snapshot
 
-On Azure, a stopped machine can still be billed as `PowerState::Halted`. A second `Power::Off` releases it. DigitalOcean bills a stopped Droplet until you remove it.
+A machine at Azure is `PowerState::Halted` and still billed after somebody shut it down from inside. `Power::Off` gives it back. DigitalOcean bills a stopped Droplet until you remove it.
 
 To retire a machine, send `Power::Off` until it is `Stopped`, choose what happens to its disks with `Change::Retain`, and call `remove`. Without `Retain`, the boot disk stays on AWS, Azure and Google Cloud and costs money. On DigitalOcean, Hostinger and Incus it is deleted with the machine. Disks you attached stay everywhere.
 
+- `Machine::address` picks the address to dial, public before private unless you name one
 - `Machine::removal` says when a machine goes. EC2 Spot machines are `Running` when you remove them, and those of Hostinger stay until `TermEnd`
 - Removing a machine of a persistent Spot request also cancels the request, which needs `ec2:CancelSpotInstanceRequests`
 - Fleets and Auto Scaling groups replace a machine you remove. End the fleet or detach the machine first
@@ -169,7 +189,14 @@ Hostinger sells a subscription that renews and charges the default payment metho
 
 ## [07]-[MACHINES_OF_ANOTHER_COMPANY]
 
-Order at a company that has no feature here through `Kind` and an account type of your own. This adds machines to the `Harbor` of the [accounts package](../accounts/README.md#06-add_a_supplier):
+Order at a company that has no feature here through `Kind` and an account type of your own. This adds machines to the `Harbor` of the [accounts package](../accounts/README.md#06-add_a_supplier) and stands in the same file:
+
+```toml
+[dependencies]
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+```
 
 ```rust
 use async_trait::async_trait;
@@ -203,7 +230,7 @@ impl Kind<Harbor> for Machine {
     async fn observe(_: &Harbor, native: Value) -> Result<Observation<Self>, ProviderError> {
         let Native { name, uid, owner, size, is_running } = HARBOR.decode(native)?;
         let power = if is_running { PowerState::Running } else { PowerState::Stopped };
-        let machine = Self { state: power.to_string(), power, size, hardware: Hardware::default(), .. };
+        let machine = Self { state: power.to_string(), power, size: Some(size), hardware: Hardware::default(), .. };
         Ok(Observation::new(name, uid, owner, true, machine))
     }
 
@@ -226,8 +253,54 @@ impl Kind<Harbor> for Machine {
 
 `&Harbor` is now a `&dyn Supplier<Machine>`, which takes `Request { launch: &Berth { .. }, .. }` and every change above. Disks and addresses work the same way with `Kind<Harbor> for Disk` and `Address`.
 
+Set `Attachment::device` where you observe a disk, or no guest can find it. Say in `Kind::capabilities` how large the unit is in which a disk grows, whether one request moves an address from machine to machine, and whether a machine can be resized.
+
+When the disks of a listing need a second read, such as the machines that hold them, override `Kind::discover` with `zirbana_accounts::observed_with`. It makes that read once for all rows. If the read fails, your function gets `None` for each row and the listing ends with the error, so return what the row itself tells and leave the rest unknown.
+
 - Any type with `Debug` and `PartialEq` can be `launch`
 - `Request::launch` refuses the settings or the network of another company, so call it before you send the order
 - `Request::user_data` writes the login, its key and the SSH port for cloud-init
 - Report the disks of a machine in `Machine::disks`, which is empty by default, or nothing can tell what its removal deletes
-- For `survey` of a whole account, implement `Compute`, and `Catalog` and `Allowance` for its prices and quotas
+- For `survey` of a whole account, implement `Compute`
+
+### [07.1]-[OFFERS_AND_QUOTAS]
+
+`Catalog` and `Allowance` bring prices and quotas of the same company. This one publishes one size with its price, and a limit on machines:
+
+```toml
+[dependencies]
+rust_decimal = "1"
+zirbana-costs = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
+```
+
+```rust
+use futures::stream::BoxStream;
+use futures::{StreamExt, stream};
+use jiff::Timestamp;
+use rust_decimal::Decimal;
+use zirbana_accounts::Scope;
+use zirbana_compute::machines::Size;
+use zirbana_compute::offers::{Catalog, Offer};
+use zirbana_compute::quotas::{Allowance, Order, Quota, QuotaScope};
+use zirbana_costs::prices::{Estimate, Measure, Price};
+
+#[async_trait]
+impl Catalog for Harbor {
+    async fn offers(&self, _: Option<&Size>, _: Timestamp) -> Result<Vec<Offer>, ProviderError> {
+        let price = Price::from_rate(HARBOR, Measure::Gibibyte, "small".to_owned(), (Decimal::new(12, 3), "EUR".to_owned()), "hour", "")?;
+        let estimate = Estimate { prices: vec![price], ..Estimate::default() };
+        Ok(vec![Offer { provider: HARBOR, name: "small".to_owned(), hardware: Hardware::default(), storage: None, locations: [].into(), estimate, .. }])
+    }
+}
+
+impl Allowance for Harbor {
+    fn quotas<'order>(&'order self, _: Order<'order>, at: Timestamp) -> BoxStream<'order, Result<Quota, ProviderError>> {
+        let scope = QuotaScope { provider: self.provider(), account: "harbor".to_owned(), region: None };
+        stream::iter([scope.quota("machines", Some(3), Some(10), Some(1), at)]).boxed()
+    }
+}
+```
+
+- `Price::from_rate` reads the unit of a price list. Its second argument says what the list means by `GB`
+- Implement [`PriceList`](../costs/README.md#03-prices) for a list with many products and select from it with `Estimate::new`
+- `estimate` prices machines from their offer. Override it once the company sells disks, snapshots, images or addresses by themselves

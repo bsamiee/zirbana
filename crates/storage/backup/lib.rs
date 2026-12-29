@@ -1,13 +1,17 @@
-#![feature(error_reporter)]
+#![feature(default_field_values, error_reporter)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod archives;
+mod journal;
 mod repository;
-pub mod stores;
+mod retention;
+mod stores;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use archives::{Archive, ArchiveFormat, Capture, Defect, Subject, Unread};
-pub use repository::{Repository, RepositoryError};
-pub use stores::{Hold, Objects, S3, Store};
+pub use archives::{Archive, Capture, Defect, Expiry, Listing, Subject, Unread};
+pub use journal::Extent;
+pub use repository::{Repository, RepositoryError, Versions};
+pub use retention::Pruned;
+pub use stores::{Hold, Store, objects::Objects};

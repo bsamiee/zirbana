@@ -1,21 +1,25 @@
-use core::{num::NonZero, pin::Pin};
+use core::pin::{Pin, pin};
+use core::{num::NonZero, time::Duration};
 use std::collections::{BTreeSet, HashMap};
 use std::{error::Report, io, path::Path};
 
-use bollard::container::LogOutput;
+use bollard::container::{AttachContainerResults, LogOutput};
+use bollard::errors::Error;
 use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, Network};
-use bollard::query_parameters::{CreateContainerOptions, ListNetworksOptions};
-use futures::{StreamExt, future};
+use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions, ListNetworksOptions};
+use futures::{Stream, StreamExt, future};
 use nonempty_collections::NEVec;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, Lines};
-use tokio_util::io::StreamReader;
+use tokio::time::sleep;
+use tokio_util::{io::StreamReader, task::AbortOnDropHandle};
 use validated::Validated;
 use zirbana_registry::sha256;
 
-use crate::containers::{id_of, labels, summary_id};
+use crate::client::{Docker, hosts::SYSTEM_SOCKET, joined, pauses, within};
+use crate::containers::{exec::Attached, health::NotReady, temporary::IMAGES};
+use crate::containers::{id_of, is_active, labels, summary_id};
 use crate::errors::{Conflict, ConflictOwner, DockerError, combine_failures};
 use crate::projects::{Label, Namespace, Project, filters, run_bounded};
-use crate::{client::Docker, client::hosts::SYSTEM_SOCKET, containers::exec::Attached, containers::health::NotReady, containers::temporary::IMAGES};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -45,40 +49,98 @@ impl Scope<'_> {
     }
 }
 
-#[derive(derive_more::Debug)]
+#[derive(Debug)]
+#[must_use]
 pub struct Reaper {
-    name: String,
-    #[debug(skip)]
-    input: Pin<Box<dyn AsyncWrite + Send>>,
-    #[debug(skip)]
-    answers: Lines<Pin<Box<dyn AsyncBufRead + Send>>>,
+    heartbeat: AbortOnDropHandle<Result<!, DockerError>>,
+    loss: Option<DockerError>,
 }
 
 impl Reaper {
-    async fn hold(&mut self, filters: [HashMap<String, Vec<String>>; 2]) -> Result<(), DockerError> {
-        for filter in filters {
-            self.input.write_all(format!("{}\n", serde_json::to_string(&filter)?).as_bytes()).await?;
-            self.input.flush().await?;
-            self.read_status().await?;
-        }
-        Ok(())
-    }
-
-    async fn read_status(&mut self) -> Result<(), DockerError> {
-        let unready = |reason| DockerError::NotReady { name: self.name.clone(), reason };
-        match self.answers.next_line().await?.map(|answer| answer.parse()) {
-            Some(Ok(0)) => Ok(()),
-            Some(Ok(status)) => Err(unready(NotReady::Failed { command: "curl".to_owned(), status, output: None })),
-            Some(Err(source)) => Err(DockerError::malformed(format!("answer of container {}", self.name), source)),
-            None => Err(unready(NotReady::Exited)),
-        }
-    }
-
-    pub async fn lost(&mut self) -> DockerError {
-        loop {
-            if let Err(lost) = self.read_status().await {
-                break lost;
+    pub async fn lost(&mut self) -> &DockerError {
+        match &mut self.loss {
+            Some(loss) => loss,
+            unknown => {
+                let Err(loss) = joined((&mut self.heartbeat).await).flatten();
+                unknown.insert(loss)
             }
+        }
+    }
+}
+
+struct Heartbeat {
+    docker: Docker,
+    container: String,
+    interval: Duration,
+}
+
+impl Heartbeat {
+    async fn keep(self, mut connection: Connection) -> Result<!, DockerError> {
+        loop {
+            sleep(self.interval).await;
+            connection = match within(self.interval, &self.container, connection.renew()).await {
+                Err(failure) if failure.is_disconnected() => {
+                    tracing::debug!(error = %Report::new(failure), "lost the connection to a reaper, connecting again");
+                    self.reconnect().await?
+                }
+                renewed => renewed?,
+            };
+        }
+    }
+
+    async fn reconnect(&self) -> Result<Connection, DockerError> {
+        let mut retry = pin!(pauses(self.interval));
+        loop {
+            let connecting = async {
+                self.docker.container(&self.container).await?.filter(is_active).ok_or_else(|| DockerError::missing(&self.container))?;
+                let AttachContainerResults { input, output } = self.docker.attach(&self.container, AttachContainerOptions { stdin: true, ..AttachContainerOptions::default() }).await?;
+                Connection::new(input, output).renew().await
+            };
+            match within(self.interval, &self.container, connecting).await {
+                Err(failure) if failure.is_disconnected() => tracing::debug!(error = %Report::new(failure), "could not connect to a reaper again yet"),
+                connected => break connected,
+            }
+            retry.next().await;
+        }
+    }
+}
+
+struct Connection {
+    input: Pin<Box<dyn AsyncWrite + Send>>,
+    answers: Lines<Pin<Box<dyn AsyncBufRead + Send>>>,
+}
+
+impl Connection {
+    fn new(input: Pin<Box<dyn AsyncWrite + Send>>, output: impl Stream<Item = Result<LogOutput, Error>> + Send + 'static) -> Self {
+        let frames = output.map(|frame| frame.map(LogOutput::into_bytes).map_err(io::Error::other));
+        let answers: Pin<Box<dyn AsyncBufRead + Send>> = Box::pin(StreamReader::new(frames));
+        Self { input, answers: answers.lines() }
+    }
+
+    async fn send(&mut self, line: &str) -> Result<Option<u32>, DockerError> {
+        self.input.write_all(format!("{line}\n").as_bytes()).await?;
+        self.input.flush().await?;
+        let answer = self.answers.next_line().await?;
+        answer.map(|status| status.parse()).transpose().map_err(|source| DockerError::malformed("answer of a reaper", source))
+    }
+
+    async fn register(mut self, name: &str, filters: [HashMap<String, Vec<String>>; 2]) -> Result<Self, DockerError> {
+        for filter in filters {
+            let reason = match self.send(&serde_json::to_string(&filter)?).await? {
+                Some(0) => continue,
+                Some(status) => NotReady::Failed { command: "curl".to_owned(), status, output: None },
+                None => NotReady::Exited,
+            };
+            return Err(DockerError::NotReady { name: name.to_owned(), reason });
+        }
+        Ok(self)
+    }
+
+    async fn renew(mut self) -> Result<Self, DockerError> {
+        match self.send("").await? {
+            Some(0) => Ok(self),
+            Some(_) => Err(DockerError::OwnerTimeout),
+            None => Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
         }
     }
 }
@@ -88,18 +150,19 @@ impl Reaper {
 // --- [REAPER]
 
 impl Docker {
-    pub async fn reaper(&self, scope: Scope<'_>) -> Result<Reaper, DockerError> {
+    pub async fn reaper(&self, scope: Scope<'_>, reconnection_timeout: Duration) -> Result<Reaper, DockerError> {
         let (host, standard) = (self.host().engine_socket(), Path::new(SYSTEM_SOCKET));
-        match self.start_reaper(host, scope).await {
+        let reconnection_timeout = reconnection_timeout.max(Duration::from_secs(1));
+        match self.start_reaper(host, scope, reconnection_timeout).await {
             Err(refused) if host != standard => {
                 tracing::info!(socket = %host.display(), error = %Report::new(refused), "no reaper runs behind this socket, so the engine's standard one is tried");
-                self.start_reaper(standard, scope).await
+                self.start_reaper(standard, scope, reconnection_timeout).await
             }
             started => started,
         }
     }
 
-    async fn start_reaper(&self, socket: &Path, scope: Scope<'_>) -> Result<Reaper, DockerError> {
+    async fn start_reaper(&self, socket: &Path, scope: Scope<'_>, reconnection_timeout: Duration) -> Result<Reaper, DockerError> {
         let name = scope.reaper_name()?;
         let labels = scope.namespace.keyed(Scope { session: scope.session.or(Some(&name)), ..scope }.labels()).collect();
         let image = self.acquire(&IMAGES.curl, None).await?.id.to_string();
@@ -108,16 +171,18 @@ impl Docker {
             image: Some(image),
             user: Some("0".to_owned()),
             entrypoint: Some(["sh", "-c", include_str!("reaper.sh")].map(str::to_owned).into()),
+            env: Some(vec![format!("RECONNECTION_TIMEOUT={:.3}", reconnection_timeout.as_secs_f64())]),
+            stdin_once: Some(false),
             labels: Some(labels),
             host_config: Some(HostConfig { network_mode: Some("none".to_owned()), mounts: Some(vec![socket]), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
         let Attached { id, input, output } = self.start_attached(CreateContainerOptions { name: Some(name.clone()), ..CreateContainerOptions::default() }, body).await?;
-        let frames = output.map(|frame| frame.map(LogOutput::into_bytes).map_err(io::Error::other));
-        let answers = (Box::pin(StreamReader::new(frames)) as Pin<Box<dyn AsyncBufRead + Send>>).lines();
-        let mut reaper = Reaper { name, input, answers };
-        match reaper.hold(scope.dependents_first()).await {
-            Ok(()) => Ok(reaper),
+        match Connection::new(input, output).register(&name, scope.dependents_first()).await {
+            Ok(connection) => {
+                let heartbeat = Heartbeat { docker: self.unfenced(), container: id, interval: reconnection_timeout / 5 };
+                Ok(Reaper { heartbeat: AbortOnDropHandle::new(tokio::spawn(heartbeat.keep(connection))), loss: None })
+            }
             Err(failure) => DockerError::cleaned(Err(failure), self.remove(&id).await),
         }
     }

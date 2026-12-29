@@ -8,6 +8,7 @@ pub mod supervision;
 cfg_select! {
     feature = "manager" => {
         mod errors;
+        mod files;
         mod launchd;
         mod logs;
         mod manager;
@@ -20,10 +21,11 @@ cfg_select! {
         mod systemd;
 
         pub use errors::ServiceError;
-        pub use logs::{LogEntry, LogStart, Severity};
+        pub use files::{File, FileChange};
+        pub use logs::{LogEntry, LogItem, LogQuery, LogSource, LogStart, Severity};
         pub use manager::{Control, Folders, InstalledService, ServiceManager};
         pub use schedule::{Schedule, Timing};
-        pub use service::{FileKind, Readiness, Service, ServiceId};
+        pub use service::{Activation, FileKind, Readiness, Service, ServiceId};
         pub use status::{ActiveState, Observation, ProcessState, ServiceStatus};
         pub use supervision::{Field, Manager};
         pub use systemd::EnvironmentUpdate;

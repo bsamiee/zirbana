@@ -9,9 +9,9 @@ use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use super::configuration::{Router, Routes, Tls, host_rule, normalize_hostname};
-use super::proxy::{Host, Proxy, poll_until};
-use super::runtime::{render_revision, revision_service, without_file_provider};
-use super::{Administration, RouteError};
+use super::runtime::without_provider;
+use super::startup::Startup;
+use super::{Administration, Host, Proxy, RouteError, poll_until};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -67,6 +67,8 @@ impl CertificateMetadata {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl<H: Host> Proxy<H> {
+    // --- [OBSERVATION]
+
     pub async fn certificates(&self, names: &BTreeSet<String>) -> Result<Option<BTreeMap<String, String>>, H::Error> {
         let certificates = self.certificate_metadata().await?;
         Ok(CertificateMetadata::covering(&certificates, names.iter().map(String::as_str), Timestamp::now()))
@@ -80,15 +82,25 @@ impl<H: Host> Proxy<H> {
 
     async fn certificate_metadata(&self) -> Result<Vec<CertificateMetadata>, H::Error> { self.get_json(&format!("certificates?per_page={}", i32::MAX)).await }
 
+    // --- [ORDERS]
+
+    pub async fn account(&self) -> Result<Option<Vec<u8>>, H::Error> {
+        let account = self.host.read(&self.account_path()).await?;
+        Ok(account.filter(|account| !account.trim_ascii().is_empty()))
+    }
+
+    pub(super) fn account_path(&self) -> String { format!("{}/{}", self.directory, Startup::CERTIFICATES) }
+
     pub async fn certify(&self, resolver: &str, names: &BTreeSet<String>, within: Duration) -> Result<BTreeMap<String, String>, H::Error> {
-        let file = format!("certificates-{}", hex::encode(Sha256::digest(names.iter().join(",").as_bytes())));
         let covered = match self.certificates(names).await? {
             Some(covered) => Ok(covered),
-            None => self.order(&file, resolver, names, within).await,
+            None => self.order(&order_file(names), resolver, names, within).await,
         };
-        let removed = self.host.write(&self.path(&file), None).await;
+        let removed = self.cancel_order(names).await;
         covered.and_then(|covered| removed.map(|()| covered))
     }
+
+    pub async fn cancel_order(&self, names: &BTreeSet<String>) -> Result<(), H::Error> { self.host.write(&BTreeMap::from([(self.path(&order_file(names)), None)])).await }
 
     async fn order(&self, file: &str, resolver: &str, names: &BTreeSet<String>, within: Duration) -> Result<BTreeMap<String, String>, H::Error> {
         let started = Instant::now();
@@ -110,18 +122,18 @@ impl<H: Host> Proxy<H> {
         });
         let order_names = order_routers.keys().cloned().collect::<BTreeSet<_>>();
         let responses = Routes { routers: response_routers, ..Routes::default() };
-        let challenge_configuration = render_revision(file, &responses, revision_service(&responses)?)?;
+        let challenge = BTreeMap::from([(self.path(file), responses.contents(file)?)]);
         let order_configuration = Routes { routers: iter::chain(order_routers, responses.routers).collect(), ..Routes::default() };
         loop {
-            let installed = self.install(file, &order_configuration, left()).await;
-            let challenge_only = self.host.write(&self.path(file), challenge_configuration.as_deref()).await;
-            installed.and(challenge_only)?;
+            let ordered = self.install([(file, &order_configuration)], left()).await;
+            let answering = self.host.write(&challenge).await;
+            ordered.and(answering)?;
             let next = (started.elapsed() * 4).clamp(shortest, longest);
             let wait = Some(next).filter(|next| *next + shortest <= left()).unwrap_or_else(left);
             match poll_until(wait, async || self.certificates(names).await, Option::is_some).await? {
                 Some(covered) => return Ok(covered),
                 None if left().is_zero() => {
-                    let reasons = self.logged_errors("routerName", |router| order_names.contains(without_file_provider(router))).await;
+                    let reasons = self.logged_errors("routerName", |router| order_names.contains(without_provider(router))).await;
                     return Err(RouteError::Uncertified { names: names.clone(), reasons }.into());
                 }
                 None => {}
@@ -129,6 +141,8 @@ impl<H: Host> Proxy<H> {
         }
     }
 }
+
+fn order_file(names: &BTreeSet<String>) -> String { format!("certificates-{}", hex::encode(Sha256::digest(names.iter().join(",").as_bytes()))) }
 
 fn challenge_routers(id: &str, names: &BTreeSet<String>, router: impl Fn(String) -> Router) -> BTreeMap<String, Router> {
     names.iter().map(|host| (format!("{id}_{host}"), router(host_rule(&normalize_hostname(host))))).collect()

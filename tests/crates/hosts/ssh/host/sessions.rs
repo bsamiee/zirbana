@@ -4,9 +4,9 @@ use std::{ffi::OsString, io::Cursor, process::Stdio, sync::Arc};
 use futures::future::join_all;
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use rstest::rstest;
+use russh::keys::agent::client::AgentClient;
 use russh::keys::ssh_key::certificate::{Builder, CertType};
 use russh::keys::{Algorithm, PrivateKey};
-use russh::{keys::agent::AgentIdentity, keys::agent::client::AgentClient};
 use rustix::process::Signal;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, BufReader, duplex, empty, repeat, sink};
@@ -37,7 +37,7 @@ async fn a_jump_host_supports_keys_certificates_and_agent_identities() -> Result
     let (container, jump) = Container::start().await?;
     let Auth::Key(login) = &container.options.auth else { return Err("the fixture signs in with a key".into()) };
     let random = || PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519);
-    let (authority, signed, folder) = (random()?, Arc::new(random()?), TempDir::new()?);
+    let (authority, signed, folder) = (random()?, random()?, TempDir::new()?);
     container.configure("TrustedUserCAKeys /etc/ssh/authority.pub", &authority.public_key().to_openssh()?)?;
     let mut certificate = Builder::new_with_random_nonce(&mut UnwrapErr(SysRng), signed.public_key().key_data().clone(), 0, u64::from(u32::MAX))?;
     certificate.cert_type(CertType::User)?.valid_principal("trial")?;
@@ -48,10 +48,8 @@ async fn a_jump_host_supports_keys_certificates_and_agent_identities() -> Result
     assert!(announced.next_line().await?.is_some(), "the agent listens once it names its socket");
     AgentClient::connect_uds(&socket).await?.add_identity(login, &[]).await?;
 
-    let identities = [Auth::Key(Arc::clone(login)), Auth::Certificate { key: signed, certificate: Arc::new(certificate.sign(&authority)?) }, Auth::Agent {
-        socket: Some(socket),
-        identity: Arc::new(AgentIdentity::PublicKey { key: login.public_key().clone(), comment: String::new() }),
-    }];
+    let certified = Auth::certificate(signed, &certificate.sign(&authority)?.to_openssh()?)?;
+    let identities = [Auth::Key(Arc::clone(login)), certified, Auth::agent(Some(&socket), None, DEADLINE).await?];
     let inner = ClientConfig { port: const { NonZero::new(22).unwrap() }, jump: Some(jump), ..container.options.clone() };
     let signed_in = join_all(identities.map(async |auth| Client::open(ClientConfig { auth, ..inner.clone() }).await?.exec(["id", "-un"], empty()).await))
         .await
@@ -60,6 +58,20 @@ async fn a_jump_host_supports_keys_certificates_and_agent_identities() -> Result
     assert_eq!(signed_in, [b"trial\n"; 3]);
     let stranger = Client::open(ClientConfig { auth: Auth::Key(Arc::new(random()?)), ..inner }).await;
     assert_matches!(stranger, Err(SshError::Login { user, .. }) if user == "trial");
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosts_behind_a_closed_jump_share_its_replacement() -> Result<(), Box<dyn Error>> {
+    const LOGINS: &[&str] = &["pgrep", "--count", "--full", r"^sshd-session: trial \[priv\]"];
+    let (container, jump) = Container::start().await?;
+    let inner = ClientConfig { port: const { NonZero::new(22).unwrap() }, jump: Some(jump.clone()), ..container.options.clone() };
+    jump.disconnect().await;
+    while container.exec(LOGINS).is_ok() {
+        sleep(Duration::from_millis(100)).await;
+    }
+    let opened = join_all([inner.clone(), inner].map(Client::open)).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+    assert_eq!((opened.len(), container.exec(LOGINS)?.as_str()), (2, "3"), "one connection to the jump host and one to each host behind it");
     Ok(())
 }
 
@@ -122,7 +134,7 @@ async fn closing_the_output_reader_stops_an_attached_command_with_sigpipe() -> R
 async fn disconnecting_a_group_stops_commands_on_extra_connections() -> Result<(), Box<dyn Error>> {
     let (container, _) = Container::start().await?;
     let group = ConnectionGroup::default();
-    let client = Client::open(ClientConfig { max_sessions: NonZero::<usize>::MIN, group: Some(group.clone()), ..container.options.clone() }).await?;
+    let client = group.open(ClientConfig { max_sessions: NonZero::<usize>::MIN, ..container.options.clone() }).await?;
     let held = client.hold(["sleep", "60"]).await?;
     timeout(DEADLINE, wait_for_sleep(&container)).await?;
     drop((held, client));
@@ -149,8 +161,8 @@ async fn losing_the_connection_before_eof_reports_a_missing_exit_status() -> Res
 #[tokio::test]
 async fn a_silent_host_cannot_block_uploads_or_disconnect_indefinitely() -> Result<(), Box<dyn Error>> {
     let (container, _) = Container::start().await?;
-    let watched = Client::open(ClientConfig { keepalive: Some((Duration::from_millis(500), const { NonZero::new(2).unwrap() })), ..container.options.clone() }).await?;
-    let silent = Client::open(ClientConfig { timeout: Some(Duration::from_secs(1)), ..container.options.clone() }).await?;
+    let watched = Client::open(ClientConfig { keepalive: Some(Duration::from_millis(500)), ..container.options.clone() }).await?;
+    let silent = Client::open(ClientConfig { timeout: Duration::from_secs(1), ..container.options.clone() }).await?;
     container.pause()?;
     let work = async {
         let uploaded = watched.exec(["sh", "-c", "cat >/dev/null"], repeat(0)).await;

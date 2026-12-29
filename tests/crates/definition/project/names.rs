@@ -9,12 +9,13 @@ use zirbana::container::ImageReference;
 use zirbana::daemon::{Program, WorkingDirectory};
 use zirbana::errors::{InvalidValue, Site};
 use zirbana::machine::{Certificate, Cipher, Compression, HostKeyAlgorithm, KeyExchange, Mac, PublicKey};
-use zirbana::names::{ContainerVariable, Domain, Endpoint, Folder, Host, HttpsEndpoint, Key, Name, Platform, Threshold, UserName, VariableName};
+use zirbana::names::{ContainerVariable, Domain, Endpoint, Folder, Host, HttpsEndpoint, Key, Name, Platform, UserName, VariableName};
 use zirbana::project::DocumentError;
 use zirbana::provider::github::{Branch, CronExpression, Repository};
 use zirbana::provider::{DatabaseUrl, ProviderName};
 use zirbana::quantities::{Days, Duration, Interval, Size};
-use zirbana::reference::{Address, Id, Kind, ProcessReference, RecordedAddress, ZoneId};
+use zirbana::reference::{Address, Id, Kind, ProcessReference, Producer, RecordedAddress, ZoneId};
+use zirbana::resource::Copies;
 use zirbana::resource::bucket::WebOrigin;
 use zirbana::resource::postgres::{ExtensionName, ExtensionVersion};
 use zirbana::route::{Email, RoutePath};
@@ -117,11 +118,6 @@ fn invalid_part<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { 
     &["https://shop.example.com", "http://localhost:5173", "http://[::1]:8080"],
     &["*", "https://*.example.com", "https://shop.example.com/", "https://shop.example.com:443", "https://Shop.example.com", "shop.example.com", "ftp://shop.example.com", "null"]
 )]
-#[case::threshold(
-    canonical::<Threshold>,
-    &["disk=above:0.9:10m:3m", "load=below:-1:1h 30m:3m", "heartbeat=absent:5m"],
-    &["=absent:5m", "disk=near:0.9:10m:3m", "disk=above:0.9:10m", "disk=above:0.9:10:3m", "disk=above:0.9:10x:3m", "heartbeat=absent:0.9:5m", "heartbeat=absent:0s"]
-)]
 #[case::zone(canonical::<ZoneId>, &["zone:2.0.192.in-addr.arpa", "zone:7box"], &["example.com", "zone:192.0.2.1", "zone:7"])]
 #[case::environment(canonical::<Id<{ Kind::Environment }>>, &["environment:pg"], &["environment:local", "production", "machine:web"])]
 #[case::app(canonical::<Id<{ Kind::App }>>, &["app:local", "app:pg"], &["app:shop/process:web"])]
@@ -129,15 +125,15 @@ fn invalid_part<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { 
 #[case::address(canonical::<Address>, &["app:shop/runtime"], &["app", "shop", "release:x", "/app:shop", "app:shop/web", "app:shop/databse:db", "app:shop/24", "bucket:a-b_c"])]
 #[case::recorded_address(
     canonical::<RecordedAddress>,
-    &["studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8", "studio/production/network:main/subnet:10.0.1.0/24@67e55044-10b1-426f-9247-bb680e5fe0c8"],
+    &["studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8", "studio/production/network:main/subnet:10.0.1.0/24", "studio/production/app:shop"],
     &[
         "app:shop/database:db",
-        "studio/production/app:shop",
         "studio/production@67e55044-10b1-426f-9247-bb680e5fe0c8",
         "studio/local/app:shop@67e55044-10b1-426f-9247-bb680e5fe0c8",
         "studio/production/app:shop@latest"
     ]
 )]
+#[case::producer(canonical::<Producer>, &["app:shop/database:db", "machine:web", "studio/production/machine:web"], &["studio/production", "studio/machine:web", "shop"])]
 #[case::duration(canonical::<Duration>, &["1h 30m", "175307616h"], &["0s", "-5s", "1mo", "1s 1ns", "175307616h 1s"])]
 #[case::days(canonical::<Days>, &["7d", "65535d"], &["0d", "36h", "1d 1ms", "3000000000d"])]
 #[case::interval(canonical::<Interval>, &["1m", "45m", "7h", "84h", "168h"], &["36h", "48h", "7m", "61m", "90s", "14d", "1h 1ms"])]
@@ -261,4 +257,20 @@ fn moving_an_address_preserves_descendant_segments(
     prop_assert_eq!((parent.contains(&address), address.contains(&parent)), (true, below.is_empty()));
     prop_assert_eq!(address.moved(&parent, &target.join("/").parse::<Address>()?), Some(join(&target, &below).parse::<Address>()?));
     prop_assert_eq!(join(&above, &["runtime"]).parse::<Address>()?.parent(), Some(parent));
+}
+
+// --- [PATTERNS]
+
+#[rstest]
+#[case::whole_name("cart", &["cart"], &["carts", "a cart", ""])]
+#[case::beginning("session:*", &["session:", "session:7", "session:a*b"], &["session", "a session:7"])]
+#[case::both_ends("*mail*", &["mail", "e-mail:7"], &["mai", "ma-il"])]
+#[case::parts_that_overlap("ab*ba", &["abba", "ab-ba"], &["aba", "ab"])]
+#[case::parts_in_order("a*b*c*d", &["abcd", "a-c-b-b-c-d"], &["a-c-b-d", "abc"])]
+#[case::characters_of_other_patterns("[a-z]?", &["[a-z]?"], &["ab", "b?"])]
+fn a_pattern_omits_the_names_its_star_can_complete(#[case] pattern: &str, #[case] omitted: &[&str], #[case] copied: &[&str]) -> Result<(), InvalidValue> {
+    let copies = Copies { omit: [pattern.parse()?].into() };
+    let names = omitted.iter().chain(copied).filter(|name| copies.omits(name.as_bytes())).copied().collect::<Vec<_>>();
+    assert_eq!(names, omitted, "names `{pattern}` omits");
+    Ok(())
 }

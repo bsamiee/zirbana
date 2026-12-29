@@ -2,7 +2,8 @@ import { once } from 'node:events';
 import { createServer, type IncomingMessage } from 'node:http';
 import { text } from 'node:stream/consumers';
 import postgres from 'postgres';
-import { getDb, queries } from './zirbana/resources.ts';
+import { queries } from './zirbana/queries.ts';
+import { getDb } from './zirbana/resources.ts';
 
 // --- [VALUES] --------------------------------------------------------------------------
 

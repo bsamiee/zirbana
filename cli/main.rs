@@ -1,3 +1,5 @@
+#![feature(nonpoison_mutex, sync_nonpoison)]
+
 use std::process::ExitCode;
 
 use clap::CommandFactory;
@@ -8,6 +10,7 @@ use clap_complete::CompleteEnv;
 mod arguments;
 mod commands;
 mod errors;
+mod output;
 
 // --- [ENTRY_POINTS] --------------------------------------------------------------------
 

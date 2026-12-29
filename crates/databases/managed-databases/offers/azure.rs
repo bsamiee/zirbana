@@ -1,10 +1,12 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use bytesize::MIB;
 use futures::{TryStreamExt, future::join};
 use serde::Deserialize;
 use zirbana_accounts::azure::{ResourceType, Subscription};
 use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
-use zirbana_costs::prices::azure::on_demand;
+use zirbana_costs::prices::{Estimate, Price, PriceList, Product, Query};
 
 use super::{Catalog, Offer, Restriction, Terms};
 
@@ -37,9 +39,9 @@ struct Capability {
 impl Catalog for Subscription {
     async fn lookup(&self, terms: &Terms<'_>) -> Result<Option<Offer>, ProviderError> {
         let (region, size) = (self.region()?, terms.size);
-        let (locations, listing) = join(capabilities(self, region), on_demand("Azure Database for PostgreSQL", region, None, terms.at)).await;
+        let query = Query { service: "Azure Database for PostgreSQL", region: Some(region), .. };
+        let (locations, products) = join(capabilities(self, region), self.client.products(query, terms.at)).await;
         Ok(offering(&locations?, size, terms.tier).map(|(location, edition, sku)| {
-            let (prices, price_warnings) = listing.quote(size, |product| [size, size.trim_start_matches("Standard_")].into_iter().any(|name| product.has("armSkuName", name)));
             let is_restricted = location.supported_features.iter().any(|feature| matches!(feature.name.as_str(), "Restricted" | "OfferRestricted") && feature.status.as_deref() == Some("Enabled"));
             let restriction = is_restricted.then(|| location.reason.clone().unwrap_or_else(|| format!("Subscription restricted in {region}")));
             Offer {
@@ -50,8 +52,7 @@ impl Catalog for Subscription {
                 high_availability: sku.supported_ha_mode.as_ref().map(|modes| !modes.is_empty()),
                 memory_bytes: sku.supported_memory_per_vcore_mb.zip(sku.v_cores).and_then(|(mebibytes, cores)| mebibytes.checked_mul(MIB)?.checked_mul(cores.into())),
                 vcpus: sku.v_cores,
-                prices,
-                price_warnings,
+                estimate: estimate(size, sku.v_cores, &products),
                 restrictions: restriction.map(|reason| Restriction::Restricted { reason }).into_iter().collect(),
                 ..
             }
@@ -59,7 +60,18 @@ impl Catalog for Subscription {
     }
 }
 
-fn available(listed: &[Capability]) -> impl Iterator<Item = &Capability> { listed.iter().filter(|capability| matches!(capability.status.as_deref(), None | Some("Available" | "Default"))) }
+fn estimate(size: &str, cores: Option<u32>, products: &Result<Arc<[Product]>, ProviderError>) -> Estimate {
+    let shape = size.trim_start_matches("Standard_");
+    let whole = Estimate::new(size, products, |product| product.has("armSkuName", size) || product.has("armSkuName", shape));
+    let Some(cores) = cores.filter(|_| whole.prices.is_empty()) else { return whole };
+    let series = shape.split_once('_').map_or_else(|| shape.to_owned(), |(family, version)| format!("{}{version}", family.replace(|letter: char| letter.is_ascii_digit(), "")));
+    let is_of_series = |product: &Product| product.attribute("productName").is_some_and(|name| name.split(' ').any(|word| word.eq_ignore_ascii_case(&series)));
+    let core = Estimate::new(size, products, |product| product.has("skuName", "1 vCore") && is_of_series(product));
+    let prices = core.prices.into_iter().filter_map(|price| Some(Price { amount: price.amount.checked_mul(cores.into())?, ..price }));
+    Estimate { prices: prices.collect(), ..core }
+}
+
+fn available(capabilities: &[Capability]) -> impl Iterator<Item = &Capability> { capabilities.iter().filter(|capability| matches!(capability.status.as_deref(), None | Some("Available" | "Default"))) }
 
 fn offering<'locations>(locations: &'locations [Capability], size: &str, tier: Option<&str>) -> Option<(&'locations Capability, &'locations Capability, &'locations Capability)> {
     available(locations).find_map(|location| {
@@ -71,9 +83,12 @@ fn offering<'locations>(locations: &'locations [Capability], size: &str, tier: O
     })
 }
 
-async fn capabilities(subscription: &Subscription, region: &str) -> Result<Vec<Capability>, ProviderError> {
-    let url = subscription.resource_url(["providers", SERVERS.namespace, "locations", region, "capabilities"], SERVERS.version)?;
-    subscription.client.list(url).try_collect().await
+async fn capabilities(subscription: &Subscription, region: &str) -> Result<Arc<[Capability]>, ProviderError> {
+    let read = async || {
+        let url = subscription.resource_url(["providers", SERVERS.namespace, "locations", region, "capabilities"], SERVERS.version)?;
+        subscription.client.list::<Capability>(url).try_collect::<Vec<_>>().await.map(Arc::from)
+    };
+    subscription.client.cache.get(&format!("{}/{region}", subscription.id), read).await
 }
 
 pub(crate) async fn sku_settings(subscription: &Subscription, region: &str, size: &str, standby: Option<bool>) -> Result<(String, Option<&'static str>), ProviderError> {
@@ -85,7 +100,7 @@ pub(crate) async fn sku_settings(subscription: &Subscription, region: &str, size
         Some(true) => Some(
             ["ZoneRedundant", "SameZone"]
                 .into_iter()
-                .find(|mode| sku.supported_ha_mode.iter().flatten().any(|offered| offered == *mode))
+                .find(|mode| sku.supported_ha_mode.iter().flatten().any(|supported| supported == *mode))
                 .ok_or_else(|| Provider::Azure.refuse(size, Refusal::Unsupported("the size lists no standby mode")))?,
         ),
     };

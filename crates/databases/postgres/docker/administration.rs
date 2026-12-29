@@ -1,14 +1,14 @@
 use itertools::Itertools;
 use secrecy::{ExposeSecret, SecretString};
-use zirbana_docker::containers::files::{Upload, UploadChange};
+use zirbana_docker::containers::files::{FileUpdate, Upload, UploadChange};
 
 use super::containers::{ADMINISTRATOR_FILE, PASSWORD_FILE, upload};
-use crate::connection::{Endpoints, Server, execute, identifier};
 use crate::databases::Claim;
 use crate::errors::PostgresError;
 use crate::installation::{ADMINISTRATOR, MAX_IDENTIFIER_LENGTH};
 use crate::ownership::{ClusterCatalog, unowned};
-use crate::roles::login;
+use crate::roles::login_statement;
+use crate::server::{Server, execute, identifier};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -23,15 +23,15 @@ pub(super) fn bootstrap(active: (&str, &SecretString), former: Option<(&str, &Se
 
 fn administrator(verb: &str, role: &str, password: &SecretString, owner: &str) -> String {
     let name = identifier(role);
-    format!("{}; ALTER ROLE {name} SUPERUSER; ALTER ROLE {name} SET role TO {ADMINISTRATOR}", login(verb, role, password, owner))
+    format!("{}; ALTER ROLE {name} SUPERUSER; ALTER ROLE {name} SET role TO {ADMINISTRATOR}", login_statement(verb, role, password, owner))
 }
 
 impl Server<'_> {
     pub async fn issue_administrator(&self, (role, password): (&str, &SecretString)) -> Result<(), PostgresError> {
-        let prior = self.endpoints;
+        let prior = self.administrator;
         let representable = role.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') && !password.expose_secret().contains(['\n', '\r', '\0']);
-        let distinct = role != prior.administrator && !role.is_empty() && role.len() <= MAX_IDENTIFIER_LENGTH;
-        (distinct && (prior.pooler.is_none() || representable)).ok_or_else(|| PostgresError::refused(role, "must be a different login representable by the service configuration"))?;
+        let distinct = role != prior.user && !role.is_empty() && role.len() <= MAX_IDENTIFIER_LENGTH;
+        (distinct && (self.hosting.pooler().is_none() || representable)).ok_or_else(|| PostgresError::refused(role, "must be a different login representable by the service configuration"))?;
         self.with_cluster(prior.database, None, async |connection| {
             let cluster = ClusterCatalog::read(connection, true, (&[], &[role])).await?;
             let verb = match cluster.roles.get(role) {
@@ -42,14 +42,14 @@ impl Server<'_> {
             Ok(execute(connection, administrator(verb, role, password, self.owner)).await?)
         })
         .await?;
-        let next = Endpoints { administrator: role, password, ..prior };
-        Server { endpoints: next, ..*self }.with_cluster(next.database, None, async |_| Ok(())).await?;
-        self.pooler_administration(next, Some(prior)).await
+        let next = Server { administrator: self.login(role, password, prior.database), ..*self };
+        next.with_cluster(prior.database, None, async |_| Ok(())).await?;
+        next.pooler_administration(Some(self)).await
     }
 
     pub async fn retire_administrator(&self, former: &str) -> Result<(), PostgresError> {
-        let active = self.endpoints;
-        (former != active.administrator).ok_or_else(|| PostgresError::refused(former, "is the current administrator"))?;
+        let active = self.administrator;
+        (former != active.user).ok_or_else(|| PostgresError::refused(former, "is the current administrator"))?;
         self.with_cluster(active.database, None, async |connection| {
             let cluster = ClusterCatalog::read(connection, true, (&[], &[former])).await?;
             match cluster.roles.get(former) {
@@ -62,29 +62,28 @@ impl Server<'_> {
             }
         })
         .await?;
-        self.pooler_administration(active, None).await?;
+        self.pooler_administration(None).await?;
         match former {
             ADMINISTRATOR => self.with_cluster(active.database, None, async |connection| self.disconnect_role(connection, former).await).await?,
             _ => self.remove_login(former).await?,
         }
-        if let Some(container) = active.container {
-            for file in bootstrap((active.administrator, active.password), None, self.owner) {
-                container.docker.replace_file(&container.project.namespace, &container.primary_name(), file).await?;
-            }
+        if let Some(container) = self.hosting.container() {
+            let update = FileUpdate { uploads: bootstrap((active.user, active.password), None, self.owner).into(), .. };
+            container.docker.update_files(&container.project.namespace, &container.primary_name(), &update).await?;
         }
         Ok(())
     }
 
-    async fn pooler_administration(&self, next: Endpoints<'_>, former: Option<Endpoints<'_>>) -> Result<(), PostgresError> {
-        if next.pooler.is_none() {
+    async fn pooler_administration(&self, former: Option<&Self>) -> Result<(), PostgresError> {
+        if self.hosting.pooler().is_none() {
             return Ok(());
         }
         let container = self.container()?;
         let (docker, pooler) = (container.docker, container.pooler_name());
-        for file in container.pooler_files((next.administrator, next.password), former.map(|held| (held.administrator, held.password))) {
-            docker.replace_file(&container.project.namespace, &pooler, file).await?;
-        }
-        former.unwrap_or(next).with_pooler(async |connection| Ok(execute(connection, "RELOAD".to_owned()).await?)).await?;
-        next.with_pooler(async |_| Ok(())).await.map(drop)
+        let credentials = |server: &Self| (server.administrator.user, server.administrator.password);
+        let files = container.pooler_files(credentials(self), former.map(credentials));
+        docker.update_files(&container.project.namespace, &pooler, &FileUpdate { uploads: files.into(), .. }).await?;
+        former.unwrap_or(self).with_pooler(async |connection| Ok(execute(connection, "RELOAD".to_owned()).await?)).await?;
+        self.with_pooler(async |_| Ok(())).await.map(drop)
     }
 }

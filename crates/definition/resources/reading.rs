@@ -29,24 +29,61 @@ macro_rules! record {
     )*};
 }
 
-#[derive(Debug)]
-pub struct Resource<T> {
-    app: &'static str,
-    variable: &'static str,
-    value: PhantomData<fn() -> T>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+    pub key: &'static str,
+    pub declaration: &'static str,
+    pub local: Option<&'static str>,
 }
 
-impl<T: Value> Resource<T> {
+#[derive(Debug)]
+pub struct Resource<T> {
+    pub(crate) app: &'static str,
+    pub(crate) variable: &'static str,
+    pub(crate) request: Option<Request>,
+    pub(crate) value: PhantomData<fn() -> T>,
+}
+
+impl<T> Clone for Resource<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for Resource<T> {}
+
+impl<T> Resource<T> {
     #[must_use]
     pub const fn new(app: &'static str, variable: &'static str) -> Self {
         Self {
             app,
             variable,
+            request: None,
             value: PhantomData,
         }
     }
 
-    pub fn read(&self) -> Result<T, Unset> {
+    #[must_use]
+    pub const fn with_request(self, request: Request) -> Self {
+        Self {
+            request: Some(request),
+            ..self
+        }
+    }
+
+    #[must_use]
+    pub const fn variable(self) -> &'static str {
+        self.variable
+    }
+
+    #[must_use]
+    pub const fn request(self) -> Option<Request> {
+        self.request
+    }
+}
+
+impl<T: Value> Resource<T> {
+    pub fn read(self) -> Result<T, Unset> {
         self.read_from(|name| env::var_os(name))
             .map_err(|error| Unset {
                 is_environment: true,
@@ -55,7 +92,7 @@ impl<T: Value> Resource<T> {
     }
 
     pub fn read_from<S: Into<OsString>>(
-        &self,
+        self,
         mut source: impl FnMut(&str) -> Option<S>,
     ) -> Result<T, Unset> {
         let mut variables = Variables {
@@ -211,6 +248,42 @@ impl Value for Secret {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseUrl(Secret);
+
+impl<T: Into<String>> From<T> for DatabaseUrl {
+    fn from(url: T) -> Self {
+        const PUBLIC_ROOTS: &str = "sslrootcert=system";
+        let url = url.into();
+        let parameters = url
+            .split_once('?')
+            .map(|(address, query)| (address, query.split('&')));
+        let verified =
+            parameters.filter(|(_, stated)| stated.clone().any(|name| name == PUBLIC_ROOTS));
+        let verified = verified.map(|(address, stated)| {
+            let others =
+                stated.filter(|name| *name != PUBLIC_ROOTS && !name.starts_with("sslmode="));
+            let parameters = others.chain(["sslmode=verify-full"]).collect::<Vec<_>>();
+            format!("{address}?{}", parameters.join("&"))
+        });
+        Self(verified.unwrap_or(url).into())
+    }
+}
+
+impl Deref for DatabaseUrl {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Value for DatabaseUrl {
+    fn read(variables: &mut Variables<'_>) -> Option<Self> {
+        String::read(variables).map(Self::from)
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Value for String {
@@ -220,6 +293,24 @@ impl Value for String {
             Some(Err(_)) => variables.reject(Reason::NotUnicode),
             None => variables.reject(Reason::Missing),
         }
+    }
+}
+
+impl<T: Value> Value for Option<T> {
+    fn read(variables: &mut Variables<'_>) -> Option<Self> {
+        let Some(text) = (variables.source)(&variables.name) else {
+            return Some(None);
+        };
+        let mut present = Some(text);
+        let mut own = Variables {
+            source: &mut |_| present.take(),
+            name: Cow::Borrowed(&variables.name),
+            faults: Vec::new(),
+        };
+        let value = T::read(&mut own);
+        let faults = own.faults;
+        variables.faults.extend(faults);
+        value.map(Some)
     }
 }
 

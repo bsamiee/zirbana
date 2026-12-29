@@ -56,7 +56,7 @@ Each company must be able to develop, deploy, operate and recover its entire wor
 
 Developers use Docker on Linux or in a Linux virtual machine on an Apple silicon Mac. Deployment targets include Linux machines, clusters and hosted services in accounts the team owns. Windows and alternative local container engines are outside scope.
 
-Teams supply their application code and framework. The goal is to support TypeScript, Python, C# and Rust for definitions, app access, workers, fixtures and automation. The CLI currently evaluates [definitions](SHAPE.md#01-definition) in TypeScript and Python. Rust programs can [deploy a document directly](ARCHITECTURE.md#012-definitions). Other programs read connection values from environment variables.
+Teams supply their application code and framework. The goal is to support TypeScript, Python, C# and Rust for definitions, app access, workers, fixtures and automation. The CLI currently evaluates [definitions](SHAPE.md#01-definition) in TypeScript, Python, C# and Rust. Rust programs can [deploy a document directly](ARCHITECTURE.md#012-definitions). Other programs read connection values from environment variables.
 
 Developers and delivery runners must be able to [install private artifacts](../README.md#01-start) without a Zirbana checkout or public package release. Local work needs no Zirbana account. External services use the team's own accounts.
 

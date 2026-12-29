@@ -10,8 +10,8 @@ use serde::Serialize;
 
 use crate::app::App;
 use crate::app::process::Http;
-use crate::environment::{Environment, Scope, divided};
-use crate::errors::{InvalidValue, Refusal, Site, contested, grouped, prefixed, repeated};
+use crate::environment::{Environment, Scope};
+use crate::errors::{InvalidValue, Refusal, Site, contested, divided, grouped, prefixed, repeated};
 use crate::names::{Domain, HttpsEndpoint, text};
 use crate::provider::{DnsZone, cloudflare};
 use crate::quantities::Duration;

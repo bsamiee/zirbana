@@ -73,50 +73,59 @@ create or replace function jobs.preferred_version(queue text, group_name text, p
 $$;
 
 create or replace function jobs.is_ready_for(waiting jobs.job, version text) returns boolean language sql stable as $$
-    select (waiting.ordering_key is null or not exists (
-                select from jobs.job e where e.queue = waiting.queue and e.stream_group = waiting.stream_group and e.ordering_key = waiting.ordering_key
-                    and e.finished_at is null and e.stream_position < waiting.stream_position))
+    select (waiting.ordering_key is null or waiting.delivery is not null
+            or not exists (select from jobs.job e where e.queue = waiting.queue and e.stream_group = waiting.stream_group and e.ordering_key = waiting.ordering_key
+                               and e.finished_at is null and e.stream_position < waiting.stream_position)
+           and not exists (select from jobs.job e where e.queue = waiting.queue and e.stream_group = waiting.stream_group and e.ordering_key = waiting.ordering_key and e.delivery is not null))
        and case when waiting.routed then waiting.run_version = is_ready_for.version
                 else jobs.preferred_version(waiting.queue, waiting.stream_group, waiting.run_version) is not distinct from is_ready_for.version end
 $$;
 
 create or replace function jobs.pending_effects(id uuid) returns setof jobs.workflow_step language sql stable as $$
-    select s.* from jobs.workflow_step s where s.job = pending_effects.id and s.external and s.result is null
+    select s.* from jobs.workflow_step s where s.job = pending_effects.id and s.kind = 'effect' and s.result is null
 $$;
 
-create or replace function jobs.retained_dead(id uuid, outcome jobs.job_outcome, finished_at timestamptz, released_at timestamptz, retention interval) returns boolean language sql stable as $$
-    select outcome >= 'failed' and (released_at is null or finished_at > statement_timestamp() - retention)
-        or exists (select from jobs.pending_effects(id))
+create or replace function jobs.is_unresolved(finished jobs.job) returns boolean language sql immutable as $$
+    select finished.has_pending_effects or finished.outcome >= 'failed' and finished.dead_letter_released_at is null
+$$;
+
+create or replace function jobs.is_expired(finished jobs.job, held jobs.queue) returns boolean language sql stable as $$
+    select not jobs.is_unresolved(finished) and finished.finished_at <= statement_timestamp() - case when held.stream then interval '1 minute' else held.retention end
+       and (finished.outcome < 'failed' or finished.finished_at <= statement_timestamp() - held.retention)
+$$;
+
+create or replace function jobs.is_dead_letter(finished jobs.job, held jobs.queue) returns boolean language sql stable as $$
+    select (finished.has_pending_effects or finished.outcome >= 'failed') and not jobs.is_expired(finished, held)
 $$;
 
 create or replace function jobs.has_work(held jobs.queue) returns boolean language sql stable as $$
     select exists (
         select from jobs.job j where j.queue = held.name and j.finished_at is null
-        union all select from jobs.job j where j.queue = held.name and j.outcome >= 'cancelled' and jobs.retained_dead(j.id, j.outcome, j.finished_at, j.dead_letter_released_at, held.retention)
+        union all select from jobs.job j where j.queue = held.name and jobs.is_dead_letter(j, held)
         union all select from jobs.stream_buffer b where b.stream = held.name
         union all select from jobs.stream_partition p join jobs.stream s on s.name = p.stream where p.stream = held.name and p.first_position < s.next_position)
 $$;
 
 create or replace function jobs.holds_records(held jobs.queue) returns boolean language sql stable as $$
     select held.pruned_through > held.receipts_pruned_through or jobs.has_work(held) or exists (
-        select from jobs.job j where j.queue = held.name and j.outcome >= 'failed'
+        select from jobs.job j where j.queue = held.name and (j.has_pending_effects or j.outcome >= 'failed')
         union all select from jobs.signal s where s.queue = held.name
         union all select from jobs.outbox o where o.queue = held.name
         union all select from jobs.inbox r where r.queue = held.name
         union all select from jobs.key_claim c where c.queue = held.name and c.expires_at > statement_timestamp()
-        union all select from jobs.job j where j.queue = held.name and j.outcome < 'failed' and not held.retired
+        union all select from jobs.job j where j.queue = held.name and j.finished_at is not null and not jobs.is_unresolved(j) and not held.retired
         union all select from jobs.schedule s where s.queue = held.name and not held.retired
         union all select from jobs.stream s where s.name = held.name and s.next_position > 0 and not held.retired
         union all select from jobs.consumer_group g where g.stream = held.name and not held.retired)
 $$;
 
-create or replace function jobs.queues(wanted text default null) returns json language sql stable as $$
+create or replace function jobs.queues(wanted text default null) returns json language sql stable set enable_seqscan = off as $$
     select coalesce(json_object_agg(q.name, json_build_object(
                'name', q.name, 'address', q.address, 'senders', q.senders, 'app', q.remote_app, 'database', q.remote_database, 'is_stream', q.stream, 'route', q.route,
                'retention', (extract(epoch from q.retention) * 1000000)::bigint || 'us', 'stream', to_json(s), 'is_retired', q.retired, 'contents', array(
                    select c.contents from (values
                        ('work', jobs.has_work(q)), ('records', jobs.holds_records(q)),
-                       ('expiring', exists (select from jobs.job j where j.queue = q.name and j.outcome < 'failed' union all select from jobs.job j where j.queue = q.name and j.outcome >= 'failed'
+                       ('expiring', exists (select from jobs.job j where j.queue = q.name and j.finished_at is not null and not jobs.is_unresolved(j)
                                             union all select from jobs.signal g where g.queue = q.name
                                             union all select from jobs.key_claim c where c.queue = q.name and c.expires_at > statement_timestamp())),
                        ('undelivered', exists (select from jobs.outbox o where o.queue = q.name and o.acknowledged_at is null and o.conflicted_at is null))
@@ -160,7 +169,14 @@ begin
     insert into jobs.stream (name, partition_size, max_bytes)
         select given.name, (given.stream->>'partition_size')::bigint, (given.stream->>'max_bytes')::bigint where given.stream is not null
         on conflict (name) do update set partition_size = excluded.partition_size, max_bytes = excluded.max_bytes;
-    perform jobs.notify_workers('');
+    perform jobs.notify_workers('') from jobs.queue q where q.name = given.name and q is distinct from held;
+end $$;
+
+create or replace function jobs.declare_queues(definitions jsonb) returns json language plpgsql as $$
+begin
+    perform jobs.retire(q.name) from jobs.queue q where not q.retired and not exists (select from jsonb_array_elements(definitions) d where d->>'name' = q.name);
+    perform jobs.define_queue(d) from jsonb_array_elements(definitions) d;
+    return jobs.queues();
 end $$;
 
 create or replace function jobs.pause(queue text, paused boolean default true) returns boolean language sql as $$

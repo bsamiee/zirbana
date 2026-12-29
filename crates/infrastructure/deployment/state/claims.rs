@@ -1,6 +1,8 @@
 use core::error::Error;
 use core::fmt::Display;
+use core::{future::ready, pin::pin};
 use std::collections::{BTreeMap, BTreeSet};
+use std::error::Report;
 use std::sync::nonpoison::Mutex;
 use std::sync::{Arc, OnceLock};
 
@@ -14,6 +16,7 @@ use zirbana::errors::grouped;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::{Document, Renames};
+use zirbana::provider;
 use zirbana::reference::{Address, Kind, LOCAL, Segment};
 use zirbana_docker::Docker;
 use zirbana_provisioning::execution::Ledger;
@@ -26,9 +29,9 @@ use crate::DeploymentError;
 use crate::accounts::credentials::{ROOT_KEY, Secret};
 use crate::accounts::{AccountError, Secrets};
 use crate::application::task::{Purpose, TaskRun};
-use crate::host::paths::{Directory, EngineHome, Location};
-use crate::host::{Host, Run, released};
-use crate::ownership::checkout;
+use crate::host::ownership::checkout;
+use crate::host::paths::{EngineHome, Location};
+use crate::host::{Host, Run};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -91,6 +94,8 @@ impl ClaimStore {
 
     pub(crate) fn previews(&self) -> Self { Self { environments: self.environments.partition(".previews"), renames: Arc::default() } }
 
+    pub(crate) fn preview_index(&self) -> Environment { self.environments.partition(".preview-index") }
+
     fn over(store: Arc<dyn Store>, backend: &Name, key: Option<StateKey>) -> Self {
         Self { environments: Environment { store, root: Path::from(backend.as_ref()), key: key.map(Arc::new), .. }, renames: Arc::default() }
     }
@@ -121,12 +126,12 @@ impl ClaimStore {
                 crate::errors::both(state_key(held, store), login).map(|(key, ())| key)
             })
             .transpose()?;
-        Ok(Self::over(stored(document, host, held).await?, &document.backend, key).renaming(document))
+        Ok(Self::over(stored(document.state.as_ref(), host, held).await?, &document.backend, key).renaming(document))
     }
 
     pub(crate) async fn unread(document: &Document, host: &Host, environment: Option<&zirbana::environment::Environment>) -> Result<Self, DeploymentError> {
         let held = OptionFuture::from(document.state.as_ref().map(|_| Secrets::state(document, environment, host))).await.transpose()?.unwrap_or_default();
-        Ok(Self::over(stored(document, host, &held).await?, &document.backend, None))
+        Ok(Self::over(stored(document.state.as_ref(), host, &held).await?, &document.backend, None))
     }
 
     #[must_use]
@@ -149,8 +154,10 @@ impl ClaimStore {
         Ok(Observation { snapshot, holders: claims.into_iter().map(|(holder, _)| holder).collect(), readers })
     }
 
-    pub async fn open(&self, environment: &Name, scope: Scope, holder: &Holder) -> Result<Claim, StateFailure> {
-        let (claim, relocation) = self.acquire(environment, scope, holder, false).await?;
+    pub async fn open(&self, environment: &Name, scope: Scope, holder: &Holder) -> Result<Claim, StateFailure> { self.open_until(environment, scope, holder, ready(())).await }
+
+    pub(crate) async fn open_until(&self, environment: &Name, scope: Scope, holder: &Holder, stop: impl Future) -> Result<Claim, StateFailure> {
+        let (claim, relocation) = self.acquire(environment, scope, holder, false, stop).await?;
         match self.rename(environment, holder, &claim.held, relocation).await {
             Ok(()) => Ok(claim),
             Err(error) => {
@@ -160,11 +167,11 @@ impl ClaimStore {
         }
     }
 
-    async fn acquire(&self, environment: &Name, scope: Scope, holder: &Holder, reviewed: bool) -> Result<(Claim, Option<Relocation>), StateFailure> {
-        let named = self.environment(environment);
+    async fn acquire(&self, environment: &Name, scope: Scope, holder: &Holder, reviewed: bool, stop: impl Future) -> Result<(Claim, Option<Relocation>), StateFailure> {
+        let (named, mut stop) = (self.environment(environment), pin!(stop));
         let mut required = scope.clone();
         loop {
-            let held = named.claim::<Address, Snapshot>(required.clone(), holder).await?;
+            let held = named.claim_until::<Address, Snapshot>(required.clone(), holder, stop.as_mut()).await?;
             match self.relocation(environment, held.found()).await {
                 Ok(relocation) if !reviewed && required != scope => {
                     let moved = self.rename(environment, holder, &held, relocation).await;
@@ -190,7 +197,7 @@ impl ClaimStore {
     pub(crate) async fn claimed<T>(&self, run: &Run, environment: &Name, scope: Scope, holder: &Holder, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         let claim = run.bounded(async || self.open(environment, scope, holder).await.map_err(DeploymentError::from)).await?;
         let result = Box::pin(work(&claim)).await;
-        released(claim, result).await
+        claim.finish(result).await
     }
 
     pub(crate) async fn reviewed<T>(
@@ -201,9 +208,9 @@ impl ClaimStore {
         holder: &Holder,
         work: impl AsyncFnOnce(Review<'_>) -> Result<T, DeploymentError>,
     ) -> Result<T, DeploymentError> {
-        let (claim, relocation) = run.bounded(async || self.acquire(environment, scope, holder, true).await.map_err(DeploymentError::from)).await?;
+        let (claim, relocation) = run.bounded(async || self.acquire(environment, scope, holder, true, ready(())).await.map_err(DeploymentError::from)).await?;
         let worked = Box::pin(work(Review { store: self, environment, holder, claim: &claim, relocation })).await;
-        released(claim, worked).await
+        claim.finish(worked).await
     }
 
     async fn relocation(&self, environment: &Name, held: &zirbana_state::Snapshot<Address, Snapshot>) -> Result<Option<Relocation>, StateFailure> {
@@ -213,7 +220,7 @@ impl ClaimStore {
         }
         let relocating = renames
             .affects(&[Kind::App, Kind::Container, Kind::Daemon, Kind::Machine])
-            .then(async || crate::workloads::identities(&self.environment(environment), workload_renames(held).map(|pending| &pending.renames), renames).await);
+            .then(async || crate::application::workloads::identities(&self.environment(environment), workload_renames(held).map(|pending| &pending.renames), renames).await);
         let (workloads, mut moving) = OptionFuture::from(relocating).await.transpose()?.unwrap_or_default();
         let journal = (!moving.is_empty()).then(|| renames.clone());
         let (next, moves) = renames.apply(|renames| held.renamed(|address| renames.current(address), |part| part.clone().renamed(renames, held)))?;
@@ -233,12 +240,12 @@ impl ClaimStore {
     }
 
     async fn rename(&self, environment: &Name, holder: &Holder, claim: &zirbana_state::Claim<Address, Snapshot>, relocation: Option<Relocation>) -> Result<(), StateFailure> {
-        let (root, held) = (super::environment(), claim.found());
+        let (root, held) = (super::environment_address(), claim.found());
         let store = &self.environment(environment);
         let pending = held.get(&root).and_then(|part| Some((part, part.workload_renames.as_ref()?)));
         let relocation = match pending {
             Some((part, pending)) => {
-                crate::workloads::rename(store, &pending.renames, holder, async || claim.require_current().await).await?;
+                crate::application::workloads::rename(store, &pending.renames, holder, async || claim.require_current().await).await?;
                 claim.set(root.clone(), (!pending.created).then(|| Snapshot { workload_renames: None, ..part.clone() })).await?;
                 self.relocation(environment, &claim.state()).await?
             }
@@ -256,7 +263,7 @@ impl ClaimStore {
                     })
                     .await
             };
-            crate::workloads::rename(store, &renames, holder, prepare).await?;
+            crate::application::workloads::rename(store, &renames, holder, prepare).await?;
             claim.set(root, part.cloned()).await?;
         } else {
             claim.update(|draft| draft.replace(&next)).await?;
@@ -287,7 +294,7 @@ impl Ledger<Address> for Claim {
         Box::pin(async move {
             let reviewed = match self.begun.get() {
                 Some((_, reviewed)) => *reviewed,
-                None => record.latest.as_ref().or(record.standing.as_ref()).and_then(|request| {
+                None => record.last().and_then(|request| {
                     let release = request.release?;
                     let state = self.state();
                     let review = state.pending.values().find(|held| held.revision.id == release)?.reviewed.as_ref()?;
@@ -316,6 +323,16 @@ impl Claim {
         let mut current = self.joined.lock();
         let known = current.as_ref().filter(|(version, _)| *version == held.version()).map(|(_, state)| Arc::clone(state));
         known.unwrap_or_else(|| Arc::clone(&current.insert((held.version(), Arc::new(joined(self.outside.clone(), held, |_| true)))).1))
+    }
+
+    pub(crate) async fn finish<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        match (result, self.release().await) {
+            (Err(source), Err(unreleased)) => Err(source.cleanup(unreleased)),
+            (result, released) => {
+                released.unwrap_or_else(|error| tracing::warn!(error = %Report::new(error), "could not release the claim. Its addresses are free once this program ends"));
+                result
+            }
+        }
     }
 
     pub(crate) fn writes(&self, address: &impl Display) -> bool { self.scope.writes(address) }
@@ -406,7 +423,7 @@ impl Claim {
 fn advanced(part: Snapshot, address: &Address, review: Option<Fingerprint>) -> Snapshot { Snapshot { changed_by: review.into_iter().map(|review| (address.clone(), review)).collect(), ..part } }
 
 fn replace(state: &mut Draft<'_, Address, Snapshot>, address: Address, next: Option<Snapshot>) -> Result<(), StateFailure> {
-    let standing = |part: &Snapshot| part.records.get(&address).filter(|_| matches!(address.segments(), [Segment::App(_), Segment::Release]))?.standing.as_ref().map(revision);
+    let standing = |part: &Snapshot| part.records.get(&address).filter(|_| matches!(address.segments(), [Segment::App(_), Segment::Release]))?.current.as_ref().map(revision);
     let replaced = state.get(&address).and_then(standing).filter(|held| next.as_ref().and_then(standing) != Some(*held));
     replaced.map_or(Ok(()), |revision| state.release(revision, BTreeSet::from([address.clone()])))?;
     state.set(address, next)
@@ -416,7 +433,7 @@ const fn revision(request: &Request<Address>) -> Revision { Revision { at: reque
 
 // --- [SNAPSHOTS]
 
-fn workload_renames(held: &zirbana_state::Snapshot<Address, Snapshot>) -> Option<&WorkloadRenames> { held.get(&super::environment())?.workload_renames.as_ref() }
+fn workload_renames(held: &zirbana_state::Snapshot<Address, Snapshot>) -> Option<&WorkloadRenames> { held.get(&super::environment_address())?.workload_renames.as_ref() }
 
 fn projected(held: &zirbana_state::Snapshot<Address, Snapshot>, change: Option<&Relocation>) -> Snapshot {
     let pending = workload_renames(held).map(|pending| &pending.renames);
@@ -441,10 +458,10 @@ fn joined(beside: Snapshot, state: &zirbana_state::Snapshot<Address, Snapshot>, 
 
 // --- [ACCESS]
 
-async fn stored(document: &Document, host: &Host, held: &Secrets) -> Result<Arc<dyn Store>, DeploymentError> {
-    let Some(store) = &document.state else { return Ok(Arc::new(Files::new(EngineHome::User(&host.home).path(Location::Directory(Directory::Store))))) };
-    let opened = held.accounts().open(store).await?;
-    opened.state.ok_or_else(|| StateFailure::Unconditional { store: store.to_string() }.into())
+pub(crate) async fn stored(store: Option<&provider::Store>, host: &Host, held: &Secrets) -> Result<Arc<dyn Store>, DeploymentError> {
+    let Some(store) = store else { return Ok(Arc::new(Files::new(EngineHome::User(&host.home).path(Location::Store)))) };
+    let opened = held.accounts().state_store(store).await?;
+    opened.ok_or_else(|| StateFailure::Unconditional { store: store.to_string() }.into())
 }
 
 pub(crate) fn state_key(held: &Secrets, reads: impl Display) -> Result<StateKey, DeploymentError> {

@@ -17,16 +17,11 @@ bench = false
 [[test]]
 name = "machine"
 path = "../../../tests/crates/hosts/machine/main.rs"
-
-[[test]]
-name = "host"
-path = "../../../tests/crates/hosts/machine/host/main.rs"
 required-features = ["ssh"]
-test = false
 
 [features]
 default = ["ssh"]
-opentelemetry = ["dep:jiff", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
+opentelemetry = ["dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 ssh = ["dep:zirbana-ssh"]
 
 [dependencies]
@@ -39,7 +34,7 @@ hex = { workspace = true, features = ["std"] }
 hex-literal.workspace = true
 ipnet = { workspace = true, features = ["serde", "schemars1"] }
 itertools = { workspace = true, features = ["use_std"] }
-jiff = { workspace = true, optional = true }
+jiff = { workspace = true, features = ["serde", "std"] }
 oci-spec = { workspace = true, features = ["image"] }
 opentelemetry = { workspace = true, optional = true }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
@@ -47,11 +42,13 @@ opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_ex
 procfs-core = { workspace = true, features = ["serde1"] }
 rustix = { workspace = true, features = ["process", "system"] }
 schemars = { workspace = true, features = ["derive", "std", "uuid1"] }
+secrecy.workspace = true
 semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true
 serde_with.workspace = true
+sha2.workspace = true
 shlex.workspace = true
 strum.workspace = true
 thiserror.workspace = true
@@ -69,7 +66,6 @@ sysinfo = { workspace = true, features = ["disk", "network"] }
 [dev-dependencies]
 proptest.workspace = true
 rstest.workspace = true
-sha2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net", "sync"] }
 zirbana-faults.workspace = true

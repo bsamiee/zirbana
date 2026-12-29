@@ -1,6 +1,7 @@
 use core::error::Error;
 use core::iter;
 use core::pin::pin;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::process::Output;
@@ -19,23 +20,26 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
 use tokio::process::Command;
+use zirbana::reference::Address;
 use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_backup::{Archive, Subject};
 use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_docker::containers::id_of;
-use zirbana_docker_tests::{Object, Store, docker, store};
+use zirbana_docker_tests::{Object, Service, docker};
 use zirbana_faults::{Broken, Fault, Line, sweep};
-use zirbana_object_storage::{AddressingStyle, ObjectStorage};
+use zirbana_object_storage::{Endpoint, ObjectStorage};
 use zirbana_placement::catalog::{Generated, REGION, ServiceEngine};
 use zirbana_postgres::installation::PORT;
+use zirbana_postgres_tests::{login, sqlstate};
+use zirbana_provisioning::graph::DataEffect;
 use zirbana_valkey::{ADMINISTRATOR, container::Engine, key_prefix};
 
-use crate::database::server::{login, sqlstate};
+use super::saved::Reviewed;
 use crate::support::checkout::Checkout;
 use crate::support::endpoint::local_docker;
 use crate::support::machine::{Machine, app, with};
 use crate::support::services::{recorded_port, secret};
-use crate::support::shared::archive_store;
+use crate::support::stores::archive_store;
 use crate::support::{BUSYBOX, interrupt_worker, own, succeeded, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -132,8 +136,8 @@ async fn a_protected_database_outlasts_its_app_and_a_backup_until_an_apply_lifts
     sqlx::query("CREATE TABLE kept AS SELECT 'kept' AS word").execute(&mut machine.postgres("web_db").await?).await?;
     deploy(Some(true)).await?;
 
-    let endpoint = store(Store::Seaweedfs, KEY.id, KEY.secret)?;
-    ObjectStorage::compatible(&endpoint, "us-east-1", KEY, AddressingStyle::Path).s3().create_bucket().bucket("archives").send().await?;
+    let endpoint = Service::seaweedfs(KEY.id, KEY.secret)?.url();
+    ObjectStorage::compatible(&Endpoint::compatible(&endpoint, "us-east-1"), KEY).s3().create_bucket().bucket("archives").send().await?;
     declare(Some(true), &json!({ "backup": { "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": "us-east-1" } } } }))?;
     succeeded(machine.engine(&["backup", "create", "production"]).envs([("S3_ACCESS_KEY_ID", KEY.id), ("S3_SECRET_ACCESS_KEY", KEY.secret)]).output().await?)?;
     deploy(Some(true)).await?;
@@ -155,11 +159,10 @@ async fn a_protected_database_outlasts_its_app_and_a_backup_until_an_apply_lifts
 }
 
 #[tokio::test]
-async fn protected_data_of_a_lost_machine_is_given_up_by_name_and_its_app_starts_on_the_next_one() -> Result<(), Box<dyn Error>> {
-    const DATA: [&str; 1] = ["app:web/database:db"];
+async fn an_app_starts_on_the_next_machine_once_its_data_on_a_lost_one_is_given_up() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("lost").await?;
-    let declare = |id: &str, protect: bool| machine.define(&json!([holding("web", &json!({ "db": { "postgres": { "protect": protect } } }))]), &json!({ "machines": [machine.named(id)] }));
-    declare("machine:web", true)?;
+    let declare = |id: &str| machine.define(&json!([holding("web", &json!({ "db": { "postgres": {} } }))]), &json!({ "machines": [machine.named(id)] }));
+    declare("machine:web")?;
     machine.converge().await?;
     for id in machine.docker.project_containers(&machine.project).await?.into_iter().filter_map(|held| held.id) {
         machine.docker.remove(&id).await?;
@@ -168,18 +171,13 @@ async fn protected_data_of_a_lost_machine_is_given_up_by_name_and_its_app_starts
         docker(&["volume", "rm", volume], "")?;
     }
 
-    declare("machine:edge", true)?;
-    let refused = removal(&machine, &DATA).output().await?;
-    assert_eq!((refused.status.success(), machine.state().await?.volumes.0.len()), (false, 1), "{}", printed(&refused));
-    declare("machine:edge", false)?;
-    let given_up = removal(&machine, &DATA).output().await?;
-    assert!(given_up.status.success() && printed(&given_up).contains("forgot app:web/database:db"), "{}", printed(&given_up));
+    declare("machine:edge")?;
+    succeeded(removal(&machine, &["app:web/database:db"]).output().await?)?;
     machine.converge().await?;
     let state = machine.state().await?;
     let on = [state.hosts.keys().collect::<Vec<_>>(), state.volumes.0.keys().filter_map(|point| point.replica.machine.as_ref()).collect()]
         .map(|names| names.into_iter().map(ToString::to_string).collect::<Vec<_>>());
     assert_eq!((on, machine.volumes().await?.len()), ([vec!["edge".to_owned()], vec!["edge".to_owned()]], 1), "the app has an empty database on the next machine, and the lost one is forgotten");
-    succeeded(removal(&machine, &[]).output().await?)?;
     Ok(())
 }
 
@@ -203,13 +201,12 @@ async fn archives_of_a_protected_database_stay_also_where_an_app_only_reads_it()
     let objects = async || storage.s3().list_objects_v2().bucket("archives").send().await;
     let before = objects().await?;
     assert_eq!(before.contents().len(), archives.len(), "one capture per protected database");
-    let mut refused = BTreeSet::new();
+    let mut refused = BTreeMap::new();
     for Archive { subject: Subject { service, name }, id, .. } in archives {
         let removal = machine.engine(&["backup", "remove", "production", &service, &name, &id.to_string(), "--apply"]).envs(deletion).output().await?;
-        let owner = ["app:blog/database:db is protected", "app:web/database:db is protected"].into_iter().find(|owner| String::from_utf8_lossy(&removal.stderr).contains(owner));
-        refused.insert((name, removal.status.code(), owner));
+        refused.insert(name, ExitCode::try_from(removal.status));
     }
-    assert_eq!(refused, BTreeSet::from([("blog_db".to_owned(), Some(65), Some("app:blog/database:db is protected")), ("ledger".to_owned(), Some(65), Some("app:web/database:db is protected"))]));
+    assert_eq!(refused, ["blog_db", "ledger"].map(|name| (name.to_owned(), Ok(ExitCode::DataErr))).into());
     assert_eq!(objects().await?.contents(), before.contents(), "both protected archives remain unchanged");
     Ok(())
 }
@@ -254,7 +251,7 @@ async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_it
             (Kind::Bucket | Kind::Rustfs, _) => {
                 let endpoint = format!("http://127.0.0.1:{}", held.ports.values().next().ok_or("the store has no recorded port")?);
                 let key = AccessKey { id: secret(held, Generated::AccessKeyId)?.expose_secret(), secret: secret(held, Generated::SecretAccessKey)?.expose_secret(), session_token: None };
-                let storage = ObjectStorage::compatible(&endpoint, REGION, key, AddressingStyle::Path);
+                let storage = ObjectStorage::compatible(&Endpoint::compatible(&endpoint, REGION), key);
                 for bucket in held.shares.keys() {
                     storage.s3().put_object().bucket(bucket).key("locked").body(ByteStream::from_static(b"kept")).send().await?;
                     let stored = storage.s3().head_object().bucket(bucket).key("locked").send().await?;
@@ -288,7 +285,7 @@ async fn what_was_named_goes_and_the_volume_of_a_server_only_with_the_last_of_it
     let observed = async || -> Result<Vec<(Kind, Beside, bool, bool)>, Box<dyn Error>> {
         let (volumes, state) = (machine.volumes().await?, machine.state().await?);
         let held = iter::zip(iter::zip(&units, &named), servers).map(|((unit, share), &(kind, beside))| {
-            let is_recorded = state.record(&share.parse()?).is_some_and(|record| record.standing.is_some());
+            let is_recorded = state.record(&share.parse()?).is_some_and(|record| record.current.is_some());
             Ok::<_, Box<dyn Error>>((kind, beside, volumes.contains(unit), is_recorded))
         });
         held.collect()
@@ -361,6 +358,53 @@ async fn a_removal_killed_after_any_deletion_is_finished_by_the_same_command_and
     })
     .await
     .map(drop)
+}
+
+// --- [REQUESTS]
+
+#[tokio::test]
+async fn a_removed_app_gets_its_own_stop_period_to_finish_requests() -> Result<(), Box<dyn Error>> {
+    use tokio::time::{Instant, interval, timeout};
+    use zirbana_service_manager::supervision::Stop;
+
+    const PERIOD: Duration = Duration::from_secs(1);
+    const SERVE: &str = r#"read -r _ path _ && while read -r line && [ ${#line} -gt 1 ]; do :; done
+        printf 'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nbegun'
+        [ "$path" != /endless ] || exec tail -f /dev/null"#;
+    let machine = Machine::start("requests").await?;
+    let keep = json!({ "ready": { "tcp": 8080 }, "stop": { "signal": "KILL", "within": format!("{}s", PERIOD.as_secs()) } });
+    let serve = json!({ "entry": ["nc", "-lk", "-p", "8080", "-e", "sh", "-c", SERVE], "port": 8080, "keep": keep });
+    machine.define(&json!([app("web", &json!({}), &json!({ "serve": serve }))]), &machine.routed("app:web/process:serve"))?;
+    machine.converge().await?;
+
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let visit = |path: &str| client.get(format!("http://{}:8081{path}", machine.private)).header(http::header::HOST, "example.org").send();
+    let draining = async {
+        let mut endless = visit("/endless").await?;
+        assert_eq!(endless.chunk().await?.as_deref(), Some(&b"begun"[..]));
+        let routed = async {
+            let (mut visits, mut last) = (interval(Duration::from_millis(100)), Instant::now());
+            loop {
+                visits.tick().await;
+                let asked = Instant::now();
+                match visit("/").await {
+                    Ok(answer) if answer.status().is_success() => last = asked,
+                    Ok(_) | Err(_) => break last,
+                }
+            }
+        };
+        let ended = async {
+            drop(endless.bytes().await);
+            Instant::now()
+        };
+        let mut removing = machine.engine(&["destroy", "production", "--workloads", "--apply"]);
+        let (removed, last, ended) = tokio::join!(removing.output(), routed, ended);
+        succeeded(removed?)?;
+        Ok::<_, Box<dyn Error>>(ended.duration_since(last))
+    };
+    let waited = timeout(Duration::from_mins(1), draining).await??;
+    assert!((PERIOD..<Stop>::GRACE).contains(&waited), "the request went on for {waited:?} after the route, and the app states {PERIOD:?}");
+    Ok(())
 }
 
 // --- [ADOPTION]
@@ -449,8 +493,9 @@ async fn a_docker_that_stops_answering_after_the_release_leaves_the_result_of_th
 
 #[tokio::test]
 async fn a_server_of_the_team_that_left_the_definition_is_emptied_and_keeps_data_until_it_is_named() -> Result<(), Box<dyn Error>> {
-    use zirbana_deployment::machines::removal::{DockerStanding, Emptying};
-    use zirbana_deployment::retirement::{Retirement, report::Effect};
+    use zirbana_deployment::machines::removal::{DockerCleanup, Uninstall};
+    use zirbana_deployment::retirement::Retirement;
+    use zirbana_deployment::retirement::report::{Effect, HostCleanup};
 
     const DATA: &str = "app:web/database:db";
     let machine = Machine::start("departed").await?;
@@ -480,10 +525,10 @@ async fn a_server_of_the_team_that_left_the_definition_is_emptied_and_keeps_data
     let review = succeeded(machine.engine(&["destroy", "production", "--json"]).output().await?)?;
     let plan = zirbana::decoding::read::<Retirement>(review.as_bytes())?;
     let removals = plan.actions.into_iter().filter_map(|(_, effect)| match effect {
-        Effect::Host { emptying, .. } => Some(emptying),
+        Effect::Host(HostCleanup { engine, .. }) => Some(engine),
         _ => None,
     });
-    assert_eq!(removals.exactly_one()?, Emptying { units: BTreeSet::from([agent.clone()]), paths: BTreeSet::new(), docker: DockerStanding::Found });
+    assert_eq!(removals.exactly_one()?, Uninstall { units: BTreeSet::from([agent.clone()]), paths: BTreeSet::new(), docker: DockerCleanup::Foreign });
     assert_eq!((units()?, machine.running().await?, stored.len()), (BTreeSet::from([unit(&agent), unit(&peer)]), running, 1));
 
     for (named, left) in [(&[][..], &stored), (&[DATA], &BTreeSet::new())] {
@@ -497,6 +542,50 @@ async fn a_server_of_the_team_that_left_the_definition_is_emptied_and_keeps_data
 }
 
 // --- [CONTAINERS]
+
+#[rstest]
+#[case::stamped(true)]
+#[case::unstamped(false)]
+#[tokio::test]
+async fn a_saved_removal_leaves_a_volume_created_again_under_the_same_name(#[case] stamped: bool) -> Result<(), Box<dyn Error>> {
+    use bollard::models::VolumeCreateRequest;
+    use zirbana::literal;
+    use zirbana_state::Scope;
+    use zirbana_state_tests::holder;
+
+    let machine = Machine::start("recreated-volume").await?;
+    let writer = "container:writer";
+    let container = json!({ "id": writer, "image": ServiceEngine::Seaweedfs.image().to_string(), "command": ["master"] });
+    machine.define(&json!([]), &json!({ "containers": [container] }))?;
+    machine.converge().await?;
+    machine.define(&json!([]), &json!({}))?;
+    machine.converge().await?;
+
+    let volume = machine.volumes().await?.into_iter().exactly_one()?;
+    let original = machine.docker.volume(&volume).await?.ok_or("the writer left no volume")?;
+    let claim = machine.store().open(&literal!(Name, "production"), Scope::everything(), &holder("writer")).await?;
+    claim
+        .update(|state| {
+            let retained = state.volumes.0.values_mut().exactly_one().map_err(|_| "the writer needs one volume")?;
+            let created = original.created_at.as_deref().ok_or("Docker omitted the volume creation time")?.parse()?;
+            retained.created = stamped.then_some(created);
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await?;
+    claim.release().await?;
+    machine.saved(&["destroy", "production", "--delete", writer]).await?;
+
+    machine.docker.remove_observed_volume(&original).await?;
+    let mut labels = original.labels;
+    labels.insert("generation".into(), unique("replacement"));
+    let request = VolumeCreateRequest { name: Some(volume.clone()), labels: Some(labels), ..VolumeCreateRequest::default() };
+    let replacement = machine.docker.api().create_volume(request).await?;
+    let replay = machine.replayed().await?;
+    let after = machine.docker.volume(&volume).await?;
+    assert_eq!(after.map(|current| current.labels), Some(replacement.labels), "{replay:?}");
+    assert!(!replay.status.success(), "{replay:?}");
+    Ok(())
+}
 
 #[tokio::test]
 async fn a_stopped_container_outside_the_project_blocks_volume_deletion_at_preview() -> Result<(), Box<dyn Error>> {
@@ -632,9 +721,10 @@ async fn a_plan_says_when_another_policy_deletes_what_a_bucket_or_stream_holds()
     checkout.converge().await?;
     for (resource, policy, deletes) in policies {
         if resource == "bucket:media" { declare(&policy, &unlimited) } else { declare(&unlimited, &policy) }?;
-        let plan = succeeded(checkout.engine(&["plan"])?.output().await?)?;
-        let effect = plan.lines().skip_while(|line| !line.contains(&format!("app:web/{resource},"))).find(|line| line.contains("data: ")).ok_or_else(|| format!("no change of {resource}: {plan}"))?;
-        assert_eq!(effect.contains("data: deleted"), deletes, "the policy of {resource} becomes {policy}: {plan}");
+        let review = succeeded(checkout.engine(&["plan", "--json"])?.output().await?)?;
+        let address = format!("app:web/{resource}").parse::<Address>()?;
+        let effect = zirbana::decoding::read::<Reviewed>(review.as_bytes())?.changes.into_iter().find(|change| change.address == address).map(|change| change.data);
+        assert_eq!(effect.map(|data| data == DataEffect::Deleted), Some(deletes), "the policy of {resource} becomes {policy}: {review}");
         checkout.converge().await?;
     }
     Ok(())

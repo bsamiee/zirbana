@@ -1,4 +1,4 @@
-with recursive target as (
+target as (
     select oid, nspowner as owner, coalesce(nspacl, acldefault('n', nspowner)) as acl from pg_namespace where oid = quote_ident($1)::regnamespace
 ), allowed(category, kind) as (values
     ('schema', 'SCHEMA'), ('table', 'TABLE'), ('sequence', 'SEQUENCE'), ('routine', 'ROUTINE')

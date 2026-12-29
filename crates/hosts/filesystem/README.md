@@ -9,45 +9,58 @@ use zirbana_filesystem::locks::{Access, Lock};
 
 fn publish(plan: &[u8]) -> std::io::Result<()> {
     let _held = Lock::acquire(Path::new("plans/release.lock"), Access::Exclusive)?;
-    zirbana_filesystem::replace(Path::new("plans/release.json"), 0o600, plan)
+    zirbana_filesystem::replace(Path::new("plans/release.json"), Some(0o600), plan)
 }
 ```
 
 Other processes wait for the lock until `_held` is dropped.
 
-| [INDEX] | [FEATURE]     | [ADDS]                                                      |
-| :-----: | :------------ | :---------------------------------------------------------- |
-|  [01]   | `async-locks` | `Lock::acquire_async`, on a Tokio runtime with time enabled |
-|  [02]   | `digests`     | `digest`, the SHA-256 of a reader                           |
-|  [03]   | `downloads`   | `Download`, for programs and gzip tars. Needs nightly Rust  |
-|  [04]   | `cache`       | `Cache`, which keeps an entry while a folder needs it       |
+| [INDEX] | [FEATURE]     | [ADDS]                                                   |
+| :-----: | :------------ | :------------------------------------------------------- |
+|  [01]   | `async-locks` | Asynchronous locks, on a Tokio runtime with time enabled |
+|  [02]   | `digests`     | `digest`, the SHA-256 of a reader                        |
+|  [03]   | `downloads`   | `Download`, for programs and gzip tars                   |
+|  [04]   | `cache`       | `Cache`, which keeps an entry while a folder needs it    |
 
-None is on by default.
+None is on by default. The package needs nightly Rust.
 
 ## [01]-[ONE_FILE]
 
 After a failed write, a kill or a power loss, the path of `replace` holds the old or the new version, never a part of one. The new version is on the disk once the call returns. A kill can leave a hidden `.tmp<random>` beside it, which nothing deletes.
 
-- `replace` keeps the owner of the former file where the process may set it. `replacement::create` gives the file to the process
-- `replacement::stage` returns an open file to write in steps. On a Mac, a power loss shortly after `commit` can bring the old version back
+- `replace` keeps the owner of the former file where the process may set it. `place` gives the file to the process or to the owner you name
+- `None` in place of a mode keeps the mode of the former file. A new file then gets what the umask of the process leaves of 666
 - Missing parent folders are created and survive a power loss too. `replacement::create_folder` creates one without a file
 - Links at the path are replaced themselves, and their target stays
 - ACLs and extended attributes are not copied
 
 ## [02]-[MORE_PATHS]
 
-`replacement::place` takes a batch of files, links, copies and removals. It prepares all of them before it changes the first path, so a full disk or a missing right changes nothing.
+`replacement::place` takes a batch of files, links, copies and removals. It prepares all of them before it changes the first path, so a full disk, a missing right or an unknown owner changes nothing. It returns the paths that changed. A file or link that already has its content, mode and owner stays as it is.
 
-Renames follow in the order of the batch, and they are not one step. After a kill, a power loss or a failed rename, the first paths can be new and the others old. Hidden `.<random>.<number>` entries beside them keep what the batch had prepared or moved. Place the same batch again to complete it, unless a copy reads a path that the batch also changes.
+Renames follow in the order of the batch, and they are not one step. After a kill, a power loss or a failed rename, the first paths can be new and the others old. Place the same batch again to complete it, unless a copy reads a path that the batch also changes.
 
+After a failed rename, hidden `.<random>.<number>` entries keep the files and folders the batch had removed and the folders it had replaced. What it had only prepared is deleted. Kills and power losses can leave both.
+
+- `Content::file` holds its bytes in memory as a secret, which no debug output shows. `Source::File` reads them from another file as it writes
+- Sources that are no regular file, or change their length meanwhile, fail the batch
+- `Content::File` takes an `Owner`, parsed from `user` or `user:group` by name or number. The file has it before it appears at its path
+- Users without a group bring their login group. Numbers that no account has count as they are, with group 0
+- Without an `Owner`, a file belongs to the process, with the group of any new file there. Another group alone is then no difference
+- Copies keep the owner and mode of their source where the process may set them
 - Copies share their content with the source through hard links where they can. Change such a file with `replace`, as writing into it changes both
 - Folders are exchanged in one step. Where a filesystem cannot, the old one is deleted first, and a kill then leaves the new one under its hidden name
+
+`replacement::Batch` applies the rules on nested paths without changing a file, for programs that replace files on another computer.
 
 ## [03]-[LOCKS]
 
 `Lock` holds an exclusive or a shared `flock` until the value is dropped. The programs `flock` on Linux and `lockf -k` on macOS take the same lock.
 
 - `acquire` waits without a limit, also when the same process holds the lock already. Drop the future of `acquire_async` to stop waiting
+- `acquire_if` and `acquire_if_async` answer `None` where their `Condition` does not hold
+- `Condition::Free` answers at once when someone holds the lock. Like `acquire`, it creates a missing lock file
+- `Condition::Exists` waits for a file or folder and answers `None` once that is gone. `ExistsAndFree` asks for both
 - Lock files stay. If you delete one, the next caller locks a new file beside a holder of the old one
 - Keep them on a local disk. On a network filesystem, `flock` can fail to keep out other computers without an error
 

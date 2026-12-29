@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use serde_json::Value;
 use zirbana_machine::{Machine, files::Entry};
-use zirbana_service_manager::supervision::{Period, Restart, Scope, Start};
+use zirbana_service_manager::supervision::{Period, Restart, Scope};
 use zirbana_service_manager::{Folders, Manager, Service, ServiceError, ServiceId, ServiceManager};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -25,8 +25,7 @@ pub(super) fn services(manager: Manager, home: &Path) -> ServiceManager {
 
 pub(super) fn service(name: &str, scope: Scope, command: &[&str]) -> Service {
     let (program, arguments) = command.split_first().map_or((String::new(), Vec::new()), |(program, arguments)| ((*program).to_owned(), arguments.iter().map(|word| (*word).to_owned()).collect()));
-    let start = if scope == Scope::User { Start::Login } else { Start::Boot };
-    Service { id: ServiceId::new(format!("{PREFIX}{name}"), scope), program, arguments, start, restart: Restart::OnFailure, .. }
+    Service { id: ServiceId::new(format!("{PREFIX}{name}"), scope), program, arguments, restart: Restart::OnFailure, .. }
 }
 
 pub(super) fn sync() -> Service { service("sync", Scope::User, &["/opt/sync/sync", "--watch"]) }

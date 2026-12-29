@@ -19,7 +19,6 @@ class Tunnel(Declaration):
     __slots__ = ()
 
 
-
 def tunnel(
     *,
     adopt: str | None = None,
@@ -62,7 +61,6 @@ class ObjectStorage(Declaration):
     __slots__ = ()
 
 
-
 def object_storage() -> ObjectStorage:
     """Cloudflare R2 for app object storage. Provisioning is unavailable."""
     return build(ObjectStorage, {}, tag="cloudflare.objectStorage")
@@ -72,7 +70,6 @@ class R2(Declaration):
     """Existing Cloudflare R2 bucket. Authenticate with R2 S3 credentials."""
 
     __slots__ = ()
-
 
 
 def r2(bucket: str, /, *, credential: str | None = None) -> R2:
@@ -89,7 +86,6 @@ class Zone(Declaration):
     """Cloudflare zone located by exact domain and optional account."""
 
     __slots__ = ()
-
 
 
 def zone(

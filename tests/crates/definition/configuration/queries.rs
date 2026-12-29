@@ -1,26 +1,29 @@
-use core::{assert_matches, iter};
-use std::process::Command;
+use core::iter;
+use std::{collections::BTreeSet, path::Path, process::Command};
 
 use heck::AsUpperCamelCase;
 use rstest::rstest;
 use tempfile::TempDir;
 use zirbana::app::App;
-use zirbana_configuration::Target;
-use zirbana_configuration::queries::{Query, QueryError};
-use zirbana_postgres::statements::{Column, Description, Type};
+use zirbana_configuration::queries::{Place, Query, QueryError, SqlFile};
+use zirbana_configuration::{Reader, Target};
+use zirbana_postgres::statements::{BuiltIn, Column, Description, Digits, Type, TypeName};
 
-use super::{Failure, extension, reading, run_command};
+use super::{Failure, ROOT, document, extension, reading, run_command, write_files};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const NODE: &str = "console.log(JSON.stringify(Object.values(queries.db).map(query => query({ unsafe: text => ({ transform: () => text }) }))));";
-const PYTHON: &str = "import json; from app import queries; print(json.dumps([query()[0] for query in vars(queries.db).values() if isinstance(query, staticmethod)]))";
+const NODE: &str = "
+const client = { typed: value => value, unsafe: text => ({ parsers: () => ({ transform: () => text }) }) };
+console.log(JSON.stringify(Object.values(queries.db).map(query => query(client))));
+";
+const PYTHON: &str = "import json; from app import queries; print(json.dumps([held.statement()[0] for held in vars(queries.db).values() if hasattr(held, 'statement')]))";
 const TYPES: &str = "
 from annotationlib import get_annotations
 from app import queries
 
 def types(database):
-    return {name: get_annotations(getattr(held, '__func__', held)) for name, held in vars(database).items() if name[0] != '_'}
+    return {name: get_annotations(getattr(held, 'statement', held)) for name, held in vars(database).items() if name[0] != '_'}
 
 plain = types(queries.plain).values()
 print(*[name for name, held in types(queries.db).items() if held and held in plain])
@@ -28,13 +31,32 @@ print(*[name for name, held in types(queries.db).items() if held and held in pla
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn query(resource: &'static str, name: &str, statement: &str, types: &[&str]) -> Query<'static> {
-    let types = types.iter().map(|held| Type { schema: "pg_catalog".to_owned(), name: (*held).to_owned() });
-    let columns = types.clone().map(|data_type| Column { name: data_type.name.clone(), data_type, is_nullable: true });
-    Query { resource, statement: statement.to_owned(), description: Description { name: name.to_owned(), parameters: types.collect(), columns: columns.collect() } }
+fn query(resource: &'static str, name: &str, statement: &str, types: &[Type]) -> Query<'static> {
+    let columns = iter::zip(1.., types).map(|(at, data_type)| Column { name: format!("column{at}"), data_type: data_type.clone(), is_nullable: true });
+    Query { resource, statement: statement.to_owned(), description: Description { name: name.to_owned(), parameters: types.to_vec(), columns: columns.collect() } }
 }
 
 fn app() -> Result<App, Failure> { reading::app_definitions()?.into_iter().find(|app| app.id.name().as_ref() == "server").ok_or_else(|| Failure::Unplaced { project: "server".into() }) }
+
+fn reader(target: Target, features: &[&str]) -> Reader {
+    let path = if target == Target::Python { "app/__init__.py".into() } else { Path::new("app").with_extension(extension(target)) };
+    Reader { path, target, features: features.iter().map(|&feature| feature.to_owned()).collect::<BTreeSet<_>>(), .. }
+}
+
+fn write(folder: &Path, target: Target, queries: &[Query<'_>]) -> Result<(), Failure> {
+    let files = reader(target, &[]).render_with_queries(&document(&[]), &app()?, queries).map_err(|refusals| Failure::Refused(refusals.into()))?;
+    fs_err::write(folder.join("package.json"), r#"{ "type": "module" }"#)?;
+    fs_err::os::unix::fs::symlink(format!("{ROOT}/node_modules"), folder.join("node_modules"))?;
+    Ok(write_files(folder, files)?)
+}
+
+fn python(folder: &Path, program: &str) -> Result<String, Failure> { run_command(Command::new(format!("{ROOT}/.venv/bin/python")).args(["-B", "-c", program]).current_dir(folder)) }
+
+fn refusals(target: Target, features: &[&str], queries: &[Query<'_>]) -> Result<Vec<QueryError>, Failure> {
+    Ok(reader(target, features).render_with_queries(&document(&[]), &app()?, queries).err().map_or_else(Vec::new, Vec::from))
+}
+
+fn file(resource: &str, query: &str) -> SqlFile { SqlFile { resource: resource.to_owned(), query: query.to_owned() } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -47,11 +69,10 @@ fn an_app_sends_the_text_of_each_sql_file_unchanged(#[case] target: Target) -> R
     let statements = [format!("{every}\"\"\"${{`\\\"\r\n    \n\tSELECT \""), "SELECT 1 -- \\".to_owned()];
     let queries = iter::zip(["first", "second"], &statements).map(|(name, statement)| query("db", name, statement, &[])).collect::<Vec<_>>();
     let folder = TempDir::new()?;
-    fs_err::write(folder.path().join("package.json"), r#"{ "type": "module" }"#)?;
-    fs_err::write(folder.path().join("app").with_extension(extension(target)), target.render_with_queries(&app()?, &queries)?)?;
+    write(folder.path(), target, &queries)?;
     let sent = match target {
-        Target::Python => run_command(Command::new("python3").args(["-B", "-c", PYTHON]).current_dir(folder.path())),
-        _ => run_command(Command::new("node").args(["--input-type=module", "-e", &format!("import {{ queries }} from './app.{}'; {NODE}", extension(target))]).current_dir(folder.path())),
+        Target::Python => python(folder.path(), PYTHON),
+        _ => run_command(Command::new("node").args(["--input-type=module", "-e", &format!("import {{ queries }} from './queries.{}'; {NODE}", extension(target))]).current_dir(folder.path())),
     };
     assert_eq!(zirbana::decoding::read::<Vec<String>>(sent?.as_bytes())?, statements);
     Ok(())
@@ -59,20 +80,65 @@ fn an_app_sends_the_text_of_each_sql_file_unchanged(#[case] target: Target) -> R
 
 #[test]
 fn a_python_query_keeps_its_types_beside_queries_named_after_them() -> Result<(), Failure> {
-    const NAMES: [&str; 17] = ["any", "array", "bool", "bytes", "date", "datetime", "float", "int", "list", "object", "queries", "statement", "staticmethod", "str", "time", "timedelta", "type"];
-    const HELD: [&str; 12] = ["bool", "bytea", "date", "timestamptz", "float8", "int4", "_text", "time", "interval", "uuid", "numeric", "hstore"];
-    let queries = NAMES.map(|name| query("db", name, "SELECT", &HELD)).into_iter().chain([query("plain", "sale", "SELECT", &HELD)]).collect::<Vec<_>>();
+    const NAMES: [&str; 20] =
+        ["any", "array", "bool", "bytes", "date", "datetime", "dict", "documents", "each", "exact", "float", "int", "list", "object", "queries", "query", "statement", "str", "time", "timedelta"];
+    const BUILT_IN: [BuiltIn; 11] =
+        [BuiltIn::Bool, BuiltIn::Bytea, BuiltIn::Date, BuiltIn::Timestamptz, BuiltIn::Float8, BuiltIn::Int4, BuiltIn::Time, BuiltIn::Interval, BuiltIn::Uuid, BuiltIn::Numeric(None), BuiltIn::Jsonb];
+    let others = [("public", "hstore"), ("pg_catalog", "record")].map(|(schema, name)| Type::Other(TypeName { schema: schema.to_owned(), name: name.to_owned() }));
+    let types = BUILT_IN.map(Type::BuiltIn).into_iter().chain([Type::Array(Box::new(Type::BuiltIn(BuiltIn::Text)))]).chain(others).collect::<Vec<_>>();
+    let queries = NAMES.map(|name| query("db", name, "SELECT", &types)).into_iter().chain([query("plain", "sale", "SELECT", &types)]).collect::<Vec<_>>();
     let folder = TempDir::new()?;
-    fs_err::write(folder.path().join("app.py"), Target::Python.render_with_queries(&app()?, &queries)?)?;
-    let kept = run_command(Command::new("python3").args(["-B", "-c", TYPES]).current_dir(folder.path()))?;
+    write(folder.path(), Target::Python, &queries)?;
+    let kept = python(folder.path(), TYPES)?;
     let wanted = NAMES.iter().flat_map(|name| [format!("{}Row", AsUpperCamelCase(name)), (*name).to_owned()]).collect::<Vec<_>>();
     assert_eq!(kept.split_whitespace().collect::<Vec<_>>(), wanted);
     Ok(())
 }
 
+#[rstest]
+#[case::typescript(Target::TypeScript, &[])]
+#[case::python(Target::Python, &["X1"])]
+#[case::csharp(Target::CSharp, &["X1"])]
+#[case::rust(Target::Rust, &["X1"])]
+fn a_run_reports_every_column_and_file_name_that_is_not_unique(#[case] target: Target, #[case] names: &[&str]) -> Result<(), Failure> {
+    let repeated = |name: &str| Query {
+        description: Description {
+            columns: ["id", "total", "id"].map(|column| Column { name: column.to_owned(), data_type: Type::BuiltIn(BuiltIn::Int4), is_nullable: false }).into(),
+            ..query("db", name, "SELECT", &[]).description
+        },
+        ..query("db", name, "SELECT", &[])
+    };
+    let queries = [query("db", "x1", "SELECT", &[]), repeated("first"), query("db", "x_1", "SELECT", &[]), repeated("second"), query("log", "x1", "SELECT", &[])];
+    let columns = ["first", "second"].map(|name| QueryError::RepeatedColumn { file: file("db", name), column: "id".to_owned() });
+    let conflicts = names.iter().map(|name| QueryError::RepeatedName { files: ["x1", "x_1"].map(|name| file("db", name)), name: (*name).to_owned() });
+    assert_eq!(refusals(target, &["sqlx/postgres"], &queries)?, iter::chain(columns, conflicts).collect::<Vec<_>>());
+    Ok(())
+}
+
 #[test]
-fn python_refuses_two_sql_files_that_would_share_a_name() -> Result<(), Failure> {
-    let queries = ["x1", "x_1"].map(|name| query("db", name, "SELECT", &[]));
-    assert_matches!(Target::Python.render_with_queries(&app()?, &queries), Err(QueryError { resource, query, .. }) if resource == "db" && ["x1", "x_1"].contains(&query.as_str()));
+fn a_rust_query_is_refused_for_each_type_its_dependencies_have_no_form_for() -> Result<(), Failure> {
+    let numeric = |digits| Type::BuiltIn(BuiltIn::Numeric(digits));
+    let bounded = numeric(Some(Digits { precision: 8, scale: 2 }));
+    let days = Type::Array(Box::new(Type::BuiltIn(BuiltIn::Date)));
+    let queries = [query("db", "report", "SELECT", &[bounded, numeric(None), days]), query("db", "search", "SELECT", &[Type::BuiltIn(BuiltIn::Tsquery)])];
+    let refused = |name: &str, place: Place, data_type: &str, features: &[&'static str]| QueryError::UnsupportedType {
+        file: file("db", name),
+        place,
+        data_type: data_type.to_owned(),
+        features: features.to_vec(),
+    };
+    let dates = &["jiff-sqlx/postgres", "sqlx/time", "sqlx/chrono"];
+    let column = |name: &str| Place::Column(name.to_owned());
+    assert_eq!(refusals(Target::Rust, &["sqlx/postgres", "sqlx/rust_decimal"], &queries)?, [
+        refused("report", Place::Parameter(3), "date[]", dates),
+        refused("report", column("column2"), "numeric", &["sqlx/bigdecimal"]),
+        refused("report", column("column3"), "date[]", dates),
+        refused("search", Place::Parameter(1), "tsquery", &[]),
+        refused("search", column("column1"), "tsquery", &[]),
+    ]);
+    assert_eq!(refusals(Target::Rust, &["sqlx/postgres", "sqlx/bigdecimal", "sqlx/time"], &queries[..1])?, []);
+    assert_eq!(refusals(Target::Rust, &["serde/derive"], &queries)?, [QueryError::MissingDriver]);
+    let lock = query("db", "lock", "SELECT", &[Type::Other(TypeName { schema: "pg_catalog".to_owned(), name: "void".to_owned() })]);
+    assert_eq!(refusals(Target::Rust, &["sqlx/postgres"], &[lock])?, [], "the result of `pg_notify` and of advisory locks");
     Ok(())
 }

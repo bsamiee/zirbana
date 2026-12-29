@@ -1,4 +1,4 @@
-use core::{fmt, num::NonZero};
+use core::{fmt, iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -8,23 +8,26 @@ use schemars::JsonSchema;
 use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_untagged::UntaggedEnumVisitor;
-use serde_with::SetPreventDuplicates;
-use zirbana_service_manager::supervision::{Attempts, Limits, Logs, Restart, Scope, Start, Stop};
+use serde_with::{FromInto, SetPreventDuplicates};
+use zirbana_service_manager::supervision::{Attempts, Limits, Logs, OnChange, Restart, Scope, ServiceReload, Start, Stop};
 
 use crate::app::process::Ready;
 use crate::decoding::variables;
 use crate::errors::{InvalidValue, Refusal, Site, Subject, prefixed};
+use crate::file::{ContentOrFile, DaemonPath, ProgramFile};
 use crate::names::{UserName, text};
+use crate::program::Assignment;
 use crate::quantities::{Duration, Size};
-use crate::reference::{Id, Kind, Origin, ResourceOptions};
+use crate::reference::{Address, Id, Kind, Origin, ResourceOptions};
 use crate::schedule::Schedule;
-use crate::schema::{builder, record};
+use crate::schema::{Annotation, builder, record};
 use crate::values::ProgramEnvironment;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const BACKUP: &str = "backup";
 pub const BACKUP_PRUNE: &str = "backup-prune";
+pub const BACKUP_SANITIZED: &str = "backup-sanitized";
 
 pub const OUTBOX_RELAY: &str = "outbox-relay";
 pub const WORKLOADS: &str = "workloads";
@@ -56,6 +59,11 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     #[schemars(description = "Process environment. The default `PATH` is used unless overridden here.")]
     #[serde(default, deserialize_with = "variables")]
     pub env: ProgramEnvironment = BTreeMap::new(),
+    #[schemars(description = "Files for the daemon, by absolute path on its host or by a path from `~/` in user scope. State the contents alone, or beside an owner, a mode and a change.")]
+    #[schemars(with = "BTreeMap<DaemonPath, ContentOrFile>")]
+    #[serde_as(deserialize_as = "BTreeMap<_, FromInto<ContentOrFile>>")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<DaemonPath, ProgramFile> = BTreeMap::new(),
     #[schemars(description = "Working directory. Defaults to the engine directory for the service's scope.")]
     pub cwd: Option<WorkingDirectory> = None,
     #[schemars(description = "Username for a system service. Defaults to `root`.")]
@@ -63,10 +71,11 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
     #[schemars(description = "Resource limits for the daemon.")]
     #[serde(default)]
     pub limits: Limits<Size> = Limits { .. },
-    #[schemars(description = "Daemons that must start before this one.")]
+    #[schemars(description = "Processes, containers and daemons that must be ready first. An app stands for its only process. systemd orders daemons so at boot too, and `apply` waits for the rest.")]
+    #[schemars(transform = Annotation::Reference(vec!["process", "container", "daemon"]))]
     #[serde_as(as = "SetPreventDuplicates<_>")]
-    #[serde(default)]
-    pub after: BTreeSet<Id<{ Kind::Daemon }>> = BTreeSet::new(),
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub after: BTreeSet<Address> = BTreeSet::new(),
     #[schemars(description = "File limits for launchd on macOS. Omit on Linux, where the journal controls retention.")]
     pub logs: Option<Logs<Size>> = None,
     #[schemars(default = "<Supervision>::default", description = "Startup, restart, readiness, and shutdown settings.")]
@@ -89,6 +98,8 @@ pub struct Daemon<K = Supervision, S = Option<Scope>, O = ()> {
 impl Daemon {
     #[must_use]
     pub fn new(id: Id<{ Kind::Daemon }>, command: CommandLine) -> Self { Self { id, command, scope: None, keep: Supervision::default(), on: (), .. } }
+
+    pub(crate) fn assignments(&self, at: &Site) -> impl Iterator<Item = Assignment<'_>> + use<'_> { Assignment::all(at, &self.env, &self.files) }
 
     #[must_use]
     pub fn supervision(&self, scope: Scope) -> Supervision<Start, Restart> {
@@ -113,6 +124,7 @@ impl Daemon {
     }
 
     pub(crate) fn check(&self, at: &Site) -> impl Iterator<Item = Refusal> + use<> {
+        const REREAD: &str = "reads its files at each scheduled time and has nothing to reload";
         let refuse = |field: Site, reason: &str| field.refuse(format!("`{}` {reason}", self.id));
         let scope = self.scope_at(at);
         let scheduled = self.schedule.is_some();
@@ -128,6 +140,12 @@ impl Daemon {
             (None, Some(Readiness::Probe(ready))) => ready.unanswered(None),
             (_, None) | (None, Some(Readiness::Notify)) => None,
         };
+        let reload = match (&self.keep.reload, &self.keep.ready) {
+            (Some(_), _) if scheduled => Some(REREAD),
+            (Some(ServiceReload::Notify), None | Some(Readiness::Probe(_))) =>
+                Some("tells systemd of the end of a reload, and systemd waits for the same message at its start. State `ready` as `notify` too"),
+            (None | Some(ServiceReload::Program(_)), _) | (Some(ServiceReload::Notify), Some(Readiness::Notify)) => None,
+        };
         let (rooted, nameless) = match &self.binary {
             Binary::Present => (false, false),
             Binary::File(file) => (self.command.program.bare().is_none(), file.file_name().is_none()),
@@ -142,8 +160,19 @@ impl Daemon {
             (scheduled && self.keep.restart.is_some_and(|restart| restart != Restart::Never))
                 .then(|| refuse(at.keys(&["keep", "restart"]), "starts at each scheduled time and cannot restart on exit")),
             (scheduled && self.keep.attempts != Attempts::Unlimited).then(|| refuse(at.keys(&["keep", "attempts"]), "runs once per scheduled time")),
+            reload.map(|reason| refuse(at.keys(&["keep", "reload"]), reason)),
         ];
-        faults.into_iter().flatten()
+        let files = self.files.iter().flat_map(|(path, file)| {
+            let at = at.keys(&["files", path.as_ref()]);
+            let unread = (scheduled && file.change != OnChange::Restart).then(|| refuse(at.key("change"), REREAD));
+            let misplaced = match scope {
+                Scope::User => file.owner.as_ref().map(|_| refuse(at.key("owner"), "runs as the user who signs in, and its files belong to them. State `scope` as `system`, or omit `owner`")),
+                Scope::System => AsRef::<str>::as_ref(path).starts_with('~').then(|| refuse(at, "has no home folder in system scope. State a path from `/`")),
+            };
+            iter::chain(unread, misplaced)
+        });
+        let files = files.chain(crate::file::check(self.assignments(at), &BTreeMap::new())).collect::<Vec<_>>();
+        faults.into_iter().flatten().chain(files)
     }
 }
 
@@ -186,6 +215,8 @@ pub struct Supervision<S = Option<Start>, R = Option<Restart>, P = Option<NonZer
     pub attempts: Attempts = Attempts::Unlimited,
     #[schemars(description = "Readiness probe. A daemon is ready at startup by default.")]
     pub ready: Option<Readiness<P>> = None,
+    #[schemars(description = "How the daemon takes up a file whose `change` is `reload`. By default it gets the signal `HUP`. `notify` needs `ready` to be `notify` as well.")]
+    pub reload: Option<ServiceReload> = None,
     #[schemars(default, description = "Shutdown signal and grace period.")]
     pub stop: Stop<Duration>,
 }
@@ -194,7 +225,7 @@ impl<P> fmt::Display for Supervision<Start, Restart, P>
 where Readiness<P>: fmt::Display
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { start, restart, attempts, ready, stop: Stop { signal, within } } = self;
+        let Self { start, restart, attempts, ready, stop: Stop { signal, within }, .. } = self;
         let limit = if let Attempts::Count(count) = attempts { Some(format!("{count} starts")) } else { None };
         let ready = ready.as_ref().map_or(Either::Left("ready when started"), Either::Right);
         write!(f, "start {start}, restart {restart}{}, {ready}{}, stop within {within}", prefixed(" with at most ", limit), prefixed(", stop with ", *signal))

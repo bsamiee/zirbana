@@ -12,9 +12,8 @@ use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
 use super::{StoreError, TelemetryStore, UnixNanos, content};
-use crate::Protocol;
-use crate::export::{BatchReceipt, Delivery, DeliveryError, Destinations, Disposition, OtlpExporter};
-use crate::signals::{Batch, Signal};
+use crate::export::{BatchReceipt, Delivery, DeliveryError, Destinations, Disposition};
+use crate::{Batch, OtlpExporter, Protocol, Signal};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -73,7 +72,7 @@ impl Export {
         let payload = Bytes::from(payload);
         let rejection = |records, reason| RefusedBatch { sequence: batch, signal, records, reason };
         let receipt = BatchReceipt { identity: identity.as_deref(), origin, history };
-        let refusal = match exporter.forward_batch(signal, payload.clone(), Some(receipt)).await {
+        let refusal = match exporter.forward(signal, payload.clone(), receipt).await {
             Ok(Delivery::Accepted { warning }) => {
                 self.accepted += 1;
                 self.warnings.extend(warning);
@@ -81,7 +80,7 @@ impl Export {
             }
             Ok(Delivery::Rejected { records, reason }) => Some(rejection(records, reason)),
             Err(error) if error.disposition() == Disposition::Refused => {
-                let records = Batch::decode(signal, Protocol::HttpProtobuf, &payload).map_or(0, |held| held.record_count() as u64);
+                let records = Batch::decode(signal, Protocol::HttpProtobuf, &payload).map_or(0, |decoded| decoded.record_count() as u64);
                 Some(rejection(records, Report::new(error).to_string()))
             }
             Err(error) => return Err(error),

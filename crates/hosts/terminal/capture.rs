@@ -24,6 +24,9 @@ impl Capture {
     #[must_use]
     pub const fn new(limit: NonZero<usize>) -> Self { Self { limit, first: Vec::new(), last: VecDeque::new(), written: 0 } }
 
+    #[must_use]
+    pub const fn is_empty(&self) -> bool { self.written == 0 }
+
     pub fn push(&mut self, bytes: &[u8]) {
         let limit = self.limit.get();
         let (start, rest) = bytes.split_at(bytes.len().min(limit - self.first.len()));

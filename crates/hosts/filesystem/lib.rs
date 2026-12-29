@@ -1,3 +1,4 @@
+#![feature(default_field_values)]
 #![cfg_attr(feature = "downloads", feature(once_cell_try))]
 
 use std::io::{self, ErrorKind};
@@ -5,10 +6,11 @@ use std::io::{self, ErrorKind};
 // --- [MODULES] -------------------------------------------------------------------------
 
 #[cfg(feature = "cache")]
-pub mod cache;
+mod cache;
 #[cfg(feature = "downloads")]
-pub mod downloads;
+mod downloads;
 pub mod locks;
+mod ownership;
 pub mod replacement;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -35,6 +37,6 @@ pub fn digest(source: impl io::Read) -> io::Result<[u8; 32]> {
 #[cfg(feature = "cache")]
 pub use cache::Cache;
 #[cfg(feature = "downloads")]
-pub use downloads::{Download, DownloadError};
-pub use locks::Lock;
+pub use downloads::{Artifact, Download, DownloadError};
+pub use ownership::Owner;
 pub use replacement::replace;

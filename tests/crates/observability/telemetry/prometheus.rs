@@ -1,5 +1,5 @@
 use core::{iter, num::NonZero, time::Duration};
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::collections::BTreeMap;
 
 use axum::http::header::{ACCEPT, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
@@ -12,10 +12,9 @@ use proptest::strategy::{Just, Strategy};
 use proptest::{array::uniform2, collection::btree_map, sample::select};
 use proptest::{prop_assert_eq, prop_oneof, property_test, test_runner::TestCaseError};
 use prost::Message;
-use reqwest::Client;
 use rstest::rstest;
 use zirbana_faults::{ran, wire::served};
-use zirbana_telemetry::prometheus::{FamilyError, Scrape, ScrapeError, SeriesFault, scrape};
+use zirbana_telemetry::prometheus::{FamilyError, Scrape, ScrapeError, Scraper, SeriesFault};
 use zirbana_telemetry::signals::text;
 use zirbana_telemetry::{Batch, metrics::points};
 
@@ -67,7 +66,7 @@ const OPENMETRICS: Option<&str> = Some("application/openmetrics-text; version=1.
 
 const PROTOBUF: Option<&str> = Some("application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited");
 
-static CLIENT: LazyLock<Client> = LazyLock::new(Client::new);
+static SCRAPER: Scraper = Scraper::new("prometheus");
 
 fn offers(headers: &HeaderMap) -> impl Iterator<Item = &str> { headers.get(ACCEPT).and_then(|held| held.to_str().ok()).into_iter().flat_map(|held| held.split(',')) }
 
@@ -82,7 +81,7 @@ fn answering(media: Option<&'static str>, exposition: Vec<u8>) -> Router {
 async fn asked(answer: Router, described: &[(&'static str, &str)], limit: u64) -> Result<(String, Result<Scrape, ScrapeError>), Failure> {
     let (endpoint, _serving) = served(answer).await?;
     let resource = Resource { attributes: attributes(described), ..Resource::default() };
-    let read = scrape(&CLIENT, &endpoint.parse()?, Duration::from_secs(8), NonZero::new(limit).ok_or("a limit")?, resource).await;
+    let read = SCRAPER.scrape(&endpoint.parse()?, Duration::from_secs(8), NonZero::new(limit).ok_or("a limit")?, resource).await;
     Ok((endpoint, read))
 }
 
@@ -347,6 +346,17 @@ up{job="shop"} 2
     let own = format!("service.instance.id={address},service.name=shop,tier=gold,zone=a: up{{route=/cart}} Gauge 1, up{{}} Gauge 2");
     let other = "service.instance.id=b:1,service.name=batch,tier=iron,zone=a: up{} Gauge 0";
     assert_eq!(read?.batch.metrics().map(|(resource, metric)| format!("{}: {}", labels(resource).join(","), readings(metric).join(", "))).collect::<Vec<_>>(), [own.as_str(), other]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_scrape_attributed_to_its_target_keeps_what_other_labels_said() -> Result<(), Failure> {
+    let text = "# TYPE up gauge\nup{job=\"batch\",instance=\"b:1\"} 0\nup{job=\"shop\",instance=\"east\"} 1\n# EOF\n";
+    let target = [("service.name", "shop"), ("service.instance.id", "east"), ("collection.source", "prometheus")];
+    let read = scraped(OPENMETRICS, text).await?.attributed(target.map(|(key, value)| opentelemetry::KeyValue::new(key, value)));
+    let own = "service.instance.id=east,service.name=shop";
+    let want = [format!("collection.source=prometheus,prometheus.instance=b:1,prometheus.job=batch,{own}: up{{}} Gauge 0"), format!("collection.source=prometheus,{own}: up{{}} Gauge 1")];
+    assert_eq!(read.batch.metrics().map(|(resource, metric)| format!("{}: {}", labels(resource).join(","), readings(metric).join(", "))).collect::<Vec<_>>(), want);
     Ok(())
 }
 

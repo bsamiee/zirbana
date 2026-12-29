@@ -26,15 +26,16 @@ digests = ["dep:digest-io", "dep:sha2"]
 downloads = ["async-locks", "digests", "dep:flate2", "dep:hex", "dep:reqwest", "dep:tar", "dep:thiserror", "dep:walkdir", "tokio/fs", "tokio/io-util"]
 
 [dependencies]
-atomic-write-file.workspace = true
 backon = { workspace = true, optional = true }
 digest-io = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 fs-err.workspace = true
 hex = { workspace = true, optional = true }
 itertools = { workspace = true, features = ["use_alloc"], optional = true }
+nix = { workspace = true, features = ["user"] }
 reqwest = { workspace = true, features = ["rustls"], optional = true }
 rustix = { workspace = true, features = ["fs"] }
+secrecy.workspace = true
 sha2 = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
 tempfile.workspace = true

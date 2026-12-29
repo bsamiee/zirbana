@@ -23,9 +23,9 @@ use uuid::Uuid;
 use zirbana::decoding::read;
 use zirbana::reference::Address;
 use zirbana_deployment::FailureClass;
-use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::requests::{Phase, Progress};
-use zirbana_deployment::runs::{RunEvent, RunHandle, RunReport, RunState};
+use zirbana_deployment::host::paths::{EngineHome, Location};
+use zirbana_deployment::host::progress::{Phase, Progress};
+use zirbana_deployment::releases::runs::{RunEvent, RunHandle, RunReport, RunState};
 use zirbana_docker::Label;
 use zirbana_faults::{Broken, Fault, Line, sweep};
 use zirbana_state::{Environment, Files, Scope};
@@ -44,8 +44,10 @@ fn creates_the_second_copy(_: &Method, uri: &Uri) -> bool {
     uri.path().ends_with("/containers/create") && uri.query().is_some_and(|query| query.contains(".incoming.") && query.contains(".app.web.serve.2"))
 }
 
+async fn within<T>(stage: &str, work: impl Future<Output = T>) -> Result<T, Box<dyn Error>> { timeout(WITHIN, work).await.map_err(|error| format!("{stage}: {error}").into()) }
+
 fn queue(machine: &Machine) -> Result<Environment, Box<dyn Error>> {
-    let folder = EngineHome::User(&machine.path("home")).path(Location::Directory(Directory::Store));
+    let folder = EngineHome::User(&machine.path("home")).path(Location::Store);
     let (backend, environment) = machine.project.name.rsplit_once('.').ok_or("the project has no environment")?;
     let root = Path::from(backend).join(environment).join("runs");
     Ok(Environment { store: Arc::new(Files::new(folder)), root, .. })
@@ -65,7 +67,7 @@ async fn a_release_killed_after_any_change_keeps_answering_and_the_next_apply_fi
         let (machine, former) = match held {
             Some(held) => held,
             None => {
-                let (machine, first) = (Machine::start("cut").await?, unique("version"));
+                let (machine, first) = (Machine::with_engine("cut").await?, unique("version"));
                 machine.define(&version(&first), &environment(&machine))?;
                 machine.converge().await?;
                 (machine, first)
@@ -95,7 +97,7 @@ async fn a_release_killed_after_any_change_keeps_answering_and_the_next_apply_fi
 
 #[tokio::test]
 async fn another_release_moves_the_route_of_an_interrupted_one_and_the_proxy_goes_with_the_last_route() -> Result<(), Box<dyn Error>> {
-    let (machine, line) = (Machine::start("moved").await?, Arc::new(Line::new(Fault::KilledAfter, 0)));
+    let (machine, line) = (Machine::with_engine("moved").await?, Arc::new(Line::new(Fault::KilledAfter, 0)));
     let serving = |serve: Value| json!([app("web", &json!({}), &json!({ "serve": serve }))]);
     let routes = machine.routed("app:web/process:serve");
     machine.define(&serving(answering("first")), &routes)?;
@@ -109,6 +111,10 @@ async fn another_release_moves_the_route_of_an_interrupted_one_and_the_proxy_goe
     machine.converge().await?;
     let running = machine.running().await?;
     assert_eq!((machine.served("example.org").await?.as_str(), running.keys().map(String::as_str).collect::<Vec<_>>()), ("third", vec!["app.web.serve.1", "app.web.serve.2", "ingress.proxy"]));
+    let state = machine.state().await?;
+    let released = state.record(&"app:web/release".parse()?).and_then(|record| record.outputs()?.values.get("release"));
+    let switch = released.and_then(|release| release.pointer("/routes/switch")).ok_or("the release records no routes")?;
+    assert_eq!([switch.get("previous"), switch.get("retired")], [None; 2], "a finished switch has no way back and nothing left to drain: {switch}");
 
     machine.define(&serving(unrouted("third")), &json!({}))?;
     machine.converge().await?;
@@ -121,7 +127,7 @@ async fn another_release_moves_the_route_of_an_interrupted_one_and_the_proxy_goe
 
 #[tokio::test]
 async fn a_live_worker_keeps_its_run_when_its_client_and_queue_claim_are_lost() -> Result<(), Box<dyn Error>> {
-    let (machine, line) = (Machine::start("follow").await?, Arc::new(Line::new(Fault::Held, 0)));
+    let (machine, line) = (Machine::with_engine("follow").await?, Arc::new(Line::new(Fault::Held, 0)));
     let release = |word: &str| machine.define(&json!([app("web", &json!({}), &json!({ "serve": answering(word) }))]), &machine.routed("app:web/process:serve"));
     release("first")?;
     machine.converge().await?;
@@ -180,7 +186,7 @@ async fn a_live_worker_keeps_its_run_when_its_client_and_queue_claim_are_lost() 
 #[case::running_dependency(true)]
 #[tokio::test]
 async fn resuming_a_caller_identifies_the_newer_release_in_its_selection(#[case] running: bool) -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("resumed-dependency").await?;
+    let machine = Machine::with_engine("resumed-dependency").await?;
     let serve = loopback_server()?;
     let define = |caller: &str, dependency: &str| {
         let api = app("api", &json!({}), &json!({ "serve": serve(dependency) }));
@@ -231,7 +237,7 @@ async fn resuming_a_caller_identifies_the_newer_release_in_its_selection(#[case]
 #[case::following_a_detached_run(true)]
 #[tokio::test]
 async fn closing_mcp_cancels_only_its_attached_apply(#[case] detached: bool) -> Result<(), Box<dyn Error>> {
-    let (machine, line) = (Machine::start("disconnect").await?, Arc::new(Line::new(Fault::Held, 0)));
+    let (machine, line) = (Machine::with_engine("disconnect").await?, Arc::new(Line::new(Fault::Held, 0)));
     let release = |word: &str| machine.define(&json!([app("web", &json!({}), &json!({ "serve": answering(word) }))]), &machine.routed("app:web/process:serve"));
     release("first")?;
     machine.converge().await?;
@@ -287,7 +293,7 @@ async fn closing_mcp_cancels_only_its_attached_apply(#[case] detached: bool) -> 
 
 #[tokio::test]
 async fn a_lost_progress_page_keeps_the_failed_task_and_its_partial_result() -> Result<(), Box<dyn Error>> {
-    let (machine, line) = (Machine::start("progress").await?, Arc::new(Line::new(Fault::Held, 0)));
+    let (machine, line) = (Machine::with_engine("progress").await?, Arc::new(Line::new(Fault::Held, 0)));
     machine.define(&json!([app("web", &json!({}), &json!({ "migrate": { "entry": ["false"], "run": "release" } }))]), &json!({}))?;
     machine.through(&line, |_, uri| uri.path().ends_with("/wait"))?;
     let mut applying = machine.engine(&["apply", "production", "--progress", "json", "--json"]).spawn()?;
@@ -337,7 +343,7 @@ async fn a_lost_progress_page_keeps_the_failed_task_and_its_partial_result() -> 
 
 #[tokio::test]
 async fn an_interrupted_release_restores_its_copies_and_resumes_after_its_event_page_is_free() -> Result<(), Box<dyn Error>> {
-    let (machine, line) = (Machine::start("stopped").await?, Arc::new(Line::new(Fault::Held, 0)));
+    let (machine, line) = (Machine::with_engine("stopped").await?, Arc::new(Line::new(Fault::Held, 0)));
     let release = |word: &str| machine.define(&json!([app("web", &json!({}), &json!({ "serve": answering(word) }))]), &machine.routed("app:web/process:serve"));
     release("first")?;
     machine.converge().await?;
@@ -349,12 +355,12 @@ async fn an_interrupted_release_restores_its_copies_and_resumes_after_its_event_
     let filters = HashMap::from([("event".to_owned(), vec!["rename".to_owned()]), ("label".to_owned(), vec![format!("{}={project}", project.namespace.key(Label::Project))])]);
     let mut renames = pin!(machine.docker.api().events(Some(EventsOptions { since: Some(Timestamp::now().as_second().to_string()), until: None, filters: Some(filters) })));
     let mut applying = machine.engine(&["apply", "production"]).spawn()?;
-    assert_eq!(timeout(WITHIN, line.until_killed(applying.wait())).await?.transpose()?, None);
+    assert_eq!(within("the creation of the second copy", line.until_killed(applying.wait())).await?.transpose()?, None);
     let runs = queue(&machine)?;
     let pending = runs.inspect::<Uuid, Timestamp>().await?;
     let (&id, _) = pending.state.iter().exactly_one().map_err(|_| "expected one pending release")?;
     let [(worker, _)] = pending.claims.as_array().ok_or("expected one release worker")?;
-    timeout(WITHIN, async {
+    within("the replacement of the first copy", async {
         while machine.running().await?.get("app.web.serve.1").is_none_or(|container| before.get("app.web.serve.1") == Some(container)) {
             renames.try_next().await?.ok_or("Docker stopped reporting replacements")?;
         }
@@ -362,7 +368,7 @@ async fn an_interrupted_release_restores_its_copies_and_resumes_after_its_event_
     })
     .await??;
     signal_worker(&applying, Signal::INT)?;
-    let ended = timeout(WITHIN, applying.wait_with_output()).await??;
+    let ended = within("the end of the interrupted apply", applying.wait_with_output()).await??;
     line.release();
     let said = String::from_utf8_lossy(&ended.stderr);
     assert!(!ended.status.success(), "a stopped run reports a release: {said}");
@@ -377,23 +383,23 @@ async fn an_interrupted_release_restores_its_copies_and_resumes_after_its_event_
     assert_matches!(recovered, Some(Phase::Failed { failure }) if failure.class == FailureClass::Unavailable);
     let resume = async || -> Result<RunReport, Box<dyn Error>> {
         let mut command = machine.elsewhere(&["run", "resume", &id.to_string(), "production", "--json"]);
-        Ok(read(succeeded(timeout(WITHIN, command.output()).await??)?.as_bytes())?)
+        Ok(read(succeeded(within("a resumption", command.output()).await??)?.as_bytes())?)
     };
     let mut cancel = machine.elsewhere(&["run", "cancel", &id.to_string(), "production", "--json"]);
-    let refused = timeout(WITHIN, cancel.output()).await??;
+    let refused = within("a cancel beside a held event page", cancel.output()).await??;
     let held = resume().await;
     page.release().await?;
     assert_eq!(ExitCode::try_from(refused.status), Ok(ExitCode::TempFail), "{refused:?}");
     assert_matches!(held?.status, RunState::Running { attempt: 1, .. });
     let queue = runs.claim::<Uuid, Timestamp>(Scope::write([id]), worker).await?;
-    let blocked = timeout(WITHIN, cancel.output()).await??;
+    let blocked = within("a cancel beside a held queue", cancel.output()).await??;
     queue.release().await?;
     assert_eq!(ExitCode::try_from(blocked.status), Ok(ExitCode::TempFail), "{blocked:?}");
-    let cancelled: RunReport = read(succeeded(timeout(WITHIN, cancel.output()).await??)?.as_bytes())?;
+    let cancelled: RunReport = read(succeeded(within("a cancel of the interrupted run", cancel.output()).await??)?.as_bytes())?;
     assert_matches!(cancelled.status, RunState::Cancelled { .. } if cancelled.end == Some(cursor));
     resume().await?;
     let mut follow = machine.elsewhere(&["run", "follow", &id.to_string(), "production", "--after", &cursor.to_string(), "--json"]);
-    let report: RunReport = read(succeeded(timeout(WITHIN, follow.output()).await??)?.as_bytes())?;
+    let report: RunReport = read(succeeded(within("the end of the resumed run", follow.output()).await??)?.as_bytes())?;
     assert_matches!(report.status, RunState::Succeeded { .. });
     assert_eq!(report.events.first().map(|event| (event.attempt, event.sequence)), Some((2, cursor + 1)));
     assert_eq!(machine.served("example.org").await?, "second");

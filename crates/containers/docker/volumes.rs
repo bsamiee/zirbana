@@ -6,12 +6,13 @@ use bollard::models::{HostConfig, Mount, MountType, MountVolumeOptions, Volume, 
 use bollard::query_parameters::{ListVolumesOptions, RemoveVolumeOptions};
 use futures::{StreamExt, TryStreamExt, stream};
 use secrecy::{ExposeSecret, SecretSlice};
+use serde::Serialize;
 use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use zirbana_terminal::process::line;
 
 use crate::client::Docker;
 use crate::containers::exec::Limits;
-use crate::containers::files::Upload;
+use crate::containers::files::{FileUpdate, Upload};
 use crate::containers::{is_active, mounted_volumes, summary_id, temporary};
 use crate::errors::{Conflict, ConflictOwner, DockerError, allow_missing};
 use crate::projects::{Namespace, Project, filters, plan::Resource, warn};
@@ -80,7 +81,7 @@ impl Docker {
     pub async fn remove_observed_volume(&self, observed: &Volume) -> Result<(), DockerError> {
         match self.volume(&observed.name).await? {
             None => Ok(()),
-            Some(held) if same_volume(observed, &held) => self.remove_volume(&observed.name).await,
+            Some(held) if volume_identity(observed) == volume_identity(&held) => self.remove_volume(&observed.name).await,
             Some(_) => Err(DockerError::InputChanged { resource: Resource::Volume(observed.name.clone()) }),
         }
     }
@@ -103,7 +104,7 @@ impl Docker {
             let held = self.read_file(&project.namespace, helper.id(), &path, Limits { .. }).await?;
             match held {
                 Some(held) if held.as_slice() == bytes.expose_secret() => Ok(()),
-                _ => self.replace_file(&project.namespace, helper.id(), Upload { path, bytes, .. }).await,
+                _ => self.update_files(&project.namespace, helper.id(), &FileUpdate { uploads: vec![Upload { path, bytes, .. }], .. }).await,
             }
         })
         .await
@@ -146,7 +147,10 @@ impl Docker {
     async fn required_volume(&self, name: &str) -> Result<Volume, DockerError> { self.volume(name).await?.ok_or_else(|| DockerError::missing(format!("volume {name}"))) }
 
     pub(crate) async fn require_volume(&self, observed: &Volume) -> Result<(), DockerError> {
-        self.volume(&observed.name).await?.is_some_and(|held| same_volume(observed, &held)).ok_or_else(|| DockerError::InputChanged { resource: Resource::Volume(observed.name.clone()) })
+        self.volume(&observed.name)
+            .await?
+            .is_some_and(|held| volume_identity(observed) == volume_identity(&held))
+            .ok_or_else(|| DockerError::InputChanged { resource: Resource::Volume(observed.name.clone()) })
     }
 
     async fn with_volume<T>(&self, project: &Project, volume: &Volume, read_only: bool, work: impl AsyncFnOnce(&temporary::Container) -> Result<T, DockerError>) -> Result<T, DockerError> {
@@ -182,12 +186,4 @@ impl Docker {
 }
 
 #[must_use]
-pub fn same_volume(observed: &Volume, held: &Volume) -> bool {
-    observed.name == held.name
-        && observed.created_at == held.created_at
-        && observed.driver == held.driver
-        && observed.mountpoint == held.mountpoint
-        && observed.labels == held.labels
-        && observed.options == held.options
-        && observed.scope == held.scope
-}
+pub fn volume_identity(volume: &Volume) -> impl Serialize + PartialEq + '_ { (&volume.name, &volume.created_at, &volume.driver, &volume.mountpoint, &volume.labels, &volume.options, &volume.scope) }

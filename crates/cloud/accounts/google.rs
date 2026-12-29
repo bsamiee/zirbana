@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::{Stream, stream};
-use google_cloud_auth::credentials::{self, CacheableResource, Credentials, external_account, service_account};
+use google_cloud_auth::credentials::{self, AccessToken, AccessTokenCredentials, AccessTokenCredentialsProvider, CacheableResource, Credentials, CredentialsProvider};
+use google_cloud_auth::{build_errors, credentials::external_account, credentials::service_account};
 use google_cloud_gax::error::rpc::{Code, StatusDetails};
 use google_cloud_gax::error::{CredentialsError, Error};
 use google_cloud_gax::retry_policy::{Aip194Strict, LimitedElapsedTime, RetryPolicy, RetryPolicyExt};
@@ -12,7 +13,8 @@ use google_cloud_gax::throttle_result::ThrottleResult;
 use google_cloud_gax::{client_builder::ClientBuilder, client_builder::internal::ClientFactory};
 use google_cloud_gax::{paginator::ItemPaginator, paginator::internal::PageableResponse};
 use google_cloud_gax::{retry_result::RetryResult, retry_state::RetryState};
-use reqwest::{StatusCode, header::AUTHORIZATION};
+use http::{Extensions, HeaderMap};
+use reqwest::{StatusCode, Url};
 #[cfg(feature = "google-secrets")]
 use secrecy::SecretSlice;
 use serde::{Deserialize, Serialize};
@@ -23,7 +25,7 @@ use uuid::Uuid;
 use crate::compute_engine;
 use crate::errors::{Answer, ProviderError, causes, is_unconnected, present};
 use crate::http::{REPEATS, parse, reachability, record_reachable, record_unreachable, retry_after};
-use crate::provider::{Operation, Progress, Provider};
+use crate::provider::{Operation, OperationReceipt, Progress, Provider};
 use crate::resource::Location;
 use crate::supplier::{Cache, Scope};
 
@@ -50,7 +52,7 @@ enum AccountIdentity {
 
 #[derive(Debug, Clone)]
 pub struct Client {
-    credentials: Credentials,
+    credentials: AccessTokenCredentials,
     account_identity: AccountIdentity,
     credential_key: Arc<str>,
     pub cache: Cache,
@@ -63,15 +65,15 @@ impl Client {
             Credential::ServiceAccount(json) => {
                 let key = decode(json)?;
                 let email = key.get("client_email").and_then(Value::as_str).map(str::to_owned);
-                (service_account::Builder::new(key).with_access_specifier(service_account::AccessSpecifier::from_scopes([SCOPE])).build(), AccountIdentity::Configured(email))
+                (service_account::Builder::new(key).with_access_specifier(service_account::AccessSpecifier::from_scopes([SCOPE])).build_access_token_credentials(), AccountIdentity::Configured(email))
             }
             Credential::ExternalAccount(json) => {
                 let source = decode(json)?;
                 let impersonated =
                     source.get("service_account_impersonation_url").and_then(|url| url.as_str()?.rsplit_once("/serviceAccounts/")?.1.strip_suffix(":generateAccessToken")).map(str::to_owned);
-                (external_account::Builder::new(source).with_scopes([SCOPE]).build(), AccountIdentity::Configured(impersonated))
+                (external_account::Builder::new(source).with_scopes([SCOPE]).build_access_token_credentials(), AccountIdentity::Configured(impersonated))
             }
-            Credential::ApplicationDefault => (credentials::Builder::default().with_scopes([SCOPE]).build(), AccountIdentity::DefaultCredentials),
+            Credential::ApplicationDefault => (ApplicationDefault::scoped(SCOPE), AccountIdentity::DefaultCredentials),
         };
         built
             .map(|credentials| Self { credentials, account_identity, credential_key: Uuid::new_v4().to_string().into(), cache: Cache::default() })
@@ -81,11 +83,11 @@ impl Client {
     pub async fn token(&self) -> Result<String, ProviderError> { bearer(&self.credentials).await }
 
     #[must_use]
-    pub fn credentials(&self) -> Credentials { self.credentials.clone() }
+    pub fn credentials(&self) -> Credentials { self.credentials.clone().into() }
 
     #[cfg(feature = "google-secrets")]
-    pub async fn secret(&self, name: &str, version: Option<&str>, endpoint: Option<&reqwest::Url>) -> Result<Option<crate::SecretVersion<SecretSlice<u8>>>, ProviderError> {
-        let endpoint = endpoint.map(reqwest::Url::as_str);
+    pub async fn secret(&self, name: &str, version: Option<&str>, endpoint: Option<&Url>) -> Result<Option<crate::SecretVersion<SecretSlice<u8>>>, ProviderError> {
+        let endpoint = endpoint.map(Url::as_str);
         let builder = google_cloud_secretmanager_v1::client::SecretManagerService::builder();
         let client = self.open_at(endpoint.unwrap_or_default(), endpoint.into_iter().fold(builder, ClientBuilder::with_endpoint)).await?;
         let name = format!("{name}/versions/{}", version.unwrap_or("latest"));
@@ -104,7 +106,7 @@ impl Client {
         const NAME: &str = "name the signed-in account";
         let ambient = async || match credentials::Builder::default().with_scopes([SCOPE]).build_signer() {
             Err(unsigned) if unsigned.is_not_supported() => {
-                let login = credentials::Builder::default().with_scopes(["https://www.googleapis.com/auth/userinfo.email"]).build().map_err(ProviderError::sdk(Provider::Google, NAME))?;
+                let login = ApplicationDefault::scoped("https://www.googleapis.com/auth/userinfo.email").map_err(ProviderError::sdk(Provider::Google, NAME))?;
                 let client = crate::http::Client::hosted(Provider::Google, "https://openidconnect.googleapis.com/v1")?.authorized("Bearer", &bearer(&login).await?)?;
                 Ok(client.get::<Value>(["userinfo"], &[]).await?.get("email").and_then(Value::as_str).map(str::to_owned))
             }
@@ -133,9 +135,40 @@ impl Client {
         [host, &self.credential_key].into_iter().filter_map(reachability).collect::<Result<(), _>>()?;
         let host = Arc::from(host);
         let retries = ReachabilityRetry { host: Arc::clone(&host), credential_key: Arc::clone(&self.credential_key), policy: RetryThrottling.with_time_limit(Duration::from_mins(2)) };
-        let builder = builder.with_credentials(self.credentials.clone()).with_retry_policy(retries).with_retry_throttler(ReachabilityThrottler(AdaptiveThrottler::default(), host));
+        let builder = builder.with_credentials(self.credentials()).with_retry_policy(retries).with_retry_throttler(ReachabilityThrottler(AdaptiveThrottler::default(), host));
         self.cache.get(endpoint, async || builder.build().await.map_err(ProviderError::sdk(Provider::Google, "open a Google Cloud client"))).await
     }
+}
+
+// --- [APPLICATION_DEFAULT]
+
+#[derive(Debug)]
+struct ApplicationDefault(AccessTokenCredentials);
+
+impl ApplicationDefault {
+    fn scoped(scope: &str) -> Result<AccessTokenCredentials, build_errors::Error> {
+        credentials::Builder::default().with_scopes([scope]).build_access_token_credentials().map(|credentials| Self(credentials).into())
+    }
+
+    fn signed_out(failure: CredentialsError) -> CredentialsError {
+        let is_metadata = |sent: &reqwest::Error| sent.is_connect() && sent.url().and_then(Url::host_str) == Some("metadata.google.internal");
+        if !failure.is_transient() || causes(&failure).filter_map(<dyn error::Error>::downcast_ref).any(is_metadata) {
+            let remedy = "Run `gcloud auth application-default login`";
+            CredentialsError::from_source(false, ProviderError::SignedOut { provider: Provider::Google, remedy, source: Arc::new(failure) })
+        } else {
+            failure
+        }
+    }
+}
+
+impl CredentialsProvider for ApplicationDefault {
+    async fn headers(&self, extensions: Extensions) -> Result<CacheableResource<HeaderMap>, CredentialsError> { self.0.headers(extensions).await.map_err(Self::signed_out) }
+
+    async fn try_universe_domain(&self) -> Result<Option<String>, CredentialsError> { self.0.try_universe_domain().await.map_err(Self::signed_out) }
+}
+
+impl AccessTokenCredentialsProvider for ApplicationDefault {
+    async fn access_token(&self) -> Result<AccessToken, CredentialsError> { self.0.access_token().await.map_err(Self::signed_out) }
 }
 
 // --- [RETRIES]
@@ -159,7 +192,7 @@ struct ReachabilityRetry {
 impl RetryPolicy for ReachabilityRetry {
     fn on_error(&self, state: &RetryState, error: Error) -> RetryResult {
         let host = if error.is_authentication() { self.credential_key.as_ref() } else { &self.host };
-        let is_unsent = error.is_connect() || causes(&error).any(is_unconnected);
+        let is_unsent = error.is_connect() || ProviderError::shared(&error).is_some() || causes(&error).any(is_unconnected);
         let is_silent = || error.is_timeout() || causes(&error).filter_map(<dyn error::Error>::downcast_ref).any(reqwest::Error::is_request);
         let is_unanswered = is_unsent || state.idempotent && is_silent();
         if error.http_status_code().is_some() || error.status().is_some() {
@@ -204,6 +237,8 @@ pub enum Service {
     Compute(compute_engine::Location),
     #[cfg(feature = "google-dns")]
     Dns { zone: String },
+    #[cfg(feature = "google-dns")]
+    ManagedZone { zone: String },
     #[cfg(feature = "google-sql")]
     Sql,
 }
@@ -223,8 +258,8 @@ impl Scope for Project {
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(self.id.clone())) }
 
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        match operation.receipt::<(String, Service, String)>(Provider::Google)? {
+    async fn progress(&self, receipt: &OperationReceipt) -> Result<Progress, ProviderError> {
+        match receipt.decode::<(String, Service, String)>(Provider::Google)? {
             #[cfg(feature = "google-compute")]
             (project, Service::Compute(location), name) => {
                 use google_cloud_compute_v1::model::operation::Status;
@@ -238,6 +273,13 @@ impl Scope for Project {
                 let changes = self.client.open(google_cloud_dns_v1::client::Changes::builder()).await?;
                 let found = changes.get().set_project(project).set_managed_zone(zone).set_change_id(&change).send().await;
                 progress("read the Cloud DNS change", &change, found.map(|held| Ok(held.status)), &Some(Status::Done), &[Some(Status::Pending)])
+            }
+            #[cfg(feature = "google-dns")]
+            (project, Service::ManagedZone { zone }, id) => {
+                use google_cloud_dns_v1::model::operation::Status;
+                let operations = self.client.open(google_cloud_dns_v1::client::ManagedZoneOperations::builder()).await?;
+                let result = operations.get().set_project(project).set_managed_zone(zone).set_operation(&id).send().await;
+                progress("read the Cloud DNS zone operation", &id, result.map(|operation| Ok(operation.status)), &Some(Status::Done), &[Some(Status::Pending)])
             }
             #[cfg(feature = "google-sql")]
             (project, Service::Sql, name) => {
@@ -278,7 +320,7 @@ macro_rules! mutations {
                     let sent = google_cloud_gax::options::RequestOptionsBuilder::with_idempotency(call, false).send().await;
                     sent.map_err(write_error(concat!("call ", $api, ".", stringify!($call))))
                 };
-                project.submitted(&service, crate::provider::uncontended($contended, send).await?.name)
+                project.submitted(&service, Box::pin(crate::polling::uncontended($contended, send)).await?.name)
             }
         }
     )+};
@@ -307,11 +349,8 @@ mutations!(self, google_cloud_sql_v1::client::SqlUsersService, "sqladmin.users",
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-async fn bearer(credentials: &Credentials) -> Result<String, ProviderError> {
-    const AUTHORIZE: &str = "issue an access token";
-    let issued = credentials.headers(http::Extensions::new()).await.map_err(ProviderError::sdk(Provider::Google, AUTHORIZE))?;
-    let bearer = if let CacheableResource::New { data, .. } = &issued { data.get(AUTHORIZATION).and_then(|value| value.to_str().ok()?.strip_prefix("Bearer ")) } else { None };
-    bearer.map(str::to_owned).ok_or_else(|| ProviderError::sdk(Provider::Google, AUTHORIZE)("the credential gave no bearer token"))
+async fn bearer(credentials: &AccessTokenCredentials) -> Result<String, ProviderError> {
+    credentials.access_token().await.map(|issued| issued.token).map_err(ProviderError::sdk(Provider::Google, "issue an access token"))
 }
 
 pub fn optional<T>(answer: Result<T, Error>, operation: &'static str) -> Result<Option<T>, ProviderError> { present(answer.map_err(ProviderError::sdk(Provider::Google, operation))) }

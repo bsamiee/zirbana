@@ -28,34 +28,41 @@ remove_containers() {
     wait
 }
 
-while read -r filter; do
-    case $filter in
+register() {
+    case $1 in
         '{"reference"'*) collection=images/json ;;
         *) collection=containers/json ;;
     esac
-    engine_request --output /dev/null "http://engine/containers/$HOSTNAME/json" && list $collection "$filter" >/dev/null
-    status=$?
-    [ $status = 0 ] && registered="$registered$IFS$collection $filter"
-    echo $status
+    engine_request --output /dev/null "http://engine/containers/$HOSTNAME/json" && list $collection "$1" >/dev/null && registered="$registered$IFS$collection $1"
+}
+
+while read -r ${RECONNECTION_TIMEOUT:+-t$RECONNECTION_TIMEOUT} filter; do
+    [ -z "$filter" ] || register "$filter"
+    echo $?
 done
 
-until [ "$idle_rounds" = 4 ]; do
-    idle_rounds=$((idle_rounds + 1))
-    for line in $registered; do
-        filter=${line#* }
-        case $line in
-            images*)
-                listed=$(list images/json "$filter") || idle_rounds=0
-                for tag in $(echo "$listed" | grep -o '"RepoTags":\[[^]]*' | grep -o '[^",[]*:[^",[]\+'); do remove "images/$tag?force=1" & done
-                ;;
-            *)
-                remove_containers "$filter"
-                remove_listed networks "$filter" Id
-                remove_listed volumes "$filter" Name
-                ;;
-        esac
+(while read -r _; do echo 1; done <&3 &) 3<&0
+
+(
+    until [ "$idle_rounds" = 4 ]; do
+        idle_rounds=$((idle_rounds + 1))
+        for line in $registered; do
+            filter=${line#* }
+            case $line in
+                images*)
+                    listed=$(list images/json "$filter") || idle_rounds=0
+                    for tag in $(echo "$listed" | grep -o '"RepoTags":\[[^]]*' | grep -o '[^",[]*:[^",[]\+'); do remove "images/$tag?force=1" & done
+                    ;;
+                *)
+                    remove_containers "$filter"
+                    remove_listed networks "$filter" Id
+                    remove_listed volumes "$filter" Name
+                    ;;
+            esac
+        done
+        for volume in $mounted; do engine_request "http://engine/volumes/$volume" | grep '"com.docker.volume.anonymous":' >/dev/null && remove "volumes/$volume" & done
+        wait
+        sleep 1
     done
-    for volume in $mounted; do engine_request "http://engine/volumes/$volume" | grep -q '"com.docker.volume.anonymous":' && remove "volumes/$volume" & done
-    wait
-    sleep 1
-done
+)
+exit

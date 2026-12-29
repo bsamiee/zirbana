@@ -12,12 +12,13 @@ use zirbana_docker::{Docker, DockerError, Project};
 use zirbana_placement::dependencies::Dependencies;
 use zirbana_postgres::docker;
 use zirbana_postgres::installation::Installation;
-use zirbana_provisioning::execution::{Outputs, Step};
+use zirbana_provisioning::execution::Step;
+use zirbana_provisioning::outputs::Outputs;
 
 use super::ServiceTarget;
 use crate::DeploymentError;
-use crate::record::{MountPoint, Replica, Retained, Volumes};
-use crate::state::Claim;
+use crate::state::record::{MountPoint, Replica, Retained};
+use crate::state::{Claim, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,6 +34,7 @@ pub(crate) struct Operations {
     pub(crate) prepared: BTreeMap<Address, Outputs>,
     pub(crate) instances: BTreeMap<Address, Installing>,
     pub(crate) units: BTreeMap<String, Address>,
+    pub(crate) ports: BTreeMap<Address, NonZero<u16>>,
     pub(crate) unread: Vec<(Address, DeploymentError)>,
 }
 
@@ -41,7 +43,8 @@ pub(crate) struct Operations {
 // --- [PLANS]
 
 impl Operations {
-    pub(crate) fn record(&self, claim: &Claim, machine: Option<&Name>, volumes: &mut Volumes) {
+    pub(crate) fn record(&self, claim: &Claim, machine: Option<&Name>, Snapshot { volumes, checkout, .. }: &mut Snapshot) {
+        checkout.iter_mut().for_each(|checkout| checkout.ports.extend(self.ports.clone()));
         let mounted = self.instances.iter().filter(|(owner, _)| claim.writes(owner)).flat_map(|(owner, held)| held.volumes.iter().map(move |(path, volume)| (owner, path, volume)));
         mounted.for_each(|(owner, path, volume)| {
             let replica = Replica { owner: owner.clone(), machine: machine.cloned(), number: None };
@@ -50,18 +53,19 @@ impl Operations {
     }
 
     pub(crate) fn of(self, is_included: impl Fn(&Address) -> bool) -> Result<Self, DockerError> {
-        let Self { plan, prepared, instances, units, unread } = self;
+        let Self { plan, prepared, instances, units, ports, unread } = self;
         Ok(Self {
             plan: plan.select(|resource| units.get(resource.name()).is_none_or(&is_included))?,
             prepared: prepared.into_iter().filter(|(address, _)| is_included(address)).collect(),
             instances: instances.into_iter().filter(|(address, _)| is_included(address)).collect(),
             units: units.into_iter().filter(|(_, owner)| is_included(owner)).collect(),
+            ports: ports.into_iter().filter(|(owner, _)| is_included(owner)).collect(),
             unread: unread.into_iter().filter(|(owner, _)| is_included(owner)).collect(),
         })
     }
 
     fn separated(self) -> Vec<(BTreeSet<Address>, Self)> {
-        let Self { plan, mut prepared, mut instances, mut units, mut unread } = self;
+        let Self { plan, mut prepared, mut instances, mut units, mut ports, mut unread } = self;
         let parts = plan.separate(|resource| units.get(resource.name()).cloned());
         let started = parts.iter().flat_map(|(owners, _)| owners).collect::<BTreeSet<_>>();
         let idle = units.values().chain(unread.iter().map(|(owner, _)| owner)).filter(|owner| !started.contains(owner)).cloned().collect::<BTreeSet<_>>();
@@ -72,6 +76,7 @@ impl Operations {
                 prepared: prepared.extract_if(.., |address, _| owners.contains(address)).collect(),
                 instances: instances.extract_if(.., |address, _| owners.contains(address)).collect(),
                 units: units.extract_if(.., |_, owner| owners.contains(owner)).collect(),
+                ports: ports.extract_if(.., |owner, _| owners.contains(owner)).collect(),
                 unread: unread.extract_if(.., |(owner, _)| owners.contains(owner)).collect(),
             };
             (owners, operations)
@@ -108,7 +113,8 @@ pub(crate) async fn start(
             let occupied = occupied.collect::<Option<BTreeSet<_>>>().unwrap_or_default();
             let state = claim.state();
             let holders = state.services.instances.iter().filter(|(_, held)| held.ports.values().any(|port| occupied.contains(port)));
-            let mut redrawn = holders.map(|(name, held)| held.address(name)).collect::<BTreeSet<_>>();
+            let containers = state.checkout.iter().flat_map(|checkout| &checkout.ports).filter(|(_, port)| occupied.contains(port)).map(|(container, _)| container.clone());
+            let mut redrawn = holders.map(|(name, held)| held.address(name)).chain(containers).collect::<BTreeSet<_>>();
             if redrawn.is_empty() {
                 break progress;
             }

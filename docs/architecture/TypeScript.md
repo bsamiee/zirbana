@@ -1,93 +1,145 @@
 # [TYPESCRIPT]
 
-Authors of `backend.ts` construct declarations with the [TypeScript SDK][sdk]. Programs can use its engine, jobs and database fixtures independently of a definition module. Map each public import to the module that implements it.
+Where a package, entry, module, name or export of our TypeScript goes, and which source writes the generated part. Use [file organization](../quality/FileOrganization.md) for the order inside a file, [API design](../quality/API.md) for what callers need, and [TypeScript](../typescript/TypeScript.md) for the compiler and the runtime.
 
-## [01]-[ENTRY_POINTS]
+## [01]-[PACKAGES]
 
-During development, the [package manifest][manifest] maps each import to a source file. The [guestbook definition](../../examples/guestbook/backend.ts) uses the root entry and exports its own backend as the default.
+Our [SDK](../../sdks/typescript/) is one package that people install for definitions, jobs, tests and automation. Beside it stands one package per platform, which has the engine for that system and nothing else.
 
-| [INDEX] | [IMPORT]             | [MODULE]                    | [PURPOSE]                                            |
-| :-----: | :------------------- | :-------------------------- | :--------------------------------------------------- |
-|  [01]   | `zirbana`            | [definition.ts][definition] | Construct the backend and its declarations           |
-|  [02]   | `zirbana/aws`        | [providers/aws.ts][aws]     | Construct AWS requests with `aws`                    |
-|  [03]   | `zirbana/engine`     | [engine.ts][engine]         | Start commands and invoke typed operations           |
-|  [04]   | `zirbana/operations` | [operations.ts][operations] | Name inputs, reports, progress and failures          |
-|  [05]   | `zirbana/jobs`       | [jobs.ts][jobs]             | Send messages, run workers and subscribe to streams  |
-|  [06]   | `zirbana/testing`    | [testing.ts][testing]       | Lease a PostgreSQL fixture for a scope               |
-|  [07]   | `zirbana/evaluation` | [evaluation.ts][evaluation] | Evaluate a definition in a process the engine starts |
+- Add a capability to the SDK as an entry. A new package needs callers who install it without the rest
+- Require no package of others. What an app may bring (a tracing API, a SQL client) is an optional peer or no dependency at all
+- Load an optional package with `await import()` at its first use, and share the promise. An absent one is a normal state, a broken one is reported
+- Accept a client by the methods the SDK calls, so that no version of its types enters our signatures
+- Declare a dependency in the package that imports it, with its version in the workspace catalog
+- Select the platform package by `os` and `cpu` in its manifest and `optionalDependencies` in the SDK. No script runs at installation
 
-Pattern `./*` maps a provider name to `./providers/*.ts`. Exact entries like `./jobs` take precedence. Keep provider names distinct from these subpaths. Define the root builders directly in their entry so callers have one import for each operation.
+Development runs the sources. `prepack` compiles them to JavaScript and declarations, and `publishConfig` exchanges the maps of the manifest while the package is packed. Change `exports` and `imports` in both places together.
 
-Use the [file organization rules](../quality/FileOrganization.md) for local declarations and exports. Name each [public type](../quality/API.md) through the entry its callers use. For example, `zirbana/jobs` exposes `Transaction` and `CommitUnknownError` alongside the operations that use them. The [transaction module](../../sdks/typescript/zirbana/transaction.ts) keeps the SQL client adapters private to the package.
+## [02]-[ENTRIES]
 
-## [02]-[GENERATED_SOURCES]
+Entries are the keys of `exports`. Everything else in the package is private, whatever it exports.
 
-Change generated declarations at their source. The [SDK generator](../../xtask/sdks.rs) selects the Rust inputs and output files for `cargo xtask generate`.
+| [INDEX] | [QUESTION]                           | [ANSWER]                                                   |
+| :-----: | :----------------------------------- | :--------------------------------------------------------- |
+|  [01]   | Who imports `.`                      | Authors of a definition, who find every builder there      |
+|  [02]   | When does a capability get an entry  | When some programs need it and others should not load it   |
+|  [03]   | Where do builders of one supplier go | Entry with the supplier's name, through the pattern `./*`  |
+|  [04]   | What does an entry export            | Operations, and each type their signatures name            |
+|  [05]   | How is an entry named                | For its capability, as its module file is                  |
+|  [06]   | Which name may entries share         | Name of one declaration that callers of each have to write |
 
-| [INDEX] | [CHANGE]                        | [SOURCE]                        | [OUTPUT]                      |
-| :-----: | :------------------------------ | :------------------------------ | :---------------------------- |
-|  [01]   | Definition or reference rule    | [Project model][project]        | Document schema               |
-|  [02]   | Builder signature or conversion | [TypeScript bindings][builders] | `definition.ts`, `providers/` |
-|  [03]   | Operation arguments or results  | [Request registry][requests]    | `operations.ts`               |
-|  [04]   | Operation type in TypeScript    | [Operation renderer][scripting] | `operations.ts`               |
-|  [05]   | Fixture connection and reader   | [Reader generator][readers]     | `database.ts`                 |
-|  [06]   | Worker protocol identifier      | [Job bindings][protocol]        | `protocol.ts`                 |
+- Exact keys win over a pattern. Keep names of suppliers apart from names of capabilities
+- Loading an entry declares values and starts nothing. An entry that works on import is one a program starts, and `sideEffects` lists it
+- Keep the graph of an entry small. A definition loads no worker, and an app that sends a message loads no compiler
+- Let tests replace a part through a parameter of the operation. Entries for our tests alone show the inside to everybody
 
-### [02.1]-[DEFINITIONS]
+## [03]-[MODULES]
 
-[Builder annotations](../../crates/definition/bindings/README.md) identify positional arguments, children, references and fields whose types depend on the caller. Each builder sends a description of those choices and the arguments to `build` in [values.ts][values]. Put shared conversions there, such as assigning addresses to child processes.
+Modules own a capability or a protocol. Files of the package import each other through `#name`, and other packages through their entries.
 
-`build` stores the call site and reference on the result under a nonenumerable symbol. Object spread drops this metadata and changes the [identity](../javascript/JavaScript.md#03-objects_and_keys) the evaluator uses to resolve a reference. Pass each declaration intact to another builder.
+- Keep an operation with its types, its errors and the private steps it alone uses
+- Give a protocol one module for its framing and codec, and let each capability that speaks it keep its own messages
+- Put a step that more than one capability uses in the module that owns its inputs. Modules named for sharing (`utils`, `common`) own nothing
+- Point value imports in one direction. `import type` may point back, as it is gone at run time
+- Keep state in a closure or an instance. A module-level registry needs a reason that spans the process, such as its signal handlers
+- Export from the closing section. A name that no other module reads stays out of it
+- Read the name and version of the package from its manifest
 
-[Evaluation][evaluation] loads the user's module and writes the document and source positions for Rust. Only this entry starts evaluation on import. Keep imports from a definition free of process startup. The [definition design](../design/definition.md) describes decoding, compilation and compatibility.
+[Naming](../quality/Naming.md#03-languages) has the spelling of files, constants and types. Public names say what callers do, without the product's name: the specifier has it already.
 
-### [02.2]-[APP_READERS]
+## [04]-[GENERATED_SOURCES]
 
-`zirbana generate` writes a reader for the selected app. It uses the same [reader generator][readers] as the SDK's fixture database, with that app's settings, connections and message types. The [query generator](../../crates/definition/configuration/typescript/queries.rs) adds functions for named SQL statements.
+Rust owns the document, the operations, the connections and the worker protocol. `cargo xtask generate` writes what TypeScript needs to know about them. Change the source in the right column, never its output.
 
-Keep the reader import local to the app. Use the [compiler reference](../typescript/TypeScript.md#053-app_discovery) for folder selection and [app access](../design/definition.md#06-app_access) for the reader's path and lifetime. A plain server reader needs no SDK dependency. A typed message refers to `zirbana/jobs`, and a typed query uses `postgres`.
+| [INDEX] | [CHANGE]                                                 | [SOURCE]                                                                  |
+| :-----: | :------------------------------------------------------- | :------------------------------------------------------------------------ |
+|  [01]   | Field, default, reference or description in a definition | [Declarations](../../crates/definition/project/)                          |
+|  [02]   | How builders of all kinds look or convert                | [Bindings](../../crates/definition/bindings/)                             |
+|  [03]   | Input, result or progress of an operation                | Its request type in the [engine](../../crates/infrastructure/deployment/) |
+|  [04]   | Fields of a connection, and which of them are private    | [Declarations](../../crates/definition/project/), resource connections    |
+|  [05]   | How values are read, decoded and printed                 | Template in [configuration](../../crates/definition/configuration/)       |
+|  [06]   | Type of a message, function of a query                   | Renderers in [configuration](../../crates/definition/configuration/)      |
+|  [07]   | Messages between SDK and worker                          | [Jobs](../../crates/messaging/jobs/)                                      |
 
-## [03]-[PROCESS_OWNERS]
+Modules of builders open with a line that names their generator, which deletes a module with that line once it no longer writes it. Each reader in an app names its app in the first line.
 
-Choose the entry that owns the lifetime a caller needs.
+- Generate what differs by declaration: names, types, tables. Write by hand what is the same for all, and let the generated part call it with data
+- Give builders typed signatures over one body. The body gets a description of the call, so a new builder adds no code
+- Lower a schema once into named declarations and references. Renderers for each language print those and decide nothing about them
+- Print a union as its cases and a generic as a generic. Name a case (`ApplyReportReceipt`) where a reader needs it alone
+- Quote a key only if it is no identifier. Wide integers are `number | bigint`, and constants beyond 2^53 end in `n`
+- Write equal output for equal input, in the order of the source. Files whose text is unchanged stay untouched
 
-- `Engine.start` returns the child to the caller. `Engine.run` collects command output and returns its status
-- `Engine.invoke` takes a typed [`Invocation`][engine], delivers progress in order and returns the operation result
-- `work` and `subscribe` own worker sessions. Each handler receives the signal for its attempt
-- `fixture` shares a session by `Engine` instance. Each returned database has its own asynchronous release
+## [05]-[CODE_IN_APPS]
 
-[Exchange](../../sdks/typescript/zirbana/exchange.ts) reads and writes messages for workers and fixtures. Each [fixture session][testing] matches replies by JSON-RPC ID. Each [worker][jobs] matches replies by delivery and request. Use [JavaScript](../javascript/JavaScript.md#07-promises_and_cancellation) for the timing of worker acknowledgments and [functional TypeScript](../functional/TypeScript.md) for decisions a caller makes from each reply.
+Readers become source files of somebody's app. Its compiler, linter, bundler and runtime see them, under settings we do not know.
 
-## [04]-[DISTRIBUTION]
+### [05.1]-[NAMES]
 
-Declare dependencies in the package that imports them. The SDK uses the [pnpm workspace catalog](../../pnpm-workspace.yaml) for development tools and marks `@opentelemetry/api` and `@types/node` as optional peers.
+- Build names from the app's keys with a fixed prefix or suffix (`get…`, `…Message`), and keep both out of the template's own names
+- Append an underscore to a reserved word, and a number to the second type of one name
+- Use keys of the app or its messages as data in a `Map`, or with `["__proto__"]` in a literal. `{ "__proto__": … }` sets a prototype
+- Add members to a record under a symbol, which no key of an app can be
+- Escape descriptions for a comment (`*/`), text as JSON, and SQL in a template literal: backslash, backtick, `${` and carriage return
 
-Within the SDK, `#engine` resolves through `imports`. The package uses `zirbana/package.json` to read its own manifest. Keep the development and distribution mappings together in [package.json][manifest].
+### [05.2]-[SECRETS]
 
-| [INDEX] | [SPECIFIER]    | [CHECKOUT]           | [PACKED]                  |
-| :-----: | :------------- | :------------------- | :------------------------ |
-|  [01]   | `zirbana`      | `./definition.ts`    | `./dist/definition.js`    |
-|  [02]   | `zirbana/jobs` | `./jobs.ts`          | `./dist/jobs.js`          |
-|  [03]   | `zirbana/aws`  | `./providers/aws.ts` | `./dist/providers/aws.js` |
-|  [04]   | `#engine`      | `./engine.ts`        | `./dist/engine.js`        |
+Secrets in a connection must stay out of every printer the platform has. Hold each behind a getter that is not enumerable and returns the value from its closure. `console.log`, `console.dir`, `console.table`, `JSON.stringify`, failed assertions, errors that hold the connection, spread and `structuredClone` then have nothing to show. `inspect` prints it alone when called with both `showHidden` and `getters`.
 
-`prepack` runs the compiler to write JavaScript and declarations under `dist/`. Keep internal modules in the `files` list so consumers can resolve references from public declarations. During packing, `publishConfig` redirects `imports` and `exports` to the compiled modules and sets `bin` to [the launcher](../../sdks/typescript/zirbana/launcher.ts) at `dist/launcher.js`. Keep `evaluation` in `sideEffects` because importing it starts the evaluator.
+- Visible fields with a masking `toJSON` and `inspect.custom` still show in `console.dir`, `console.table`, failed assertions and copies
+- What printers miss, comparisons miss too. `deepStrictEqual` finds connections equal that differ in a secret alone
+- Name the variable in an error, and print the text only of a field that is public
+- Extend such a record through `Object.getOwnPropertyDescriptors`, which keeps its getters. Spread drops them, and `#` fields would survive neither
+- Leave private fields out of what a browser can load. Neither type nor template mentions them there
 
-`Engine` supplies the launcher with the executable and the evaluator location. SDK callers can pass `executable` to the constructor. By default, an unversioned checkout uses `zirbana` on `PATH` and a versioned package resolves the optional engine package for the current operating system and architecture. Each [platform manifest](../../sdks/typescript/cli-linux-x64/package.json) identifies its executable and target. See [installation][sdk] for the packages an app needs.
+### [05.3]-[TYPES_AND_PLAIN_JAVASCRIPT]
 
-[sdk]: ../../sdks/typescript/zirbana/README.md
-[manifest]: ../../sdks/typescript/zirbana/package.json
-[definition]: ../../sdks/typescript/zirbana/definition.ts
-[aws]: ../../sdks/typescript/zirbana/providers/aws.ts
-[engine]: ../../sdks/typescript/zirbana/engine.ts
-[operations]: ../../sdks/typescript/zirbana/operations.ts
-[jobs]: ../../sdks/typescript/zirbana/jobs.ts
-[testing]: ../../sdks/typescript/zirbana/testing.ts
-[evaluation]: ../../sdks/typescript/zirbana/evaluation.ts
-[values]: ../../sdks/typescript/zirbana/values.ts
-[project]: ../../crates/definition/project/README.md
-[builders]: ../../crates/definition/bindings/typescript.rs
-[requests]: ../../crates/infrastructure/deployment/requests.rs
-[scripting]: ../../crates/definition/bindings/operations/scripting.rs
-[readers]: ../../crates/definition/configuration/typescript.rs
-[protocol]: ../../crates/messaging/jobs/bindings.rs
+One template serves TypeScript and JavaScript. Write its functions as plain JavaScript without an annotation inside. The renderer writes each binding, and decides there whether it has a type:
+
+```ts
+type Values = Readonly<Record<string, string | undefined>>;
+type Read = (app: string, values: Values, name: string) => string;
+
+const read: Read = (app, values, name) => {
+    const text = values[name];
+    if (text === undefined) throw new Error(`app ${app} lacks ${name}`);
+    return text;
+};
+```
+
+`Read` types the parameters from outside. The JavaScript form is the same text without the types and `: Read`, so nobody has to find annotations in a body and cut them out. Every function that both forms share follows the same rule.
+
+### [05.4]-[COMPILER_AND_LINTER]
+
+| [INDEX] | [APP_SETTING]                                | [RULE_FOR_THE_READER]                                                   |
+| :-----: | :------------------------------------------- | :---------------------------------------------------------------------- |
+|  [01]   | Any strict option, alone or with others      | Compile under all of them, and require none                             |
+|  [02]   | `noUnusedLocals`                             | Write a declaration only when something in the file reads or exports it |
+|  [03]   | `isolatedDeclarations`                       | Annotate every export                                                   |
+|  [04]   | `verbatimModuleSyntax`, `erasableSyntaxOnly` | `import type` for types, no syntax that needs a transform               |
+|  [05]   | `types: []`, no `@types/node`                | Declare the globals it reads in its own scope (`declare const process`) |
+|  [06]   | Older `lib` or `target`                      | Members that [all its hosts](../typescript/TypeScript.md#01-hosts) have |
+|  [07]   | `checkJs`                                    | `// @ts-nocheck` in the JavaScript form, whose parameters have no types |
+|  [08]   | Linter over the whole app                    | `/* eslint-disable */`, which Oxlint honors too                         |
+
+Generated files that import each other meet a choice no app setting solves for all. `./messages.ts` runs in Node, and most compilers that emit refuse it. `./messages.js` compiles and does not exist where Node runs the source. Types can cross with `import type … from './messages.js'`, which is gone at run time. Put types alone into a second file, and what a reader needs at run time, such as the schema of a message, into the reader itself. Code that applies the schema belongs in the SDK.
+
+- Need no package for plain values and connections. Apps that have the SDK can share its types, and queries name the types of the driver
+- Read variables when a function is called and open nothing. Importing a reader has no effect
+- Type the result of a query after the driver, and set the parsers on the query, as a client with its own parsers gives other values
+- Report everything that is missing or malformed in one error, with the command that supplies it
+
+[Discovery](../typescript/TypeScript.md#09-compiler_api) finds the folder that the app's compiler includes. The [definition design](../design/definition.md#06-app_access) says which file goes where and who may change it.
+
+## [06]-[SMELLS]
+
+| [INDEX] | [SMELL]                                               | [REBUILD]                                                    |
+| :-----: | :---------------------------------------------------- | :----------------------------------------------------------- |
+|  [01]   | Template cut at a text such as `": Decode = "`        | Annotation at the binding, written by the renderer           |
+|  [02]   | `any` in a template, and lint rules turned off for it | `unknown` in the body, types at its binding and exports      |
+|  [03]   | Type exported so that `noUnusedLocals` stays quiet    | Type written only for a reader that needs it                 |
+|  [04]   | Connection types of an app invented to generate them  | Types printed from the declaration of the connection         |
+|  [05]   | Export for one test                                   | Test through the operation, or a parameter                   |
+|  [06]   | `../` into another package                            | Entry of that package                                        |
+|  [07]   | Same decoder in the SDK and in a template             | Template alone, which the generator also renders for the SDK |
+|  [08]   | Entry that a caller imports for its effect            | Function that callers run                                    |

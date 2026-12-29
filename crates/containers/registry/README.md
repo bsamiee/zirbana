@@ -13,7 +13,6 @@ zirbana-registry = { git = "https://github.com/bsamiee/zirbana", rev = "<revisio
 `promote` copies an image to the release repository when the image includes a variant compatible with `linux/arm64`. Use the Rust nightly in [`rust-toolchain.toml`](../../../rust-toolchain.toml).
 
 ```rust
-use core::cmp::Ordering;
 use std::error::Error;
 use std::path::Path;
 
@@ -25,13 +24,15 @@ async fn promote(home: &Path) -> Result<String, Box<dyn Error>> {
     let client = Client::new(AuthConfig::user(home));
     let (tested, offered) = client.resolve(&"ghcr.io/acme/staging:1.4.0".parse::<Reference>()?).await?;
     let server = platforms::new(Os::Linux, Arch::ARM64, None);
-    offered.iter().find(|image| platforms::compare(&server, image).is_some_and(Ordering::is_ge)).ok_or("no image for ARM servers")?;
+    offered.iter().find(|image| platforms::runs(&server, image)).ok_or("no image for ARM servers")?;
     let released = client.copy(&tested, &"ghcr.io/acme/shop:1.4.0".parse::<Reference>()?).await?;
-    Ok(released.reference)
+    Ok(released.reference.whole())
 }
 ```
 
-Copies have the digest of the original, with all its platforms and attestations. `platforms::compare` knows that `linux/amd64/v3` runs images of `v2` and `v1`, and never of `v4`.
+`resolve` answers with a `PinnedImage`: the reference with its digest, and the login that read it if the registry wanted one. A client reads what a digest names once. It asks again only which image a tag names now.
+
+Copies have the digest of the original, with all its platforms and attestations. `platforms::runs` knows that `linux/amd64/v3` runs images of `v2` and `v1`, and never of `v4`.
 
 ## [02]-[WRITE]
 
@@ -53,13 +54,55 @@ Some registries have no referrers API. Writers that `attach` to one image there 
 
 `AuthConfig::user` looks for the registry in `DOCKER_AUTH_CONFIG` before it opens the file that `docker login` writes. Both use Docker's `config.json` format. Entries in `AuthConfig::hosts` take precedence over both documents.
 
-Within each document, the client prefers a registry's `credHelpers` entry over a login in `auths` and uses the general `credsStore` if neither applies. For Docker Hub, the client searches each section for `https://index.docker.io/v1/`, `docker.io`, `index.docker.io` and `registry-1.docker.io` in that order. When the document or its helper reports no login, lookup continues in the next document. Unreadable logins and other helper errors stop the lookup.
+Within each document, the client prefers a registry's `credHelpers` entry over a login in `auths` and uses the general `credsStore` if neither applies. For Docker Hub, it looks under `https://index.docker.io/v1/` first, where Docker keeps the login, and then under `docker.io`. A login in `auths` under `index.docker.io` or `registry-1.docker.io` counts as one for `docker.io`. When the document or its helper reports no login, lookup continues in the next document. Unreadable logins and other helper errors stop the lookup.
 
-Reads start anonymously unless the image already carries a credential. The client looks up a login after a refusal or rate limit and before writing. If your application supplies credentials on demand, `RegistryError::can_retry_with_credentials` identifies these responses (401, 403 and 429). Reading needs the right to pull, writing to push and pull.
+Reads start anonymously unless the image already carries a credential. The client looks up a login after a refusal or rate limit (401, 403 and 429) and before writing. When the registry refuses that login, it looks again and repeats the request that was refused, so a transfer can outlast a login that ends. Without another login, it waits for its turn after a rate limit. Reading needs the right to pull, writing to push and pull.
 
-`RegistryError::Unauthorized` means that no credential was found. A refused one gives an error with the `status` 401 or 403. `RegistryError::is_missing_manifest` recognizes a 404 for an unknown manifest or repository. A 404 during sign-in remains an error. Registries can hide a repository behind a manifest 404, so `None` from `find` does not prove that a private image is absent.
+To take logins from elsewhere, such as a secret store or a cloud account that issues short-lived tokens, implement `Credentials` in place of `AuthConfig`. The client asks for a registry's login only when it needs one, so public images never open the store:
 
-Registries on a loopback address are reached over HTTP, and all others over HTTPS. State a registry that differs, by the host its images name:
+```toml
+[dependencies]
+futures = "0.3"
+```
+
+```rust
+use std::io;
+use std::sync::Arc;
+
+use futures::FutureExt;
+use futures::future::BoxFuture;
+use zirbana_registry::credentials::CredentialError;
+use zirbana_registry::{Client, Credential, Credentials, Host};
+
+#[derive(Debug)]
+struct Issued;
+
+impl Credentials for Issued {
+    fn find<'lookup>(&'lookup self, host: &'lookup Host) -> BoxFuture<'lookup, Result<Option<Credential>, CredentialError>> {
+        async { Ok(Some(Credential::Password("AWS".to_owned(), issue(host).await?.into()))) }.boxed()
+    }
+}
+
+async fn issue(host: &Host) -> Result<String, CredentialError> {
+    Err(CredentialError::Provider { host: host.clone(), source: Arc::new(io::Error::other("no cloud account")) })
+}
+
+fn connect() -> Client { Client::new(Issued) }
+```
+
+`Credential` and `PinnedImage` have no `Serialize`, so a report or log cannot contain a login by accident. To store an image with its login, put `#[serde(with = "PinnedImage")]` on the field and encrypt the text. `PinnedImage` parses from a reference with a digest, such as `ghcr.io/acme/shop:1.4.0@sha256:…`.
+
+The client recovers from these on its own. When it gives up, `RegistryError::refusal` says what the registry answered:
+- `Unauthorized`: it wants a login. The error `RegistryError::Unauthorized` means that none was found, and any other that it refused the one it got
+- `RateLimited`: waiting did not help
+- `MissingManifest`: it knows no such manifest or repository. A 404 with another reason, or during sign-in, is another refusal
+- `UntrustedTokenService`: it sends clients to a token service that cannot be trusted
+- `Interrupted`: a later attempt can succeed
+- `Rejected`: anything else
+
+Registries can hide a repository behind a manifest 404, so `None` from `find` does not prove that a private image is absent.
+
+Registries on `localhost` or a loopback address are reached over HTTP, and all others over HTTPS. State a registry that differs, by the host its images name:
 
 ```rust
 use std::collections::BTreeMap;
@@ -74,6 +117,8 @@ fn connect(credentials: AuthConfig, certificate: String) -> Result<Client, Inval
 ```
 
 `Connection::Authority` takes the PEM certificates of the authority that signed the registry's own, and trusts them for that registry alone, beside the authorities of the system. `Connection::Http` sends the credential unencrypted.
+
+`Host` reads a name or an IP address with an optional port, such as `images.acme.test`, `192.0.2.7:5000`, `::1` and `[::1]:5000`. Image names in text cannot hold an IPv6 address, as their grammar has no brackets. For a registry at one, build the reference from its parts: `Reference::with_tag("[::1]:5000".to_owned(), "acme/shop".to_owned(), "1.4.0".to_owned())`.
 
 ## [04]-[LAYOUTS]
 
@@ -100,11 +145,12 @@ async fn publish(client: &Client, reference: &Reference, program: PathBuf) -> Re
 
 ## [05]-[LIMITS]
 
-- Failed requests are repeated up to 3 times within some seconds. Uploads have no time limit, so set a deadline
+- Interrupted requests are repeated up to 3 times within some seconds. All but uploads end after 2 minutes without an answer, so set a deadline for those
+- Manifests and blobs on Docker Hub are read by digest from `mirror.gcr.io` when Docker Hub stays unavailable or limits requests
 - Docker credential lookup times out after 2 minutes. Blocking helpers can keep running after timeout or cancellation
 - Layouts and unpacked layers are files in the folder `TMPDIR` names, or in `/tmp`, which is memory on some Linux distributions
 - Each layer is sent in one request, whose whole size a proxy in front of the registry has to accept
-- Registries reached over HTTP have to issue their tokens at their own address. Token services elsewhere are refused
+- Token services at another address than their registry have to answer over HTTPS
 - `unpack` reads images with one layer alone, and none compressed with zstd
 
 Features `layout` and `server` are on by default. `layout` adds OCI layouts, packing and unpacking, and `server` adds `Layout::serve`.

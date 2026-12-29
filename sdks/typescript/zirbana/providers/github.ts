@@ -2,28 +2,10 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#values";
+import { build, type Declared } from "#values";
 
 /** Cron expression of GitHub Actions in UTC: minute, hour, day, month and weekday, such as `30 5 * * MON-FRI`. */
 export type Cron = string;
-
-/** GitHub delivery settings. By default, use the Git repository's origin and default branch. */
-export type Delivery = {
-    /** Production branch, using the repository's default when omitted. */
-    readonly branch?: string;
-    /** Cron schedule for GitHub Actions to inspect drift and expire previews. */
-    readonly drift?: Cron;
-    /** Engine release to install. By default, install the release of the engine that generated the workflow. */
-    readonly engine?: EngineRelease;
-    /** Preview deployments for open pull requests and their expiration policy. */
-    readonly preview?: PreviewPolicy;
-    /** Environment deployed when a revision reaches the production branch. */
-    readonly production: import("#definition").Environment;
-    /** Repository owned by the named GitHub user or organization. */
-    readonly repository?: Repository;
-    /** GitHub Actions runner label for the workflow. */
-    readonly runner?: string;
-};
 
 export type EngineRelease = {
     /** GitHub repository that publishes the engine release. */
@@ -37,30 +19,43 @@ export type EngineRelease = {
 export type PreviewPolicy = {
     /** Application secret source for previews. Keys are scoped to each preview's environment name. */
     readonly applicationSecrets?: import("#definition").SecretSource;
+    /** Environment whose newest sanitized archive a new preview starts from. Omit to start with the schema and seeds. */
+    readonly data?: import("#definition").Environment;
     /** Named environment to use as the preview template. */
     readonly environment: import("#definition").Environment;
     /** Maximum lifetime from pull request creation. */
     readonly lifetime: import("#definition").Duration;
+    /** Run the schedules of processes and queues in previews that start from `data`. Defaults to `false`, so no preview repeats what the original does by the clock. */
+    readonly schedules?: boolean;
 };
 
 /** GitHub repository as `<owner>/<name>`. */
 export type Repository = string;
+
+export type DeliveryOptions = {
+    /** Production branch, using the repository's default when omitted. */
+    readonly branch?: string;
+    /** Cron schedule for GitHub Actions to inspect drift and expire previews. */
+    readonly drift?: Cron;
+    /** Engine release to install. By default, install the release of the engine that generated the workflow. */
+    readonly engine?: EngineRelease;
+    /** Preview deployments for open pull requests and their expiration policy. */
+    readonly preview?: PreviewPolicy;
+    /** Repository owned by the named GitHub user or organization. */
+    readonly repository?: Repository;
+    /** GitHub Actions runner label for the workflow. */
+    readonly runner?: string;
+};
+
+/** GitHub delivery settings. By default, use the Git repository's origin and default branch. */
+export interface Delivery extends Declared<"github.delivery"> {}
 
 /**
  * GitHub delivery settings. By default, use the Git repository's origin and default branch.
  *
  * @param production Environment deployed when a revision reaches the production branch.
  */
-function delivery(production: import("#definition").Environment, options?: Pick<Delivery,
-    | "branch"
-    | "drift"
-    | "engine"
-    | "preview"
-    | "repository"
-    | "runner"
->): {
-    readonly "github.delivery": Delivery;
-};
+function delivery(production: import("#definition").Environment, options?: DeliveryOptions): Delivery;
 function delivery(...stated: unknown[]): unknown {
     return build({"arguments":["production"],"builder":"github.delivery","kind":"Delivery","tag":"github.delivery"}, stated);
 }

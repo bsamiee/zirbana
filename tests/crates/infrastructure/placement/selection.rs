@@ -13,13 +13,15 @@ use zirbana::project::Document;
 use zirbana::reference::{Address, Kind, ProcessReference, Segment};
 use zirbana::resource::postgres::Postgres;
 use zirbana::resource::{Request, queue};
+use zirbana::values::View;
 use zirbana::{app::App, daemon::OUTBOX_RELAY, errors::grouped};
 use zirbana_placement::PlanError;
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::errors::PlacementConflict;
-use zirbana_placement::placement::{Placement, placed};
+use zirbana_placement::placement::{Intent, Placement, placed};
+use zirbana_placement::resources::Os;
 use zirbana_placement::scheduling::Evidence;
-use zirbana_placement::selection::{Change, Role};
+use zirbana_placement::selection::{Change, Role, Target};
 use zirbana_placement::services::{Instance, NativeNames};
 use zirbana_placement_tests::{Backend, backends, changed, deployed, observed, solved};
 use zirbana_project_tests::decode;
@@ -191,12 +193,12 @@ fn service_dependencies(placement: &Placement) -> impl Iterator<Item = (Address,
     })
 }
 
-fn uses(app: &App, placement: &Placement) -> Result<BTreeSet<Address>, Failure> {
+fn uses(view: View<'_>, app: &App, placement: &Placement) -> Result<BTreeSet<Address>, Failure> {
     let bindings = Bindings::new(&placement.resources.instances);
-    let reached = bindings.resolve(app).map(|(key, connection, binding)| {
+    let reached = bindings.resolve(view, app).map(|(key, connection, binding)| {
         let address = connection.request.address(&app.id, key);
         let services = match binding? {
-            Binding::Process(_) => [None, None],
+            Binding::Process(_) | Binding::Endpoint(_) | Binding::Granted(_) => [None, None],
             Binding::Service(service) => [Some((service.instance, service.share)), bindings.work_database(&address)],
         };
         Ok(iter::once(address).chain(services.into_iter().flatten().flat_map(|(instance, share)| [instance.address(), share.owner.clone()])))
@@ -327,6 +329,18 @@ fn ingress_must_reach_the_running_process(#[case] chosen: &str) -> Result<(), Fa
     Ok(())
 }
 
+#[rstest]
+#[case::private_address("url", Some("app:api/process:web"))]
+#[case::public_address("publicUrl", None)]
+fn only_a_private_address_places_a_program_beside_its_producer(#[case] field: &str, #[case] unreachable: Option<&str>) -> Result<(), Failure> {
+    let reading = format!(r#"{{"env":{{"API":{{"output":{{"from":"app:api/process:web","field":"{field}"}}}}}}}}"#);
+    let apps = [web_app("api", "", r#"{"port":8080}"#), web_app("shop", "", &reading)];
+    let place = r#","place":[{"workload":"app:api/process:web","on":"machine:far"},{"workload":"app:shop/process:web","on":"machine:box"}]"#;
+    let document = decode(&backend("", &["box", "far"], &apps, place))?;
+    assert_eq!(unreached(choosing(&document, "app:shop", observed(target(&document)?))?)?.as_deref(), unreachable, "the shop reads `{field}` of an app on another machine");
+    Ok(())
+}
+
 #[test]
 fn admission_keeps_a_process_with_its_shared_volume() -> Result<(), Failure> {
     let apps = ["shop", "blog"].map(|name| web_app(name, "", r#"{"mounts":{"/uploads":"volume:files"}}"#));
@@ -397,7 +411,8 @@ fn app_dependencies_are_supplied_or_required(#[strategy = releases()] release: R
     prop_assert_eq!(&after.refused, &BTreeMap::new());
     for app in release.apps(&deployment.changing) {
         let is_ready = |address: &Address| is_included(&after, address) || deployment.existing.contains(address) && after.selection.role(address) == Some(Role::Required);
-        let missing = uses(app, &after)?.into_iter().filter(|address| !is_ready(address)).collect::<Vec<_>>();
+        let missing =
+            uses(View { document: &release.backend.document, environment: Some(&release.backend.environment) }, app, &after)?.into_iter().filter(|address| !is_ready(address)).collect::<Vec<_>>();
         prop_assert_eq!(missing, Vec::new(), "used by {}\n{}", app.id, after.selection);
     }
 }
@@ -416,7 +431,8 @@ fn resource_and_server_changes_affect_running_consumers(#[strategy = releases()]
     let shared = after.resources.instances.iter().filter(|instance| instance.shares.iter().any(|share| is_included(&after, &share.owner)));
     let servers = shared.map(Instance::address).collect::<BTreeSet<_>>();
     for app in release.apps(&(&deployment.running - &deployment.changing)) {
-        let is_touched = uses(app, &after)?.iter().any(|used| is_included(&after, used) || servers.contains(used));
+        let is_touched =
+            uses(View { document: &release.backend.document, environment: Some(&release.backend.environment) }, app, &after)?.iter().any(|used| is_included(&after, used) || servers.contains(used));
         prop_assert_eq!(after.selection.role(&Address::from(&app.id)), is_touched.then_some(Role::Affected), "{}\n{}", app.id, after.selection);
     }
 }
@@ -443,6 +459,65 @@ fn process_selection_expands_only_for_an_absent_app(#[strategy = releases()] rel
     let running = deployed(&solved(document, environment, observed(environment))?, observed(environment));
     prop_assert_eq!(included(&web, running)?, BTreeSet::from([web.clone()]), "while everything runs");
     prop_assert_eq!(included(&web, observed(environment))?, included(&release.chosen, observed(environment))?, "while nothing runs");
+}
+
+// --- [TARGETS]
+
+#[rstest]
+#[case::app(
+    Target::Component, "app:shop", &["app:api/process:web", "app:shop/process:migrate", "app:shop/process:web", "app:shop/process:worker", "container:search"],
+    &["main-app-api-db", "main-app-shop-db"]
+)]
+#[case::process(Target::Component, "app:shop/process:web", &["app:api/process:web", "app:shop/process:migrate", "app:shop/process:web"], &["main-app-api-db", "main-app-shop-db"])]
+#[case::called_process(Target::Component, "app:api/process:web", &["app:api/process:web"], &["main-app-api-db"])]
+#[case::database(Target::Component, "app:shop/database:db", &[], &["main-app-shop-db"])]
+#[case::command_beside_an_app(Target::Command, "app:shop", &[], &["main-app-shop-db"])]
+#[case::command_in_place_of_a_process(Target::Command, "app:shop/process:worker", &[], &["main-app-shop-db"])]
+fn a_target_brings_what_it_needs_to_run(#[case] target: fn(Address) -> Target, #[case] address: Address, #[case] programs: &[&str], #[case] servers: &[&str]) -> Result<(), Failure> {
+    let shop = r#"{"id":"app:shop","source":{"node":{"path":"shop"}},"resources":{"db":{"postgres":{}},"api":{"process":"app:api/process:web"}},"processes":{
+        "migrate":{"run":"release"},"web":{"env":{"BLOG":{"output":{"from":"app:blog/process:web","field":"publicUrl"}}}},
+        "worker":{"after":["app:shop/process:web"],"env":{"SEARCH":{"output":{"from":"container:search","field":"host"}}}}}}"#;
+    let apps = [shop.to_owned(), web_app("api", DB, r#"{"port":8080}"#), web_app("blog", DB, r#"{"port":8081}"#)].join(",");
+    let containers = r#"[{"id":"container:search","image":"busybox:1.37.0","port":7700},{"id":"container:mail","image":"busybox:1.37.0"}]"#;
+    let document = decode(&format!(r#"{{"schema":"<version>","backend":"studio","apps":[{apps}],"local":{{"containers":{containers}}}}}"#))?;
+    let whole = Intent::local(&document, Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?;
+    let selected = whole.select(&BTreeSet::from([target(address.clone())]))?;
+    let running = selected.processes.iter().map(|run| Address::from(&run.process)).chain(selected.resources.containers.iter().map(|container| Address::from(&container.id)));
+    let running = running.map(|program| program.to_string()).collect::<BTreeSet<_>>();
+    let served = selected.resources.instances.iter().map(|instance| instance.name.to_string()).collect::<BTreeSet<_>>();
+    let [want_running, want_served] = [programs, servers].map(|names| names.iter().map(ToString::to_string).collect::<BTreeSet<_>>());
+    assert_eq!((&running, &served), (&want_running, &want_served), "{address}");
+    let linked = selected.dependencies.links().iter().flat_map(|link| [&link.from, &link.to]).filter(|end| matches!(end.kind(), Kind::Process | Kind::Container));
+    assert_eq!(&linked.map(ToString::to_string).collect::<BTreeSet<_>>() - &running, BTreeSet::new(), "programs outside the selection of {address} that its order names");
+    Ok(())
+}
+
+#[test]
+fn a_local_daemon_waits_for_the_container_whose_port_it_is_given() -> Result<(), Failure> {
+    let output = |field: &str| format!(r#"{{"output":{{"from":"container:search","field":"{field}"}}}}"#);
+    let daemons = format!(r#"[{{"id":"daemon:sync","command":["sync"],"env":{{"SEARCH":{}}}}},{{"id":"daemon:open","command":["open"],"env":{{"PAGE":{}}}}}]"#, output("url"), output("publicUrl"));
+    let containers = r#"[{"id":"container:search","image":"busybox:1.37.0","port":7700}]"#;
+    let document = decode(&format!(r#"{{"schema":"<version>","backend":"studio","local":{{"containers":{containers},"daemons":{daemons}}}}}"#))?;
+    let dependencies = Intent::local(&document, Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?.dependencies;
+    let search = "container:search".parse::<Address>()?;
+    for daemon in ["daemon:sync", "daemon:open"] {
+        assert_eq!(dependencies.awaited(&daemon.parse()?).collect::<Vec<_>>(), [&search], "{daemon}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_command_names_what_every_process_of_its_app_reads() -> Result<(), Failure> {
+    let shop = r#"{"id":"app:shop","source":{"node":{"path":"shop"}},"env":{"SEARCH":{"output":{"from":"container:search","field":"url"}}},"processes":{
+        "web":{"env":{"BLOG":{"output":{"from":"app:blog/process:web","field":"publicUrl"}}}}}}"#;
+    let apps = [shop.to_owned(), web_app("blog", "", r#"{"port":8081}"#)].join(",");
+    let containers = r#"[{"id":"container:search","image":"busybox:1.37.0","port":7700}]"#;
+    let document = decode(&format!(r#"{{"schema":"<version>","backend":"studio","apps":[{apps}],"local":{{"containers":{containers}}}}}"#))?;
+    let dependencies = Intent::local(&document, Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?.dependencies;
+    let named = |program: &str| Ok::<_, Failure>(dependencies.references(&program.parse()?).map(ToString::to_string).collect::<BTreeSet<_>>());
+    let search = "container:search".to_owned();
+    assert_eq!((named("app:shop")?, named("app:shop/process:web")?), (BTreeSet::from([search.clone()]), BTreeSet::from([search, "app:blog/process:web".to_owned()])));
+    Ok(())
 }
 
 // --- [REMOVAL]

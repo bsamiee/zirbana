@@ -1,29 +1,32 @@
 use core::error;
-use std::path::Path;
+use std::{path::Path, sync::Arc, sync::LazyLock};
 
 use async_trait::async_trait;
 use aws_config::sts::{AssumeRoleProvider, AssumeRoleProviderBuilder};
 use aws_config::web_identity_token::{self, StaticConfiguration};
 use aws_config::{BehaviorVersion, meta::region::RegionProviderChain, provider_config::ProviderConfig};
+use aws_credential_types::Credentials;
+use aws_credential_types::provider::{ProvideCredentials, error::CredentialsError, future};
+use aws_sdk_route53::config::endpoint::{DefaultResolver, Params, ResolveEndpoint};
 use aws_sdk_sts::config::{Region, SharedCredentialsProvider};
 use aws_sdk_sts::error::{ProvideErrorMetadata, SdkError};
 use aws_smithy_async::future::pagination_stream::PaginationStream;
 use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpClient, SharedHttpConnector, http_client_fn};
 use aws_smithy_runtime_api::{client::orchestrator::HttpRequest, client::result::ConnectorError};
 use aws_smithy_types_convert::stream::PaginationStreamExt;
-use aws_types::SdkConfig;
-use futures::{Stream, TryStreamExt};
+use aws_types::{SdkConfig, sdk_config};
+use futures::{FutureExt, Stream, TryStreamExt};
 use reqwest::Url;
 #[cfg(feature = "aws-secrets")]
 use secrecy::SecretSlice;
 
-use crate::aws_sdk::{self, AccessKey};
+use crate::aws_sdk::{self, AccessKey, role_status};
 #[cfg(any(feature = "aws-dns", feature = "aws-secrets"))]
 use crate::errors::present;
 use crate::errors::{ProviderError, causes, is_unconnected};
 use crate::http::{reachability, record_reachable, record_unreachable};
 #[cfg(feature = "aws-dns")]
-use crate::provider::{Operation, Progress};
+use crate::provider::{Operation, OperationReceipt, Progress};
 use crate::supplier::{Cache, Scope};
 use crate::{provider::Provider, resource::Location};
 
@@ -71,6 +74,15 @@ impl Account {
     }
 
     #[must_use]
+    pub fn in_zone(&self, zone: Option<&str>) -> Self { Self { location: Location { zone: zone.map(str::to_owned), ..self.location.clone() }, ..self.clone() } }
+
+    pub async fn credentials(&self) -> Result<Credentials, ProviderError> { self.credentials_provider()?.provide_credentials().await.map_err(ProviderError::sdk(Provider::Aws, "issue credentials")) }
+
+    pub(crate) fn credentials_provider(&self) -> Result<SharedCredentialsProvider, ProviderError> {
+        self.config.credentials_provider().ok_or_else(|| Provider::Aws.refuse("the request", "its configuration has no source of credentials"))
+    }
+
+    #[must_use]
     pub fn zone(&self, names: [Option<&str>; 2]) -> Option<String> {
         let [primary, alternate] = names;
         alternate.filter(|name| self.location.zone.as_deref() == Some(*name)).or(primary).or(alternate).map(str::to_owned)
@@ -88,9 +100,9 @@ impl Scope for Account {
     async fn account(&self) -> Result<Option<String>, ProviderError> { self.cache.get("account", async || account_id(&self.config).await).await.map(Some) }
 
     #[cfg(feature = "aws-dns")]
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+    async fn progress(&self, receipt: &OperationReceipt) -> Result<Progress, ProviderError> {
         const READ: &str = "read the Route 53 change";
-        let change = operation.receipt::<String>(Provider::Aws)?;
+        let change = receipt.decode::<String>(Provider::Aws)?;
         let answer = present(aws_sdk_route53::Client::new(&self.config).get_change().id(&change).send().await.map_err(read_error(READ)))?;
         match answer.map(|answer| answer.change_info.map(|info| info.status)) {
             None => Ok(Progress::Expired),
@@ -98,6 +110,40 @@ impl Scope for Account {
             Some(Some(aws_sdk_route53::types::ChangeStatus::Pending)) => Ok(Progress::Pending { after: None }),
             Some(status) => Err(ProviderError::sdk(Provider::Aws, READ)(format!("{change} reported {status:?}"))),
         }
+    }
+}
+
+#[derive(Debug)]
+struct DefaultCredentials(SharedCredentialsProvider);
+
+impl DefaultCredentials {
+    fn missing_login(failure: &CredentialsError) -> Option<fn(ProviderError) -> CredentialsError> {
+        let is_role_refused = causes(failure).any(|cause| role_status(cause).is_some());
+        causes(failure).filter(|_| !is_role_refused).find_map(|cause| {
+            let kind: fn(ProviderError) -> CredentialsError = match cause.downcast_ref::<CredentialsError>()? {
+                CredentialsError::CredentialsNotLoaded(_) => CredentialsError::not_loaded,
+                CredentialsError::NonRecoverable(_) => CredentialsError::non_recoverable,
+                CredentialsError::SourceExpired(_) => CredentialsError::source_expired,
+                _ => return None,
+            };
+            Some(kind)
+        })
+    }
+}
+
+impl ProvideCredentials for DefaultCredentials {
+    fn provide_credentials<'provider>(&'provider self) -> future::ProvideCredentials<'provider>
+    where Self: 'provider {
+        future::ProvideCredentials::new(async {
+            self.0.provide_credentials().await.map_err(|failure| {
+                let remedy = "Run `aws login` or `aws sso login`, or set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`";
+                let kind = Self::missing_login(&failure);
+                match kind {
+                    Some(kind) => kind(ProviderError::SignedOut { provider: Provider::Aws, remedy, source: Arc::new(failure) }),
+                    None => failure,
+                }
+            })
+        })
     }
 }
 
@@ -145,6 +191,8 @@ pub async fn secret(config: &SdkConfig, name: &str, stage: Option<&str>) -> Resu
 pub async fn connect(credential: Credential<'_>, region: Option<&str>) -> SdkConfig {
     let region = RegionProviderChain::first_try(region.map(|region| Region::new(region.to_owned()))).or_default_provider();
     let config = aws_config::defaults(BehaviorVersion::latest()).region(region).http_client(transport()).load().await;
+    let chain = config.credentials_provider().map(|chain| SharedCredentialsProvider::new(DefaultCredentials(chain)));
+    let config = chain.into_iter().fold(config.into_builder(), sdk_config::Builder::credentials_provider).build();
     let credentials = match credential {
         Credential::Environment => return config,
         Credential::Key(key) => SharedCredentialsProvider::new(key.credentials()),
@@ -173,8 +221,16 @@ fn is_last_attempt(request: &str) -> bool {
 }
 
 #[must_use]
-pub fn home_region(region: &str) -> &'static str {
-    [("cn-", "cn-northwest-1"), ("eusc-", "eusc-de-east-1"), ("us-gov-", "us-gov-west-1")].into_iter().find(|(partition, _)| region.starts_with(partition)).map_or("us-east-1", |(_, home)| home)
+pub fn home_region(region: &str) -> String {
+    static RESOLVER: LazyLock<DefaultResolver> = LazyLock::new(DefaultResolver::new);
+    let supplied = match region {
+        "" => "us-east-1",
+        name => name,
+    };
+    let params = Params::builder().region(supplied).build().ok();
+    let endpoint = params.and_then(|params| ResolveEndpoint::resolve_endpoint(&*RESOLVER, &params).now_or_never()?.ok());
+    let home = endpoint.as_ref().and_then(|endpoint| endpoint.auth_schemes().iter().find_map(|scheme| scheme.get("signingRegion")?.as_string()));
+    home.unwrap_or(supplied).to_owned()
 }
 
 pub async fn account_id(config: &SdkConfig) -> Result<String, ProviderError> {

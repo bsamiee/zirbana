@@ -25,9 +25,9 @@ Matching `@revoked` entries apply even to a declared key. If the recorded key is
 
 ### [01.2]-[SHARED_HOSTS]
 
-[Maintenance](#031-upkeep) and [SSH key rotation](security.md#043-ssh_keys) look for aliases of a server in this environment, other environments and previews. Matching SSH addresses and ports or provider IDs within the same scope can reveal sharing before both machines enroll. An alias can also match the server's recorded SSH host key through its own record or a key in `connection.host`. A common certificate authority alone cannot identify a server.
+[Maintenance](#031-upkeep), [SSH key rotation](security.md#043-ssh_keys), a [disk move](#052-attachments) that stops its server and the removal of a failed order look for aliases of a server in this environment, other environments and previews. Matching SSH addresses and ports or provider IDs within the same scope can reveal sharing before both machines enroll. An alias can also match the server's recorded SSH host key through its own record or a key in `connection.host`. A common certificate authority alone cannot identify a server.
 
-`zirbana rotate production machine:web` can replace the login key on an enrolled machine. On a shared host the selected machine needs a distinct SSH user. Rotation uses the username of the active replacement key when available. It reports a login as unsupported if another login has the same or an unknown username, or if it cannot read the other environments' state. Different keys for the same user still count as a shared login.
+`zirbana rotate production machine:web --apply` can replace the login key on an enrolled machine. On a shared host the selected machine needs a distinct SSH user. Rotation uses the username of the active replacement key when available. It reports a login as unsupported if another login has the same or an unknown username, or if it cannot read the other environments' state. Different keys for the same user still count as a shared login.
 
 Rotation looks again before removing the old key. If it then finds a shared login, the replacement stays active and the old key remains authorized. Unreadable state at this stage leaves rotation pending.
 
@@ -48,7 +48,9 @@ Set `connection.port` to listen on another port and [admit SSH](networks.md#02-s
 
 On `machine`, set `boot: { size: '80 GiB' }` for a new AWS, Azure, Google Cloud or Incus server. Add `boot.kind` for a provider disk type. AWS and Google Cloud accept provisioned rates where supported. Azure derives them from the type. Incus uses the storage pool's type. DigitalOcean and Hostinger set the boot disk from the plan.
 
-Unavailable catalogs or sizes hold up the order. A missing or ambiguous price permits it with `cost: unknown`. Addresses, snapshots, images, NAT gateways and [disks with more than one rate](#05-disks_and_addresses) also show unknown cost. The plan prices an explicit `boot` at AWS and Google Cloud, and at Azure with a disk type. Allow for default boot storage, public addresses and traffic beyond the server price.
+Unavailable catalogs or sizes hold up the order. A missing or ambiguous price permits it with `cost: unknown`, as do adopted zones, buckets at an account, addresses, snapshots, images, NAT gateways and [disks with more than one rate](#05-disks_and_addresses). The last line of a plan names them. Networks, routes, peerings and tunnels cost nothing by themselves.
+
+AWS, Azure and Google Cloud bill the boot disk beside the server. State `boot`, and at Azure also `boot.kind`, to see its price. Without it the disk takes the size of its image, and the cost of the server is unknown. Allow for public addresses and traffic beyond the server price.
 
 `apply` allows 15 minutes for a server to run and 15 more for SSH, cloud-init and Docker. A timeout can leave a billable server. Repeat `apply` to continue with it or [resolve an unanswered order](providers.md#04-lost_replies). Hostinger can require payment or setup in hPanel. After a cancellation or refund, `apply` can buy again.
 
@@ -105,7 +107,7 @@ import { environment, machine, ssh } from 'zirbana';
 const web = machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }), {
     upkeep: {
         packages: ['ca-certificates'],
-        files: { '/etc/motd': { content: 'Production\n', mode: 0o644 } },
+        files: { '/etc/motd': { content: 'Production\n' } },
         sysctls: { 'vm.swappiness': '10' },
     },
 });
@@ -115,9 +117,9 @@ export const production = environment('production', web, {
 });
 ```
 
-Host files take absolute paths and plain text. The mode defaults to `0o644`. Kernel values are single-line strings. Removing a package or path leaves it installed. Removing a kernel setting clears its boot entry and leaves its live value. Set `upkeep.firewall` for the [host firewall](networks.md#021-host_firewall).
+Host files take absolute paths and plain text. `mode` is octal text such as `'0600'` and defaults to `'0644'`. Kernel values are single-line strings. Removing a package or path leaves it installed. Removing a kernel setting clears its boot entry and leaves its live value. Set `upkeep.firewall` for the [host firewall](networks.md#021-host_firewall).
 
-`opens` takes five cron fields, in UTC unless a zone follows in brackets. A controller or `zirbana maintain production` installs security and Docker updates one machine at a time. Maintenance needs systemd and supports Debian, Ubuntu, Fedora, RHEL, CentOS, Rocky Linux, AlmaLinux and Oracle Linux. A plan that observes an unsupported distribution reports it.
+`opens` takes five cron fields, in UTC unless a zone follows in brackets. A controller or `zirbana maintain production` installs security and Docker updates one machine at a time. Maintenance needs systemd and supports Debian from version 12, Ubuntu from 22.04, Fedora, and RHEL, CentOS Stream, Rocky Linux, AlmaLinux and Oracle Linux from version 9. A plan that observes an unsupported distribution reports it.
 
 Maintenance skips stopped environments. Each machine, including one under `ssh` or `existing`, needs a recorded host key and the last applied capacity, connection and choice of ownership. An active [scheduled or requested run](processes.md#041-scheduled_and_requested_runs) defers that host.
 
@@ -146,9 +148,11 @@ When the host records a command start but loses its exit status, maintenance wai
 
 If neither choice is safe, leave the attempt pending. Each decision applies to one command on the pending machine. A retry gets a new invocation UUID, and the engine rejects decisions for earlier invocations. If you lose the reply, run `zirbana maintain production --json` without either flag to resume and read the current outcome.
 
-You can record a decision outside the window. Maintenance starts an update worker or requests a reboot only in an open window. A running worker can finish the remaining commands after the window closes. Maintenance restores workloads while a required reboot waits for the next window.
+You can record a decision outside the window. Maintenance starts an update worker or requests a reboot only in an open window. A running worker can finish the remaining commands after the window closes. Maintenance restores workloads while a required reboot waits for the next window. A host that does not act on a reboot request within a minute returns to service the same way, and `maintain` fails. The next run in an open window requests the reboot again.
 
-After a reboot, maintenance expects a new boot ID and the selected kernel when known. It waits for Docker and disk-backed volumes, resumes recorded containers and services, and restores affected routes before advancing. A single copy can be unavailable during the update. Once a host finishes, its next update uses a new attempt in a later window.
+After a reboot, maintenance expects a new boot ID and the selected kernel when known. With another kernel, it restores the workloads, names both kernels and leaves the host pending. Repair the boot loader and run `zirbana maintain production` in an open window, which reboots the host once more. The controller never does so by itself.
+
+Maintenance waits for Docker and disk-backed volumes and resumes recorded containers and services. One that does not return holds up no other, and the error names each. With all of them back, maintenance restores affected routes before advancing. A single copy can be unavailable during the update. Once a host finishes, its next update uses a new attempt in a later window.
 
 ### [03.2]-[HOST_DRIFT]
 
@@ -166,13 +170,13 @@ For the [host firewall](networks.md#021-host_firewall), the report compares this
 
 While this environment has a policy on the host, drift compares the boot rules with the combined policies of all owners. It checks the systemd unit's contents, loaded file, unit-specific overrides, pending reload and enablement.
 
-Live comparison covers only the engine's nftables table. A missing table counts as drift for an applied policy. The table must match the saved fingerprint of the installed rules or the boot rules. Only the installed rules can include an exception for the SSH session that applied them. An extra rule changes the fingerprint.
+Live comparison covers only the engine's nftables table. A missing table counts as drift for an applied policy. The engine loads the recorded policies into a private network namespace and compares what nftables lists there with the live table, so an update of nftables is no drift. The table can include the exception for the SSH session that applied the policies. Any other rule counts as drift.
 
-If the rules or boot unit remain without the owners file, drift reports the firewall under `unread`. Restore `/etc/nftables.d/zirbana_machine.json` before applying changes. A missing policy record for an applied firewall or a missing fingerprint for a live table also appears under `unread`.
+If the rules or boot unit remain without the owners file, drift reports the firewall under `unread`. Restore `/etc/nftables.d/zirbana-machine.json` before applying changes. A missing policy record for an applied firewall or a host without `nft` also appears under `unread`.
 
 ## [04]-[CHANGES]
 
-Changing size, or `cpus` and `memory` on Incus, stops the server and its workloads before resizing. The engine requests a guest shutdown and can force it off when needed. If a resize is refused after shutdown, it tries to restart the old size. A resize preserves persistent disks. At AWS and Google Cloud a stop can erase local SSD data. Change one machine per `apply` when separate outages matter, since resizes can run concurrently.
+Changing size, or `cpus` and `memory` on Incus, stops the server and its workloads before resizing. The engine requests a guest shutdown and can force it off when needed. If a resize is refused after shutdown, it tries to restart the old size. A resize preserves persistent disks. A stop can erase local SSD data, so `plan` refuses to resize a running server that has it. Stop it at its supplier after preserving that data. A stop also empties the temporary disk of an Azure server, and `plan` says so in a note. `plan` also refuses while another environment or machine uses the same server. Change one machine per `apply` when separate outages matter, since resizes can run concurrently.
 
 Changing the launch image, launch network, provider scope, boot disk or Hostinger plan requires a replacement. Declare the new machine beside the old one, move workloads with [`place`](../SHAPE.md#012-environments) and [retire](#08-retirement) the former machine. Move machine-local data through [archive and recovery](backup-and-movement.md#06-moves) or reattach a declared disk.
 
@@ -224,7 +228,7 @@ Apply a [rename](definition.md#021-aliases) before reusing the former name. The 
 
 Remove the mounts and declaration before deleting a volume. Keep its disk attached to a reachable machine. Review the whole `zirbana destroy production --delete volume:data` plan before adding `--apply`. It can also remove other obsolete resources. Any container left with the volume mounted blocks deletion, even if stopped. Other Docker mounts that overlap its directory also block deletion.
 
-`destroy` removes the Docker volume and its directory. It leaves the disk and its other volumes intact. Before deleting files, the engine moves the directory so `apply` cannot reopen it. Repeat `destroy` with the same selection to finish an interrupted deletion.
+`destroy` removes the Docker volume and its directory. It leaves the disk and its other volumes intact. Before deleting files, the engine moves the directory into the catalog so `apply` cannot reopen it. Repeat `destroy` with the same selection to finish an interrupted deletion.
 
 For retained storage of a container or process, select `container:worker`, `app:shop/process:web` or a copy such as `app:shop/process:web/machine:web/replica:1`.
 
@@ -234,11 +238,11 @@ Set `detached: true` to reserve a disk or address without attaching it. A detach
 
 To move a disk, change `on` and include all consumers in the apply. A protected or omitted consumer can prevent the move. The engine requires the recorded attachment and a compatible destination before detaching. A different source, slot or extra attachment blocks the move. Move one disk per apply when servers exchange disks.
 
-On a running managed source with a recorded mount, `apply` uses SSH to disable the matching mount and automount units for the next boot. It then powers off the server and detaches the disk. Stop the source yourself for a raw disk, an operator-managed server or a stop that would erase local storage.
+On a running managed source with a recorded mount, `apply` uses SSH to disable the matching mount and automount units for the next boot. It then powers off the server and detaches the disk. Stop the source yourself for a raw disk, an operator-managed server or a stop that would erase local storage. If neither the definition nor the last `apply` declares the source, stop it if it still runs, detach the disk at the supplier, then repeat `apply`.
 
 Host preparation removes old unit files if it reaches the former host later in that apply. Otherwise the files can remain. On a source already stopped at detach, they can still be enabled.
 
-`reservedAddress('front', { on: web })` assigns IPv4 by default. At AWS, Azure and Google Cloud it replaces the public launch address, ending connections to it. AWS and DigitalOcean move the reservation in one step. Azure and Google Cloud unassign it first, leaving a gap. A public ingress address moves after apps, services and routes are running at the destination.
+`reservedAddress('front', { on: web })` assigns IPv4 by default. At AWS, Azure and Google Cloud it replaces the public launch address, ending connections to it. AWS and DigitalOcean move the reservation in one step. Azure and Google Cloud unassign it first, leaving a gap. Changing `interface` takes the same steps on the same server. A public ingress address moves after apps, services and routes are running at the destination.
 
 Google Cloud regional disks and global addresses use resource paths such as `projects/shop/regions/europe-west1/disks/data`. Regional disks support attachment. Global addresses can be adopted and removed but cannot attach to a server.
 

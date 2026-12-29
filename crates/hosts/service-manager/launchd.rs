@@ -6,22 +6,40 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use croner::time::days_in_month;
-use futures::future::OptionFuture;
 use itertools::{Itertools, iproduct};
-use plist::{Dictionary, Value};
-use zirbana_machine::commands::{Privilege, shell};
-use zirbana_machine::{Machine, MachineError, files::Entry};
-use zirbana_terminal::process::ExitStatus;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::time::timeout;
+use zirbana_machine::{Machine, MachineError, commands::shell, files::Entry};
+use zirbana_terminal::process::{CommandError, ExitStatus, line};
 
 use crate::errors::ServiceError;
 use crate::manager::{Control, ServiceManager, Supervisor};
 use crate::plan::Difference;
-use crate::schedule::{Recurrence, Schedule, Timing};
-use crate::service::{Service, ServiceId};
+use crate::schedule::Recurrence;
+use crate::service::{Activation, Service, ServiceId};
 use crate::status::{ProcessState, ServiceStatus};
-use crate::supervision::{Field, Restart, Scope, Start};
+use crate::supervision::{Field, Reload, Restart, Scope, ServiceReload};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const PERL: &str = "/usr/bin/perl";
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Job {
+    #[serde(default)]
+    environment_variables: BTreeMap<String, String>,
+    program: Option<String>,
+    #[serde(default)]
+    program_arguments: Vec<String>,
+    #[serde(default)]
+    run_at_load: bool,
+    user_name: Option<String>,
+    working_directory: Option<String>,
+}
 
 pub(crate) struct Domain<'manager> {
     manager: &'manager ServiceManager,
@@ -35,29 +53,28 @@ impl<'manager> Domain<'manager> {
         let (name, background) = match scope {
             Scope::System => ("system".to_owned(), None),
             Scope::User => {
-                let printed = manager.machine.exec(["id", "-u"], &[], Privilege::User).await?;
-                let uid = String::from_utf8_lossy(&printed);
-                (format!("gui/{}", uid.trim()), Some(format!("user/{}", uid.trim())))
+                let uid = manager.uid(None).await?;
+                (format!("gui/{uid}"), Some(format!("user/{uid}")))
             }
         };
         Ok(Self { manager, scope, name, background })
     }
 
-    async fn launchctl(&self, command: &[&str], target_suffix: &str, plist: Option<&Path>) -> Result<Vec<u8>, MachineError> {
+    async fn launchctl(&self, command: &[&str], job: Option<&str>, file: Option<&Path>) -> Result<Vec<u8>, MachineError> {
         let ask = async |domain: &str| {
-            let target = format!("{domain}{target_suffix}");
-            let words = iter::once("launchctl").chain(command.iter().copied()).chain([target.as_str()]).map(OsStr::new).chain(plist.map(Path::as_os_str));
+            let target = iter::once(domain).chain(job).join("/");
+            let words = iter::once("launchctl").chain(command.iter().copied()).chain([target.as_str()]).map(OsStr::new).chain(file.map(Path::as_os_str));
             self.manager.machine.exec(words, &[], self.scope.into()).await
         };
         match (ask(&self.name).await, &self.background) {
             (Err(first), Some(background)) if is_absent(&first) => ask(background).await.map_err(|second| if is_absent(&second) { first } else { second }),
-            (settled, _) => settled,
+            (answer, _) => answer,
         }
     }
 
     async fn jobs(&self) -> Result<BTreeMap<String, ProcessState>, MachineError> {
         let printed = self.manager.machine.exec(["launchctl", "list"], &[], self.scope.into()).await?;
-        let listed = String::from_utf8_lossy(&printed);
+        let table = String::from_utf8_lossy(&printed);
         let job = |line: &str| {
             let [pid, status, label] = line.split('\t').next_chunk().ok()?;
             let ended = || match status {
@@ -67,11 +84,11 @@ impl<'manager> Domain<'manager> {
             let process = pid.parse::<NonZero<u32>>().ok().map(|running| ProcessState::Running { pid: running }).or_else(|| ended().map(ProcessState::Ended));
             Some((label.to_owned(), process?))
         };
-        listed.lines().skip(1).map(|line| job(line).ok_or_else(|| self.manager.machine.malformed(format!("launchd job `{line}`"), None))).collect()
+        table.lines().skip(1).map(|line| job(line).ok_or_else(|| self.manager.machine.malformed(format!("launchd job `{line}`"), None))).collect()
     }
 
     async fn disabled(&self) -> Result<BTreeSet<String>, MachineError> {
-        let lines = String::from_utf8_lossy_owned(self.launchctl(&["print-disabled"], "", None).await?);
+        let lines = String::from_utf8_lossy_owned(self.launchctl(&["print-disabled"], None, None).await?);
         Ok(lines.lines().filter_map(|line| line.trim().strip_prefix('"')?.strip_suffix("\" => disabled").map(str::to_owned)).collect())
     }
 
@@ -80,15 +97,16 @@ impl<'manager> Domain<'manager> {
         Ok((jobs?, disabled?))
     }
 
-    async fn property_list(&self, id: &ServiceId) -> Result<(PathBuf, Dictionary), ServiceError> {
-        let paths = [Start::Login, Start::Manual].map(|start| self.manager.unit_path(id, start));
-        let held = self.manager.machine.read_all(paths.iter().map(PathBuf::as_path), self.scope.into()).await?;
-        let (path, bytes) = held.into_iter().next().ok_or_else(|| io::Error::new(ErrorKind::NotFound, format!("{id} has no property list")))?;
+    async fn installed(&self, name: &str) -> Result<(PathBuf, Job), ServiceError> {
+        let id = ServiceId::new(name.to_owned(), self.scope);
+        let paths = [Activation::Automatic, Activation::OnRequest].map(|start| self.manager.unit_path(&id, start));
+        let lists = self.manager.machine.read_all(paths.iter().map(PathBuf::as_path), self.scope.into()).await?;
+        let (path, bytes) = lists.into_iter().next().ok_or_else(|| io::Error::new(ErrorKind::NotFound, format!("{id} has no property list")))?;
         Ok((path, plist::from_bytes(&bytes).map_err(io::Error::other)?))
     }
 
     async fn unload(&self, name: &str) -> Result<(), ServiceError> {
-        match self.launchctl(&["bootout", "--wait"], &format!("/{name}"), None).await {
+        match self.launchctl(&["bootout", "--wait"], Some(name), None).await {
             Err(error) if !is_absent(&error) => Err(error.into()),
             Ok(_) | Err(_) => Ok(()),
         }
@@ -98,9 +116,10 @@ impl<'manager> Domain<'manager> {
 #[async_trait]
 impl Supervisor for Domain<'_> {
     async fn services(&self, prefix: &str, installed: BTreeSet<String>) -> Result<BTreeMap<String, ServiceStatus>, ServiceError> {
-        let is_listable = self.scope == Scope::User || !installed.is_empty() || (matches!(self.manager.machine, Machine::Local) && rustix::process::geteuid().is_root());
-        let observing = OptionFuture::from(is_listable.then(|| self.observed()));
-        let (jobs, disabled) = observing.await.transpose()?.unwrap_or_default();
+        let (jobs, disabled) = match self.scope {
+            Scope::System if installed.is_empty() && !(matches!(self.manager.machine, Machine::Local) && rustix::process::geteuid().is_root()) => return Ok(BTreeMap::new()),
+            Scope::User | Scope::System => self.observed().await?,
+        };
         let status = |(name, process)| {
             let enabled = disabled.contains(&name).then_some(false);
             (name, ServiceStatus { process, enabled, ..ServiceStatus::default() })
@@ -113,44 +132,78 @@ impl Supervisor for Domain<'_> {
         Ok(ServiceStatus { process: jobs.remove(name).unwrap_or_default(), enabled: disabled.contains(name).then_some(false), ..ServiceStatus::default() })
     }
 
-    async fn start(&self, name: &str, restart: bool) -> Result<(), ServiceError> {
-        const LOG: &str = r#"mkdir -p -- "$1" && { test -z "$3" || { : >> "$2" && chown -- "$3" "$2"; }; }"#;
-        let ServiceStatus { process, enabled, .. } = self.status(name).await?;
-        let place = format!("/{name}");
-        OptionFuture::from((enabled == Some(false)).then(|| self.launchctl(&["enable"], &place, None))).await.transpose()?;
-        let is_loaded = process != ProcessState::NotLoaded;
-        let loading = (restart || !is_loaded).then(async || {
-            let id = ServiceId::new(name.to_owned(), self.scope);
-            let (path, list) = self.property_list(&id).await?;
-            let user = list.get("UserName").and_then(Value::as_string).unwrap_or_default();
-            let words = [self.manager.folders(self.scope).logs.as_os_str(), self.manager.log_path(&id).as_os_str(), OsStr::new(user)].map(OsStr::to_owned);
-            self.manager.machine.exec(shell(LOG, words), &[], self.scope.into()).await?;
-            OptionFuture::from(is_loaded.then(|| self.unload(name))).await.transpose()?;
-            self.launchctl(&["bootstrap"], "", Some(&path)).await.map_err(ServiceError::from)
-        });
-        OptionFuture::from(loading).await.transpose().map(drop)
+    async fn reload(&self, name: &str, reload: &ServiceReload, within: Duration) -> Result<(), ServiceError> {
+        const RELOAD: &str = r#"
+my $folder = shift;
+local $/ = "\0";
+%ENV = ((map { exists $ENV{$_} ? ($_, $ENV{$_}) : () } qw(HOME LOGNAME SHELL TMPDIR USER)), map { chomp; split /=/, $_, 2 } <STDIN>);
+open STDIN, '<', '/dev/null' or die $!;
+chdir $folder or die "$folder: $!\n";
+exec { $ARGV[0] } @ARGV or die "$ARGV[0]: $!\n";
+"#;
+        let words = match reload {
+            ServiceReload::Program(Reload::Signal(signal)) => return self.control(name, Control::Signal(*signal)).await,
+            ServiceReload::Program(Reload::Command(words)) => words,
+            ServiceReload::Notify => return Err(self.manager.unsupported(name, Field::NotifyReload, "notify".to_owned())),
+        };
+        let (_, Job { environment_variables, user_name, working_directory, .. }) = self.installed(name).await?;
+        let process = self.status(name).await?.process;
+        let ProcessState::Running { pid } = process else { return Err(ServiceError::ReloadEnded { service: name.to_owned(), process }) };
+        let login = user_name.as_deref().into_iter().flat_map(|user| ["sudo", "-n", "-H", "-u", user, "--"]);
+        let command = login.chain([PERL, "-e", RELOAD, working_directory.as_deref().unwrap_or("/")]).chain(words.iter().map(String::as_str));
+        let variables = environment_variables.iter().map(|(variable, value)| format!("{variable}={value}\0")).chain([format!("MAINPID={pid}\0")]).collect::<String>();
+        let (machine, operation) = (&self.manager.machine, format!("reload of `{name}`"));
+        let reloading = timeout(within, machine.exec(command, variables.as_bytes(), self.scope.into()));
+        match reloading.await.map_err(|_| MachineError::Timeout { host: machine.host().into_owned(), operation })? {
+            Err(MachineError::Command { host, source }) => Err(MachineError::Command { host, source: CommandError { command: line(words.iter()), ..source } }.into()),
+            answer => Ok(answer.map(drop)?),
+        }
     }
 
-    async fn stop(&self, name: &str, _: bool) -> Result<(), ServiceError> { self.unload(name).await }
+    async fn start(&self, name: &str) -> Result<(), ServiceError> {
+        match self.status(name).await? {
+            ServiceStatus { process: ProcessState::NotLoaded, .. } => self.restart(name).await,
+            ServiceStatus { enabled: Some(false), .. } => self.control(name, Control::Enable).await,
+            ServiceStatus { .. } => Ok(()),
+        }
+    }
+
+    async fn restart(&self, name: &str) -> Result<(), ServiceError> {
+        const LOG: &str = r#"mkdir -p -- "$1" && { test -z "$3" || { : >> "$2" && chown -- "$3" "$2"; }; }"#;
+        if self.disabled().await?.contains(name) {
+            self.control(name, Control::Enable).await?;
+        }
+        let (path, Job { user_name, .. }) = self.installed(name).await?;
+        let log = self.manager.log_path(&ServiceId::new(name.to_owned(), self.scope));
+        let words = [self.manager.folders(self.scope).logs.as_os_str(), log.as_os_str(), OsStr::new(user_name.as_deref().unwrap_or_default())];
+        self.manager.machine.exec(shell(LOG, words), &[], self.scope.into()).await?;
+        self.unload(name).await?;
+        Ok(self.launchctl(&["bootstrap"], None, Some(&path)).await.map(drop)?)
+    }
+
+    async fn stop(&self, name: &str) -> Result<(), ServiceError> { self.unload(name).await }
 
     async fn control(&self, name: &str, action: Control) -> Result<(), ServiceError> {
         let command: &[&str] = match action {
+            Control::Resume => return self.start(name).await,
             Control::Stop => return self.unload(name).await,
             Control::Start => &["kickstart"],
             Control::Restart => &["kickstart", "-k"],
             Control::Enable => &["enable"],
             Control::Disable => &["disable"],
+            Control::Freeze => &["kill", "SIGSTOP"],
+            Control::Thaw => &["kill", "SIGCONT"],
             Control::Signal(signal) => &["kill", &format!("SIG{signal}")],
         };
-        let place = format!("/{name}");
-        match self.launchctl(command, &place, None).await {
+        match self.launchctl(command, Some(name), None).await {
             Err(error) if is_absent(&error) && matches!(action, Control::Start | Control::Restart) => {
-                self.start(name, false).await?;
-                let (_, list) = self.property_list(&ServiceId::new(name.to_owned(), self.scope)).await?;
-                let is_waiting = list.get("RunAtLoad").and_then(Value::as_boolean) != Some(true);
-                Ok(OptionFuture::from(is_waiting.then(|| self.launchctl(command, &place, None))).await.transpose().map(drop)?)
+                self.start(name).await?;
+                match self.installed(name).await? {
+                    (_, Job { run_at_load: true, .. }) => Ok(()),
+                    (_, Job { run_at_load: false, .. }) => Ok(self.launchctl(command, Some(name), None).await.map(drop)?),
+                }
             }
-            settled => Ok(settled.map(drop)?),
+            answer => Ok(answer.map(drop)?),
         }
     }
 }
@@ -166,12 +219,12 @@ fn is_absent(error: &MachineError) -> bool {
 
 pub(crate) fn render_job(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
     const ENTRIES: usize = 1_000;
-    const LIMITED: &str = "alarm shift; exec { $ARGV[0] } @ARGV or die $!";
-    const COMMAND: &str = "
+    const LIMIT: &str = "
 use Time::HiRes qw(alarm);
 my $limit = shift;
 my $child = fork // die $!;
 $child or exec { $ARGV[0] } @ARGV or die $!;
+$SIG{$_} = sub { kill shift, $child } for qw(HUP INT QUIT TERM USR1 USR2 WINCH);
 $SIG{ALRM} = sub {
     kill 'KILL', $child;
     waitpid $child, 0;
@@ -183,7 +236,7 @@ waitpid $child, 0;
 my $status = $?;
 alarm 0;
 my $signal = $status & 127;
-$SIG{ALRM} = 'DEFAULT';
+$SIG{$_} = 'DEFAULT' for keys %SIG;
 kill $signal, $$ if $signal;
 exit ($status >> 8);
 ";
@@ -199,110 +252,92 @@ unless (`{ /bin/launchctl blame system/$job || /bin/launchctl blame gui/$</$job 
     }
 }
 ";
-    let Service { id, arguments, user, limits, logs, start, schedule, background, restart, stop, .. } = service;
+    let Service { id, user, limits, logs, start, schedule, background, restart, stop, .. } = service;
     let unsupported = |field, found| manager.unsupported(&id.name, field, found);
-    service.environment_file.as_ref().map_or(Ok(()), |path| Err(unsupported(Field::Environment, path.display().to_string())))?;
-    let (program, folder) = manager.execution(service)?;
-    let (timing, dates) = match schedule {
-        None => (None, None),
-        Some(Schedule { timing: Timing::Calendar { zone: Some(zone), .. }, .. }) => return Err(unsupported(Field::TimeZone, format!("{zone:?}"))),
-        Some(Schedule { timing, .. }) => match timing.calendar_entries(manager, &id.name, calendar_intervals)? {
-            stated if stated.len() > ENTRIES => return Err(unsupported(Field::Schedule, format!("{} calendar entries, more than {ENTRIES}", stated.len()))),
-            stated => {
-                let leap = stated.iter().filter(|row| (row.get("Month"), row.get("Day")) == (Some(&2), Some(&29)));
-                let moved = leap.map(|row| iter::chain(row.clone(), [("Month", 4), ("Day", 1)]).collect::<BTreeMap<_, _>>()).collect::<BTreeSet<_>>();
-                let expression = |rows: &BTreeSet<BTreeMap<&str, u16>>| {
-                    rows.iter().map(|row| ["Month", "Day", "Weekday", "Hour", "Minute"].map(|unit| row.get(unit).map_or_else(|| r"\d+".to_owned(), u16::to_string)).join(" ")).join("|")
-                };
-                let dates = (!moved.is_empty()).then(|| [&stated, &moved].map(expression));
-                (Some(stated.into_iter().map(|row| Dictionary::from_iter(row).into()).collect::<Vec<Value>>().into()), dates)
-            }
-        },
-    };
-    let sessions: &[&str] = match id.scope {
-        Scope::User => &["Aqua", "Background"],
-        Scope::System => &["System"],
-    };
-    let listed = |words: &[&str]| Value::from(words.iter().map(|&word| Value::from(word)).collect::<Vec<_>>());
-    let whole = |within: Duration| within.as_secs().saturating_add(u64::from(within.subsec_nanos() > 0)).max(1);
-    let within = schedule.as_ref().map(|schedule| schedule.within).into_iter().chain(service.runtime_limit).min().map(|within| match schedule {
-        Some(_) => whole(within).to_string(),
-        None => within.max(Duration::from_micros(1)).as_secs_f64().to_string(),
+    let (command, folder) = manager.execution(service)?;
+    let intervals = schedule.as_ref().map(|schedule| schedule.timing.entries(&id.name, calendar_intervals)).transpose().map_err(|rules| unsupported(Field::Schedule, rules))?;
+    let entries = intervals.as_ref().map_or(0, BTreeSet::len);
+    (entries <= ENTRIES).ok_or_else(|| unsupported(Field::Schedule, format!("{entries} calendar entries, more than {ENTRIES}")))?;
+    let rollovers = intervals.iter().flatten().filter_map(|interval| match *interval {
+        [Some(2), Some(29), weekday, hour, minute] => Some([Some(4), Some(1), weekday, hour, minute]),
+        _ => None,
     });
-    let limited = within.as_deref().map(|seconds| match &dates {
-        None if schedule.is_none() => vec!["/usr/bin/perl", "-e", COMMAND, seconds],
-        None => vec!["/usr/bin/perl", "-e", LIMITED, seconds],
-        Some([stated, moved]) => vec!["/usr/bin/perl", "-e", DATED, "-e", LIMITED, stated, moved, seconds],
+    let expression = |dates: BTreeSet<[Option<u16>; 5]>| dates.into_iter().map(|date| date.map(|unit| unit.map_or_else(|| r"\d+".to_owned(), |value| value.to_string())).join(" ")).join("|");
+    let [declared, moved] = [intervals.clone().unwrap_or_default(), rollovers.collect()].map(expression);
+    let limit = iter::chain(schedule.as_ref().map(|schedule| schedule.within), service.runtime_limit).min();
+    let limit = limit.map(|within| within.max(Duration::from_micros(1)).as_secs_f64().to_string());
+    let limited = limit.as_deref().map(|seconds| match moved.as_str() {
+        "" => vec![PERL, "-e", LIMIT, seconds],
+        moved => vec![PERL, "-e", DATED, "-e", LIMIT, &declared, moved, seconds],
     });
-    let words = limited.into_iter().flatten().chain([program.as_str()]).chain(arguments.iter().map(String::as_str)).collect::<Vec<_>>();
-    if let Some(text) = words.iter().copied().chain(folder.as_deref()).chain(user.as_deref()).find(|text| text.contains('\0')) {
-        return Err(unsupported(Field::Text, text.to_owned()));
-    }
+    let words = limited.into_iter().flatten().chain(command.iter().map(String::as_str)).collect::<Vec<_>>();
+    let unreadable = words.iter().copied().chain(folder.as_deref()).chain(user.as_deref()).find(|text| text.contains('\0'));
+    unreadable.map_or(Ok(()), |text| Err(unsupported(Field::Text, text.to_owned())))?;
     let log = manager.text(&id.name, &manager.log_path(id))?;
-    let files = limits.files.map(|files| Value::from(Dictionary::from_iter([("NumberOfFiles", files.get())])));
-    let kept = match restart {
-        Restart::Never => None,
-        Restart::OnFailure => Some(Dictionary::from_iter(iter::once(("SuccessfulExit", false)).chain(schedule.as_ref().map(|_| ("AfterInitialDemand", true)))).into()),
-        Restart::Always => Some(true.into()),
-    };
-    let stated = [
-        ("EnvironmentVariables", manager.variables(service).map(|variables| Dictionary::from_iter(variables).into())),
-        ("ExitTimeOut", Some(whole(stop.within).into())),
-        ("HardResourceLimits", files.clone()),
-        ("KeepAlive", kept),
-        ("Label", Some(id.name.as_str().into())),
-        ("LimitLoadToSessionType", Some(listed(sessions))),
-        ("LowPriorityIO", background.then_some(true.into())),
-        ("Nice", background.then_some(1.into())),
-        ("ProgramArguments", Some(listed(&words))),
-        ("RunAtLoad", Some((*background || schedule.is_none()).into())),
-        ("SoftResourceLimits", files),
-        ("StartCalendarInterval", timing),
-        ("StandardErrorPath", Some(log.as_str().into())),
-        ("StandardOutPath", Some(log.as_str().into())),
-        ("UserName", user.as_deref().map(Value::from)),
-        ("WorkingDirectory", folder.map(Value::from)),
-    ];
-    let mut written = Vec::new();
-    let list = Dictionary::from_iter(stated.into_iter().filter_map(|(key, value)| Some((key, value?))));
-    plist::to_writer_xml(&mut written, &list).map_err(io::Error::other)?;
-    let bounded = logs.as_ref().map(serde_json::to_vec).transpose().map_err(io::Error::from)?;
-    Ok(iter::once((manager.unit_path(id, *start), Entry::File(written))).chain(bounded.map(|bytes| (manager.state_path(id, "logs"), Entry::File(bytes)))).collect())
+    let files = limits.files.map(|files| json!({ "NumberOfFiles": files }));
+    let units = |interval: [Option<u16>; 5]| iter::zip(["Month", "Day", "Weekday", "Hour", "Minute"], interval).filter_map(|(unit, value)| Some((unit, value?))).collect::<BTreeMap<_, _>>();
+    let keys = json!({
+        "EnvironmentVariables": manager.variables(service),
+        "ExitTimeOut": stop.within.as_secs().saturating_add(u64::from(stop.within.subsec_nanos() > 0)).max(1),
+        "HardResourceLimits": files,
+        "KeepAlive": match restart {
+            Restart::Never => None,
+            Restart::OnFailure => Some(json!(iter::chain([("SuccessfulExit", false)], schedule.as_ref().map(|_| ("AfterInitialDemand", true))).collect::<BTreeMap<_, _>>())),
+            Restart::Always => Some(json!(true)),
+        },
+        "Label": id.name,
+        "LimitLoadToSessionType": match id.scope {
+            Scope::User => vec!["Aqua", "Background"],
+            Scope::System => vec!["System"],
+        },
+        "LowPriorityIO": background.then_some(true),
+        "Nice": background.then_some(1),
+        "ProgramArguments": words,
+        "RunAtLoad": *background || schedule.is_none(),
+        "SoftResourceLimits": files,
+        "StandardErrorPath": log,
+        "StandardOutPath": log,
+        "StartCalendarInterval": intervals.map(|intervals| intervals.into_iter().map(units).collect::<Vec<_>>()),
+        "UserName": user,
+        "WorkingDirectory": folder,
+    });
+    let mut list = Vec::new();
+    plist::to_writer_xml(&mut list, &keys.as_object().into_iter().flatten().filter(|(_, value)| !value.is_null()).collect::<BTreeMap<_, _>>()).map_err(io::Error::other)?;
+    let rotation = logs.as_ref().map(serde_json::to_vec).transpose().map_err(io::Error::from)?;
+    Ok(iter::once((manager.unit_path(id, *start), Entry::File(list))).chain(rotation.map(|limits| (manager.state_path(id, "logs"), Entry::File(limits)))).collect())
 }
 
-fn calendar_intervals(Recurrence { years, months, days, from_end, weekdays, hours, minutes, seconds }: Recurrence) -> Option<Vec<BTreeMap<&'static str, u16>>> {
-    let each = |stated: Vec<u16>, every: RangeInclusive<u16>| if stated.is_empty() { every.collect() } else { stated };
+fn calendar_intervals(Recurrence { years, months, days, from_end, weekdays, hours, minutes, seconds }: Recurrence) -> Option<Vec<[Option<u16>; 5]>> {
+    let each = |values: Vec<u16>, every: RangeInclusive<u16>| if values.is_empty() { every.collect() } else { values };
     let dates = match (weekdays.as_slice(), months.as_slice(), days.as_slice()) {
-        ([], [], []) => vec![vec![]],
-        (weekdays, [], []) => weekdays.iter().map(|&weekday| vec![("Weekday", weekday)]).collect(),
-        ([], [], days) if days.iter().all(|&day| day <= 28) => days.iter().map(|&day| vec![("Day", day)]).collect(),
+        ([], [], []) => vec![[None; 3]],
+        (weekdays, [], []) => weekdays.iter().map(|&weekday| [None, None, Some(weekday)]).collect(),
+        ([], [], days) if days.iter().all(|&day| day <= 28) => days.iter().map(|&day| [None, Some(day), None]).collect(),
         ([], ..) => {
             let dates = iproduct!(each(months, 1..=12), each(days, 1..=31)).filter(|&(month, day)| u32::from(day) <= days_in_month(2_024, month.into()));
-            dates.map(|(month, day)| vec![("Month", month), ("Day", day)]).collect()
+            dates.map(|(month, day)| [Some(month), Some(day), None]).collect()
         }
         _ => return None,
     };
-    let hours = match (hours.as_slice(), dates.iter().flatten().any(|&(unit, _)| unit == "Day")) {
-        ([], false) => vec![None],
+    let hours = match hours.as_slice() {
+        [] if dates.iter().all(|[_, day, _]| day.is_none()) => vec![None],
         _ => each(hours, 0..=23).into_iter().map(Some).collect(),
     };
-    let rows = iproduct!(dates, hours, each(minutes, 0..=59)).map(|(date, hour, minute)| date.into_iter().chain(hour.map(|hour| ("Hour", hour))).chain([("Minute", minute)]).collect());
-    (years.is_empty() && !from_end && seconds == [0]).then(|| rows.collect())
+    let intervals = iproduct!(dates, hours, each(minutes, 0..=59)).map(|([month, day, weekday], hour, minute)| [month, day, weekday, hour, Some(minute)]);
+    (years.is_empty() && !from_end && seconds == [0]).then(|| intervals.collect())
 }
 
 // --- [DECODING]
 
 pub(crate) fn decode_settings(bytes: &[u8]) -> io::Result<Vec<(Difference, [String; 1])>> {
-    let mut list = plist::from_bytes::<Dictionary>(bytes).map_err(|source| io::Error::new(ErrorKind::InvalidData, source))?;
-    let malformed = || io::Error::new(ErrorKind::InvalidData, "launchd requires a dictionary of strings for EnvironmentVariables");
-    let environment = list.remove("EnvironmentVariables").map(|value| value.into_dictionary().ok_or_else(malformed)).transpose()?;
-    let variables = environment.into_iter().flatten().map(|(name, value)| Ok((Difference::Variable(name), [value.into_string().ok_or_else(malformed)?])));
-    let settings = list.into_iter().map(|(name, value)| Ok((Difference::Setting(name), [serde_json::to_string(&value)?])));
-    variables.chain(settings).collect()
+    let invalid = |source| io::Error::new(ErrorKind::InvalidData, source);
+    let Job { environment_variables, .. } = plist::from_bytes(bytes).map_err(invalid)?;
+    let keys = plist::from_bytes::<BTreeMap<String, Value>>(bytes).map_err(invalid)?.into_iter().filter(|(key, _)| key != "EnvironmentVariables");
+    let variables = environment_variables.into_iter().map(|(name, value)| (Difference::Variable(name), [value]));
+    Ok(variables.chain(keys.map(|(key, value)| (Difference::Setting(key), [value.to_string()]))).collect())
 }
 
 pub(crate) fn command_words(bytes: &[u8]) -> Option<BTreeSet<String>> {
-    let list = plist::from_bytes::<Dictionary>(bytes).ok()?;
-    let arguments = list.get("ProgramArguments").and_then(Value::as_array).into_iter().flatten();
-    list.get("Program").into_iter().chain(arguments).map(|word| word.as_string().map(str::to_owned)).collect()
+    let Job { program, program_arguments, .. } = plist::from_bytes(bytes).ok()?;
+    Some(iter::chain(program, program_arguments).collect())
 }

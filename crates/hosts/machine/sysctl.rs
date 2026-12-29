@@ -1,16 +1,13 @@
 use core::iter;
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
-use futures::future::OptionFuture;
 use ipnet::IpNet;
 use itertools::Itertools;
 
 use crate::commands::{Privilege, shell};
 use crate::errors::MachineError;
-use crate::files::{Content, Placement};
+use crate::files::Content;
 use crate::machine::Machine;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -32,12 +29,21 @@ pub const fn forwarding_key(prefix: IpNet) -> &'static str {
 }
 
 fn kernel_path(key: &str) -> String {
-    let slashed = key.trim_start_matches(|character| !matches!(character, '.' | '/')).starts_with('/');
-    let place = if slashed { key.to_owned() } else { key.split('/').map(|part| part.replace('.', "/")).join(".") };
-    format!("/proc/sys/{place}")
+    let swapped = |character| match character {
+        '.' => '/',
+        '/' => '.',
+        other => other,
+    };
+    let path = match key.chars().find(|character| matches!(character, '.' | '/')) {
+        Some('/') => key.to_owned(),
+        _ => key.chars().map(swapped).collect(),
+    };
+    format!("/proc/sys/{path}")
 }
 
 fn profile_path(owner: &str) -> PathBuf { PathBuf::from(format!("/etc/sysctl.d/{owner}.conf")) }
+
+fn normalized(value: &str) -> String { value.split_ascii_whitespace().join(" ") }
 
 #[must_use]
 pub fn profile(settings: &BTreeMap<&str, String>) -> Option<Vec<u8>> {
@@ -48,16 +54,12 @@ pub async fn observe<'keys>(machine: &Machine, owner: &str, keys: impl IntoItera
     let paths = keys.into_iter().map(|key| (key, kernel_path(key))).collect::<Vec<_>>();
     let profile = profile_path(owner);
     let mut files = machine.read_all(paths.iter().map(|(_, path)| Path::new(path)).chain(iter::once(profile.as_path())), Privilege::Root).await?;
-    let stored = files.remove(&profile);
-    let live = paths
-        .iter()
-        .filter_map(|(key, path)| Some((*key, files.get(Path::new(path))?)))
-        .map(|(key, value)| {
-            let value = str::from_utf8(value).map_err(|source| machine.malformed(format!("kernel setting `{key}`"), Some(source.into())))?;
-            Ok((key, value.split_ascii_whitespace().join(" ")))
-        })
-        .collect::<Result<_, MachineError>>()?;
-    Ok(Observation { live, profile: stored })
+    let values = paths.iter().filter_map(|(key, path)| Some((*key, files.get(Path::new(path))?))).map(|(key, value)| match str::from_utf8(value) {
+        Ok(value) => Ok((key, normalized(value))),
+        Err(source) => Err(machine.malformed(format!("kernel setting `{key}`"), Some(source.into()))),
+    });
+    let live = values.collect::<Result<_, _>>()?;
+    Ok(Observation { live, profile: files.remove(&profile) })
 }
 
 pub async fn reconcile(machine: &Machine, owner: &str, settings: &BTreeMap<&str, String>) -> Result<bool, MachineError> {
@@ -66,19 +68,17 @@ pub async fn reconcile(machine: &Machine, owner: &str, settings: &BTreeMap<&str,
             printf '%s\n' "$2" > "$1" || { printf '%s does not take `%s`\n' "$1" "$2" >&2; exit 1; }
             shift 2
         done"#;
-    let observed = observe(machine, owner, settings.keys().copied()).await?;
-    let profile = profile(settings);
-    let rewrite_profile = observed.profile != profile;
-    let changes = settings
-        .iter()
-        .map(|(&key, desired)| {
-            let actual = observed.live.get(key).ok_or_else(|| machine.failed(format!("read kernel setting `{key}`"), None))?;
-            Ok((!actual.split_ascii_whitespace().eq(desired.split_ascii_whitespace())).then(|| [kernel_path(key), desired.clone()]))
-        })
-        .filter_map(Result::transpose)
-        .collect::<Result<Vec<_>, MachineError>>()?;
-    OptionFuture::from((!changes.is_empty()).then(|| machine.exec(shell(WRITE, changes.iter().flatten()), &[], Privilege::Root))).await.transpose()?;
-    let content = profile.map_or(Content::Absent, |bytes| Content::File { bytes, mode: 0o644 });
-    machine.place(rewrite_profile.then(|| Placement { path: profile_path(owner), content }).into_iter().collect(), Privilege::Root).await?;
-    Ok(!changes.is_empty() || rewrite_profile)
+    let Observation { live, .. } = observe(machine, owner, settings.keys().copied()).await?;
+    match settings.keys().filter(|key| !live.contains_key(*key)).collect::<Vec<_>>().as_slice() {
+        [] => (),
+        unknown => return Err(machine.failed(format!("set {}, which its kernel does not have", unknown.iter().format(", ")), None)),
+    }
+    let changes = settings.iter().filter(|(key, desired)| live.get(*key) != Some(&normalized(desired))).flat_map(|(key, desired)| [kernel_path(key), desired.clone()]).collect::<Vec<_>>();
+    match changes.as_slice() {
+        [] => (),
+        changes => drop(machine.exec(shell(WRITE, changes), &[], Privilege::Root).await?),
+    }
+    let content = profile(settings).map_or(Content::Absent, |bytes| Content::file(bytes, 0o644));
+    let placed = machine.place([(profile_path(owner), content)], Privilege::Root).await?;
+    Ok(!changes.is_empty() || !placed.is_empty())
 }

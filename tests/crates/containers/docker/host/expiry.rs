@@ -9,7 +9,7 @@ use zirbana_docker::containers::name_of;
 use zirbana_docker::expiry::{Deadline, Lifetime, ended_lifetime};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Owner, Project};
 
-use crate::{BOUND, Outcome, PORT, echoed, echoing, engine, port, project, refusal, remove_expired, shell, shown, with_settings};
+use super::{BOUND, Outcome, PORT, echoed, echoing, engine, port, project, refusal, remove_expired, shell, shown, with_settings};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 

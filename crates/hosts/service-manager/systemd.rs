@@ -1,17 +1,19 @@
-use core::{iter, time::Duration};
+use core::{fmt, iter, time::Duration};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
 use serde::Deserialize;
 use zirbana_machine::commands::Privilege;
-use zirbana_machine::files::{Entry, assignments};
+use zirbana_machine::files::{Content, Entry, assignments};
 
 use crate::errors::{ServiceError, duration};
 use crate::manager::ServiceManager;
-use crate::schedule::{Recurrence, Schedule, Timing};
-use crate::service::{FileKind, Readiness, Service, ServiceId};
-use crate::supervision::{Attempts, Field, Limits, Restart, Scope, Start, Stop};
+use crate::plan::Difference;
+use crate::schedule::{Recurrence, Timing};
+use crate::service::{Activation, FileKind, Readiness, Service, ServiceId};
+use crate::supervision::{Attempts, Field, Limits, Reload, Restart, Scope, ServiceReload};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -26,75 +28,142 @@ pub enum EnvironmentUpdate {
     Updated,
 }
 
+struct Directive {
+    section: String,
+    name: String,
+    value: String,
+}
+
+struct Unit(Vec<Directive>);
+
+impl FromIterator<(&'static str, &'static str, String)> for Unit {
+    fn from_iter<Rows: IntoIterator<Item = (&'static str, &'static str, String)>>(rows: Rows) -> Self {
+        Self(rows.into_iter().map(|(section, name, value)| Directive { section: section.to_owned(), name: name.to_owned(), value }).collect())
+    }
+}
+
+impl From<&str> for Unit {
+    fn from(text: &str) -> Self {
+        let lines = text.lines().map(|line| line.trim_start_matches('\u{feff}')).filter(|line| !line.trim_start().starts_with(['#', ';'])).map(Cow::Borrowed);
+        let joined = lines.coalesce(|line, next| match line.strip_suffix('\\') {
+            Some(prefix) if prefix.bytes().rev().take_while(|&byte| byte == b'\\').count().is_multiple_of(2) => Ok(Cow::Owned(format!("{prefix} {next}"))),
+            _ => Err((line, next)),
+        });
+        let directives = joined.scan(String::new(), |section, line| match (line.trim(), line.split_once('=')) {
+            (header, _) if header.starts_with('[') && header.ends_with(']') => {
+                header.trim_matches(['[', ']']).clone_into(section);
+                Some(None)
+            }
+            (_, Some((name, value))) => Some(Some(Directive { section: section.clone(), name: name.trim().to_owned(), value: value.to_owned() })),
+            (_, None) => Some(None),
+        });
+        Self(directives.flatten().collect())
+    }
+}
+
+impl fmt::Display for Unit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sections = self.0.chunk_by(|one, next| one.section == next.section);
+        let written = sections.map(|directives| {
+            let header = directives.first().map_or_default(|directive| directive.section.as_str());
+            format!("[{header}]\n{}\n", directives.iter().format_with("\n", |Directive { name, value, .. }, write| write(&format_args!("{name}={value}"))))
+        });
+        written.format("\n").fmt(formatter)
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [UNITS]
 
 pub(crate) fn render_units(manager: &ServiceManager, service: &Service) -> Result<BTreeMap<PathBuf, Entry>, ServiceError> {
-    let Service { id, arguments, user, limits: Limits { memory, cpus, files }, after, start, schedule, background, restart, attempts, readiness, stop, .. } = service;
-    let Stop { signal, within } = stop;
-    let (program, folder) = manager.execution(service)?;
+    let Service { id, user, limits: Limits { memory, cpus, files }, after, start, schedule, background, restart, attempts, readiness, reload, stop, .. } = service;
+    let text = |value: &str| setting(manager, id, value);
     let environment = manager.variables(service).map(|variables| (manager.state_path(id, "env"), Entry::File(environment_file(variables).into_bytes())));
     let environment_path = |path: &Path| {
-        path.is_absolute().ok_or_else(|| manager.unsupported(&id.name, Field::Environment, path.display().to_string()))?;
-        directive(manager, id, "EnvironmentFile", &escape_glob(&manager.text(&id.name, path)?))
+        path.is_absolute().ok_or_else(|| manager.unsupported(&id.name, Field::EnvironmentFile, path.display().to_string()))?;
+        text(&escape_glob(&manager.text(&id.name, path)?))
     };
-    let timer = schedule.as_ref().map(|schedule| timer_settings(manager, id, &schedule.timing)).transpose()?;
-    let startup = match (schedule, readiness) {
-        (Some(Schedule { within: run, .. }), _) => format!("Type=oneshot\nTimeoutStartSec={}", duration_setting(service.runtime_limit.unwrap_or(*run).min(*run))),
-        (None, Some(Readiness::Notify { within: ready })) => format!("Type=notify\nTimeoutStartSec={}", duration_setting(*ready)),
-        (None, Some(Readiness::Check { within: ready, runner, .. })) if let [checker, options @ ..] = runner.as_slice() =>
-            format!("Type=exec\nExecStartPost={}\nTimeoutStartSec={}", encode_exec(manager, id, checker, options)?, duration_setting(ready.saturating_add(<Stop>::GRACE))),
-        (None, Some(Readiness::Check { .. }) | None) => "Type=exec".to_owned(),
+    let (command, folder) = manager.execution(service)?;
+    let kind = match (schedule, reload, readiness) {
+        (Some(_), ..) => "oneshot",
+        (None, ServiceReload::Notify, _) => "notify-reload",
+        (None, ServiceReload::Program(_), Some(Readiness::Notify { .. })) => "notify",
+        (None, ServiceReload::Program(_), Some(Readiness::Check { .. }) | None) => "exec",
     };
+    let checker = match readiness {
+        Some(Readiness::Check { runner, .. }) => runner.split_first().map(|command| encode_exec(manager, id, command)).transpose()?,
+        Some(Readiness::Notify { .. }) | None => None,
+    };
+    let reloader = match reload {
+        ServiceReload::Program(Reload::Command(words)) => Some(encode_exec(manager, id, words.split_first())?),
+        ServiceReload::Program(Reload::Signal(_)) | ServiceReload::Notify => None,
+    };
+    let start_limit = schedule.as_ref().map_or_else(|| Readiness::start_limit(readiness.as_ref()), |schedule| service.runtime_limit.map_or(schedule.within, |limit| limit.min(schedule.within)));
     let network = (id.scope == Scope::System).then(|| "network-online.target".to_owned());
-    let ordered = after.iter().map(|before| format!("{before}.service")).chain(network).map(|before| format!("After={before}\nWants={before}"));
-    let attempted = match attempts {
-        Attempts::Unlimited => "StartLimitIntervalSec=0".to_owned(),
-        Attempts::Count(count) => format!("StartLimitBurst={count}\nStartLimitIntervalSec=infinity"),
+    let ordered = after.iter().map(|before| format!("{before}.service")).chain(network).flat_map(|before| [("After", before.clone()), ("Wants", before)]);
+    let (burst, interval) = match attempts {
+        Attempts::Unlimited => (None, "0"),
+        Attempts::Count(count) => (Some(("StartLimitBurst", count.to_string())), "infinity"),
     };
+    let conditions = ordered.chain(burst).chain([("StartLimitIntervalSec", interval.to_owned())]);
     let settings = [
-        Some(startup),
-        Some(format!("ExecStart={}", encode_exec(manager, id, &program, arguments)?)),
-        environment.as_ref().map(|(path, _)| environment_path(path)).transpose()?,
-        service.environment_file.as_deref().map(environment_path).transpose()?,
-        folder.map(|folder| directive(manager, id, "WorkingDirectory", &folder)).transpose()?,
-        user.as_ref().map(|user| directive(manager, id, "User", user)).transpose()?,
-        memory.map(|bytes| format!("MemoryMax={bytes}")),
-        cpus.map(|cpus| format!("CPUQuota={}%", u32::from(cpus.get()) * 100)),
-        files.map(|files| format!("LimitNOFILE={files}")),
-        background.then(|| "Nice=1\nIOSchedulingClass=idle".to_owned()),
-        Some("StandardOutput=journal\nStandardError=journal".to_owned()),
-        service.runtime_limit.filter(|_| schedule.is_none()).map(|limit| format!("RuntimeMaxSec={}", duration_setting(limit))),
-        (service.retain_exit && schedule.is_none()).then(|| "RemainAfterExit=yes".to_owned()),
-        Some(match restart {
-            Restart::Never => "Restart=no".to_owned(),
-            Restart::OnFailure | Restart::Always => format!("Restart={restart}\nRestartSec=1s\nRestartSteps=5\nRestartMaxDelaySec=32s"),
-        }),
-        signal.map(|signal| format!("KillSignal=SIG{signal}")),
-        Some(format!("TimeoutStopSec={}", duration_setting(*within))),
+        ("Type", Some(kind.to_owned())),
+        ("ExecStartPost", checker),
+        ("TimeoutStartSec", Some(duration_setting(start_limit))),
+        ("ExecStart", Some(encode_exec(manager, id, command.split_first())?)),
+        ("ExecReload", reloader),
+        ("EnvironmentFile", environment.as_ref().map(|(path, _)| environment_path(path)).transpose()?),
+        ("EnvironmentFile", service.environment_file.as_deref().map(environment_path).transpose()?),
+        ("WorkingDirectory", folder.as_deref().map(text).transpose()?),
+        ("User", user.as_deref().map(text).transpose()?),
+        ("MemoryMax", memory.map(|bytes| bytes.to_string())),
+        ("CPUQuota", cpus.map(|count| format!("{}%", u32::from(count.get()) * 100))),
+        ("LimitNOFILE", files.map(|limit| limit.to_string())),
+        ("Nice", background.then(|| "1".to_owned())),
+        ("IOSchedulingClass", background.then(|| "idle".to_owned())),
+        ("StandardOutput", Some("journal".to_owned())),
+        ("StandardError", Some("journal".to_owned())),
+        ("RuntimeMaxSec", service.runtime_limit.filter(|_| schedule.is_none()).map(duration_setting)),
+        ("RemainAfterExit", (service.retain_exit && schedule.is_none()).then(|| "yes".to_owned())),
+        (
+            "Restart",
+            Some(match restart {
+                Restart::Never => "no".to_owned(),
+                Restart::OnFailure | Restart::Always => restart.to_string(),
+            }),
+        ),
+        ("RestartSec", Some("1s".to_owned())),
+        ("RestartSteps", Some("5".to_owned())),
+        ("RestartMaxDelaySec", Some("32s".to_owned())),
+        ("KillSignal", stop.signal.map(|signal| format!("SIG{signal}"))),
+        ("TimeoutStopSec", Some(duration_setting(stop.within))),
     ];
     let unit = manager.unit_path(id, *start);
     let activated = if schedule.is_some() { unit.with_extension("timer") } else { unit.clone() };
-    let enabled = (*start != Start::Manual).then(|| wants_link(&activated, id.scope));
-    let install = enabled.as_ref().map_or_else(String::new, |_| format!("\n[Install]\nWantedBy={}\n", install_target(&activated, id.scope)));
-    let run = format!("[Unit]\n{}\n\n[Service]\n{}\n", ordered.chain([attempted]).format("\n"), settings.into_iter().flatten().format("\n"));
-    let units = match timer {
-        Some(timing) => vec![(unit, run), (activated.clone(), format!("[Timer]\n{timing}{install}"))],
-        None => vec![(unit, format!("{run}{install}"))],
+    let enabled = (*start == Activation::Automatic).then(|| wants_link(&activated, id.scope));
+    let install = enabled.as_ref().map(|_| ("Install", "WantedBy", install_target(&activated, id.scope).to_owned()));
+    let run = conditions.map(|(name, value)| ("Unit", name, value)).chain(settings.into_iter().filter_map(|(name, value)| Some(("Service", name, value?))));
+    let units = match schedule {
+        Some(schedule) => {
+            let timer = timer_settings(manager, id, &schedule.timing)?.into_iter().map(|(name, value)| ("Timer", name, value));
+            vec![(unit, run.collect::<Unit>()), (activated.clone(), timer.chain(install).collect())]
+        }
+        None => vec![(unit, run.chain(install).collect())],
     };
-    let written = units.into_iter().map(|(path, text)| (path, Entry::File(text.into_bytes())));
+    let written = units.into_iter().map(|(path, directives)| (path, Entry::File(directives.to_string().into_bytes())));
     Ok(written.chain(environment).chain(enabled.map(|link| (link, Entry::Link(activated)))).collect())
 }
 
-fn timer_settings(manager: &ServiceManager, id: &ServiceId, timing: &Timing) -> Result<String, ServiceError> {
+fn timer_settings(manager: &ServiceManager, id: &ServiceId, timing: &Timing) -> Result<Vec<(&'static str, String)>, ServiceError> {
     let zone = match timing {
         Timing::Calendar { zone, .. } => zone.as_ref().map(|zone| zone.iana_name().ok_or_else(|| manager.unsupported(&id.name, Field::TimeZone, format!("{zone:?}")))).transpose()?,
         Timing::Interval(_) => Some("UTC"),
     };
-    let recurrences = timing.calendar_entries(manager, &id.name, |recurrence| Some([recurrence]))?;
-    let accuracy = if recurrences.iter().all(|recurrence| recurrence.seconds == [0]) { "" } else { "AccuracySec=1us\n" };
-    Ok(format!("{}{accuracy}Persistent=true\n", recurrences.iter().format_with("", |recurrence, write| write(&format_args!("OnCalendar={}\n", calendar_event(recurrence, zone))))))
+    let recurrences = timing.entries(&id.name, |recurrence| Some([recurrence])).map_err(|rules| manager.unsupported(&id.name, Field::Schedule, rules))?;
+    let accuracy = recurrences.iter().any(|recurrence| recurrence.seconds != [0]).then(|| ("AccuracySec", "1us".to_owned()));
+    let events = recurrences.iter().map(|recurrence| ("OnCalendar", calendar_event(recurrence, zone)));
+    Ok(events.chain(accuracy).chain([("Persistent", "true".to_owned())]).collect())
 }
 
 pub(crate) fn wants_link(unit: &Path, scope: Scope) -> PathBuf { unit.with_file_name(format!("{}.wants", install_target(unit, scope))).join(unit.file_name().unwrap_or_default()) }
@@ -149,50 +218,64 @@ impl ServiceManager {
         }
         if *previous != next {
             *previous = next;
-            self.machine.write(&path, environment_file(variables).as_bytes(), 0o600, privilege).await.map_err(ServiceError::from)?;
+            self.machine.place([(path.as_path(), Content::file(environment_file(variables).into_bytes(), 0o600))], privilege).await.map_err(ServiceError::from)?;
         }
         Ok(EnvironmentUpdate::Updated)
     }
 
     async fn move_systemd_program(&self, id: &ServiceId, program: &Path, privilege: Privilege) -> Result<(), ServiceError> {
-        let unit = self.unit_path(id, Start::Login);
-        let malformed = || self.unsupported(&id.name, Field::Text, unit.display().to_string());
-        let installed = self.machine.read(&unit, privilege).await?.ok_or_else(malformed)?;
-        let installed = str::from_utf8(&installed).map_err(|_| malformed())?;
-        let command = installed.lines().find_map(|line| line.strip_prefix("ExecStart=")).ok_or_else(malformed)?;
-        let parsed = command_arguments(command).ok_or_else(malformed)?;
-        let [former, arguments @ ..] = parsed.as_slice() else { return Err(malformed()) };
+        let path = self.unit_path(id, Activation::Automatic);
+        let malformed = || self.unsupported(&id.name, Field::Text, path.display().to_string());
+        let installed = self.machine.read(&path, privilege).await?.ok_or_else(malformed)?;
+        let mut unit = Unit::from(str::from_utf8(&installed).map_err(|_| malformed())?);
+        let start = unit.0.iter_mut().find(|directive| directive.name == "ExecStart").ok_or_else(malformed)?;
+        let words = command_arguments(&start.value).ok_or_else(malformed)?;
+        let [former, arguments @ ..] = words.as_slice() else { return Err(malformed()) };
         let program = self.text(&id.name, program)?;
-        if former != &program {
-            let replacement = encode_exec(self, id, &program, arguments)?;
-            let revised = installed.replacen(&format!("ExecStart={command}\n"), &format!("ExecStart={replacement}\n"), 1);
-            self.machine.write(&unit, revised.as_bytes(), 0o644, privilege).await?;
+        if *former != program {
+            start.value = encode_exec(self, id, (&program, arguments))?;
+            let content = Content::file(unit.to_string().into_bytes(), 0o644);
+            self.machine.place([(path, content)], privilege).await?;
         }
-        self.connect(id.scope, privilege, None).await?.ok_or_else(|| self.offline(id.scope))?.reload().await
+        self.connect(id.scope, privilege, None).await?.ok_or_else(|| self.offline(id.scope))?.reload_units().await
     }
 }
 
 fn escape_glob(path: &str) -> String { path.chars().flat_map(|character| matches!(character, '*' | '?' | '[' | '\\').then_some('\\').into_iter().chain([character])).collect() }
 
-fn directive(manager: &ServiceManager, id: &ServiceId, key: &str, value: &str) -> Result<String, ServiceError> {
+fn setting(manager: &ServiceManager, id: &ServiceId, value: &str) -> Result<String, ServiceError> {
     let is_continued = !value.bytes().rev().take_while(|&byte| byte == b'\\').count().is_multiple_of(2);
     let is_kept = !value.is_empty() && value.trim_ascii() == value && !value.contains(['\n', '\r', '\0']) && !is_continued;
-    is_kept.then(|| format!("{key}={}", value.replace('%', "%%"))).ok_or_else(|| manager.unsupported(&id.name, Field::Text, value.to_owned()))
+    is_kept.then(|| value.replace('%', "%%")).ok_or_else(|| manager.unsupported(&id.name, Field::Text, value.to_owned()))
 }
 
-fn encode_exec(manager: &ServiceManager, id: &ServiceId, program: &str, arguments: &[String]) -> Result<String, ServiceError> {
-    let refused = (!is_executable(program)).then_some(program).or_else(|| arguments.iter().map(String::as_str).find(|argument| argument.contains('\0')));
-    refused.map_or_else(|| Ok(command_line(iter::once(program).chain(arguments.iter().map(String::as_str)))), |found| Err(manager.unsupported(&id.name, Field::Text, found.to_owned())))
+fn encode_exec(manager: &ServiceManager, id: &ServiceId, (program, arguments): (&String, &[String])) -> Result<String, ServiceError> {
+    let refused = (!is_executable(program)).then_some(program).or_else(|| arguments.iter().find(|argument| argument.contains('\0')));
+    refused.map_or_else(|| Ok(command_line(iter::once(program).chain(arguments))), |found| Err(manager.unsupported(&id.name, Field::Text, found.clone())))
 }
 
 fn command_line(words: impl IntoIterator<Item: AsRef<str>>) -> String {
     format!(":{}", words.into_iter().map(|word| serde_json::Value::from(word.as_ref()).to_string().replace('%', "%%")).format(" "))
 }
 
+pub(crate) fn decode_settings(unit: &[u8]) -> Vec<(Difference, [String; 1])> {
+    let Unit(directives) = Unit::from(&*String::from_utf8_lossy(unit));
+    let settings = directives.into_iter().map(|Directive { section, name, value }| {
+        let setting = match name.as_str() {
+            "Environment" => Difference::Variable("Environment=".to_owned()),
+            "ExecReload" => Difference::Reload,
+            "TimeoutStartSec" => Difference::StartLimit,
+            _ => Difference::Setting(name),
+        };
+        (setting, [format!("[{section}] {value}")])
+    });
+    settings.collect()
+}
+
 pub(crate) fn command_words(unit: &[u8]) -> Option<BTreeSet<String>> {
-    let lines = str::from_utf8(unit).ok()?.lines().map(str::trim_ascii).filter(|line| line.starts_with("Exec"));
-    let stated = lines.map(|line| command_arguments(line.split_once('=')?.1));
-    let words = stated.collect::<Option<Vec<_>>>()?.into_iter().flatten().collect::<BTreeSet<_>>();
+    let Unit(directives) = str::from_utf8(unit).ok()?.into();
+    let commands = directives.iter().filter(|directive| directive.name.starts_with("Exec")).map(|directive| command_arguments(&directive.value));
+    let words = commands.collect::<Option<Vec<_>>>()?.into_iter().flatten().collect::<BTreeSet<_>>();
     (!words.is_empty()).then_some(words)
 }
 

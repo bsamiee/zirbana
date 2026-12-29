@@ -3,9 +3,9 @@ use core::{any::Any, fmt, net::IpAddr, num::NonZero};
 use bytesize::ByteSize;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::{Observation, Provider, ProviderError, Refusal, Resource, Standing, http::stated, is_same};
+use zirbana_accounts::{Comparison, Difference, Observation, Provider, ProviderError, Refusal, Resource, SyncStatus, http::omit_nulls, is_same};
 
-use crate::disks::{DiskKind, is_pending};
+use crate::disks::DiskKind;
 use crate::hardware::Hardware;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -27,64 +27,97 @@ pub mod incus;
 
 // --- [OBSERVED]
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub resizes: bool = true,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 pub struct Machine {
     pub state: String,
     pub power: PowerState,
-    pub size: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
     #[serde(flatten)]
     pub hardware: Hardware,
     pub disks: Vec<MachineDisk> = Vec::new(),
     #[serde(skip_serializing_if = "core::ops::Not::not")]
     pub ephemeral_data: bool = false,
+    #[serde(skip_serializing_if = "core::ops::Not::not")]
+    pub temporary_disk: bool = false,
     pub interfaces: Vec<NetworkInterface> = Vec::new(),
     pub public: Vec<IpAddr> = Vec::new(),
     pub private: Vec<IpAddr> = Vec::new(),
     pub removal: Removal = Removal::Stopped,
 }
 
+impl Machine {
+    #[must_use]
+    pub fn address(&self, scope: Option<AddressScope>) -> Option<IpAddr> {
+        let first = |addresses: &[IpAddr]| addresses.iter().map(IpAddr::to_canonical).filter(is_unicast).min();
+        match scope {
+            Some(AddressScope::Public) => first(&self.public),
+            Some(AddressScope::Private) => first(&self.private),
+            None => first(&self.public).or_else(|| first(&self.private)),
+        }
+    }
+}
+
 impl Resource for Machine {
     type Request<'input> = Request<'input>;
     type Change<'input> = Change<'input>;
+    type Capabilities = Capabilities;
 
     const MANAGED: &'static [&'static str] = <Change<'static> as strum::VariantNames>::VARIANTS;
 
-    fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider) -> Standing {
-        match (change, found.observed.power) {
-            (Change::Retain(_) | Change::Power(Power::Off | Power::Cut), PowerState::Deleting | PowerState::Deleted) => Standing::Settled,
-            (_, PowerState::Deleting | PowerState::Deleted) => Standing::Refused(Refusal::State("it is being deleted")),
-            (Change::Power(Power::Off | Power::Cut), PowerState::Unknown) if found.failure.is_some() => Standing::Settled,
-            (Change::Power(Power::Cut), PowerState::Starting | PowerState::Running | PowerState::Stopping | PowerState::Halted | PowerState::Suspended) => Standing::Differs,
-            (_, power) if power.is_settled() && is_pending(found) => Standing::Underway,
-            (Change::Retain(disposition), _) if found.observed.disks.iter().all(|disk| disk.retention == disposition.for_disk(disk)) => Standing::Settled,
-            (Change::Resize(size), _) if size.matches(&found.observed, provider) => Standing::Settled,
-            (Change::Power(Power::On), PowerState::Running) | (Change::Power(Power::Off | Power::Cut), PowerState::Stopped) => Standing::Settled,
-            (Change::Power(Power::On | Power::Off) | Change::Retain(_), PowerState::Starting | PowerState::Stopping) | (Change::Resize(_), PowerState::Stopping) => Standing::Underway,
+    fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider, capabilities: Capabilities) -> Comparison {
+        let machine = &found.observed;
+        let status = match (change, machine.power) {
+            (Change::Retain(_) | Change::Power(Power::Off | Power::Cut), PowerState::Deleting | PowerState::Deleted) => SyncStatus::Synced,
+            (_, PowerState::Deleting | PowerState::Deleted) => SyncStatus::Refused(Refusal::State("it is being deleted")),
+            (Change::Power(Power::Off | Power::Cut), PowerState::Unknown) if found.failure.is_some() => SyncStatus::Synced,
+            (Change::Power(Power::Cut), PowerState::Starting | PowerState::Running | PowerState::Stopping | PowerState::Halted | PowerState::Suspended) => SyncStatus::OutOfSync,
+            (_, power) if power.is_settled() && found.is_pending() => SyncStatus::Progressing,
+            (Change::Retain(disposition), _) if machine.disks.iter().all(|disk| disk.retention == disposition.for_disk(disk)) => SyncStatus::Synced,
+            (Change::Resize(size), _) if size.matches(machine, provider) => SyncStatus::Synced,
+            (Change::Resize(Size::Named(_)), _) if machine.size.is_none() => SyncStatus::Refused(Refusal::State("its provider did not report its present size")),
+            (Change::Resize(_), _) if !capabilities.resizes => SyncStatus::Refused(Refusal::Unsupported("its provider sells another size as an order of its own")),
+            (Change::Power(Power::On), PowerState::Running) | (Change::Power(Power::Off | Power::Cut), PowerState::Stopped) => SyncStatus::Synced,
+            (Change::Power(Power::On | Power::Off) | Change::Retain(_), PowerState::Starting | PowerState::Stopping) | (Change::Resize(_), PowerState::Stopping) => SyncStatus::Progressing,
             (Change::Retain(_), _)
             | (Change::Resize(_), PowerState::Stopped)
             | (Change::Power(Power::On), PowerState::Stopped | PowerState::Halted | PowerState::Suspended)
-            | (Change::Power(Power::Off), PowerState::Running | PowerState::Halted | PowerState::Suspended) => Standing::Differs,
-            (Change::Resize(_), _) => Standing::Refused(Refusal::State("it changes size while stopped")),
-            (Change::Power(_), PowerState::Unknown) => Standing::Refused(Refusal::State("its power state is unknown")),
-        }
+            | (Change::Power(Power::Off), PowerState::Running | PowerState::Halted | PowerState::Suspended) => SyncStatus::OutOfSync,
+            (Change::Resize(_), _) => SyncStatus::Refused(Refusal::State("it changes size while stopped")),
+            (Change::Power(_), PowerState::Unknown) => SyncStatus::Refused(Refusal::State("its power state is unknown")),
+        };
+        let difference = match change {
+            Change::Power(power) => Difference::new("power", power, machine.power),
+            Change::Resize(size) => Difference::new("size", size, &machine.size),
+            Change::Retain(disposition) => {
+                let (wanted, observed) = machine.disks.iter().map(|disk| (disposition.for_disk(disk), disk.retention)).collect::<(Vec<_>, Vec<_>)>();
+                Difference::new("disks", wanted, observed)
+            }
+        };
+        Comparison::of(status, difference)
     }
 
-    fn removal(found: &Observation<Self>) -> Standing {
+    fn removal(found: &Observation<Self>) -> SyncStatus {
         match found.observed.power {
-            PowerState::Deleted => Standing::Settled,
-            PowerState::Deleting | PowerState::Stopping => Standing::Underway,
-            PowerState::Stopped if is_pending(found) => Standing::Underway,
-            PowerState::Stopped => Standing::Differs,
-            PowerState::Starting | PowerState::Running | PowerState::Halted | PowerState::Suspended if found.observed.removal != Removal::Stopped => Standing::Differs,
-            PowerState::Unknown if found.failure.is_some() => Standing::Differs,
-            _ => Standing::Refused(Refusal::State("it must be stopped first")),
+            PowerState::Deleted => SyncStatus::Synced,
+            PowerState::Deleting | PowerState::Stopping => SyncStatus::Progressing,
+            PowerState::Stopped if found.is_pending() => SyncStatus::Progressing,
+            PowerState::Stopped => SyncStatus::OutOfSync,
+            PowerState::Starting | PowerState::Running | PowerState::Halted | PowerState::Suspended if found.observed.removal != Removal::Stopped => SyncStatus::OutOfSync,
+            PowerState::Unknown if found.failure.is_some() => SyncStatus::OutOfSync,
+            _ => SyncStatus::Refused(Refusal::State("it must be stopped first")),
         }
     }
 }
 
 impl fmt::Display for Machine {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}, {}, {}", self.state, self.size, self.hardware)?;
+        write!(formatter, "{}, {}, {}", self.state, self.size.as_deref().unwrap_or("size unreported"), self.hardware)?;
         [("public", &self.public), ("private", &self.private)]
             .into_iter()
             .filter(|(_, addresses)| !addresses.is_empty())
@@ -110,6 +143,13 @@ pub enum PowerState {
 impl PowerState {
     #[must_use]
     pub const fn is_settled(self) -> bool { matches!(self, Self::Running | Self::Halted | Self::Stopped | Self::Suspended) }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[display(rename_all = "lowercase")]
+pub enum AddressScope {
+    Public,
+    Private,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -164,7 +204,7 @@ impl<'input> Request<'input> {
 
     #[must_use]
     pub fn user_data(&self, user: &str) -> String {
-        let settings = stated(serde_json::json!({
+        let settings = omit_nulls(serde_json::json!({
             "disable_root": user != "root",
             "users": [{
                 "name": user,
@@ -212,7 +252,7 @@ impl Size {
     #[must_use]
     pub fn matches(&self, machine: &Machine, provider: Provider) -> bool {
         match self {
-            Self::Named(name) => is_same(provider, name, &machine.size),
+            Self::Named(name) => machine.size.as_deref().is_some_and(|size| is_same(provider, name, size)),
             Self::Limits { cpus, memory_bytes } =>
                 cpus.is_none_or(|limit| machine.hardware.vcpus == Some(limit.get())) && memory_bytes.is_none_or(|limit| machine.hardware.memory_bytes == Some(limit.get())),
         }
@@ -296,4 +336,14 @@ pub struct DiskDisposition {
 impl DiskDisposition {
     #[must_use]
     pub const fn for_disk(self, disk: &MachineDisk) -> DiskRetention { if disk.boot { self.boot } else { self.data } }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+const fn is_unicast(address: &IpAddr) -> bool {
+    let is_link_local = match address {
+        IpAddr::V4(address) => address.is_link_local(),
+        IpAddr::V6(address) => address.is_unicast_link_local(),
+    };
+    !(is_link_local || address.is_unspecified() || address.is_loopback() || address.is_multicast())
 }

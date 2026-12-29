@@ -137,13 +137,13 @@ impl<'model> Comparison<'model> {
 impl<'model> Model<'model> {
     pub(super) fn choices(&self, solved: &'model Workloads) -> BTreeMap<Address, Choice> {
         let eligible = self.workloads.requested.values().map(|demand| self.choice(demand)).collect_vec();
-        let prices = self.prices(eligible.iter().flat_map(|eligible| eligible.active.keys().copied()));
+        let prices = self.prices(eligible.iter().flat_map(|eligible| eligible.feasible.keys().copied()));
         let model = Model { workloads: solved, ..*self };
         let comparison = Comparison { model, placed: by_machine(model.placed()), prices };
-        let choices = eligible.into_iter().filter_map(|Eligible { demand, active, omitted }| {
+        let choices = eligible.into_iter().filter_map(|Eligible { demand, feasible, excluded }| {
             let assigned = solved.requested.get(&demand.workload)?;
-            let refused = omitted.into_iter().map(|(machine, (_, conflict))| (machine.clone(), Passed::Refused(conflict)));
-            let unassigned = active.into_keys().filter(|machine| !assigned.machines.contains_key(*machine));
+            let refused = excluded.into_iter().map(|(machine, (_, conflict))| (machine.clone(), Passed::Refused(conflict)));
+            let unassigned = feasible.into_keys().filter(|machine| !assigned.machines.contains_key(*machine));
             let open = unassigned.filter_map(|machine| Some((machine.clone(), comparison.evaluate_alternative(assigned, machine)?)));
             let on = assigned.hosts().map(|(machine, copies)| (machine.clone(), copies)).collect();
             Some((demand.workload.clone(), Choice { on, passed: refused.chain(open).collect() }))

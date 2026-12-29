@@ -1,6 +1,6 @@
 # [MESH_NETWORKS]
 
-`zirbana-mesh-networks` adds machines to a WireGuard mesh of Tailscale or NetBird and removes them. It issues enrollment keys that work once, finds and deletes peers, and enables or withdraws the address ranges a peer routes.
+`zirbana-mesh-networks` adds machines to a WireGuard mesh of Tailscale or NetBird and removes them. It issues enrollment keys that work once, finds, approves and deletes peers, and enables or withdraws the address ranges a peer routes.
 
 You install and start the client of the mesh on each machine yourself. The library neither reads nor writes access rules, so write rules for the tag or group before a machine joins.
 
@@ -8,7 +8,6 @@ You install and start the client of the mesh on each machine yourself. The libra
 
 ```toml
 [dependencies]
-futures = "0.3"
 uuid = "1"
 zirbana-accounts = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 zirbana-mesh-networks = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["tailscale"] }
@@ -20,33 +19,31 @@ This function lets one machine join and returns what you need to remove it later
 
 ```rust
 use core::error::Error;
-use core::future::ready;
 use core::net::IpAddr;
 use core::time::Duration;
 use std::collections::BTreeSet;
 
-use futures::TryStreamExt;
 use uuid::Uuid;
-use zirbana_accounts::{Recorded, Supplier};
+use zirbana_accounts::{ObjectReference, Supplier};
 use zirbana_mesh_networks::peers::{EnrollmentKeySpec, IssuedKey, Peer, Peers};
 use zirbana_mesh_networks::tailscale::{Client, Credential};
 
-pub async fn enroll(token: &str, request: Uuid, join: impl AsyncFnOnce(IssuedKey) -> Result<IpAddr, Box<dyn Error>>) -> Result<Option<Recorded>, Box<dyn Error>> {
+pub async fn enroll(token: &str, request: Uuid, join: impl AsyncFnOnce(IssuedKey) -> Result<IpAddr, Box<dyn Error>>) -> Result<ObjectReference, Box<dyn Error>> {
     let tailnet = Client::connect(Credential::AccessToken(token))?.tailnet("example.com");
     let groups = BTreeSet::from(["tag:server".to_owned()]);
     let spec = EnrollmentKeySpec { request, description: "web-1", groups: &groups, lifetime: Duration::from_mins(10), ephemeral: false };
-    let address = join(tailnet.create_enrollment_key(&spec).await?).await?;
-    let peers: &dyn Supplier<Peer> = &tailnet;
-    let found = peers.discover().try_filter(|peer| ready(peer.observed.addresses.contains(&address))).try_next().await?;
-    tailnet.delete_enrollment_keys(request).await?;
-    Ok(match found {
-        Some(peer) => Some(peers.record(&peer, Some(request)).await?),
-        None => None,
-    })
+    let peers: &dyn Peers = &tailnet;
+    let address = join(peers.create_enrollment_key(&spec).await?).await;
+    let cleanup = peers.delete_enrollment_keys(request).await;
+    let address = address?;
+    cleanup?;
+    let peer = peers.peer_at(address, Duration::from_mins(1)).await?;
+    let supplier: &dyn Supplier<Peer> = peers;
+    Ok(supplier.record(&peer, Some(request)).await?)
 }
 ```
 
-Store `request` before the call, with a new one for each machine, and the returned `Recorded` after it. If the program stopped after the machine joined, find the machine by its address with `discover`. Otherwise call the function again.
+Store `request` before the call, with a new one for each machine, and the returned `ObjectReference` after it. If the program stopped after the machine joined, revoke any remaining key and find the machine by its address with `peer_at`. Otherwise call the function again.
 
 ## [02]-[ENROLLMENT_KEYS]
 
@@ -63,11 +60,17 @@ Whoever holds an unused key can join the mesh with its groups. Keep `lifetime` s
 |  [03]   | `description`             | At most 17 characters      | No limit in this library |
 |  [04]   | Approval of a new machine | Given by the key           | Decided by the account   |
 
+`create_enrollment_key` checks the lifetime and Tailscale description before revoking any earlier keys. Use ASCII letters, digits, spaces and hyphens for Tailscale. The request ID and its separator take 33 of the 50 characters.
+
 At Tailscale, state a tag. Without one, the machine belongs to the user of the token and drops out of the mesh when its own key expires, which `Peer::expires` states.
 
 ## [03]-[PEERS]
 
 `discover`, `read`, `change` and `remove` are operations of [`zirbana-accounts`](../../cloud/accounts/README.md).
+
+On `&dyn Peers`, `peer_at` waits for one peer to report the address. It refuses duplicate matches and returns a peer awaiting approval too. On `&dyn Supplier<Peer>`, use `settle(&reference, &Change::Approval(true), request, within)` to grant approval or `Change::Approval(false)` to revoke it. NetBird requires a plan with peer approval.
+
+`settle` submits the change and waits for the control plane to report it within one deadline. If a reply is lost, it reads the peer again. After an interruption, repeat the same change against the recorded peer. A timeout can leave the change in effect. Read the returned observation's `ready` field before using a private path.
 
 Peers are ready for private paths when the control plane reports a connection, an address and approval without failures. Expired NetBird logins, expired Tailscale device keys, tailnet lock errors and blocked incoming connections rule out those paths. Discovery includes these peers and external Tailscale devices. Private paths exclude external devices because shared machines can lack outbound access. [Tailscale sharing](https://tailscale.com/docs/features/sharing)
 
@@ -75,7 +78,7 @@ Peers are ready for private paths when the control plane reports a connection, a
 
 ## [04]-[ROUTES]
 
-`Peer::routes` holds the address ranges a peer offers (`advertised`) and those in use (`enabled`). `change` takes ranges, each with `true` to enable it or `false` to withdraw it. Other enabled ranges stay.
+`Peer::routes` holds the address ranges a peer offers (`advertised`) and those in use (`enabled`). `Change::Routes` takes a map of prefixes to `true` to enable or `false` to withdraw. Host bits are ignored. Conflicting changes for one prefix fail before writing. Other enabled ranges stay. Use `settle` to wait for the control plane to report the new selection.
 
 - At Tailscale, a range carries traffic once the machine advertises it too, for example with `tailscale set --advertise-routes`
 - At NetBird, a peer routes the resources of each network it is a router of, and its older routes. Domains among them are left out
@@ -85,10 +88,10 @@ Peers are ready for private paths when the control plane reports a connection, a
 - NetBird changes enable new ranges before withdrawing old ones. A partial change can leave both enabled. Repeat the change to finish
 - Added resources are in no group, so nobody reaches them until your policies admit them
 - `change` refuses to withdraw a NetBird range that other peers route too
-- `remove` deletes the marked network before the peer. Move other routers, policies and unrelated resources out first
+- `remove` deletes every marked network of the peer before deleting the peer. Move other routers, policies and unrelated resources out first
 - Remove the peer as a router from any other network before deleting it
 
-`Peer::routes` is `None` for external Tailscale devices, when a NetBird token cannot read networks and routes, or when the server is too old to have networks. `change` is refused then.
+`Peer::routes` is `None` for external Tailscale devices, when a NetBird token cannot read networks and routes, or when the server is too old to have networks. Route changes are refused then.
 
 If programs change the routes of one machine at the same moment, the later one can undo the other. Call `change` again.
 

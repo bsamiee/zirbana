@@ -32,6 +32,7 @@
   },
   "exports": {
     ".": "./definition.ts",
+    "./connections": "./connections.ts",
     "./engine": "./engine.ts",
     "./evaluation": "./evaluation.ts",
     "./jobs": "./jobs.ts",
@@ -47,6 +48,7 @@
     },
     "exports": {
       ".": "./dist/definition.js",
+      "./connections": "./dist/connections.js",
       "./engine": "./dist/engine.js",
       "./evaluation": "./dist/evaluation.js",
       "./jobs": "./dist/jobs.js",

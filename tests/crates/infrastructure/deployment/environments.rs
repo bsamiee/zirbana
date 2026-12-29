@@ -17,12 +17,14 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
 use zirbana::resource::Request;
-use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::host::{Engine, Host};
+use zirbana_deployment::definition::Source;
+use zirbana_deployment::host::Host;
+use zirbana_deployment::host::engine::Engine;
+use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::state::{ClaimStore, DeploymentIdentity, Snapshot};
 use zirbana_placement_tests::{Backend, backends};
-use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::outputs::Outputs;
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Files, Holder, Scope, StateFailure};
 
@@ -176,18 +178,8 @@ pub(crate) struct Checkout {
 impl Checkout {
     pub(crate) fn of(document: Document) -> io::Result<Self> {
         let home = TempDir::new_in("/tmp")?;
-        let folder = home.path().to_owned();
-        let store = ClaimStore::new(Files::new(EngineHome::User(&folder).path(Location::Directory(Directory::Store))), &document.backend, None);
-        let host = Host {
-            root: folder.clone(),
-            secret_root: None,
-            sql: None,
-            home: folder,
-            path: env::var_os("PATH").unwrap_or_default(),
-            engine: Engine::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))?,
-            started: Timestamp::now(),
-        };
-        Ok(Self { document, environment: literal!(Name, "production"), host, store, _home: home })
+        let store = ClaimStore::new(Files::new(EngineHome::User(home.path()).path(Location::Store)), &document.backend, None);
+        Ok(Self { document, environment: literal!(Name, "production"), host: host(home.path())?, store, _home: home })
     }
 
     pub(crate) async fn state(&self) -> Result<Snapshot, StateFailure> { self.store.read(&self.environment).await }
@@ -197,6 +189,19 @@ impl Checkout {
         let changed = claim.update(|state| Ok::<_, StateFailure>(change(state))).await;
         claim.release().await.and(changed)
     }
+}
+
+pub(crate) fn host(home: &Path) -> io::Result<Host> {
+    Ok(Host {
+        root: home.to_owned(),
+        definition: Source::Project,
+        secret_root: None,
+        sql: None,
+        home: home.to_owned(),
+        path: env::var_os("PATH").unwrap_or_default(),
+        engine: Engine::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))?,
+        started: Timestamp::now(),
+    })
 }
 
 pub(crate) fn running() -> Value { json!({ "images": {}, "containers": [], "routes": null, "last_runs": {} }) }

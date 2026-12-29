@@ -65,6 +65,15 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             let created = json_reply(StatusCode::CREATED, &object);
             if is_in_dns { created } else { with_operation(objects, created) }
         }
+        ("POST", [.., "virtualMachines", _, step @ ("start" | "powerOff" | "deallocate")]) => {
+            let power = match *step {
+                "start" => "running",
+                "powerOff" => "stopped",
+                _ => "deallocated",
+            };
+            objects.publish("instanceView", &json!({ "statuses": [{ "code": format!("PowerState/{power}") }] }));
+            with_operation(objects, reply(StatusCode::ACCEPTED, ""))
+        }
         ("PATCH", [owner @ .., "providers", "Microsoft.Resources", "tags", "default"]) => {
             let tags = json!({ "tags": at(&call.body, "/properties/tags") });
             objects.edit(&resource_key(&owner.join("/")), &tags).map_or_else(missing, |_| json_reply(StatusCode::OK, &call.body))
@@ -105,6 +114,12 @@ fn resource(objects: &Objects, place: &str) -> Option<Value> {
     let properties = match place.split('/').nth_back(1)? {
         "virtualnetworks" => json!({ "subnets": list("subnets"), "virtualNetworkPeerings": list("virtualnetworkpeerings") }),
         "networksecuritygroups" => json!({ "subnets": users("networkSecurityGroup") }),
+        "publicipaddresses" => {
+            let mut configurations = objects.resources.values().flat_map(|card| array(card, "/properties/ipConfigurations"));
+            let holder = configurations.find(|held| resource_key(text(held, "/properties/publicIPAddress/id")) == place);
+            holder.map_or_else(|| json!({}), |held| json!({ "ipConfiguration": { "id": held["id"] } }))
+        }
+        "natgateways" => json!({ "subnets": users("natGateway") }),
         "routetables" => {
             let routes = array(held, "/properties/routes").iter().map(|route| {
                 let id = format!("{}/routes/{}", text(held, "/id"), text(route, "/name"));

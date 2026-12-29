@@ -1,19 +1,23 @@
+use core::{iter, slice};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use heck::ToUpperCamelCase;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
+use percent_encoding::percent_decode_str;
 use schemars::generate::SchemaSettings;
-use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
-use serde_json::{Map, Value};
+use schemars::{JsonSchema, SchemaGenerator, json_schema};
+use serde::{Deserialize, Deserializer};
+use serde_json::Value;
+use serde_untagged::UntaggedEnumVisitor;
 
-use crate::bindings::suffixed;
-use crate::schema::{SchemaType, reference_key, reference_name, required_fields};
+use crate::schema::{AdditionalProperties, DeclarationError, Keywords, TypeName, decode, suffixed};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod dotnet;
-mod scripting;
+mod csharp;
+mod python;
+mod typescript;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -21,10 +25,10 @@ mod scripting;
 pub struct Operations<'name> {
     input: SchemaGenerator,
     output: SchemaGenerator,
-    requests: BTreeMap<&'name str, (Schema, Schema)>,
-    result: Schema,
-    templates: Vec<Schema>,
-    progress: Schema,
+    requests: BTreeMap<&'name str, (schemars::Schema, schemars::Schema)>,
+    result: schemars::Schema,
+    templates: Vec<schemars::Schema>,
+    progress: schemars::Schema,
     progress_prefix: &'name str,
 }
 
@@ -32,7 +36,7 @@ pub struct Operations<'name> {
 pub struct Sources {
     pub typescript: String,
     pub python: String,
-    pub dotnet: String,
+    pub csharp: String,
 }
 
 #[derive(Debug)]
@@ -41,8 +45,89 @@ pub struct ResultParameter;
 impl JsonSchema for ResultParameter {
     fn schema_name() -> Cow<'static, str> { "OperationOutput".into() }
 
-    fn json_schema(_: &mut SchemaGenerator) -> Schema { json_schema!({"x-operation-output": true}) }
+    fn json_schema(_: &mut SchemaGenerator) -> schemars::Schema { json_schema!({"x-operation-output": true}) }
 }
+
+impl<'name> Operations<'name> {
+    #[must_use]
+    pub fn new<Outcome: JsonSchema, Progress: JsonSchema>(progress_prefix: &'name str) -> Self {
+        let mut output = SchemaSettings::draft2020_12().for_serialize().with(|settings| settings.untagged_enum_variant_titles = true).into_generator();
+        let (result, progress) = (output.subschema_for::<Outcome>(), output.subschema_for::<Progress>());
+        Self { input: SchemaSettings::draft2020_12().into_generator(), output, requests: BTreeMap::new(), result, templates: Vec::new(), progress, progress_prefix }
+    }
+
+    pub fn template<Report: JsonSchema>(&mut self) { self.templates.push(self.output.subschema_for::<Report>()); }
+
+    pub fn register<Input: JsonSchema, Output: JsonSchema>(&mut self, name: &'name str) { self.requests.insert(name, (self.input.subschema_for::<Input>(), self.output.subschema_for::<Output>())); }
+
+    pub fn render(&self) -> Result<Sources, DeclarationError> {
+        let (input, output) = (&decode(self.input.definitions())?, &decode(self.output.definitions())?);
+        let requests = self.requests.iter().map(|(&command, (request, answer))| Ok((command, decode(request.as_value())?, decode(answer.as_value())?)));
+        let requests = requests.collect::<Result<Vec<(_, Schema<'_>, Schema<'_>)>, DeclarationError>>()?;
+        let templates = self.templates.iter().map(|template| decode::<Schema<'_>>(template.as_value())).collect::<Result<Vec<_>, _>>()?;
+        let templates = templates.iter().filter_map(|template| {
+            let (name, schema) = resolve(output, template.0.reference?)?;
+            Some((schema.0.family?, name))
+        });
+        let reserved = [typescript::RESERVED, python::RESERVED, csharp::RESERVED, &["T"]];
+        let mut model = Model {
+            input,
+            output,
+            templates: templates.collect(),
+            references: BTreeMap::new(),
+            names: reserved.into_iter().flatten().map(|&name| name.to_owned()).collect(),
+            declarations: BTreeMap::new(),
+        };
+        model.root(Contract::Output, &decode(self.result.as_value())?, "OperationResult");
+        model.root(Contract::Output, &decode(self.progress.as_value())?, "Progress");
+        let operations = requests.iter().map(|(command, request, answer)| {
+            let name = command.to_upper_camel_case();
+            (*command, (model.root(Contract::Input, request, &format!("{name}Input")), model.shape(Contract::Output, answer, &format!("{name}Output"))))
+        });
+        let operations = operations.collect();
+        let catalog = Catalog { declarations: &model.declarations, parameterized: model.parameterized(), operations, progress_prefix: self.progress_prefix };
+        Ok(Sources { typescript: typescript::render(&catalog), python: python::render(&catalog), csharp: csharp::render(&catalog) })
+    }
+}
+
+// --- [SCHEMAS]
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Schema<'schema>(Keywords<'schema, Self>);
+
+impl<'de: 'schema, 'schema> Deserialize<'de> for Schema<'schema> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        UntaggedEnumVisitor::new().bool(|_| Ok(Self::default())).map(|keywords| keywords.deserialize().map(Self)).deserialize(deserializer)
+    }
+}
+
+enum Kind<'schema> {
+    Record,
+    Union,
+    Words(Vec<&'schema str>),
+}
+
+impl Schema<'_> {
+    fn is_null(&self) -> bool { self.0.types == [TypeName::Null] }
+
+    fn admits_null(&self) -> bool { self.0.alternatives.iter().any(Self::is_null) || self.0.types.contains(&TypeName::Null) || self.0.words.iter().flatten().any(Value::is_null) }
+
+    fn alternatives(&self) -> impl Iterator<Item = &Self> { self.0.alternatives.iter().filter(|case| !case.is_null()) }
+
+    fn has_alternatives_alone(&self) -> bool { Keywords { alternatives: Vec::new(), ..self.0.clone() } == Keywords::default() }
+
+    fn kind(&self) -> Option<Kind<'_>> {
+        let Keywords { words, properties, parts, types, pattern_properties, additional_properties, .. } = &self.0;
+        let choices = words.as_ref().and_then(|words| words.iter().filter(|word| !word.is_null()).map(Value::as_str).collect::<Option<Vec<_>>>());
+        let constants = self.alternatives().map(|case| case.0.constant.as_ref()?.as_str()).collect::<Option<Vec<_>>>().filter(|constants| constants.len() > 1 && properties.is_none());
+        let is_open = !pattern_properties.is_empty() || matches!(additional_properties, Some(AdditionalProperties::Open | AdditionalProperties::Each(_)));
+        let is_record = properties.is_some() || !parts.is_empty() || *types == [TypeName::Object] && !is_open;
+        let union = self.alternatives().nth(1).map(|_| Kind::Union);
+        choices.or(constants).map(Kind::Words).or(union).or_else(|| is_record.then_some(Kind::Record))
+    }
+}
+
+// --- [SHAPES]
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Contract {
@@ -67,6 +152,38 @@ enum Shape {
     List(Box<Self>),
     Tuple(Vec<Self>),
     Map(Box<Self>),
+}
+
+impl Shape {
+    fn nullable(self, applies: bool) -> Self {
+        match (applies, self) {
+            (true, value @ (Self::Null | Self::Nullable(_))) | (false, value) => value,
+            (true, value) => Self::Nullable(Box::new(value)),
+        }
+    }
+
+    fn argument(&self, concrete: Self) -> Option<Box<Self>> {
+        match (self, concrete) {
+            (Self::Parameter, argument) => Some(Box::new(argument)),
+            (Self::Nullable(item), Self::Null) => item.argument(Self::Null),
+            (Self::Nullable(item), Self::Nullable(value)) | (Self::List(item), Self::List(value)) | (Self::Map(item), Self::Map(value)) => item.argument(*value),
+            (Self::Reference(family), Self::Applied(name, argument)) if *family == name => Some(argument),
+            _ => None,
+        }
+    }
+
+    fn nested(&self) -> impl Iterator<Item = &Self> {
+        let mut pending = vec![self];
+        iter::from_fn(move || {
+            let shape = pending.pop()?;
+            match shape {
+                Self::Nullable(item) | Self::List(item) | Self::Map(item) | Self::Applied(_, item) => pending.push(item),
+                Self::Tuple(items) => pending.extend(items.iter().rev()),
+                _ => (),
+            }
+            Some(shape)
+        })
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,81 +217,80 @@ impl Declaration {
 
     fn shapes(&self) -> impl Iterator<Item = &Shape> {
         match self {
-            Self::Record(fields) => itertools::Either::Left(fields.iter().map(|field| &field.shape)),
-            Self::Union(cases) => itertools::Either::Right(cases.iter()),
-            Self::Words(_) => itertools::Either::Right([].iter()),
+            Self::Record(fields) => Either::Left(fields.iter().map(|field| &field.shape)),
+            Self::Union(cases) => Either::Right(cases.iter()),
+            Self::Words(_) => Either::Right([].iter()),
         }
         .flat_map(Shape::nested)
     }
 }
 
-struct SchemaModel<'schema> {
-    input: &'schema Map<String, Value>,
-    output: &'schema Map<String, Value>,
+// --- [MODEL]
+
+struct Model<'schema> {
+    input: &'schema BTreeMap<&'schema str, Schema<'schema>>,
+    output: &'schema BTreeMap<&'schema str, Schema<'schema>>,
+    templates: BTreeMap<&'schema str, &'schema str>,
     references: BTreeMap<(Contract, &'schema str), Shape>,
     names: BTreeSet<String>,
     declarations: BTreeMap<String, Declaration>,
-    templates: BTreeMap<&'schema str, &'schema str>,
 }
 
-impl<'schema> SchemaModel<'schema> {
-    const fn definitions(&self, contract: Contract) -> &'schema Map<String, Value> {
+impl<'schema> Model<'schema> {
+    const fn definitions(&self, contract: Contract) -> &'schema BTreeMap<&'schema str, Schema<'schema>> {
         match contract {
             Contract::Input => self.input,
             Contract::Output => self.output,
         }
     }
 
-    fn reference(&mut self, contract: Contract, key: &'schema str, context: &str, root: bool) -> Shape {
-        self.references
-            .get(&(contract, key))
-            .cloned()
-            .or_else(|| {
-                let decoded = reference_key(key);
-                let definitions = self.definitions(contract);
-                let schema = definitions.get(decoded.as_ref())?;
-                let base = decoded.trim_end_matches(|digit: char| digit.is_ascii_digit());
-                let template = match contract {
-                    Contract::Input => None,
-                    Contract::Output => family(schema).and_then(|name| self.templates.get(name).map(|&generic| (name, generic))),
-                };
-                let hint = match decoded.strip_prefix(base).and_then(|suffix| suffix.parse::<usize>().ok()) {
-                    _ if let Some((name, _)) = template => name,
-                    _ if root => context,
-                    Some(2..) if definitions.contains_key(base) => base,
-                    _ => decoded.as_ref(),
-                };
-                let shape = match declaration(schema) {
-                    Some(Kind::Record)
-                        if let Some((name, generic)) = template
-                            && generic != key
-                            && let Some(applied) = self.specialize(name, generic, schema) =>
-                        applied,
-                    Some(declare) => {
-                        let preferred = hint.to_upper_camel_case();
-                        let qualified = self.names.contains(&preferred).then(|| {
-                            let scope = context.strip_suffix("Item").or_else(|| context.strip_suffix("Value")).unwrap_or(context);
-                            let scope = scope.strip_suffix("Output").unwrap_or(scope);
-                            format!("{}{preferred}", scope.strip_suffix(&preferred).unwrap_or(scope))
-                        });
-                        let reference = |name| nullable(admits_null(schema), Shape::Reference(name));
-                        reference(self.declare(&preferred, qualified.as_deref().unwrap_or(&preferred), |model, name| {
-                            model.references.insert((contract, key), reference(name.to_owned()));
-                            model.body(contract, schema, name, &preferred, declare)
-                        }))
-                    }
-                    None => self.shape(contract, schema, hint),
-                };
-                self.references.insert((contract, key), shape.clone());
-                Some(shape)
-            })
-            .unwrap_or(Shape::Json)
+    fn root(&mut self, contract: Contract, schema: &Schema<'schema>, name: &str) -> Shape {
+        match schema.0.reference {
+            Some(reference) => self.reference(contract, reference, name, Some(name)),
+            None => self.shape(contract, schema, name),
+        }
     }
 
-    fn specialize(&mut self, family: &str, key: &'schema str, schema: &'schema Value) -> Option<Shape> {
-        let Shape::Reference(name) = self.reference(Contract::Output, key, family, true) else { return None };
-        let (properties, _) = fields(self.output, [schema]);
-        let argument = properties.into_iter().find_map(|(property, value)| {
+    fn reference(&mut self, contract: Contract, reference: &str, context: &str, preferred: Option<&str>) -> Shape {
+        let definitions = self.definitions(contract);
+        let Some((key, schema)) = resolve(definitions, reference) else { return Shape::Json };
+        if let Some(shape) = self.references.get(&(contract, key)) {
+            return shape.clone();
+        }
+        let template = match contract {
+            Contract::Input => None,
+            Contract::Output => schema.0.family.and_then(|family| Some((family, *self.templates.get(family)?))),
+        };
+        let base = key.trim_end_matches(|digit: char| digit.is_ascii_digit());
+        let is_numbered = key.strip_prefix(base).and_then(|suffix| suffix.parse::<usize>().ok()).is_some_and(|number| number > 1) && definitions.contains_key(base);
+        let hint = template.map(|(family, _)| family).or(preferred).unwrap_or(if is_numbered { base } else { key });
+        let shape = match (schema.kind(), template) {
+            (Some(Kind::Record), Some((family, generic)))
+                if generic != key
+                    && let Some(applied) = self.specialize(family, generic, schema) =>
+                applied,
+            (Some(kind), _) => {
+                let name = hint.to_upper_camel_case();
+                let qualified = self.names.contains(&name).then(|| {
+                    let scope = context.strip_suffix("Item").or_else(|| context.strip_suffix("Value")).unwrap_or(context);
+                    let scope = scope.strip_suffix("Output").unwrap_or(scope);
+                    format!("{}{name}", scope.strip_suffix(&name).unwrap_or(scope))
+                });
+                let declared = |unique: String| Shape::Reference(unique).nullable(schema.admits_null());
+                declared(self.declare(&name, qualified.as_deref().unwrap_or(&name), |model, unique| {
+                    model.references.insert((contract, key), declared(unique.to_owned()));
+                    model.body(contract, schema, unique, &name, kind)
+                }))
+            }
+            (None, _) => self.shape(contract, schema, hint),
+        };
+        self.references.insert((contract, key), shape.clone());
+        shape
+    }
+
+    fn specialize(&mut self, family: &str, key: &str, schema: &Schema<'schema>) -> Option<Shape> {
+        let Shape::Reference(name) = self.reference(Contract::Output, key, family, Some(family)) else { return None };
+        let argument = properties(&inherited(self.output, schema)).into_iter().find_map(|(property, value)| {
             let concrete = self.shape(Contract::Output, value, &suffixed(&name, [property]));
             let field = self.declarations.get(&name)?.fields()?.iter().find(|field| field.name == property)?;
             field.shape.argument(concrete)
@@ -197,111 +313,96 @@ impl<'schema> SchemaModel<'schema> {
         }
     }
 
-    fn root(&mut self, contract: Contract, schema: &'schema Schema, name: &str) -> Shape {
-        let schema = schema.as_value();
-        match reference(schema) {
-            Some(key) => self.reference(contract, key, name, true),
-            None => self.shape(contract, schema, name),
-        }
-    }
-
-    fn shape(&mut self, contract: Contract, schema: &'schema Value, name: &str) -> Shape {
-        let children = members(schema);
-        match (reference(schema), declaration(schema), schema.get("type")) {
-            (Some(key), None, _) => self.reference(contract, key, name, false),
-            (..) if schema.get("x-operation-output").is_some() => Shape::Parameter,
-            (..) if let Some(value) = schema.get("const") => Shape::Literal(value.clone()),
-            (_, Some(declare), _) => {
-                let name = self.declare(name, name, |model, unique| model.body(contract, schema, unique, name, declare));
-                nullable(admits_null(schema), Shape::Reference(name))
-            }
-            (_, _, Some(Value::Array(types))) if let Some(kind) = types.iter().filter_map(Value::as_str).find(|&kind| kind != "null") =>
-                nullable(types.iter().any(|item| item == "null"), self.primitive(contract, schema, name, kind)),
-            (_, _, Some(Value::String(kind))) => self.primitive(contract, schema, name, kind),
-            _ if let Ok(child) = children.iter().filter(|child| !is_null(child)).exactly_one() => nullable(admits_null(schema), self.shape(contract, child, name)),
+    fn shape(&mut self, contract: Contract, schema: &Schema<'schema>, name: &str) -> Shape {
+        let Keywords { reference, constant, types, is_operation_output, .. } = &schema.0;
+        let named = types.iter().find(|&&kind| kind != TypeName::Null).or_else(|| types.first());
+        match (reference, schema.kind(), named) {
+            (Some(reference), None, _) => self.reference(contract, reference, name, None),
+            _ if *is_operation_output => Shape::Parameter,
+            _ if let Some(value) = constant => Shape::Literal(value.clone()),
+            (_, Some(kind), _) => Shape::Reference(self.declare(name, name, |model, unique| model.body(contract, schema, unique, name, kind))).nullable(schema.admits_null()),
+            (.., Some(&primary)) => self.primitive(contract, schema, name, primary).nullable(schema.admits_null()),
+            _ if let Ok(only) = schema.alternatives().exactly_one() => self.shape(contract, only, name).nullable(schema.admits_null()),
             _ => Shape::Json,
         }
     }
 
-    fn primitive(&mut self, contract: Contract, schema: &'schema Value, name: &str, kind: &str) -> Shape {
-        let child = |part| format!("{name}{part}");
-        match (kind, SchemaType::primitive(kind)) {
-            ("null", _) => Shape::Null,
-            (_, Some(SchemaType::Boolean)) => Shape::Boolean,
-            (_, Some(SchemaType::Integer)) => {
-                let format = schema.get("format").and_then(Value::as_str).unwrap_or_default();
+    fn primitive(&mut self, contract: Contract, schema: &Schema<'schema>, name: &str, kind: TypeName) -> Shape {
+        let Keywords { format, items, prefix_items, pattern_properties, additional_properties, .. } = &schema.0;
+        match kind {
+            TypeName::Null => Shape::Null,
+            TypeName::Boolean => Shape::Boolean,
+            TypeName::Integer => {
+                let format = format.unwrap_or_default();
                 Shape::Integer { unsigned: format.starts_with("uint"), wide: !matches!(format.trim_start_matches('u'), "int8" | "int16" | "int32") }
             }
-            (_, Some(SchemaType::Number)) => Shape::Number,
-            (_, Some(SchemaType::String)) if schema.get("format").and_then(Value::as_str) == Some("uuid") => Shape::Guid,
-            (_, Some(SchemaType::String)) => Shape::String,
-            ("array", _) if let Some(elements) = schema.get("prefixItems").and_then(Value::as_array) =>
-                Shape::Tuple(elements.iter().enumerate().map(|(index, item)| self.shape(contract, item, &child(index.saturating_add(1)))).collect()),
-            ("array", _) => Shape::List(Box::new(schema.get("items").map_or(Shape::Json, |item| self.shape(contract, item, &suffixed(name, ["item"]))))),
-            (_, Some(SchemaType::Record(_))) => {
-                let values = schema.get("patternProperties").and_then(Value::as_object).and_then(|patterns| patterns.values().next()).or_else(|| schema.get("additionalProperties"));
-                Shape::Map(Box::new(values.map_or(Shape::Json, |value| self.shape(contract, value, &suffixed(name, ["value"])))))
+            TypeName::Number => Shape::Number,
+            TypeName::String if *format == Some("uuid") => Shape::Guid,
+            TypeName::String => Shape::String,
+            TypeName::Array if let Some(elements) = prefix_items =>
+                Shape::Tuple(iter::zip(1_usize.., elements).map(|(position, item)| self.shape(contract, item, &format!("{name}{position}"))).collect()),
+            TypeName::Array => Shape::List(Box::new(items.as_ref().map_or(Shape::Json, |item| self.shape(contract, item, &suffixed(name, ["item"]))))),
+            TypeName::Object => {
+                let additional = if let Some(AdditionalProperties::Each(value)) = additional_properties { Some(&**value) } else { None };
+                let value = pattern_properties.values().next().or(additional);
+                Shape::Map(Box::new(value.map_or(Shape::Json, |value| self.shape(contract, value, &suffixed(name, ["value"])))))
             }
-            _ => Shape::Json,
         }
     }
 
-    fn record(&mut self, contract: Contract, name: &str, schemas: impl IntoIterator<Item = &'schema Value>) -> Declaration {
-        let (properties, required) = fields(self.definitions(contract), schemas);
-        Declaration::Record(
-            required_fields(properties, &required)
-                .map(|(field, schema, required)| {
-                    let shape = self.shape(contract, schema, &suffixed(name, [field]));
-                    let presence = match (required, contract, &shape) {
-                        (true, ..) => Presence::Required,
-                        (false, Contract::Input, Shape::Nullable(_)) if schema.get("default").is_some_and(|value| !value.is_null()) => Presence::ExplicitNull,
-                        (false, ..) => Presence::Optional,
-                    };
-                    Field { name: field.to_owned(), shape, presence }
-                })
-                .collect(),
-        )
+    fn record(&mut self, contract: Contract, name: &str, schemas: &[&Schema<'schema>]) -> Declaration {
+        let definitions = self.definitions(contract);
+        let parts = schemas.iter().flat_map(|schema| inherited(definitions, schema)).collect::<Vec<_>>();
+        let required = parts.iter().flat_map(|part| &part.0.required).collect::<BTreeSet<_>>();
+        let fields = properties(&parts).into_iter().map(|(field, schema)| {
+            let shape = self.shape(contract, schema, &suffixed(name, [field]));
+            let presence = match (contract, &shape) {
+                _ if required.contains(&field) => Presence::Required,
+                (Contract::Input, Shape::Nullable(_)) if schema.0.default.is_some() => Presence::ExplicitNull,
+                _ => Presence::Optional,
+            };
+            Field { name: field.to_owned(), shape, presence }
+        });
+        Declaration::Record(fields.collect())
     }
 
-    fn body(&mut self, contract: Contract, schema: &'schema Value, name: &str, preferred: &str, kind: Kind) -> Declaration {
+    fn body(&mut self, contract: Contract, schema: &Schema<'schema>, name: &str, preferred: &str, kind: Kind<'_>) -> Declaration {
         match kind {
-            Kind::Record => self.record(contract, name, [schema]),
+            Kind::Record => self.record(contract, name, &[schema]),
+            Kind::Words(words) => Declaration::Words(words.into_iter().map(str::to_owned).collect()),
             Kind::Union => {
-                let alternatives = members(schema).iter().flat_map(|case| match members(case) {
-                    nested @ [_, ..] if case.as_object().is_some_and(|fields| fields.len() == 1) => nested,
-                    _ => core::slice::from_ref(case),
+                let cases = schema.0.alternatives.iter().flat_map(|case| match case.0.alternatives.as_slice() {
+                    nested @ [_, ..] if case.has_alternatives_alone() => nested,
+                    _ => slice::from_ref(case),
                 });
-                let options = alternatives.filter(|case| !is_null(case)).map(|option| {
-                    let fields = option.get("properties").and_then(Value::as_object);
-                    let tag = fields.and_then(|fields| fields.values().find_map(|field| field.get("const")?.as_str()));
-                    let case = option
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .or(tag)
-                        .or_else(|| fields?.keys().map(String::as_str).exactly_one().ok())
-                        .or_else(|| option.get("required")?.as_array()?.iter().exactly_one().ok()?.as_str())
-                        .or_else(|| option.get("enum")?.as_array().map(|words| words.iter().exactly_one().ok().and_then(Value::as_str).unwrap_or("Name")))
-                        .or_else(|| reference(option).map(|_| ""))
-                        .unwrap_or("Base");
-                    let variant = suffixed(name, [case]);
-                    let base = suffixed(tag.map_or(preferred, |_| name), [case]);
-                    match (schema.get("properties"), schema.get("allOf"), reference(schema)) {
-                        (None, None, None) if let Some(alternative) = declaration(option) => {
-                            let declared = self.declare(&base, &variant, |model, unique| model.body(contract, option, unique, &base, alternative));
-                            nullable(admits_null(option), Shape::Reference(declared))
-                        }
-                        (None, None, None) => self.shape(contract, option, &variant),
-                        _ => Shape::Reference(self.declare(&base, &variant, |model, unique| model.record(contract, unique, [schema, option]))),
-                    }
-                });
+                let options = cases.filter(|case| !case.is_null()).map(|case| self.alternative(contract, schema, case, name, preferred));
                 Declaration::Union(options.dedup().collect())
             }
-            Kind::Words => Declaration::Words(schema.get("enum").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()),
+        }
+    }
+
+    fn alternative(&mut self, contract: Contract, schema: &Schema<'schema>, case: &Schema<'schema>, name: &str, preferred: &str) -> Shape {
+        let Keywords { title, properties, required, words, reference, .. } = &case.0;
+        let tag = properties.iter().flatten().find_map(|(_, field)| field.0.constant.as_ref()?.as_str());
+        let word = title
+            .or(tag)
+            .or_else(|| properties.as_ref()?.keys().copied().exactly_one().ok())
+            .or_else(|| required.iter().copied().exactly_one().ok())
+            .or_else(|| words.as_ref().map(|words| words.iter().exactly_one().ok().and_then(Value::as_str).unwrap_or("Name")))
+            .or_else(|| reference.map(|_| ""))
+            .unwrap_or("Base");
+        let variant = suffixed(name, [word]);
+        let base = suffixed(tag.map_or(preferred, |_| name), [word]);
+        let is_extended = schema.0.properties.is_some() || !schema.0.parts.is_empty() || schema.0.reference.is_some();
+        match case.kind() {
+            _ if is_extended => Shape::Reference(self.declare(&base, &variant, |model, unique| model.record(contract, unique, &[schema, case]))),
+            Some(kind) => Shape::Reference(self.declare(&base, &variant, |model, unique| model.body(contract, case, unique, &base, kind))).nullable(case.admits_null()),
+            None => self.shape(contract, case, &variant),
         }
     }
 
     fn parameterized(&self) -> BTreeSet<&str> {
-        core::iter::successors(Some(BTreeSet::new()), |known| {
+        iter::successors(Some(BTreeSet::new()), |known| {
             let discovered = self.declarations.iter().filter(|(name, body)| {
                 !known.contains(name.as_str())
                     && body.shapes().any(|shape| match shape {
@@ -318,30 +419,7 @@ impl<'schema> SchemaModel<'schema> {
     }
 }
 
-impl Shape {
-    fn argument(&self, concrete: Self) -> Option<Box<Self>> {
-        match (self, concrete) {
-            (Self::Parameter, argument) => Some(Box::new(argument)),
-            (Self::Nullable(item), Self::Null) => item.argument(Self::Null),
-            (Self::Nullable(item), Self::Nullable(value)) | (Self::List(item), Self::List(value)) | (Self::Map(item), Self::Map(value)) => item.argument(*value),
-            (Self::Reference(family), Self::Applied(name, argument)) if *family == name => Some(argument),
-            _ => None,
-        }
-    }
-
-    fn nested(&self) -> impl Iterator<Item = &Self> {
-        let mut pending = vec![self];
-        core::iter::from_fn(move || {
-            let shape = pending.pop()?;
-            match shape {
-                Self::Nullable(item) | Self::List(item) | Self::Map(item) | Self::Applied(_, item) => pending.push(item),
-                Self::Tuple(items) => pending.extend(items.iter().rev()),
-                _ => (),
-            }
-            Some(shape)
-        })
-    }
-}
+// --- [CATALOG]
 
 struct Catalog<'model> {
     declarations: &'model BTreeMap<String, Declaration>,
@@ -350,143 +428,51 @@ struct Catalog<'model> {
     progress_prefix: &'model str,
 }
 
-#[derive(Clone, Copy)]
-enum Kind {
-    Record,
-    Union,
-    Words,
-}
+impl Catalog<'_> {
+    fn named(&self, name: &str, parameter: &str) -> String { if self.parameterized.contains(name) { [name, parameter].concat() } else { name.to_owned() } }
 
-impl<'name> Operations<'name> {
-    #[must_use]
-    pub fn new<Outcome: JsonSchema, Progress: JsonSchema>(progress_prefix: &'name str) -> Self {
-        let mut output = SchemaSettings::draft2020_12().for_serialize().with(|settings| settings.untagged_enum_variant_titles = true).into_generator();
-        let (result, progress) = (output.subschema_for::<Outcome>(), output.subschema_for::<Progress>());
-        Self { input: SchemaSettings::draft2020_12().into_generator(), output, requests: BTreeMap::new(), result, templates: Vec::new(), progress, progress_prefix }
+    fn alternatives<'shape>(&self, options: &'shape [Shape]) -> (Vec<&'shape Shape>, Option<&'shape Shape>) {
+        let null = options.iter().any(|option| matches!(option, Shape::Nullable(_) | Shape::Null)).then_some(&Shape::Null);
+        let values = options.iter().map(|option| if let Shape::Nullable(value) = option { &**value } else { option }).filter(|option| !matches!(option, Shape::Null));
+        let text = values.clone().any(|option| self.is_open_text(option) == Some(true)).then_some(&Shape::String);
+        (text.into_iter().chain(values.filter(|option| text.is_none() || self.is_open_text(option).is_none())).collect(), null)
     }
 
-    pub fn template<Report: JsonSchema>(&mut self) { self.templates.push(self.output.subschema_for::<Report>()); }
-
-    pub fn register<Input: JsonSchema, Output: JsonSchema>(&mut self, name: &'name str) { self.requests.insert(name, (self.input.subschema_for::<Input>(), self.output.subschema_for::<Output>())); }
-
-    #[must_use]
-    pub fn render(&self) -> Sources {
-        let mut model = SchemaModel {
-            input: self.input.definitions(),
-            output: self.output.definitions(),
-            references: BTreeMap::new(),
-            names: [
-                "AlternativeClassifier",
-                "Engine",
-                "Final",
-                "Generic",
-                "Guid",
-                "IReadOnlyDictionary",
-                "IReadOnlyList",
-                "JsonDocument",
-                "JsonElement",
-                "JsonException",
-                "JsonSerializer",
-                "JsonSerializerContext",
-                "JsonValue",
-                "JsonValueKind",
-                "Literal",
-                "NotRequired",
-                "Operation",
-                "Operations",
-                "OperationJson",
-                "Optional",
-                "Readonly",
-                "ReadonlyArray",
-                "Record",
-                "Requests",
-                "System",
-                "T",
-                "Type",
-                "TypedDict",
-                "TypeVar",
-                "Utf8JsonReader",
-                "Utf8JsonWriter",
-            ]
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
-            declarations: BTreeMap::new(),
-            templates: self
-                .templates
-                .iter()
-                .filter_map(|template| {
-                    let key = reference(template.as_value())?;
-                    Some((family(self.output.definitions().get(reference_key(key).as_ref())?)?, key))
-                })
-                .collect(),
-        };
-        model.root(Contract::Output, &self.result, "OperationResult");
-        model.root(Contract::Output, &self.progress, "Progress");
-        let operations = self
-            .requests
-            .iter()
-            .map(|(&command, (input, output))| {
-                let name = command.to_upper_camel_case();
-                (command, (model.root(Contract::Input, input, &format!("{name}Input")), model.shape(Contract::Output, output.as_value(), &format!("{name}Output"))))
-            })
-            .collect();
-        let catalog = Catalog { declarations: &model.declarations, parameterized: model.parameterized(), operations, progress_prefix: self.progress_prefix };
-        Sources { typescript: scripting::typescript(&catalog), python: scripting::python(&catalog), dotnet: dotnet::render(&catalog) }
+    fn is_open_text(&self, shape: &Shape) -> Option<bool> {
+        match shape {
+            Shape::String | Shape::Guid => Some(true),
+            Shape::Literal(Value::String(_)) => Some(false),
+            Shape::Reference(name) => match self.declarations.get(name)? {
+                Declaration::Words(_) => Some(false),
+                Declaration::Union(options) => options.iter().map(|option| self.is_open_text(option)).try_fold(false, |is_open, option| option.map(|option| is_open || option)),
+                Declaration::Record(_) => None,
+            },
+            _ => None,
+        }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn reference(schema: &Value) -> Option<&str> { schema.get("$ref")?.as_str().map(reference_name) }
-
-fn members(schema: &Value) -> &[Value] { schema.get("oneOf").or_else(|| schema.get("anyOf")).and_then(Value::as_array).map_or(&[], Vec::as_slice) }
-
-fn family(schema: &Value) -> Option<&str> { schema.get("x-result")?.as_str() }
-
-fn is_null(schema: &Value) -> bool { schema.get("type").and_then(Value::as_str) == Some("null") || schema.get("const").is_some_and(Value::is_null) }
-
-fn admits_null(schema: &Value) -> bool {
-    members(schema).iter().any(is_null)
-        || schema.get("type").and_then(Value::as_array).is_some_and(|kinds| kinds.iter().any(|kind| kind == "null"))
-        || schema.get("enum").and_then(Value::as_array).is_some_and(|words| words.iter().any(Value::is_null))
+fn resolve<'model, 'schema>(definitions: &'model BTreeMap<&'schema str, Schema<'schema>>, reference: &str) -> Option<(&'schema str, &'model Schema<'schema>)> {
+    let decoded = percent_decode_str(reference).decode_utf8_lossy();
+    let name = if decoded.contains('~') { Cow::Owned(decoded.replace("~1", "/").replace("~0", "~")) } else { decoded };
+    definitions.get_key_value(name.as_ref()).map(|(&name, schema)| (name, schema))
 }
 
-fn declaration(schema: &Value) -> Option<Kind> {
-    let closed = schema.get("patternProperties").is_none() && matches!(schema.get("additionalProperties"), None | Some(Value::Bool(false)));
-    let has_record = schema.get("properties").is_some() || schema.get("allOf").is_some() || schema.get("type").and_then(Value::as_str) == Some("object") && closed;
-    let has_cases = members(schema).iter().filter(|value| !is_null(value)).take(2).count() > 1;
-    let has_words = schema.get("enum").and_then(Value::as_array).is_some_and(|words| words.iter().all(|word| word.is_string() || word.is_null()));
-    has_words.then_some(Kind::Words).or_else(|| has_cases.then_some(Kind::Union)).or_else(|| has_record.then_some(Kind::Record))
+fn inherited<'model, 'schema>(definitions: &'model BTreeMap<&'schema str, Schema<'schema>>, schema: &'model Schema<'schema>) -> Vec<&'model Schema<'schema>> {
+    let target = schema.0.reference.and_then(|reference| resolve(definitions, reference)).map(|(_, target)| target);
+    schema.0.parts.iter().chain(target).flat_map(|part| inherited(definitions, part)).chain([schema]).collect()
 }
 
-fn fields<'schema>(definitions: &'schema Map<String, Value>, schemas: impl IntoIterator<Item = &'schema Value>) -> (BTreeMap<&'schema str, &'schema Value>, BTreeSet<&'schema str>) {
-    fn inherit<'source>(definitions: &'source Map<String, Value>, schema: &'source Value, properties: &mut BTreeMap<&'source str, &'source Value>, required: &mut BTreeSet<&'source str>) {
-        let inherited = schema.get("allOf").and_then(Value::as_array).into_iter().flatten();
-        let held = reference(schema).and_then(|name| definitions.get(reference_key(name).as_ref()));
-        inherited.chain(held).for_each(|part| inherit(definitions, part, properties, required));
-        required.extend(schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str));
-        properties.extend(schema.get("properties").and_then(Value::as_object).into_iter().flatten().map(|(name, property)| (name.as_str(), property)));
-    }
-    let (mut properties, mut required) = (BTreeMap::new(), BTreeSet::new());
-    schemas.into_iter().for_each(|schema| inherit(definitions, schema, &mut properties, &mut required));
-    (properties, required)
-}
-
-fn nullable(applies: bool, value: Shape) -> Shape {
-    match (applies, value) {
-        (true, value @ (Shape::Null | Shape::Nullable(_))) | (false, value) => value,
-        (true, value) => Shape::Nullable(Box::new(value)),
-    }
+fn properties<'model, 'schema>(parts: &[&'model Schema<'schema>]) -> BTreeMap<&'schema str, &'model Schema<'schema>> {
+    parts.iter().flat_map(|part| part.0.properties.iter().flatten()).map(|(&name, property)| (name, property)).collect()
 }
 
 fn unique(names: &mut BTreeSet<String>, hint: &str) -> String {
     let name = hint.to_upper_camel_case();
-    let word = match name.chars().next() {
-        Some(first) if first.is_alphabetic() => name,
-        _ => format!("Value{name}"),
-    };
-    core::iter::once(word.clone()).chain((2..=names.len().saturating_add(1)).map(|suffix| format!("{word}{suffix}"))).find(|candidate| names.insert(candidate.clone())).unwrap_or(word)
+    let word = if name.starts_with(char::is_alphabetic) { name } else { format!("Value{name}") };
+    iter::once(word.clone()).chain((2..=names.len().saturating_add(1)).map(|suffix| format!("{word}{suffix}"))).find(|candidate| names.insert(candidate.clone())).unwrap_or(word)
 }
 
 fn quoted(value: &str) -> String { Value::from(value).to_string() }

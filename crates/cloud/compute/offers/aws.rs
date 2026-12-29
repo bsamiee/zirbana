@@ -1,4 +1,3 @@
-use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -15,55 +14,56 @@ use jiff::Timestamp;
 use zirbana_accounts::aws::{Account, items, read_error};
 use zirbana_accounts::ec2::filter;
 use zirbana_accounts::{ProviderError, Refusal, Scope};
-use zirbana_costs::prices::aws::on_demand;
-use zirbana_costs::prices::{Listing, Price};
+use zirbana_costs::prices::{Estimate, PriceList, Product, Query};
 
-use super::{Availability, Catalog, Location, LocationKind, Offer, Storage, notes};
+use super::{Availability, Catalog, Location, LocationKind, Offer, Storage, beside_capacity, boot_order, notes};
+use crate::addresses::AddressFamily;
+use crate::disks::DiskKind;
 use crate::hardware::{Hardware, architecture};
-use crate::machines::Size;
-use crate::machines::aws::PROVIDER;
+use crate::machines::aws::{PROVIDER, performance};
+use crate::machines::{BootDisk, Size};
+use crate::quotas::Order;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 #[async_trait]
 impl Catalog for Account {
-    async fn offers(&self, size: Option<&Size>, _: Timestamp) -> Result<Vec<Offer>, ProviderError> {
+    async fn offers(&self, size: Option<&Size>, at: Timestamp) -> Result<Vec<Offer>, ProviderError> {
         let (client, region) = (Client::new(self.config()), self.region()?);
         let size = size.map(|size| size.name(PROVIDER)).transpose()?;
         let types = async {
             match size {
-                Some(size) => instance_type(self, region, size).await.map(|found| found.into_iter().collect()),
+                Some(size) => instance_type(self, region, size).await.map(|spec| spec.into_iter().collect()),
                 None => items(client.describe_instance_types().max_results(100).into_paginator().items().send(), "list the EC2 instance types").try_collect::<Vec<_>>().await,
             }
         };
         let filters = size.map(|size| vec![filter("instance-type", size)]);
-        let offered = client.describe_instance_type_offerings().location_type(LocationType::AvailabilityZoneId).set_filters(filters).max_results(1000).into_paginator().items().send();
-        let offered = items(offered, "list the zones that offer EC2 instance types").try_collect::<Vec<_>>();
+        let offerings = client.describe_instance_type_offerings().location_type(LocationType::AvailabilityZoneId).set_filters(filters).max_results(1000).into_paginator().items().send();
+        let offerings = items(offerings, "list the zones that offer EC2 instance types").try_collect::<Vec<_>>();
         let terms = [("marketoption", "OnDemand"), ("tenancy", "Shared"), ("capacitystatus", "Used"), ("operatingSystem", "Linux"), ("preInstalledSw", "NA"), ("licenseModel", "No License required")];
         let terms = terms.into_iter().chain(size.map(|size| ("instanceType", size))).collect::<Vec<_>>();
-        let (types, offered, zones, listing) = join4(types, offered, zones(self), listing(self, &terms)).await;
-        let (types, notes) = (types?, notes([offered.as_ref().err(), zones.as_ref().err()]));
-        let sold = offered.as_ref().ok().map(|rows| rows.iter().filter_map(|row| Some((row.instance_type()?, row.location()?))).collect::<BTreeSet<_>>());
+        let (types, offerings, zones, products) = join4(types, offerings, zones(self), products(self, "AmazonEC2", &terms, at)).await;
+        let (types, notes) = (types?, notes([offerings.as_ref().err(), zones.as_ref().err()]));
+        let sales = offerings.as_ref().ok().map(|rows| rows.iter().filter_map(|row| Some((row.instance_type()?, row.location()?))).collect::<BTreeSet<_>>());
         let within = |id: &str, availability| Location { kind: LocationKind::Zone { region: Some(region.to_owned()) }, id: id.to_owned(), availability };
-        let placed = |zone: &AvailabilityZone| Some(within(zone.zone_id()?, availability(zone)));
-        let known = match (&zones, self.location().zone.as_deref()) {
+        let location = |zone: &AvailabilityZone| Some(within(zone.zone_id()?, availability(zone)));
+        let places = match (&zones, self.location().zone.as_deref()) {
             (Err(_), _) => vec![Location { kind: LocationKind::Region, id: region.to_owned(), availability: Availability::Unknown }],
-            (Ok(zones), None) => zones.iter().filter(|zone| zone.network_border_group() == Some(region)).filter_map(placed).collect(),
-            (Ok(zones), Some(name)) => vec![named(zones, name).and_then(placed).unwrap_or_else(|| within(name, Availability::Unavailable))],
+            (Ok(zones), None) => zones.iter().filter(|zone| zone.network_border_group() == Some(region)).filter_map(location).collect(),
+            (Ok(zones), Some(name)) => vec![find_zone(zones, name).and_then(location).unwrap_or_else(|| within(name, Availability::Unavailable))],
         };
         let offers = types.iter().filter_map(|spec| {
             let kind = spec.instance_type()?;
             let is_sold = sells_on_demand(spec);
-            let locations = known.iter().map(|place| {
-                let availability = match &sold {
+            let locations = places.iter().map(|place| {
+                let availability = match &sales {
                     None if is_sold => place.availability.max(Availability::Unknown),
-                    Some(sold) if is_sold && (place.kind == LocationKind::Region || sold.contains(&(kind, place.id.as_str()))) => place.availability,
+                    Some(sales) if is_sold && (place.kind == LocationKind::Region || sales.contains(&(kind, place.id.as_str()))) => place.availability,
                     _ => Availability::Unavailable,
                 };
                 Location { availability, ..place.clone() }
             });
             let local = spec.instance_storage_info().and_then(InstanceStorageInfo::total_size_in_gb).and_then(|gb| u64::try_from(gb).ok()?.checked_mul(GB));
-            let (prices, price_warnings) = listing.quote(kind.as_str(), |product| product.has("instanceType", kind.as_str()));
             Some(Offer {
                 provider: PROVIDER,
                 name: kind.as_str().to_owned(),
@@ -71,37 +71,45 @@ impl Catalog for Account {
                 free_tier_eligible: spec.free_tier_eligible(),
                 storage: local.or_else(|| (spec.instance_storage_supported() == Some(false)).then_some(0)).map(Storage::Local),
                 locations: locations.collect(),
-                prices,
+                estimate: Estimate::new(kind.as_str(), &products, |product| product.has("instanceType", kind.as_str())),
                 notes: notes.clone(),
-                price_warnings,
                 ..
             })
         });
         Ok(offers.collect())
     }
 
-    async fn storage_prices(&self, kind: Option<&str>, _: NonZero<u64>, _: Timestamp) -> Result<Vec<Price>, ProviderError> {
-        listing(self, &[("productFamily", "Storage"), ("volumeApiName", kind.unwrap_or("gp3")), ("ebsAzConfiguration", "single-az")]).await.prices()
+    fn boot_disk<'order>(&self, boot: BootDisk<'order>) -> Option<Result<Order<'order>, &'static str>> { Some(boot_order(boot)) }
+
+    async fn estimate(&self, order: Order<'_>, at: Timestamp) -> Result<Estimate, ProviderError> {
+        let estimate = async |service: &str, terms: &[(&str, &str)], usage: &str| {
+            let is_usage = |product: &Product| product.attribute("usagetype").is_some_and(|kind| kind.ends_with(usage));
+            Estimate::new(&order.to_string(), &products(self, service, terms, at).await, is_usage)
+        };
+        Ok(match order {
+            Order::Machine(size) => self.offer(size, at).await?.estimate,
+            Order::Disk(disk) => {
+                let (kind, ..) = performance(disk.kind);
+                let terms = [("productFamily", "Storage"), ("volumeApiName", kind.as_str()), ("ebsAzConfiguration", "single-az")];
+                estimate("AmazonEC2", &terms, "").await.of_bytes(disk.bytes).warn(beside_capacity(disk.kind.is_some_and(DiskKind::has_rates)))
+            }
+            Order::Snapshot | Order::Image => estimate("AmazonEC2", &[("productFamily", "Storage Snapshot")], "EBS:SnapshotUsage").await,
+            Order::Address(AddressFamily::Ipv4) => estimate("AmazonVPC", &[("group", "VPCPublicIPv4Address")], "PublicIPv4:InUseAddress").await,
+            Order::Address(AddressFamily::Ipv6(_)) => Estimate::default(),
+        })
     }
 }
 
-async fn listing(account: &Account, terms: &[(&str, &str)]) -> Listing {
-    let region = async {
-        let Some(name) = account.location().zone.as_deref() else { return account.region().map(str::to_owned) };
-        let group = named(&zones(account).await?, name).and_then(AvailabilityZone::network_border_group).map(str::to_owned);
-        group.ok_or_else(|| {
-            PROVIDER.refuse(
-                name,
-                Refusal::Unsupported(
-                    "its prices follow from its network border group, and the region has no zone of this name. Name one that `aws ec2 describe-availability-zones --all-availability-zones` lists",
-                ),
-            )
-        })
+async fn products(account: &Account, service: &str, terms: &[(&str, &str)], at: Timestamp) -> Result<Arc<[Product]>, ProviderError> {
+    let group = match account.location().zone.as_deref() {
+        None => account.region()?.to_owned(),
+        Some(name) => find_zone(&zones(account).await?, name).and_then(AvailabilityZone::network_border_group).map(str::to_owned).ok_or_else(|| {
+            const UNPLACED: &str =
+                "its prices follow from its network border group, and the region has no zone of this name. Name one that `aws ec2 describe-availability-zones --all-availability-zones` lists";
+            PROVIDER.refuse(name, Refusal::Unsupported(UNPLACED))
+        })?,
     };
-    match region.await {
-        Ok(region) => on_demand(account.config(), "AmazonEC2", terms.iter().copied().chain([("regionCode", region.as_str())])).await,
-        Err(unplaced) => Listing { failure: Some(unplaced), ..Listing::default() },
-    }
+    account.products(Query { service, region: Some(&group), terms }, at).await
 }
 
 // --- [SPECIFICATIONS]
@@ -143,7 +151,7 @@ async fn zones(account: &Account) -> Result<Arc<[AvailabilityZone]>, ProviderErr
     account.cache.get("zones", read).await
 }
 
-fn named<'zones>(zones: &'zones [AvailabilityZone], name: &str) -> Option<&'zones AvailabilityZone> { zones.iter().find(|zone| [zone.zone_id(), zone.zone_name()].contains(&Some(name))) }
+fn find_zone<'zones>(zones: &'zones [AvailabilityZone], name: &str) -> Option<&'zones AvailabilityZone> { zones.iter().find(|zone| [zone.zone_id(), zone.zone_name()].contains(&Some(name))) }
 
 fn availability(zone: &AvailabilityZone) -> Availability {
     match (zone.opt_in_status(), zone.state()) {

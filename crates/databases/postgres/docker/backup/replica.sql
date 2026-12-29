@@ -11,8 +11,11 @@ with recursive target as (
     select r.*, quote_ident(r.rolname) as name, shobj_description(r.oid, 'pg_authid') as comment from pg_roles r join needed using (oid) where r.oid >= 16384
 ), configured(role, is_local, statement) as (
     select s.setrole, s.setdatabase <> 0,
-           case when o.name in ('dynamic_library_path', 'extension_control_path', 'local_preload_libraries', 'search_path', 'session_preload_libraries', 'temp_tablespaces')
-                then format('SELECT pg_catalog.set_config(%1$L, %2$L, false); ALTER %3$s SET %1$I FROM CURRENT%4$s', o.name, o.value, o.subject, case o.name when 'search_path' then '; RESET search_path' end)
+           case when o.name in ('dynamic_library_path', 'extension_control_path')
+                then format('SELECT pg_catalog.set_config(%1$L, %2$L, false); ALTER %3$s SET %1$I FROM CURRENT', o.name, o.value, o.subject)
+                when o.name in ('local_preload_libraries', 'output_plugin_libraries', 'search_path', 'session_preload_libraries', 'temp_tablespaces')
+                then format('ALTER %s SET %I TO %s', o.subject, o.name, (select coalesce(string_agg(quote_literal(coalesce(replace(item[1], '""', '"'), item[2])), ', ' order by position), '''''')
+                    from regexp_matches(o.value, '"((?:[^"]|"")*)"|([^\s,]+)', 'g') with ordinality items(item, position)))
                 else format('ALTER %s SET %I TO %L', o.subject, o.name, o.value) end
     from pg_db_role_setting s cross join unnest(s.setconfig) entry cross join lateral (values (split_part(entry, '=', 1), substr(entry, strpos(entry, '=') + 1),
         concat_ws(' IN ', 'ROLE ' || quote_ident(pg_get_userbyid(nullif(s.setrole, 0))), case when s.setdatabase <> 0 then 'DATABASE :"DBNAME"' end))) o(name, value, subject)

@@ -2,7 +2,7 @@
 name = "zirbana-jobs-tests"
 version.workspace = true
 edition.workspace = true
-description = "Delivery contract shared by the memory and PostgreSQL stores"
+description = "Delivery contract and queue fixtures shared by the memory and PostgreSQL stores"
 publish = false
 
 [lib]
@@ -15,9 +15,6 @@ bench   = false
 name = "jobs"
 path = "main.rs"
 
-[features]
-postgres = ["zirbana-jobs/postgres"]
-
 [dependencies]
 futures.workspace = true
 jiff = { workspace = true, features = ["serde", "std"] }
@@ -25,22 +22,28 @@ proptest = { workspace = true, features = ["attr-macro"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
+sqlx = { workspace = true, features = ["postgres"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "test-util", "time"] }
 uuid.workspace = true
-zirbana-jobs = { workspace = true, features = ["runtime"] }
+zirbana-jobs = { workspace = true, features = ["postgres", "runtime"] }
+zirbana-postgres-tests.workspace = true
 
 [dev-dependencies]
+itertools = { workspace = true, features = ["use_std"] }
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry_sdk = { workspace = true, features = ["trace"] }
 rstest.workspace = true
 schemars.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "sync"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "sync"] }
+tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
 tracing-subscriber = { workspace = true, features = ["registry"] }
 zirbana-faults.workspace = true
-zirbana-jobs = { workspace = true, features = ["bindings"] }
+zirbana-jobs = { workspace = true, features = ["bindings", "resources"] }
+zirbana-postgres = { workspace = true, features = ["client"] }
+zirbana-resources.workspace = true
 
 [lints]
 workspace = true

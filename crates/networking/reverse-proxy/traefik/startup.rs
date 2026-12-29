@@ -10,6 +10,7 @@ use super::Administration;
 pub struct EntryPoint<'name> {
     pub name: &'name str,
     pub port: u16,
+    pub terminates_tls: bool = false,
     pub sanitizes_path: bool = true,
     pub read_timeout: Option<Duration> = Some(Duration::from_mins(1)),
 }
@@ -36,29 +37,24 @@ pub struct Resolver<'names> {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Startup<'names> {
-    pub administration: Administration,
+    pub administration: Administration = Administration { .. },
     pub routes: &'names str,
     pub entry_points: &'names [EntryPoint<'names>],
-    pub ping: Option<EntryPoint<'names>>,
-    pub resolver: Option<Resolver<'names>>,
+    pub ping: Option<EntryPoint<'names>> = None,
+    pub resolver: Option<Resolver<'names>> = None,
+    pub metrics: bool = false,
 }
 
 impl Startup<'_> {
     pub const CERTIFICATES: &str = "acme.json";
 
-    pub fn metrics_arguments() -> impl Iterator<Item = String> {
-        [
-            "--metrics.prometheus=true".to_owned(),
-            format!("--metrics.prometheus.entryPoint={}", Administration::ENTRY_POINT),
-            "--metrics.prometheus.addRoutersLabels=true".to_owned(),
-            "--metrics.prometheus.buckets=0.005,0.01,0.025,0.05,0.075,0.1,0.25,0.5,0.75,1,2.5,5,7.5,10".to_owned(),
-            "--metrics.prometheus.addEntryPointsLabels=false".to_owned(),
-            "--metrics.prometheus.addServicesLabels=false".to_owned(),
-        ]
-        .into_iter()
-    }
+    #[must_use]
+    pub fn command(&self) -> NEVec<String> { NEVec::from(("traefik".to_owned(), self.arguments().collect())) }
 
-    pub fn arguments(&self) -> impl Iterator<Item = String> + '_ {
+    #[must_use]
+    pub fn healthcheck(&self) -> NEVec<String> { NEVec::from(("traefik".to_owned(), iter::once("healthcheck".to_owned()).chain(self.management_arguments()).collect())) }
+
+    pub fn arguments(&self) -> impl Iterator<Item = String> {
         let routes = self.routes;
         let resolver = self.resolver.iter().flat_map(move |Resolver { name, email, directory, http, https }| {
             let acme = format!("--certificatesResolvers.{name}.acme");
@@ -78,16 +74,25 @@ impl Startup<'_> {
             .chain(self.management_arguments())
             .chain(entry_points.flat_map(EntryPoint::arguments))
             .chain(resolver)
+            .chain(self.metrics.then(Self::metrics_arguments).into_iter().flatten())
     }
 
-    #[must_use]
-    pub fn healthcheck(&self) -> NEVec<String> { NEVec::from(("traefik".to_owned(), iter::once("healthcheck".to_owned()).chain(self.management_arguments()).collect())) }
-
-    fn management_arguments(&self) -> impl Iterator<Item = String> + '_ {
+    fn management_arguments(&self) -> impl Iterator<Item = String> {
         let ping = self.ping.filter(|entry| !entry.is_administration());
         let address = format!("--entryPoints.{}.address={}", Administration::ENTRY_POINT, self.administration.address());
         let ping_entry_point = format!("--ping.entryPoint={}", ping.map_or(Administration::ENTRY_POINT, |entry| entry.name));
         let flags = ["--api.insecure=true".to_owned(), "--api.dashboard=false".to_owned(), address, "--ping=true".to_owned(), ping_entry_point];
         flags.into_iter().chain(ping.into_iter().flat_map(EntryPoint::arguments))
+    }
+
+    fn metrics_arguments() -> [String; 6] {
+        [
+            "--metrics.prometheus=true".to_owned(),
+            format!("--metrics.prometheus.entryPoint={}", Administration::ENTRY_POINT),
+            "--metrics.prometheus.addRoutersLabels=true".to_owned(),
+            "--metrics.prometheus.buckets=0.005,0.01,0.025,0.05,0.075,0.1,0.25,0.5,0.75,1,2.5,5,7.5,10".to_owned(),
+            "--metrics.prometheus.addEntryPointsLabels=false".to_owned(),
+            "--metrics.prometheus.addServicesLabels=false".to_owned(),
+        ]
     }
 }

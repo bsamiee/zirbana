@@ -1,35 +1,53 @@
+namespace Zirbana;
+
 using System;
 using System.Collections.Generic;
 using System.Data.Common;
 using System.Globalization;
+using System.Linq;
 using System.Text.Encodings.Web;
-
-namespace Zirbana;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [READING]
 
-public sealed class Resource<T>(string app, string variable, Func<Variables, string, T> find, string? request = null)
+public abstract class Resource(string app, string key, string variable, string? request, string? local)
 {
     public string App => app;
+
+    public string Key => key;
 
     public string Variable => variable;
 
     public string? Request => request;
 
+    public string? Local => local;
+}
+
+public class Resource<T>(string app, string key, string variable, Func<Variables, string, T> find, string? request = null, string? local = null)
+    : Resource(app, key, variable, request, local)
+{
     public T Read() => Read(Environment.GetEnvironmentVariable, true);
 
     public T Read(Func<string, string?> source) => Read(source, false);
 
-    public T Find(Variables variables) => find(variables, variable);
+    public T Find(Variables variables) => find(variables, Variable);
 
     private T Read(Func<string, string?> source, bool isEnvironment)
     {
         Variables variables = new(source);
         T found = Find(variables);
-        return variables.Faults is [] ? found : throw new ResourceException(app, variables.Faults, isEnvironment);
+        return variables.Faults is [] ? found : throw new ResourceException(App, variables.Faults, isEnvironment);
     }
+}
+
+public interface IProcess;
+
+public sealed class Process<T>(string app, string key, string variable, Func<Variables, string, T> find) : Resource<T>(app, key, variable, find), IProcess;
+
+public sealed class BackendApp(string name)
+{
+    public string Name => name;
 }
 
 public sealed class Variables(Func<string, string?> source)
@@ -40,12 +58,16 @@ public sealed class Variables(Func<string, string?> source)
 
     public IReadOnlyList<Fault> Faults => faults;
 
+    public static string Part(string name, string property) => name is "" ? property : $"{name}_{property}";
+
     public string Text(string name)
     {
         if (source(name) is { } text) return text;
         faults.Add(new(name, null, null));
         return "";
     }
+
+    public string? OptionalText(string name) => source(name);
 
     public Secret Secret(string name) => Text(name);
 
@@ -65,6 +87,11 @@ public sealed class Variables(Func<string, string?> source)
         faults.Add(new(name, text, expected));
         return default!;
     }
+}
+
+public sealed record Unconnected
+{
+    public static Unconnected Read(Variables variables, string name) => new();
 }
 
 // --- [FAILURES]
@@ -92,7 +119,7 @@ public readonly record struct Secret
 
     public static implicit operator Secret(string value) => new(value);
 
-    public static implicit operator string(Secret secret) => secret.value ?? "";
+    public static explicit operator string(Secret secret) => secret.value ?? "";
 
     public override string ToString() => "<hidden>";
 }
@@ -119,18 +146,18 @@ public interface IJobReceiver : IJobQueue
 
 internal static class PostgresKeywords
 {
-    internal static string Direct(string url, bool tls) => Parse(url, tls).ConnectionString;
+    internal static Secret Direct(Secret url, bool tls) => Parse(url, tls).ConnectionString;
 
-    internal static string Pooled(string url, bool tls)
+    internal static Secret Pooled(Secret url, bool tls)
     {
         DbConnectionStringBuilder keywords = Parse(url, tls);
         keywords["No Reset On Close"] = true;
         return keywords.ConnectionString;
     }
 
-    private static DbConnectionStringBuilder Parse(string url, bool tls)
+    private static DbConnectionStringBuilder Parse(Secret url, bool tls)
     {
-        Uri uri = new(url);
+        Uri uri = new((string)url);
         string[] user = uri.UserInfo.Split(':', 2);
         DbConnectionStringBuilder keywords = new()
         {
@@ -141,7 +168,7 @@ internal static class PostgresKeywords
             ["Database"] = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/')),
             ["SSL Mode"] = tls ? "VerifyFull" : "Disable",
         };
-        foreach (string option in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        foreach (string option in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries).OrderBy(static option => option is "sslrootcert=system"))
         {
             if (option.Split('=', 2) is [var name, { Length: > 0 } value] && Keyword(name, Uri.UnescapeDataString(value)) is var (keyword, stated)) keywords[keyword] = stated;
         }
@@ -162,6 +189,7 @@ internal static class PostgresKeywords
             _ => value,
         }),
         "options" => ("Options", value),
+        "sslrootcert" when value is "system" => ("SSL Mode", "VerifyFull"),
         "sslrootcert" => ("Root Certificate", value),
         "sslcert" => ("SSL Certificate", value),
         "sslkey" => ("SSL Key", value),

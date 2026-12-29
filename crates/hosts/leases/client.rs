@@ -1,114 +1,51 @@
-use core::{iter, mem::DropGuard, num::NonZero, task::Poll, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
-
-use futures::{FutureExt, SinkExt, StreamExt, stream};
-use jsonrpsee_types::{Id, Notification};
+use futures::{SinkExt, StreamExt};
+use jsonrpsee_types::Id;
 use serde::Serialize;
-use serde::de::{DeserializeOwned, IgnoredAny};
-use serde_json::json;
+use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_util::codec::Framed;
+use tokio_util::codec::{Framed, LinesCodec};
 
-use crate::protocol::{self, Frame, Hold, Method, ReleaseExclusive, ReleaseShared};
-use crate::{Handle, Lease, LeaseError, LeaseKey, LeaseRequest, ReleaseMode, Status};
+use crate::protocol::{self, Method, Performance, Release};
+use crate::{Handle, Lease, LeaseError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub struct Client<T> {
-    stream: Framed<T, Frame>,
-    next: u64,
+    stream: Framed<T, LinesCodec>,
+    calls: u64,
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Client<T> {
     #[must_use]
-    pub fn new(transport: T) -> Self { Self { stream: Framed::new(transport, Frame::new(protocol::DEFAULT_FRAME_LIMIT)), next: 0 } }
+    pub fn new(transport: T) -> Self { Self { stream: Framed::new(transport, LinesCodec::new()), calls: 0 } }
 
-    pub async fn attach(transport: T, limit: NonZero<usize>) -> Result<(Self, LeaseKey), LeaseError> {
-        let mut client = Self { stream: Framed::new(transport, Frame::new(limit)), next: 1 };
-        let (_, key) = Exchange { client: &mut client, pending: BTreeSet::from([0]) }.answer().await?;
-        Ok((client, key?))
-    }
+    pub async fn acquire<V: DeserializeOwned>(&mut self, request: &impl Serialize) -> Result<Lease<V>, LeaseError> { self.call(Method::Acquire, request).await }
 
-    #[must_use]
-    pub fn with_frame_limit(self, limit: NonZero<usize>) -> Self { Self { stream: self.stream.map_codec(|_| Frame::new(limit)), ..self } }
+    pub async fn perform(&mut self, handle: Handle, action: &impl Serialize) -> Result<(), LeaseError> { self.call(Method::Perform, &Performance { handle, action }).await }
 
-    pub async fn hold(&mut self, key: &LeaseKey, ttl: Option<Duration>) -> Result<(), LeaseError> {
-        let held = self.call::<LeaseKey>(Method::Hold, Some(&Hold { key: key.clone(), ttl_ms: ttl.map(ttl_millis).transpose()? })).await?;
-        (held == *key).ok_or_else(|| LeaseError::protocol(format!("a hold for `{held}` instead of `{key}`")))
-    }
+    pub async fn release(&mut self, handle: Handle) -> Result<(), LeaseError> { self.call(Method::Release, &Release { handle }).await }
 
-    pub async fn renew(&mut self, key: &LeaseKey, ttl: Duration) -> Result<(), LeaseError> { self.call(Method::Renew, Some(&Hold { key: key.clone(), ttl_ms: Some(ttl_millis(ttl)?) })).await }
+    pub async fn status<S: DeserializeOwned>(&mut self) -> Result<S, LeaseError> { self.call(Method::Status, &()).await }
 
-    pub async fn release(&mut self, key: &LeaseKey, mode: ReleaseMode) -> Result<(), LeaseError> { self.call(Method::Release, Some(&ReleaseShared { key: key.clone(), mode })).await }
-
-    pub async fn status(&mut self) -> Result<Status, LeaseError> { self.call(Method::Status, None::<&()>).await }
-
-    pub async fn ping(&mut self) -> Result<(), LeaseError> { self.call(Method::Ping, None::<&()>).await }
-
-    pub async fn closed(&mut self) -> LeaseError { Exchange { client: self, pending: BTreeSet::new() }.answer::<IgnoredAny>().await.err().unwrap_or(LeaseError::Closed) }
-
-    pub async fn acquire<R: Serialize, V: DeserializeOwned>(&mut self, requests: impl IntoIterator<Item = LeaseRequest<R>>) -> Result<Vec<Result<Lease<V>, LeaseError>>, LeaseError> {
-        let first = self.next;
-        let exchange = self.send(Method::Acquire, requests.into_iter().map(Some))?;
-        let mut exchange = DropGuard::new(exchange, |mut abandoned| abandoned.pending.extend(first..abandoned.client.next));
-        let mut leases = BTreeMap::new();
-        while !exchange.pending.is_empty() {
-            leases.extend([exchange.answer().await?]);
+    pub async fn closed(&mut self) -> LeaseError {
+        while let Some(line) = self.stream.next().await {
+            if let Err(error) = line {
+                return error.into();
+            }
         }
-        let mut exchange = DropGuard::dismiss(exchange);
-        exchange.pending.extend(leases.iter().filter_map(|(&id, answer)| matches!(answer, Err(LeaseError::Protocol { .. })).then_some(id)));
-        Ok(leases.into_values().collect())
+        LeaseError::Closed
     }
 
-    pub async fn return_lease(&mut self, handle: Handle) -> Result<(), LeaseError> { self.call(Method::Release, Some(&ReleaseExclusive { handle })).await }
-
-    async fn call<R: DeserializeOwned>(&mut self, method: Method, params: Option<&impl Serialize>) -> Result<R, LeaseError> {
-        let (_, answer) = self.send(method, iter::once(params))?.answer().await?;
-        answer
-    }
-
-    fn send(&mut self, method: Method, requests: impl Iterator<Item = Option<impl Serialize>>) -> Result<Exchange<'_, T>, LeaseError> {
-        let encoded = (self.next..).zip(requests).map(|(id, params)| protocol::request(id, method, params.as_ref()).map(|frame| (id, frame)));
-        let (pending, frames) = encoded.collect::<Result<(BTreeSet<_>, Vec<_>), LeaseError>>()?;
-        self.next = pending.last().map_or(self.next, |last| last + 1);
-        frames.into_iter().try_for_each(|frame| self.stream.start_send_unpin(frame))?;
-        Ok(Exchange { client: self, pending })
-    }
-}
-
-struct Exchange<'client, T: AsyncWrite + Unpin> {
-    client: &'client mut Client<T>,
-    pending: BTreeSet<u64>,
-}
-
-impl<T: AsyncRead + AsyncWrite + Unpin> Exchange<'_, T> {
-    async fn answer<R: DeserializeOwned>(&mut self) -> Result<(u64, Result<R, LeaseError>), LeaseError> {
-        let Self { client: Client { stream, next }, pending } = self;
-        let mut lines = stream::poll_fn(|context| match stream.poll_next_unpin(context) {
-            Poll::Pending if let Poll::Ready(Err(unsent)) = stream.poll_flush_unpin(context) => Poll::Ready(Some(Err(unsent))),
-            line => line,
-        });
+    async fn call<V: DeserializeOwned>(&mut self, method: Method, params: &impl Serialize) -> Result<V, LeaseError> {
+        self.calls += 1;
+        self.stream.send(protocol::request(self.calls, method, params)?).await?;
         loop {
-            match protocol::answer(&mut lines).await? {
-                (Id::Number(id), answer) if pending.remove(&id) => break Ok((id, answer)),
-                (Id::Number(abandoned), _) if abandoned < *next => (),
-                (id, _) => break Err(LeaseError::protocol(format!("an answer to request {id}, which nobody asked"))),
+            let line = self.stream.next().await.ok_or(LeaseError::Closed)??;
+            match protocol::outcome(&line)? {
+                (Id::Number(call), _) if call < self.calls => (),
+                (_, outcome) => break outcome,
             }
         }
     }
-}
-
-impl<T: AsyncWrite + Unpin> Drop for Exchange<'_, T> {
-    fn drop(&mut self) {
-        let Self { client: Client { stream, .. }, pending } = self;
-        drop(pending.iter().try_for_each(|id| stream.start_send_unpin(serde_json::to_string(&Notification::new(<&str>::from(Method::Cancel).into(), json!({ "id": id })))?)));
-        drop(stream.flush().now_or_never());
-    }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn ttl_millis(ttl: Duration) -> Result<NonZero<u64>, LeaseError> {
-    u64::try_from(ttl.as_nanos().div_ceil(Duration::from_millis(1).as_nanos())).ok().and_then(NonZero::new).ok_or(LeaseError::InvalidLifetime { ttl })
 }

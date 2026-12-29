@@ -1,36 +1,47 @@
-import { app, backend, cache, connectionField, container, daemon, environment, files, instance, join, node, override, postgres, queue, receive, route, secret } from 'zirbana';
+import { app, type App, backend, cache, container, daemon, environment, instance, join, localValue, node, output, override, postgres, queue, receive, route, secret, setting } from 'zirbana';
 import type { Engine } from 'zirbana/engine';
 import type { QueueDeadInput, QueueReplayInput } from 'zirbana/operations';
 import { bills, host, store } from './parts.ts';
 
-const crm = app('crm', node('crm'), { resources: { db: postgres() }, processes: { web: { port: 3000 } }, settings: { region: 'eu', limit: 3, beta: false, token: secret() } });
-declare const key: 'db' | 'billing';
-declare const browser: boolean;
+const db = postgres();
+const region = setting('eu');
+const token = setting(secret());
+const crm = app('crm', node('crm'), { resources: { db }, processes: { web: { port: 3000 } }, settings: { region, limit: 3, beta: false, token } });
 declare const engine: Engine;
+declare const anyApp: App;
 declare const request: ['queue dead', QueueDeadInput] | ['queue replay', QueueReplayInput];
-const site = app('site', browser ? files('public') : node('site'), { resources: { db: postgres() } });
-const resources = browser ? { service: postgres() } : { service: cache() };
 
 export const accepted = [
     engine.invoke(...request),
-    connectionField(key, 'url', { app: store }),
-    connectionField('db', 'host', { app: site }),
-    app('utility', node('utility'), { resources, env: { ENDPOINT: join([connectionField('service', 'host'), ':', connectionField('service', 'port')]) } }),
+    container('search', { image: 'busybox:1.37.0', env: { URL: crm.resource(db).poolUrl, REGION: crm.setting(region), PORT: crm.processes.web.port, TOKEN: localValue(secret('TOKEN'), 'none') } }),
+    app('one', node('one'), { env: { LABEL: join`${region} on ${db.host}:${db.port}` } }).processes.web,
     environment('staging', { label: 'staging' }, host, route(crm.processes.web)),
-    override(crm, { settings: { region: 'us', limit: 4, beta: true }, resources: { db: { existing: 'crm' } } }),
+    override(crm, { settings: { region: 'us', limit: 4, beta: true, token: secret('CRM_TOKEN') }, resources: { db: { existing: 'crm' } } }),
+    override(crm, { settings: { token: secret() } }),
+    override(crm, { settings: { token: localValue(secret(), 'none') } }),
+    override(anyApp, { settings: { title: 'Shop', limit: 4, token: secret() }, resources: { db: { existing: 'crm' } } }),
+    app('two', node('two', { env: { API: output('studio/production/app:api/process:web', 'publicUrl') }, secrets: { NPM_TOKEN: localValue(secret(), 'none') } }), { settings: { token: localValue(secret(), 'none') } }),
 ];
 
 export const refused = [
     // @ts-expect-error listing dead letters needs only an address, replay also needs the job and finish time
     engine.invoke(request[0], { address: request[1].address }),
-    // @ts-expect-error a process has no connection pool
-    connectionField(key, 'poolUrl', { app: store }),
-    // @ts-expect-error a static site cannot read database credentials
-    connectionField('db', 'password', { app: site }),
-    // @ts-expect-error a joined process value must also work when the resource is a cache
-    app('utility', node('utility'), { resources: { service: browser ? postgres() : cache() }, processes: { web: { env: { URL: join(['db=', connectionField('service', 'poolUrl')]) } } } }),
-    // @ts-expect-error selecting a resource map must keep only the fields shared by its alternatives
-    app('utility', node('utility'), { resources, env: { URL: join(['db=', join([connectionField('service', 'poolUrl')])]) } }),
+    // @ts-expect-error a cache has no replica to read from
+    cache().readUrl,
+    // @ts-expect-error an option of a request is no output
+    db.structure,
+    // @ts-expect-error the port of a process is a number once it runs, no text
+    crm.processes.web.port.length,
+    // @ts-expect-error a secret without a name outside a setting
+    container('search', { image: 'busybox:1.37.0', env: { TOKEN: secret() } }),
+    // @ts-expect-error the same inside a local value
+    container('search', { image: 'busybox:1.37.0', env: { TOKEN: localValue(secret(), 'none') } }),
+    // @ts-expect-error a secret for a setting of text
+    override(crm, { settings: { region: secret() } }),
+    // @ts-expect-error a local value of another type
+    localValue(5432, 'postgres'),
+    // @ts-expect-error a request in place of one of its outputs
+    container('search', { image: 'busybox:1.37.0', env: { URL: db } }),
     // @ts-expect-error a process apart from its app
     route({ port: 3000 }),
     // @ts-expect-error a process its app lacks
@@ -57,7 +68,7 @@ export const refused = [
     override(crm, { settings: { reigon: 'us' } }),
     // @ts-expect-error text for a setting of whole numbers
     override(crm, { settings: { limit: 'three' } }),
-    // @ts-expect-error a value for a setting its app keeps secret
+    // @ts-expect-error text for a setting its app keeps secret
     override(crm, { settings: { token: 'plain' } }),
     // @ts-expect-error a request its app lacks
     override(crm, { resources: { database: { existing: 'crm' } } }),

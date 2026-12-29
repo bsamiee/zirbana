@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::{Identity, Observation, Provider, Refusal, Standing};
+use zirbana_accounts::{Comparison, Difference, Identity, Observation, Provider, Refusal, SyncStatus};
 
 use crate::topology::NetworkSpec;
 
@@ -41,6 +41,45 @@ pub enum State {
 
 // --- [NETWORKS]
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetworkCapabilities {
+    pub ranges: NetworkRanges = NetworkRanges::Declared,
+    pub routes: &'static [RouteTarget] = &[RouteTarget::Gateway],
+    pub assigns_ipv6: bool = false,
+    pub exempts_next_hops: bool = false,
+    pub admits: Reach = Reach::Peers,
+    pub internet_gateway: bool = false,
+}
+
+impl NetworkCapabilities {
+    #[must_use]
+    pub fn internet_routes(self, prefix: IpNet, ipv6: bool, declared: impl IntoIterator<Item = IpNet>) -> BTreeSet<IpNet> {
+        let defaults = declared.into_iter().filter(|route| route.prefix_len() == 0).collect::<BTreeSet<_>>();
+        let public = self.internet_gateway && !defaults.iter().any(|route| route.contains(&prefix));
+        INTERNET.into_iter().filter(|route| public && (route.contains(&prefix) || ipv6 && route.addr().is_ipv6()) && !defaults.contains(route)).collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteTarget {
+    Gateway,
+    Peer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkRanges {
+    Declared,
+    Single,
+    OfSubnets,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reach {
+    Nothing,
+    Network,
+    Peers,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Network {
     pub prefixes: BTreeSet<IpNet>,
@@ -52,28 +91,36 @@ pub struct Network {
 
 impl Network {
     #[must_use]
-    pub fn covers(&self, prefixes: &BTreeSet<IpNet>, ipv6: bool, provider: Provider) -> bool { self.address_space(prefixes, ipv6, provider, true) == Standing::Settled }
+    pub fn covers(&self, prefixes: &BTreeSet<IpNet>, ipv6: bool, ranges: NetworkRanges) -> bool { self.address_space(prefixes, ipv6, ranges).status() == SyncStatus::Synced }
 
-    fn address_space(&self, prefixes: &BTreeSet<IpNet>, ipv6: bool, provider: Provider, ready: bool) -> Standing {
+    fn address_space(&self, prefixes: &BTreeSet<IpNet>, ipv6: bool, ranges: NetworkRanges) -> Comparison {
         let is_assigned = |range: &IpNet| ipv6 && range.addr().is_ipv6();
         let is_kept = self.prefixes.iter().all(|range| is_assigned(range) || prefixes.iter().any(|wanted| wanted.contains(range)));
-        let is_ranged = match provider {
-            Provider::Digitalocean => !self.prefixes.is_empty(),
-            Provider::Google => self.prefixes.is_empty(),
-            _ => prefixes.is_subset(&self.prefixes),
+        let is_ranged = match ranges {
+            NetworkRanges::Declared => prefixes.is_subset(&self.prefixes),
+            NetworkRanges::Single => !self.prefixes.is_empty(),
+            NetworkRanges::OfSubnets => self.prefixes.is_empty(),
         };
-        let is_whole = is_ranged && (!ipv6 || self.prefixes.iter().any(is_assigned));
-        standing((!is_kept).then_some(Refusal::Unsupported("its address ranges can grow and not shrink")), ready, is_whole)
+        let differences =
+            [(!is_kept || !is_ranged).then(|| Difference::new("prefixes", prefixes, &self.prefixes)), (ipv6 && !self.prefixes.iter().any(is_assigned)).then(|| Difference::new("ipv6", true, false))];
+        Comparison {
+            refusal: (!is_kept).then_some(Refusal::Unsupported("its address ranges can grow and not shrink")),
+            differences: differences.into_iter().flatten().collect(),
+            ..Comparison::default()
+        }
     }
 }
 
 impl zirbana_accounts::Resource for Network {
     type Change<'input> = &'input NetworkSpec;
     type Request<'input> = &'input NetworkSpec;
+    type Capabilities = NetworkCapabilities;
 
-    fn compare(found: &Observation<Self>, wanted: &&NetworkSpec, provider: Provider) -> Standing { found.observed.address_space(&wanted.prefixes, wanted.ipv6, provider, found.ready) }
+    fn compare(found: &Observation<Self>, wanted: &&NetworkSpec, _: Provider, NetworkCapabilities { ranges, .. }: NetworkCapabilities) -> Comparison {
+        Comparison { is_changing: !found.ready, ..found.observed.address_space(&wanted.prefixes, wanted.ipv6, ranges) }
+    }
 
-    fn removal(found: &Observation<Self>) -> Standing { standing(None, true, found.observed.default) }
+    fn removal(found: &Observation<Self>) -> SyncStatus { if found.observed.default { SyncStatus::Synced } else { SyncStatus::OutOfSync } }
 }
 
 impl From<&NetworkSpec> for &'static str {
@@ -105,15 +152,20 @@ impl zirbana_accounts::Resource for Subnet {
     type Change<'input> = SubnetRequest<'input>;
     type Request<'input> = SubnetRequest<'input>;
 
-    fn compare(found: &Observation<Self>, wanted: &SubnetRequest<'_>, _: Provider) -> Standing {
+    fn compare(found: &Observation<Self>, wanted: &SubnetRequest<'_>, _: Provider, (): ()) -> Comparison {
         let held = [&found.location.region, &found.location.zone, &found.observed.location];
         let is_placed = wanted.location.is_none_or(|place| held.iter().all(|location| location.is_none()) || held.into_iter().flatten().any(|location| location == place));
         let is_ranged = found.observed.prefixes.contains(&wanted.prefix);
         let refusal = (!is_ranged).then_some("its address range cannot change").or((!is_placed).then_some("it is in another zone or region, which cannot change")).map(Refusal::Unsupported);
-        standing(refusal, found.ready, !wanted.ipv6 || found.observed.assigns_ipv6)
+        let differences = [
+            (!is_ranged).then(|| Difference::new("prefixes", [wanted.prefix], &found.observed.prefixes)),
+            (!is_placed).then(|| Difference::new("location", wanted.location, held)),
+            (wanted.ipv6 && !found.observed.assigns_ipv6).then(|| Difference::new("ipv6", true, false)),
+        ];
+        Comparison { refusal, is_changing: !found.ready, differences: differences.into_iter().flatten().collect() }
     }
 
-    fn removal(found: &Observation<Self>) -> Standing { standing(None, true, found.observed.default) }
+    fn removal(found: &Observation<Self>) -> SyncStatus { if found.observed.default { SyncStatus::Synced } else { SyncStatus::OutOfSync } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -135,12 +187,18 @@ impl zirbana_accounts::Resource for Peering {
     type Change<'input> = PeeringRequest<'input>;
     type Request<'input> = PeeringRequest<'input>;
 
-    fn compare(found: &Observation<Self>, wanted: &PeeringRequest<'_>, _: Provider) -> Standing {
+    fn compare(found: &Observation<Self>, wanted: &PeeringRequest<'_>, _: Provider, (): ()) -> Comparison {
         let state = found.observed.state;
-        standing(None, state != State::Deleting, state == State::Active || state == State::Pending && !wanted.accepts)
+        let status = match state {
+            State::Deleting => SyncStatus::Progressing,
+            State::Active => SyncStatus::Synced,
+            State::Pending if !wanted.accepts => SyncStatus::Synced,
+            State::Pending | State::Stale => SyncStatus::OutOfSync,
+        };
+        Comparison::of(status, Difference::new("state", State::Active, state))
     }
 
-    fn removal(found: &Observation<Self>) -> Standing { ending(found.observed.state, found.failure.as_ref()) }
+    fn removal(found: &Observation<Self>) -> SyncStatus { ending(found.observed.state, found.failure.as_ref()) }
 }
 
 // --- [OCCUPANTS]
@@ -155,6 +213,12 @@ pub enum Occupant {
 }
 
 // --- [NAT_GATEWAYS]
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NatGatewayCapabilities {
+    pub attaches_subnets: bool,
+    pub replaces_addresses: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -178,20 +242,31 @@ pub struct NatGatewayRequest<'input> {
 impl zirbana_accounts::Resource for NatGateway {
     type Change<'input> = NatGatewayRequest<'input>;
     type Request<'input> = NatGatewayRequest<'input>;
+    type Capabilities = NatGatewayCapabilities;
 
-    fn compare(found: &Observation<Self>, wanted: &NatGatewayRequest<'_>, provider: Provider) -> Standing {
+    fn compare(found: &Observation<Self>, wanted: &NatGatewayRequest<'_>, _: Provider, capabilities: NatGatewayCapabilities) -> Comparison {
         let held = &found.observed;
         let (is_active, is_left) = (held.state == State::Active, held.state == State::Stale);
         let is_around = |place: &Placement| place.network == wanted.network && place.subnet.as_deref().is_none_or(|subnet| subnet == wanted.subnet);
-        let is_served = held.placements.iter().any(is_around) || held.placements.is_empty() && (!is_active || provider == Provider::Azure);
-        let is_replaceable = provider == Provider::Google;
-        let is_addressed = if is_replaceable { wanted.addresses.is_empty() || *wanted.addresses == held.addresses } else { wanted.addresses.is_subset(&held.addresses) };
-        let is_other = !is_left && !is_served || is_active && !is_replaceable && !is_addressed;
-        let refusal = is_other.then_some(Refusal::State("the NAT gateway belongs to another subnet or fixed address"));
-        standing(refusal, is_active || is_left, !is_left && is_addressed && wanted.size.is_none_or(|size| held.size == Some(size)) && wanted.timeouts.or(held.timeouts) == held.timeouts)
+        let needs_subnet = !held.placements.iter().any(is_around);
+        let may_attach = held.placements.is_empty() && (!is_active || capabilities.attaches_subnets);
+        let is_addressed = if capabilities.replaces_addresses { wanted.addresses.is_empty() || *wanted.addresses == held.addresses } else { wanted.addresses.is_subset(&held.addresses) };
+        let is_other = !is_left && needs_subnet && !may_attach || is_active && !capabilities.replaces_addresses && !is_addressed;
+        let differences = [
+            is_left.then(|| Difference::new("state", State::Active, held.state)),
+            (needs_subnet && is_active).then(|| Difference::new("subnets", [wanted.subnet], held.placements.iter().filter_map(|place| place.subnet.as_deref()).collect::<Vec<_>>())),
+            (!is_addressed).then(|| Difference::new("addresses", wanted.addresses, &held.addresses)),
+            wanted.size.filter(|size| held.size != Some(*size)).map(|size| Difference::new("size", size, held.size)),
+            (wanted.timeouts.or(held.timeouts) != held.timeouts).then(|| Difference::new("timeouts", wanted.timeouts, held.timeouts)),
+        ];
+        Comparison {
+            refusal: is_other.then_some(Refusal::State("the NAT gateway belongs to another subnet or fixed address")),
+            is_changing: !is_active && !is_left,
+            differences: differences.into_iter().flatten().collect(),
+        }
     }
 
-    fn removal(found: &Observation<Self>) -> Standing { ending(found.observed.state, found.failure.as_ref()) }
+    fn removal(found: &Observation<Self>) -> SyncStatus { ending(found.observed.state, found.failure.as_ref()) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
@@ -236,12 +311,19 @@ pub struct RouteTableRequest<'input> {
     pub network: &'input str,
     pub subnet: &'input str,
     pub routes: BTreeMap<IpNet, Option<NextHop>>,
+    pub deferred: BTreeSet<IpNet>,
     pub members: Vec<&'input Machine>,
+}
+
+impl RouteTableRequest<'_> {
+    pub(crate) fn keeps(&self, route: &Route) -> bool { self.deferred.contains(&route.destination) || self.routes.get(&route.destination) == Some(&route.next_hop) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Machine {
     pub identity: Identity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<uuid::Uuid>,
     pub zone: Option<String>,
 }
 
@@ -249,14 +331,18 @@ impl zirbana_accounts::Resource for RouteTable {
     type Change<'input> = RouteTableRequest<'input>;
     type Request<'input> = RouteTableRequest<'input>;
 
-    fn compare(found: &Observation<Self>, wanted: &RouteTableRequest<'_>, _: Provider) -> Standing {
+    fn compare(found: &Observation<Self>, wanted: &RouteTableRequest<'_>, _: Provider, (): ()) -> Comparison {
         let table = &found.observed;
         let is_routed = |(destination, hop): (&IpNet, &Option<NextHop>)| match (table.at(*destination), hop) {
-            (held, None) => held.is_none(),
+            (held, None) => held.is_none() && !table.inherited.iter().any(|route| route.destination == *destination && route.owned),
             (held, Some(_)) => held.map_or(&table.inherited, |_| &table.routes).iter().any(|route| route.destination == *destination && route.ready && route.next_hop == *hop),
         };
-        let is_kept = table.routes.iter().all(|route| !route.owned || wanted.routes.get(&route.destination) == Some(&route.next_hop));
-        standing(None, found.ready, table.subnets.contains(wanted.subnet) && is_kept && wanted.routes.iter().all(is_routed))
+        let is_kept = table.routes.iter().all(|route| !route.owned || wanted.keeps(route));
+        let differences = [
+            (!table.subnets.contains(wanted.subnet)).then(|| Difference::new("subnets", [wanted.subnet], &table.subnets)),
+            (!is_kept || !wanted.routes.iter().all(is_routed)).then(|| Difference::new("routes", wanted.routes.iter().collect::<Vec<_>>(), &table.routes)),
+        ];
+        Comparison { is_changing: !found.ready, differences: differences.into_iter().flatten().collect(), ..Comparison::default() }
     }
 }
 
@@ -305,27 +391,22 @@ impl zirbana_accounts::Resource for IpForwarding {
     type Change<'input> = IpForwardingRequest<'input>;
     type Request<'input> = IpForwardingRequest<'input>;
 
-    fn compare(found: &Observation<Self>, _: &IpForwardingRequest<'_>, _: Provider) -> Standing { standing(None, found.ready, found.observed.enabled) }
+    fn compare(found: &Observation<Self>, wanted: &IpForwardingRequest<'_>, _: Provider, (): ()) -> Comparison {
+        let refusal = (!found.observed.enabled && wanted.machine.owner.is_none()).then_some(Refusal::Foreign);
+        let differences = (!found.observed.enabled).then(|| Difference::new("enabled", true, false));
+        Comparison { refusal, is_changing: !found.ready, differences: Vec::from_iter(differences) }
+    }
 
-    fn removal(found: &Observation<Self>) -> Standing { standing(None, true, !found.observed.enabled) }
+    fn removal(found: &Observation<Self>) -> SyncStatus { if found.observed.enabled { SyncStatus::OutOfSync } else { SyncStatus::Synced } }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const fn standing(refusal: Option<Refusal>, ready: bool, is_met: bool) -> Standing {
-    match (refusal, ready, is_met) {
-        (Some(refusal), ..) => Standing::Refused(refusal),
-        (None, false, _) => Standing::Underway,
-        (None, true, false) => Standing::Differs,
-        (None, true, true) => Standing::Settled,
-    }
-}
-
-const fn ending(state: State, failure: Option<&String>) -> Standing {
+const fn ending(state: State, failure: Option<&String>) -> SyncStatus {
     match (state, failure) {
-        (State::Deleting, Some(_)) => Standing::Settled,
-        (State::Deleting, None) => Standing::Underway,
-        _ => Standing::Differs,
+        (State::Deleting, Some(_)) => SyncStatus::Synced,
+        (State::Deleting, None) => SyncStatus::Progressing,
+        _ => SyncStatus::OutOfSync,
     }
 }
 

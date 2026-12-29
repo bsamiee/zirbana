@@ -3,8 +3,11 @@
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+pub mod errors;
 pub mod execution;
 pub mod graph;
+pub mod history;
+pub mod outputs;
 pub mod record;
 #[cfg(feature = "suppliers")]
 pub mod supplier;

@@ -3,10 +3,15 @@ CREATE TABLE IF NOT EXISTS telemetry_resource (
     attributes TEXT NOT NULL UNIQUE,
     namespace TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'service.namespace', '')),
     environment TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'deployment.environment.name', '')),
+    checkout TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'zirbana.checkout', '')),
+    session TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'session.id', '')),
     service TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'service.name', '')),
+    process TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'zirbana.process', '')),
+    container TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'container.name', '')),
+    instance TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'service.instance.id', '')),
     host TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'host.name', '')),
-    deployment TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'deployment.id', '')),
-    version TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'service.version', ''))
+    version TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'service.version', '')),
+    deployment TEXT GENERATED ALWAYS AS (nullif(attributes ->> 'deployment.id', ''))
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS telemetry_source (
@@ -32,7 +37,7 @@ BEGIN
 END;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS telemetry_text
-    USING fts5 (body, keys, content = '', contentless_delete = 1);
+    USING fts5 (text, keys, content = '', contentless_delete = 1);
 
 CREATE TABLE IF NOT EXISTS telemetry_record (
     id INTEGER PRIMARY KEY,
@@ -52,13 +57,32 @@ CREATE TABLE IF NOT EXISTS telemetry_record (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS telemetry_record_span
-    ON telemetry_record (first, trace, span) WHERE span IS NOT NULL;
+    ON telemetry_record (trace, span, first) WHERE trace IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS telemetry_record_trace
+    ON telemetry_record (last, trace) WHERE trace IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS telemetry_record_request
     ON telemetry_record (last) WHERE kind IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS telemetry_record_histogram
     ON telemetry_record (first) WHERE histogram IS NOT NULL;
+
+CREATE VIEW IF NOT EXISTS telemetry_observation AS
+SELECT record.id, record.batch, record.resource, record.first, record.last, record.trace, record.span, record.severity, record.kind, record.method, record.failed, record.histogram,
+       batch.received, origin.attributes, origin.namespace, origin.environment, origin.checkout, origin.session, origin.service, origin.process, origin.container, origin.instance,
+       origin.host, origin.version, origin.deployment, coalesce(record.route, origin.attributes ->> 'http.route') AS path,
+       coalesce(record.server, origin.attributes ->> 'server.address') || coalesce(record.route, origin.attributes ->> 'http.route') AS address
+FROM telemetry_record AS record JOIN telemetry_batch AS batch ON batch.sequence = record.batch JOIN telemetry_resource AS origin ON origin.id = record.resource;
+
+CREATE VIEW IF NOT EXISTS telemetry_latest AS
+SELECT * FROM telemetry_observation AS latest
+WHERE span IS NULL OR NOT EXISTS (
+    SELECT 1 FROM telemetry_observation AS other
+    WHERE (other.first, other.trace, other.span) = (latest.first, latest.trace, latest.span)
+        AND (other.namespace, other.environment, other.checkout) IS (latest.namespace, latest.environment, latest.checkout)
+        AND (other.received, other.id) > (latest.received, latest.id)
+);
 
 CREATE TABLE IF NOT EXISTS telemetry_error (
     id INTEGER PRIMARY KEY,

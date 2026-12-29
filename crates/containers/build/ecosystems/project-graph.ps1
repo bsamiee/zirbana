@@ -33,6 +33,10 @@ function Get-RestoreInputs($instance, $archives) {
     }
 }
 
+function Get-Folders($instances, $property) {
+    $instances | ForEach-Object { [IO.Path]::GetFullPath($_.GetPropertyValue($property).Replace('\', '/'), $_.Directory) }
+}
+
 # --- [ENTRY_POINTS] ---------------------------------------------------------------------
 
 $sdk, $repository, $project, $response, $properties = $args
@@ -71,9 +75,16 @@ $imports.UnionWith([string[]] @(
 ))
 $archives = [IO.Directory]::GetFiles($repository, '*.nupkg', [IO.SearchOption]::AllDirectories).Where({ !$imports.Contains($_) })
 $imports.UnionWith([string[]] @(foreach ($instance in $instances) { Get-RestoreInputs $instance $archives }))
+$entry = $graph.EntryPointNodes.ProjectInstance | Select-Object -First 1
+$framework = $entry.GetPropertyValue('TargetFrameworkVersion') -match '^v(\d+)' ? [int] $Matches[1] : $null
+$installation = [IO.Path]::GetFullPath('../..', $sdk)
+$builds = $instances.Where({ $_.GetPropertyValue('TargetFramework') })
 @{
-    projects   = [Collections.Generic.HashSet[string]] [string[]] @($instances.FullPath)
-    imports    = $imports
-    references = [Collections.Generic.HashSet[string]] [string[]] @($references)
-    aot        = $graph.EntryPointNodes.ProjectInstance.GetPropertyValue('PublishAot') -contains 'true'
+    projects      = [Collections.Generic.HashSet[string]] [string[]] @($instances.FullPath)
+    imports       = $imports
+    references    = [Collections.Generic.HashSet[string]] [string[]] @($references)
+    extensions    = @(Get-Folders $builds 'MSBuildProjectExtensionsPath')
+    intermediates = @(Get-Folders $builds 'IntermediateOutputPath')
+    aot           = $entry.GetPropertyValue('PublishAot') -eq 'true'
+    runtime       = @{ folder = $installation; framework = $framework; supported = Test-Path "$installation/shared/Microsoft.NETCore.App/$framework.*" }
 } | ConvertTo-Json -Compress

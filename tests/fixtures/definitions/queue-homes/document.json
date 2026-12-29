@@ -29,9 +29,28 @@
                 "billing": { "process": "app:billing/process:work" }
             },
             "settings": { "region": "eu", "retries": 3, "beta": false },
+            "env": {
+                "DATABASE_URL": { "output": { "from": "app:shop/database:db", "field": "poolUrl" } },
+                "TITLE": {
+                    "join": {
+                        "parts": [
+                            { "output": { "from": "app:shop/setting:region", "field": "value" } },
+                            " at ",
+                            { "output": { "from": "app:billing/process:work", "field": "host" } },
+                            ":",
+                            { "output": { "from": "app:billing/process:work", "field": "port" } }
+                        ]
+                    }
+                }
+            },
             "processes": { "web": { "port": 3000 }, "fill": { "run": { "seed": "db" } } }
         },
-        { "id": "app:mail", "source": { "node": { "path": "./apps/mail" } }, "resources": { "letters": { "receive": { "queue": { "name": "letters" } } } } }
+        {
+            "id": "app:mail",
+            "source": { "node": { "path": "./apps/mail" } },
+            "resources": { "letters": { "receive": { "queue": { "name": "letters" } } } },
+            "settings": { "region": { "output": { "from": "app:shop/setting:region", "field": "value" } } }
+        }
     ],
     "environments": [{
         "id": "environment:production",
@@ -45,6 +64,15 @@
             "hosted": { "azure.flexibleServer": { "subscription": "data-team", "region": "westus2", "resourceGroup": "accounts", "tier": "GeneralPurpose", "size": "Standard_D2s_v3" } }
         }],
         "place": [{ "workload": "app:billing/process:work", "on": "machine:primary" }],
+        "containers": [{
+            "id": "container:search",
+            "image": "busybox:1.37.0",
+            "env": {
+                "SOURCE": { "output": { "from": "app:shop/database:db", "field": "url" } },
+                "TOKEN": { "secret": { "name": "SEARCH_TOKEN" } },
+                "REGION": { "output": { "from": "app:shop/setting:region", "field": "value" } }
+            }
+        }],
         "ingress": { "machine": "machine:primary" },
         "routes": [{ "target": "app:shop/process:web" }]
     }]

@@ -1,9 +1,10 @@
-use core::{num::NonZero, pin::pin, time::Duration};
+use core::{iter, num::NonZero, pin::pin, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::{sync::Arc, sync::nonpoison::Mutex};
 
 use axum::{Router, body::Bytes, extract::State, routing::post};
 use futures::{StreamExt, TryStreamExt, future::join_all, stream};
+use itertools::Itertools;
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
 use proptest::collection::vec;
 use proptest::sample::{select, subsequence};
@@ -13,12 +14,12 @@ use sqlx_sqlite::{SqliteConnectOptions, SqliteConnection};
 use uuid::Uuid;
 use zirbana_faults::{abandoned, ran, wire::served};
 use zirbana_telemetry::{
-    Batch, OtlpExporter, Protocol, Signal, TelemetryStore,
+    Batch, OtlpExporter, Protocol, ServiceIdentity, Signal, TelemetryStore,
     export::Destination,
-    storage::{Query, Retention, StoreError},
+    storage::{BatchFilter, ErrorFilter, JournalEntry, Query, QueueQuery, Queues, Retention},
 };
 
-use crate::fixtures::{Failure, RECEIVERS, at, attributes, empty_store, line, logs, temporary_store};
+use crate::fixtures::{Failure, RECEIVERS, at, attributes, empty_store, everything, line, logs, temporary_store};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -29,9 +30,16 @@ fn note(text: &str) -> Batch { logs(&[], vec![line(NOW, text), line(NOW, "beside
 
 fn texts(batch: &Batch) -> Vec<String> { batch.log_records().filter_map(|(_, record)| record.body.as_ref()).map(|body| format!("{body:?}")).collect() }
 
+fn entry(position: &str, text: &str) -> JournalEntry { JournalEntry { position: Some(position.to_owned()), records: vec![(ServiceIdentity::default(), line(NOW, text))] } }
+
+fn incompressible(seed: u64, words: usize) -> String {
+    let states = iter::successors(Some(seed), |state| Some(state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)));
+    states.skip(1).take(words).format_with("", |state, out| out(&format_args!("{state:016x}"))).to_string()
+}
+
 async fn stored(store: &TelemetryStore) -> Result<Vec<Vec<String>>, Failure> {
-    let query = Query { since: Some(at(0)), until: Some(at(10 * NOW)), limit: NonZero::new(1_000), ..Query::default() };
-    Ok(store.batches(&query, at(10 * NOW)).await?.records.iter().rev().map(|held| texts(&held.batch)).collect())
+    let query = Query { until: Some(at(10 * NOW)), limit: NonZero::new(1_000), ..everything(BatchFilter::default()) };
+    Ok(store.read(&query, at(10 * NOW)).await?.records.iter().rev().map(|held| texts(&held.batch)).collect())
 }
 
 #[derive(Debug, Clone)]
@@ -67,24 +75,41 @@ fn expire(held: &mut Vec<BatchState>, now: u64) { held.retain(|batch| batch.rece
 #[tokio::test]
 async fn journal_progress_and_export_debt_follow_the_retained_batches() -> Result<(), Failure> {
     let (_folder, store) = temporary_store()?;
-    let batch = note("record");
-    let write = async |position: &str, second| store.record_checkpoint(&batch, at(second), &["collector"], "journal", position).await;
+    let write = async |position: &str, second| store.record_journal("journal", &[entry(position, "record")], at(second), &["collector"], |_| (ServiceIdentity::default(), line(NOW, "refused"))).await;
     write("first", NOW).await?;
-    let queue = async || store.exports(&Query::default(), at(NOW + 1)).await;
-    let bytes = queue().await?.records.first().ok_or("missing initial export queue")?.bytes;
+    let queue = async || store.read(&QueueQuery::default(), at(NOW + 1)).await.map(|Queues(queues)| queues);
+    let bytes = queue().await?.first().ok_or("missing initial export queue")?.bytes;
     let policy = |limit, backlog| [(Signal::Logs, Retention { age: Duration::from_secs(AGE), bytes: limit, backlog })];
     store.apply_retention(policy(None, NonZero::new(bytes)), at(NOW)).await?;
     write("second", NOW + 1).await?;
     write("second", NOW + 1).await?;
-    let entries = queue().await?;
-    let debt = entries.records.first().ok_or("missing retained export queue")?;
+    let queues = queue().await?;
+    let debt = queues.first().ok_or("missing retained export queue")?;
     assert_eq!((debt.bytes, debt.pending, debt.dropped, debt.oldest), (bytes, 1, 1, Some(at(NOW + 1))));
-    assert_eq!(stored(&store).await?, [texts(&batch), texts(&batch)]);
-    store.apply_retention(policy(NonZero::new(bytes - 1), None), at(NOW + 1)).await?;
-    core::assert_matches!(write("third", NOW + 2).await, Err(StoreError::Oversized { .. }));
-    assert_eq!(store.checkpoint("journal").await?.as_deref(), Some("second"));
-    assert_eq!(queue().await?.records.first().ok_or("missing final export queue")?.dropped, 2);
+    let record = texts(&logs(&[], vec![line(NOW, "record")]));
+    assert_eq!(stored(&store).await?, [record.clone(), record]);
+    store.apply_retention(policy(NonZero::new(1), None), at(NOW + 1)).await?;
+    write("third", NOW + 2).await?;
+    assert_eq!(store.position("journal").await?.as_deref(), Some("third"), "the journal moves on where not even the replacement fits");
+    assert_eq!(queue().await?.first().ok_or("missing final export queue")?.dropped, 2);
     core::assert_matches!(stored(&store).await?.as_slice(), []);
+    Ok(())
+}
+
+#[tokio::test]
+async fn entries_that_exceed_the_limit_together_are_stored_apart_and_one_alone_is_replaced() -> Result<(), Failure> {
+    let (_folder, store) = temporary_store()?;
+    store.apply_retention([(Signal::Logs, Retention { age: Duration::from_secs(AGE), bytes: NonZero::new(2_500), backlog: None })], at(NOW)).await?;
+    let [first, second, fourth, fifth] = [1, 2, 4, 5].map(|seed| incompressible(seed, 50));
+    let entries = [entry("1", &first), entry("2", &second), entry("3", &incompressible(3, 400)), entry("4", &fourth), entry("5", &fifth)];
+    let refused = |_: &_| (ServiceIdentity::default(), line(NOW, "refused"));
+    for read in [&entries[..4], &entries[1..]] {
+        store.record_journal("journal", read, at(NOW), &[], refused).await?;
+    }
+    assert_eq!(store.position("journal").await?.as_deref(), Some("5"));
+    let want = [vec![first, second], vec!["refused".to_owned()], vec![fourth], vec![fifth]];
+    let want = want.map(|lines| texts(&logs(&[], lines.iter().map(|text| line(NOW, text)).collect())));
+    assert_eq!(stored(&store).await?, want, "entries read again after a restart are stored once");
     Ok(())
 }
 
@@ -165,7 +190,7 @@ async fn cancelling_a_write_leaves_the_batch_whole_or_absent() -> Result<(), Fai
                 file.close().await?;
                 let is_indexed = abandoned(polls, stored(&TelemetryStore::new(&path))).await.is_some();
                 assert_eq!(stored(&next).await?, whole, "written and indexed again after {polls} polls");
-                let found = next.batches(&Query { contains: Some("second".to_owned()), since: Some(at(0)), ..Query::default() }, at(NOW)).await?;
+                let found = next.read(&everything(BatchFilter { contains: Some("second".to_owned()), ..BatchFilter::default() }), at(NOW)).await?;
                 assert_eq!(found.records.len(), 1, "words are found after {polls} polls");
                 assert!(polls > 3 || !(is_written && is_indexed), "nothing was stopped");
                 Ok(is_written && is_indexed)
@@ -188,9 +213,11 @@ async fn a_file_of_another_schema_is_read_whole_or_names_the_column_it_lacks() -
     store.record(&logs(&[], vec![thrown(NOW, "forgotten")]), at(NOW), None, &[]).await?;
     store.record(&logs(&[], vec![thrown(later, "written"), line(later, "beside it")]), at(later), None, &RECEIVERS).await?;
     let known = async |opened: &TelemetryStore| {
-        let query = Query { since: Some(at(0)), contains: Some("written".to_owned()), trace: Some("07".repeat(16)), ..Query::default() };
-        let named = opened.batches(&query, at(later)).await?.records.iter().map(|held| texts(&held.batch)).collect::<Vec<_>>();
-        let groups = opened.errors(&query, at(later)).await?.records.into_iter().map(|group| (group.exception.kind, group.first, group.last)).collect::<Vec<_>>();
+        let (trace, contains) = (Some(Uuid::from_bytes([7; 16])), Some("written".to_owned()));
+        let batches = Query::from(BatchFilter { trace, contains: contains.clone(), ..BatchFilter::default() });
+        let errors = Query::from(ErrorFilter { trace, contains, ..ErrorFilter::default() });
+        let named = opened.read(&batches, at(later)).await?.records.iter().map(|held| texts(&held.batch)).collect::<Vec<_>>();
+        let groups = opened.read(&errors, at(later)).await?.records.into_iter().map(|group| (group.exception.kind, group.first, group.last)).collect::<Vec<_>>();
         Ok::<_, Failure>((stored(opened).await?, named, groups))
     };
     let whole = known(&store).await?;
@@ -241,8 +268,8 @@ async fn a_file_of_another_schema_is_read_whole_or_names_the_column_it_lacks() -
 async fn concurrent_queries_complete_with_a_smaller_connection_pool() -> Result<(), Failure> {
     let (_folder, store) = temporary_store()?;
     store.record(&note("written"), at(NOW), None, &[]).await?;
-    let query = Query { contains: Some("written".to_owned()), ..Query::default() };
-    for page in join_all(core::iter::repeat_with(|| store.batches(&query, at(NOW))).take(32)).await {
+    let query = Query::from(BatchFilter { contains: Some("written".to_owned()), ..BatchFilter::default() });
+    for page in join_all(iter::repeat_with(|| store.read(&query, at(NOW))).take(32)).await {
         assert_eq!(page?.records.len(), 1);
     }
     Ok(())

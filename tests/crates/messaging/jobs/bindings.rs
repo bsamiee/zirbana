@@ -20,7 +20,6 @@ struct Exchange {
     faulted: Vec<Scenario>,
     asked: Vec<Scenario>,
     transactions: BTreeMap<String, Scenario>,
-    external: BTreeMap<String, Scenario>,
 }
 
 #[derive(Deserialize)]
@@ -37,7 +36,7 @@ struct Turn {
 impl Exchange {
     fn expand(&self, value: &Value) -> Value {
         match value {
-            Value::Object(fields) if fields.contains_key("failure") => self.failure.clone(),
+            Value::Object(fields) if fields.get("failure") == Some(&Value::Bool(true)) => self.failure.clone(),
             Value::Object(fields) => fields
                 .iter()
                 .map(|(name, field)| {
@@ -55,7 +54,7 @@ impl Exchange {
     }
 
     fn messages(&self, side: impl Fn(&Turn) -> &[Value]) -> Vec<Value> {
-        let scenarios = self.served.iter().chain(&self.faulted).chain(&self.asked).chain(self.transactions.values()).chain(self.external.values());
+        let scenarios = self.served.iter().chain(&self.faulted).chain(&self.asked).chain(self.transactions.values());
         let lines = scenarios.flat_map(|scenario| &scenario.turns).flat_map(side).filter(|line| !line.is_null()).map(|line| self.expand(line));
         lines.map(|line| if line.get("outcome").is_some() { json!({ "complete": line }) } else { line }).collect()
     }
@@ -89,6 +88,7 @@ fn message_paths(line: &Value, path: &str) -> BTreeSet<String> {
 #[case::without_time(r#""worker":{"timeout":"0s"}"#, "worker.timeout")]
 #[case::of_no_fixed_length(r#""worker":{"timeout":"1mo"}"#, "worker.timeout")]
 #[case::beyond_a_calendar(r#""worker":{"timeout":"366001d"}"#, "worker.timeout")]
+#[case::with_an_unknown_reference(r##""worker":{"message":{"$ref":"#/$defs/order"}}"##, "worker.message")]
 #[case::on_no_schedule(r#""worker":{"schedules":[{"cron":"0,,5 3 * * *"}]}"#, "worker.schedules[0].cron")]
 fn invalid_worker_options_report_the_field_path(#[case] setting: &str, #[case] field: &str) {
     let refused = decode::<WorkerOptions>(&format!(r#"{{"protocol":"any","source":{{"url":"postgres://db/media","name":"uploads"}},{setting}}}"#));
@@ -105,7 +105,7 @@ fn sdk_examples_cover_request_and_response_fields() -> Result<(), Box<dyn Error>
     let requests = exchange.messages(|turn| &turn.worker);
     let responses = exchange.messages(|turn| &turn.engine);
     requests.iter().try_for_each(|line| decode::<Request>(&line.to_string()).map(drop).map_err(|error| format!("{line}: {error}")))?;
-    for (messages, schema) in [(requests, schema_for!(Request).to_value()), (responses, schema_for!(Response).to_value())] {
+    for (messages, schema) in [(requests, schema_for!(Request).to_value()), (responses, schema_for!(Response<'_>).to_value())] {
         let declared = schema_paths(&schema, &schema, "");
         let examples = messages.iter().flat_map(|line| message_paths(line, "")).collect::<BTreeSet<_>>();
         let unknown = |path: &&String| !declared.iter().any(|field| field.starts_with(path.as_str()) || field.strip_suffix('*').is_some_and(|prefix| path.starts_with(prefix)));

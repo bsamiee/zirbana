@@ -1,21 +1,76 @@
+use core::error::Error;
+use core::net::Ipv4Addr;
 use core::{assert_matches, pin::pin};
-use std::{path::Path, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use http::Method;
+use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::nev;
 use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::time;
-use zirbana_docker::client::hosts::SYSTEM_SOCKET;
+use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::containers::temporary;
-use zirbana_docker::projects::{plan::Change, replacement::Member};
-use zirbana_docker::{Conflict, ConflictOwner, ContainerSpec, Docker, DockerError, Host, NotReady, Project};
+use zirbana_docker::containers::{is_running, relay::Relay, temporary};
+use zirbana_docker::projects::plan::{Change, Plan};
+use zirbana_docker::projects::replacement::Member;
+use zirbana_docker::{Conflict, ConflictOwner, ContainerSpec, Docker, DockerError, Host, Label, NotReady, Project};
+use zirbana_docker_tests::engine_socket;
 use zirbana_faults::{Fault, Line, wire};
 
-use crate::{ENDING, Outcome, PORT, at_each_write, cut, echoing, engine, planned, printing, project, refusal, remove_expired, removed, shown, with_settings};
+use super::{BOUND, ENDING, ORDERS, Outcome, PORT, at_each_write, cut, echoing, engine, planned, printing, project, refusal, remove_expired, removed, shown, with_settings};
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+struct Relayed {
+    engine: Docker,
+    project: Project,
+    listener: TcpListener,
+}
+
+impl Relayed {
+    async fn new() -> Outcome<Self> {
+        let relayed = Self { engine: engine()?, project: project("relay")?, listener: TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await? };
+        relayed.engine.ensure_network(&relayed.project.namespace, relayed.project.network()).await?;
+        Ok(relayed)
+    }
+
+    async fn open(&self) -> Outcome<Relay> {
+        let relay = self.engine.relay(&self.project, PORT, self.listener.local_addr()?).await?;
+        Ok(relay.answer_to("orders").await.map(|()| relay)?)
+    }
+
+    async fn container(&self) -> Outcome<Option<String>> {
+        let label = format!("{}={}", self.project.namespace.key(Label::Project), self.project);
+        let listed = self.engine.containers(HashMap::from([("label".to_owned(), vec![label])])).await?;
+        let ids = listed.into_iter().filter_map(|held| held.id);
+        Ok(ids.at_most_one().map_err(|several| format!("expected one relay, found {}", several.format(", ")))?)
+    }
+
+    async fn ask(&self) -> Outcome<Vec<u8>> {
+        let script = "until printf %s \"$1\" | nc orders \"$2\" | grep .; do sleep 0.1; done";
+        let command = ["sh", "-c", script, "sh", str::from_utf8(ORDERS)?, &PORT.to_string()].map(str::to_owned);
+        let client = temporary::Container::in_network(&self.engine, &self.project.namespace, self.project.network().name).await?;
+        let asked = client.scoped(async |helper| helper.run(command.into(), Limits { within: ENDING, .. }).await).await?;
+        Ok(asked.stdout.trim_ascii_end().to_vec())
+    }
+
+    async fn answer(&self) -> Outcome<Vec<u8>> {
+        let answering = async {
+            let (mut socket, _) = self.listener.accept().await?;
+            let mut order = [0; ORDERS.len()];
+            socket.read_exact(&mut order).await?;
+            socket.write_all(&order).await?;
+            Ok::<_, Box<dyn Error>>(())
+        };
+        let (asked, answered) = tokio::join!(self.ask(), answering);
+        answered.and(asked)
+    }
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -50,7 +105,7 @@ async fn readiness_timeouts_remove_helpers_even_during_creation() -> Outcome<()>
     let id = engine.converge(&spec).await.map_err(shown)?;
     let socket = home.path().join("probe");
     let attach = Arc::new(Line::new(Fault::Held, 0));
-    let _wire = wire::http(&socket, Path::new(SYSTEM_SOCKET), &attach, |method, uri| *method == Method::POST && uri.path().ends_with("/attach"))?;
+    let _wire = wire::http(&socket, engine_socket()?, &attach, |method, uri| *method == Method::POST && uri.path().ends_with("/attach"))?;
     let docker = Docker::connect(Host::socket(&socket))?;
     let probed = ContainerSpec { probe: Probe { check: Some(Check::Tcp(PORT)), within: ENDING, .. }, ..spec };
     let mut waiting = pin!(docker.wait_ready(&probed, &id));
@@ -77,6 +132,39 @@ async fn dropping_a_helper_removes_it_even_when_its_command_ignores_signals() ->
     let _command = printing(&engine, &id, "trap '' TERM INT HUP; echo; exec tail -f /dev/null").await?;
     drop(helper);
     removed(&engine, &id).await
+}
+
+#[tokio::test]
+async fn a_relay_outlasts_a_plan_of_its_project_and_the_loss_of_its_container() -> Outcome<()> {
+    let relayed = Relayed::new().await?;
+    let relay = relayed.open().await?;
+    let container = relayed.container().await?.ok_or("the relay has no container")?;
+    let observed = relayed.engine.observe_project(&relayed.project, BOUND).await.map_err(shown)?;
+    relayed.engine.apply_plan(&relayed.project, Plan::new(&relayed.project, &[], &[], &observed)?, BOUND).await.map_err(shown)?;
+    assert_eq!(relayed.container().await?.as_ref(), Some(&container), "a plan without containers leaves the relay alone");
+
+    relayed.engine.remove(&container).await?;
+    assert_eq!(relayed.answer().await?, ORDERS, "the relay starts again");
+    let container = relayed.container().await?.ok_or("the relay has no other container")?;
+    drop(relay);
+    removed(&relayed.engine, &container).await
+}
+
+#[tokio::test]
+async fn a_relay_stands_in_for_a_container_and_gives_its_name_back_when_it_is_ready() -> Outcome<()> {
+    let relayed = Relayed::new().await?;
+    let Relayed { engine, project, listener } = &relayed;
+    let named = json!({ "NetworkingConfig": { "EndpointsConfig": { (project.network().name): { "Aliases": ["orders"] } } } });
+    let id = engine.converge(&with_settings(echoing(project, "web"), named)?).await.map_err(shown)?;
+    let is_served = async || Ok::<_, Box<dyn Error>>(engine.container(&id).await?.as_ref().is_some_and(is_running));
+
+    let relay = engine.relay(project, PORT, listener.local_addr()?).await?;
+    relay.stand_in(&id).await?;
+    assert_eq!((relayed.answer().await?.as_slice(), is_served().await?), (ORDERS, false), "the socket answers in place of {id}");
+
+    relay.step_back(&id).await?;
+    assert_eq!((relayed.ask().await?.as_slice(), is_served().await?, relayed.container().await?), (ORDERS, true, Some(id)), "the container answers again, alone");
+    Ok(())
 }
 
 #[tokio::test]

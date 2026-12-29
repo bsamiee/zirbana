@@ -13,9 +13,10 @@
       and (not rolsuper or pg_has_role(r.oid, 'USAGE'))
       and (r.oid = 10 or exists (select from pg_shdepend where refclassid = 'pg_authid'::regclass and refobjid = r.oid and deptype = 'o' and dbid = t.database))
 ), leaving(oid, role, name, is_superuser) as (
-    select * from former where $5 = 'adopted' and role <> all($3 || array[$1, $2])
+    select * from former where $5 = 'adopted' and role <> all($3 || array[$1, $2, $6])
 ), roles(part, oid, name) as (
-    select part, oid, quote_ident(rolname) from (values ('writer', $1), ('reader', $2)) given(part, role) join pg_roles on rolname::text = role
+    select part, oid, quote_ident(rolname) from (values ('writer', $1), ('reader', $2), ('editor', $6)) given(part, role) join pg_roles on rolname::text = role
+    cross join lateral shobj_description(oid, 'pg_authid') mark where part <> 'editor' or case when mark is json object then mark::jsonb ->> 'owner' end = $7
     union all select 'none', 0, 'PUBLIC' where $5 <> 'access'
     union all select 'none', oid, name from leaving
 ), allowed(category, type, kind, writer, reader) as (values
@@ -62,7 +63,7 @@
     from target t cross join allowed cross join schemas s left join pg_default_acl d on defaclrole = t.owner and defaclobjtype = type and defaclnamespace = s.oid
     where category in ('schema', 'table', 'sequence', 'routine') and (s.name is null or d.oid is not null) and $5 <> 'access'
 ), wanted(id, role, name, privileges, is_exact) as (
-    select id, r.oid, name, case when scope <> 'granted' or part = 'none' then '{}' when part = 'writer' then writer else reader end, $5 <> 'access'
+    select id, r.oid, name, case when scope <> 'granted' or part = 'none' then '{}' when part = 'reader' then reader else writer end, $5 <> 'access'
     from acls join allowed using (category) cross join roles r where part <> 'writer' or scope <> 'reserved'
 ), other_changes(rank, classid, holder, step, statement) as (
     select 0, 0::oid, oid, 0, format('GRANT %s TO %I WITH SET TRUE, INHERIT TRUE', name, current_user) from former where not (pg_has_role(oid, 'SET') and pg_has_role(oid, 'USAGE'))
@@ -105,4 +106,10 @@
     union all
     select 5, 0, r.oid, 2, format('ALTER ROLE %s IN DATABASE %I SET default_transaction_read_only = on', name, current_database()) from roles r cross join target t
     where part = 'reader' and not exists (select from pg_db_role_setting where setdatabase = t.database and setrole = r.oid and 'default_transaction_read_only=on' = any(setconfig))
+    union all
+    select 5, 0, r.oid, 2, format('ALTER ROLE %s IN DATABASE %I %s', name, current_database(), coalesce('SET temp_file_limit = ' || quote_literal(of_writer), 'RESET temp_file_limit'))
+    from roles r cross join target t cross join lateral (
+        select max(option_value) filter (where setrole = t.writer), max(option_value) filter (where setrole = r.oid)
+        from pg_db_role_setting cross join pg_options_to_table(setconfig) where setdatabase = t.database and option_name = 'temp_file_limit'
+    ) limits(of_writer, of_editor) where part = 'editor' and of_writer is distinct from of_editor
 )

@@ -1,4 +1,4 @@
-use core::ops::Range;
+use core::ops::{ControlFlow, Range};
 
 use async_trait::async_trait;
 use futures::{StreamExt, future::join, stream};
@@ -13,7 +13,7 @@ use jiff::{Timestamp, ToSpan, civil::Date};
 use serde::Deserialize;
 use zirbana_accounts::google::Project;
 use zirbana_accounts::http::{pages, parse};
-use zirbana_accounts::{Owner, Provider, ProviderError};
+use zirbana_accounts::{Deadline, Owner, Pending, Provider, ProviderError, STEP_LIMIT};
 
 use super::{Billing, Charge, ProjectBilling, Statement};
 
@@ -47,21 +47,37 @@ impl Billing for Export {
             let table = table.as_deref().ok_or_else(|| Provider::Google.refuse("the billing export", "name its BigQuery table to read charges"))?;
             let jobs = project.client.open(JobService::builder()).await?;
             let failed = ProviderError::sdk(Provider::Google, "query the billing export");
-            let request = QueryRequest::new().set_query(query(&project.id, table, &period)).set_use_legacy_sql(false);
+            let limit = i64::try_from(STEP_LIMIT.as_millis()).unwrap_or(i64::MAX);
+            let request = QueryRequest::new().set_query(query(&project.id, table, &period)).set_use_legacy_sql(false).set_job_timeout_ms(limit);
             let response = jobs.query().set_project_id(&project.id).set_query_request(request).send().await.map_err(&failed)?;
-            let more = response.job_complete != Some(true) || !response.page_token.is_empty();
-            let remaining = pages(Provider::Google, (0_u64, response.page_token), async |(polls, token)| {
+            let read = async |token: &str| {
                 let job = response.job_reference.as_ref().ok_or_else(|| ProviderError::incomplete(Provider::Google, "the query of the billing export"))?;
                 let results = jobs.get_query_results().set_project_id(&job.project_id).set_job_id(&job.job_id).set_location(job.location.as_deref().unwrap_or(&response.location));
-                let answer = results.set_page_token(&token).send().await.map_err(&failed)?;
-                let next = match answer.job_complete {
-                    Some(true) => Ok((!answer.page_token.is_empty()).then_some((polls, answer.page_token))),
-                    Some(false) => Ok(Some((polls + 1, token))),
+                results.set_page_token(token).send().await.map_err(&failed)
+            };
+            let unfinished = || {
+                let reason = format!("BigQuery was still running the query after {} minutes. A shorter period reads less of the export", STEP_LIMIT.as_secs() / 60);
+                ProviderError::sdk(Provider::Google, "query the billing export")(reason)
+            };
+            let observe = async || {
+                let answer = read("").await?;
+                match answer.job_complete {
+                    Some(true) => Ok(ControlFlow::Break((answer.rows, answer.errors, answer.page_token))),
+                    Some(false) => Ok(ControlFlow::Continue(Pending { reason: unfinished(), after: None })),
                     None => Err(ProviderError::incomplete(Provider::Google, "the billing query status")),
-                };
-                Ok((entries(answer.rows, answer.errors), next))
+                }
+            };
+            let (rows, errors, token) = match response.job_complete {
+                Some(true) => (response.rows, response.errors, response.page_token),
+                _ => Deadline::after(STEP_LIMIT).poll(observe, |last| last.unwrap_or_else(unfinished)).await?,
+            };
+            let following = (!token.is_empty()).then(|| {
+                pages(Provider::Google, token, async |page: String| {
+                    let answer = read(&page).await?;
+                    Ok((entries(answer.rows, answer.errors), Ok(Some(answer.page_token).filter(|next| !next.is_empty()))))
+                })
             });
-            let rows = stream::iter(entries(response.rows, response.errors)).chain(stream::iter(more.then_some(remaining)).flatten().map(Result::flatten));
+            let rows = stream::iter(entries(rows, errors)).chain(stream::iter(following).flatten().map(Result::flatten));
             Ok::<_, ProviderError>(rows.collect::<Vec<_>>().await)
         };
         let (billing, charges) = Box::pin(join(billing, export)).await;

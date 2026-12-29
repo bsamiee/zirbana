@@ -2,7 +2,7 @@ use core::mem::DropGuard;
 use std::error::Report;
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::{Arc, Once, Weak};
 use std::{panic::update_hook, sync::nonpoison::Mutex};
 
@@ -12,7 +12,7 @@ use rustix::process::{Signal, getpgrp};
 use rustix::termios::{OptionalActions, SpecialCodeIndex, Termios, Winsize, isatty, tcgetattr, tcgetpgrp, tcgetwinsize, tcsetattr};
 use tokio::signal::unix::SignalKind;
 
-use crate::process::listen;
+use crate::signals::listen;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -70,7 +70,7 @@ impl Terminal {
         static INSTALLED: Once = Once::new();
         let install = || {
             update_hook(|print, panic| {
-                drop(RAW_TERMINALS.try_lock().map(|held| held.iter().rev().filter_map(Weak::upgrade).for_each(|terminal| drop(terminal.reset()))));
+                drop(RAW_TERMINALS.try_lock().map(|terminals| terminals.iter().rev().filter_map(Weak::upgrade).for_each(|terminal| drop(terminal.reset()))));
                 print(panic);
             });
         };
@@ -109,10 +109,14 @@ impl Terminal {
         retry_on_intr(set).map_err(during("set terminal mode"))
     }
 
-    fn foreground(&self) -> Option<&File> {
+    pub(crate) fn foreground(&self) -> Option<&File> {
         let active = tcgetpgrp(&self.fd).map_or_else(|error| matches!(error, Errno::NOTTY | Errno::OPNOTSUPP), |group| group == getpgrp());
         active.then_some(&self.fd)
     }
+}
+
+impl AsFd for Terminal {
+    fn as_fd(&self) -> BorrowedFd<'_> { self.fd.as_fd() }
 }
 
 #[derive(Debug)]

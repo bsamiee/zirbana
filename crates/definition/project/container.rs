@@ -1,19 +1,21 @@
 use core::{num::NonZero, str::FromStr};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_with::{DeserializeFromStr, SerializeDisplay};
+use serde_with::{DeserializeFromStr, FromInto, SerializeDisplay, SetPreventDuplicates};
 use zirbana_service_manager::supervision::Logs;
 
 use crate::errors::{InvalidValue, Refusal, Site};
+use crate::file::{ContentOrFile, FilePath, ProgramFile};
 use crate::names::{ContainerVariable, Name};
+use crate::program::Assignment;
 use crate::quantities::{Cpus, Duration, Size};
-use crate::reference::{Id, Kind, Origin, ResourceOptions, Segment};
-use crate::schema::{builder, record};
-use crate::values::ProgramValue;
+use crate::reference::{Address, Id, Kind, Origin, ResourceOptions, Segment};
+use crate::schema::{Annotation, builder, record};
+use crate::values::Expression;
 use crate::volume::MountPath;
 use crate::{app::process::Lifecycle, app::source::parse_image_reference, decoding::variables};
 
@@ -36,12 +38,22 @@ pub struct Container<K = Lifecycle, O = (), I = ImageReference> {
     #[schemars(description = "CPUs requested and limited for this container. Omit for no limit.")]
     #[serde(default)]
     pub cpus: Option<Cpus> = None,
+    #[schemars(description = "Processes, containers and daemons that must be ready before this one starts. An app stands for its only process.")]
+    #[schemars(transform = Annotation::Reference(vec!["process", "container", "daemon"]))]
+    #[serde_as(as = "SetPreventDuplicates<_>")]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub after: BTreeSet<Address> = BTreeSet::new(),
     #[schemars(description = "Named volumes by absolute path in the container.")]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mounts: BTreeMap<MountPath, Id<{ Kind::Volume }>> = BTreeMap::new(),
     #[schemars(description = "Environment variables passed to the container.")]
     #[serde(default, deserialize_with = "variables")]
-    pub env: BTreeMap<ContainerVariable, ProgramValue> = BTreeMap::new(),
+    pub env: BTreeMap<ContainerVariable, Expression> = BTreeMap::new(),
+    #[schemars(description = "Files for the container, by absolute path. State the contents alone, or beside an owner and a mode.")]
+    #[schemars(with = "BTreeMap<FilePath, ContentOrFile>")]
+    #[serde_as(deserialize_as = "BTreeMap<_, FromInto<ContentOrFile>>")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub files: BTreeMap<FilePath, ProgramFile> = BTreeMap::new(),
     #[schemars(description = "Container removal policy. Defaults to `stable`.")]
     #[serde(default)]
     pub lifetime: Lifetime = Lifetime::Stable,
@@ -85,10 +97,12 @@ impl Container {
     #[must_use]
     pub fn new(id: Id<{ Kind::Container }>, image: ImageReference) -> Self { Self { id, image, keep: Lifecycle::default(), logs: Logs::default(), on: (), .. } }
 
+    pub(crate) fn assignments(&self, at: &Site) -> impl Iterator<Item = Assignment<'_>> + use<'_> { Assignment::all(at, &self.env, &self.files) }
+
     pub(crate) fn check(&self, at: &Site) -> impl Iterator<Item = Refusal> + use<> {
         let manual = self.run == Run::Manual;
         let expiry = (manual && self.lifetime != Lifetime::Stable).then(|| at.key("lifetime").refuse(format!("`{}` ends when the command exits or its timeout expires", self.id)));
-        self.keep.faults(at, manual, self.port, self.timeout).chain(expiry)
+        self.keep.faults(at, manual, self.port, self.timeout).chain(expiry).chain(crate::file::check(self.assignments(at), &self.mounts))
     }
 }
 

@@ -2,7 +2,24 @@
 
 Publish whole operations, with the choices, results and recovery a caller needs. Show one in the package README, from installation to completion.
 
-## [01]-[INPUTS]
+## [01]-[CALLERS]
+
+Start from the path a caller imports. Follow each input back to its source and each result forward to the decision the caller makes with it.
+
+| [INDEX] | [CALLER_NEEDS]    | [EXPOSE]                                    | [KEEP_PRIVATE]                        |
+| :-----: | :---------------- | :------------------------------------------ | :------------------------------------ |
+|  [01]   | Choose a resource | Discovery, identity and capabilities        | Registry, cache and platform lookup   |
+|  [02]   | Create a value    | Constructor or factory with valid inputs    | Storage and derived fields            |
+|  [03]   | Select behavior   | Policy, independent options and units       | Branches that implement each choice   |
+|  [04]   | Use a result      | Operations, projections and cases           | Intermediate representations          |
+|  [05]   | Recover           | Distinct failures and the data each carries | Translation of provider errors        |
+|  [06]   | Finish work       | Completion, cancellation and transfer       | Locks, callbacks and order of release |
+
+- Read what sibling modules do with privileged access. When they combine private steps for work a caller needs, publish that operation and keep its steps private
+- Judge a public name by what a program outside this repository needs. A step of another operation is private
+- Give operations that differ by one input a single name with that parameter. Functions sharing a first argument are missing methods of its type
+
+## [02]-[INPUTS]
 
 - Let callers construct the values they choose. Return an ID a provider issues from discovery or creation, with its account or host
 - Put an operation on the value that owns its state. Use a free function for a calculation across independent inputs
@@ -12,7 +29,7 @@ Publish whole operations, with the choices, results and recovery a caller needs.
 - Take deadlines and concurrency from the caller, within the limits of the provider. State a default where its meaning is defined
 - Decode text at the boundary. Keep IDs, units and status typed through planning and execution. Render them at the output boundary
 
-## [02]-[OUTCOMES]
+## [03]-[OUTCOMES]
 
 - Keep absence apart from a failed read. [`existing`](../../crates/hosts/filesystem/lib.rs) maps `NotFound` and `NotADirectory` to `None`
 - Keep an unknown capacity or price apart from zero, as `Hardware::memory_bytes` does with `None`
@@ -23,7 +40,7 @@ Publish whole operations, with the choices, results and recovery a caller needs.
 - Report all faults of a definition together, with source positions. Elsewhere, return the first failure and keep the completed results
 - When a caller can continue, attach each failure to the identity of its item. End the sequence with a failure when its producer stops
 
-## [03]-[OWNERSHIP]
+## [04]-[OWNERSHIP]
 
 - Give connections, leases, listeners, child processes and tasks an owner with an explicit lifetime. A dropped `JoinHandle` detaches its task
 - Put cancellation and completion on that owner. State what continues after cancellation, as blocking work does, and how to collect its outcome
@@ -32,7 +49,7 @@ Publish whole operations, with the choices, results and recovery a caller needs.
 
 [`Forward::close`](../../crates/hosts/ssh/forwarding.rs) consumes the SSH forwarding handle, requests cancellation and awaits the serving task. Dropping the handle requests cancellation alone. Only `close` returns the outcome of the task.
 
-## [04]-[DISTRIBUTIONS]
+## [05]-[DISTRIBUTIONS]
 
 Rust types own the document schema, the text of the builders and the worker protocol. `cargo xtask generate` writes them into the SDKs.
 

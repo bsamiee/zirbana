@@ -2,13 +2,19 @@ use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
 use core::{assert_matches, pin::pin, slice};
+use std::collections::BTreeSet;
 
 use futures::StreamExt;
+use nonempty_collections::nev;
+use rstest::rstest;
 use tokio::time::timeout;
 use zirbana_machine::Machine;
+use zirbana_machine::commands::Privilege;
 use zirbana_service_manager::plan::Action;
 use zirbana_service_manager::supervision::{Check, Period, Restart, Scope, Signal, Stop};
-use zirbana_service_manager::{Control, Folders, LogEntry, LogStart, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, Severity, Timing};
+use zirbana_service_manager::{
+    Control, Folders, LogEntry, LogItem, LogQuery, LogSource, LogStart, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, Severity, Timing,
+};
 use zirbana_ssh_tests::Container;
 use zirbana_terminal::process::ExitStatus;
 
@@ -29,14 +35,35 @@ async fn a_service_is_stopped_signalled_and_read_by_name() -> Result<(), Box<dyn
     let (_container, client) = Container::start().await?;
     let services = manager(Machine::from(client)).await?;
     let script = "trap 'echo hangup' HUP; printf '%05000d\\n' 0; echo '<4>started'; while :; do sleep 0.1; done";
-    let web = Service { program: "/bin/sh".to_owned(), arguments: vec!["-c".to_owned(), script.to_owned()], ..sleeper("web", Scope::System, "") };
-    services.reconcile(PREFIX, slice::from_ref(&web), PARALLEL).await.map_err(first)?;
-    let mut lines = services.logs(&web.id, &LogStart::Last(10), true).await?;
+    let [web, agent] = [("web", Scope::System), ("agent", Scope::User)].map(|(name, scope)| Service {
+        program: "/bin/sh".to_owned(),
+        arguments: vec!["-c".to_owned(), script.to_owned()],
+        ..sleeper(name, scope, "")
+    });
+    services.reconcile(PREFIX, &[web.clone(), agent.clone()], PARALLEL).await.map_err(first)?;
+    let both = LogSource::Services { ids: nev![web.id.clone(), agent.id.clone()], login: Some("trial".to_owned()) };
+    let query = LogQuery { source: both, fields: ["_COMM".to_owned()].into(), start: LogStart::Last(20), follow: true };
+    let mut written = services.logs(&query).await?;
+    let announced = async {
+        let mut writers = BTreeSet::new();
+        while writers.len() < 2 {
+            if let LogItem::Entry(LogEntry { message, service, fields, .. }) = written.next().await.ok_or("the journal ended")??
+                && message == "started"
+                && fields.get("_COMM").is_some_and(|command| command == "sh")
+            {
+                writers.extend(service);
+            }
+        }
+        Ok::<_, Box<dyn Error>>(writers)
+    };
+    assert_eq!(timeout(Duration::from_secs(10), announced).await??, BTreeSet::from([web.id.clone(), agent.id]), "each entry names its service");
+    let mut items = services.logs(&LogQuery { source: web.id.clone().into(), start: LogStart::Last(10), follow: true, .. }).await?;
     let mut seen = async |message: &str| {
         loop {
-            let entry = lines.next().await.ok_or("the journal ended")??;
-            if entry.message == message {
-                break Ok::<_, Box<dyn Error>>(entry);
+            match items.next().await.ok_or("the journal ended")?? {
+                LogItem::Entry(entry) if entry.message == message => break Ok::<_, Box<dyn Error>>(entry),
+                LogItem::Entry(_) => (),
+                unexpected => break Err(format!("{unexpected:?}").into()),
             }
         }
     };
@@ -45,6 +72,18 @@ async fn a_service_is_stopped_signalled_and_read_by_name() -> Result<(), Box<dyn
     assert_matches!(started, LogEntry { at: Some(_), severity: Some(Severity::Warning), pid: Some(_), .. });
     services.control(&web.id, Control::Signal(Signal::Hup)).await?;
     timeout(Duration::from_secs(10), seen("hangup")).await??;
+    let unit = format!("{}.service", web.id.name);
+    let shown = async |property: &str| {
+        let shown = services.machine.exec(["systemctl", "show", "--value", "--property", property, &unit], &[], Privilege::User).await?;
+        Ok::<_, Box<dyn Error>>(str::from_utf8(&shown)?.trim_end().to_owned())
+    };
+    services.control(&web.id, Control::Freeze).await?;
+    let group = format!("/sys/fs/cgroup{}/cgroup.procs", shown("ControlGroup").await?);
+    let halted = services.machine.exec(["cat", &group], &[], Privilege::User).await?;
+    let halted = str::from_utf8(&halted)?.lines().map(str::parse).collect::<Result<BTreeSet<u32>, _>>()?;
+    assert_eq!((shown("FreezerState").await?.as_str(), services.processes(&web.id).await?), ("frozen", halted));
+    services.control(&web.id, Control::Thaw).await?;
+    assert_eq!(shown("FreezerState").await?, "running");
     let process = async || services.status(Scope::System, &web.id.name).await.map(|status| status.unwrap_or_default().process);
     let running = process().await?;
     services.control(&web.id, Control::Restart).await?;
@@ -149,12 +188,34 @@ async fn a_run_missed_while_the_machine_was_off_starts_with_its_timer_and_ends_a
     assert_eq!(process().await?, ProcessState::NotLoaded, "nothing was missed yet");
     container.exec(&["sh", "-c", MISSED, "sh", &format!("{}.timer", export.id.name)])?;
     let ended = async {
-        while !matches!(process().await?, ProcessState::Ended(_)) {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        process().await
+        while !matches!(process().await?, ProcessState::Running { .. }) {}
+        services.wait_until_ended(&export.id).await
     };
-    assert_eq!(timeout(Duration::from_secs(20), ended).await??, ProcessState::Ended(ExitStatus::Signalled(9)));
+    assert_eq!(timeout(Duration::from_secs(20), ended).await??.process, ProcessState::Ended(ExitStatus::Signalled(9)));
+    Ok(())
+}
+
+#[rstest]
+#[case::before_its_command("ExecStartPre", "step\nrun")]
+#[case::after_its_command("ExecStop", "run\nstep")]
+#[tokio::test]
+async fn a_run_has_ended_once_its_unit_is_done_with_what_belongs_to_it(#[case] setting: &str, #[case] steps: &str) -> Result<(), Box<dyn Error>> {
+    const STEPS: &str = "/tmp/steps";
+    const BEGIN: &str = r#"mkdir "$1.d" && printf %s "$2" > "$1.d/slow.conf" && systemctl daemon-reload && systemctl start --no-block "${1##*/}""#;
+    let (container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    let export = Service {
+        program: "/bin/sh".to_owned(),
+        arguments: vec!["-c".to_owned(), format!("echo run >> {STEPS}")],
+        restart: Restart::Never,
+        schedule: Some(HOURLY),
+        ..sleeper("export", Scope::System, "")
+    };
+    services.reconcile(PREFIX, slice::from_ref(&export), PARALLEL).await.map_err(first)?;
+    let slow = format!("[Service]\n{setting}=/bin/sh -c 'sleep 2; echo step >> {STEPS}'\n");
+    container.exec(&["sh", "-c", BEGIN, "sh", "/etc/systemd/system/example.export.service", &slow])?;
+    timeout(Duration::from_secs(20), services.wait_until_ended(&export.id)).await??;
+    assert_eq!(container.exec(&["cat", STEPS])?, steps);
     Ok(())
 }
 
@@ -177,5 +238,40 @@ async fn a_schedule_and_a_service_take_over_a_name_from_each_other() -> Result<(
         let held = status().await?;
         assert_eq!((held.enabled, held.is_active()), (Some(enabled), is_active), "{action:?} reaches the schedule");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_service_removes_itself_at_the_first_start_without_the_path_it_depends_on() -> Result<(), Box<dyn Error>> {
+    const ANCHOR: &str = "/tmp/anchor";
+    let (container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    container.exec(&["touch", ANCHOR])?;
+    let export = Service {
+        program: "/usr/bin/touch".to_owned(),
+        arguments: vec!["/tmp/exported".to_owned()],
+        environment: [("REGION".to_owned(), "west".to_owned())].into(),
+        restart: Restart::Never,
+        schedule: Some(HOURLY),
+        while_exists: Some(ANCHOR.into()),
+        ..sleeper("export", Scope::System, "")
+    };
+    services.reconcile(PREFIX, slice::from_ref(&export), PARALLEL).await.map_err(first)?;
+    services.control(&export.id, Control::Start).await?;
+    container.exec(&["rm", "/tmp/exported", ANCHOR])?;
+    let observed = services.observe(PREFIX, slice::from_ref(&export)).await.map_err(first)?;
+    assert_eq!(actions(&services.plan(PREFIX, slice::from_ref(&export), &observed).map_err(first)?), [Action::Unchanged], "it stays until it starts again");
+
+    drop(services.control(&export.id, Control::Start).await);
+    let left = async {
+        loop {
+            let remains = services.observe(PREFIX, &[]).await.map_err(first)?;
+            if remains.services.is_empty() && remains.files.keys().all(|path| path.extension().is_some_and(|kind| kind == "lock")) {
+                break Ok::<_, ServiceError>(());
+            }
+        }
+    };
+    timeout(Duration::from_secs(10), left).await??;
+    assert!(container.exec(&["test", "-e", "/tmp/exported"]).is_err(), "the program does not run without its path");
     Ok(())
 }

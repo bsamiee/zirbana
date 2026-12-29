@@ -1,0 +1,85 @@
+# [ZIRBANA_DECLARATIONS]
+
+`zirbana-declarations` declares a backend in one Rust file, `backend.rs`: its apps, the databases, queues and buckets they use, and the environments that run them. [Zirbana](https://github.com/bsamiee/zirbana) starts that backend on a laptop and deploys it to Linux machines. The apps themselves can be written in any language, and none of them depends on this crate.
+
+| [INDEX] | [CRATE_FOR_PROGRAMS]             | [USE]                                              |
+| :-----: | :------------------------------- | :------------------------------------------------- |
+|  [01]   | [`zirbana-resources`][resources] | Typed connections in an app                        |
+|  [02]   | [`zirbana-jobs`][jobs]           | Jobs sent in the app's transactions, and handled   |
+|  [03]   | [`zirbana-fixtures`][fixtures]   | Services leased for a test                         |
+|  [04]   | [`zirbana`][zirbana]             | Reading, checking and changing a finished document |
+
+[resources]: https://github.com/bsamiee/zirbana/blob/main/crates/definition/resources/README.md
+[jobs]: https://github.com/bsamiee/zirbana/blob/main/crates/messaging/jobs/README.md
+[fixtures]: https://github.com/bsamiee/zirbana/blob/main/crates/definition/fixtures/README.md
+[zirbana]: https://github.com/bsamiee/zirbana/blob/main/crates/definition/project/README.md
+
+Install [rustup](https://rustup.rs). The file needs no package around it: the engine runs it with `cargo -Zscript` and the nightly toolchain it was built with, which rustup downloads on the first run. A Cargo from elsewhere has to be a nightly one. Until the crate is public, take it from the [installation bundle](https://github.com/bsamiee/zirbana/blob/main/README.md#01-start). The engine reads this variable and passes the folder to Cargo.
+
+```sh
+export ZIRBANA_DEFINITION_CRATE="$bundle/rust"
+```
+
+## [01]-[DECLARE]
+
+Put `backend.rs` at the root of the project. Replace `<version>` with the version of your bundle. [`zirbana init`](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#031-initialization) writes one for apps it finds.
+
+```rust
+---
+[package]
+edition = "2024"
+
+[dependencies]
+zirbana-declarations = "<version>"
+---
+
+use zirbana_declarations::{Backend, Process, app, backend, environment, join, local, machine, postgres, route, rust, setting, ssh};
+
+fn main() -> Backend {
+    let db = postgres().structure("./sql").queries("./queries").extensions(["pg_trgm"]);
+    let title = setting("Guestbook");
+    let api = app("api", rust("./api").bin("api"))
+        .resource("db", &db)
+        .setting("title", &title)
+        .env("DATABASE_URL", db.pool_url())
+        .env("LABEL", join!(&title, " on ", db.host(), ":", db.port()))
+        .process("web", Process::new().port(8080));
+    let web = machine("web", ssh().host("203.0.113.7"));
+
+    backend("guestbook")
+        .environments([environment("production").machines([&web]).routes([route(api.select("web"))])])
+        .apps([api])
+        .local(local())
+}
+```
+
+Run the commands of the engine in that folder.
+
+```sh
+zirbana up
+zirbana plan production
+```
+
+- Functions take what identifies a declaration. Everything else is a method, and the engine names each required one you left out
+- Methods of a list add to it, so call them once per type of entry. Those of a map take a key and a value, as `resource` and `env` do
+- Handles come back from functions. Pass them on by reference, or read their outputs, such as `db.pool_url()`
+- Outputs with the name of an option end in `_output`, as `port_output` of a container
+- `join!` keeps outputs until the program runs. `format!` takes plain values alone
+- `api.select(&db)`, `api.select(&title)` and `api.select("web")` take a part of one app: a request, a setting or a process. Needed where more than one app holds the same declaration
+- `json` and `toml` write data as text: `json(tree!({ "hosts": [db.host(), "localhost"], "retries": 3 }))`
+- Records such as `Process` also take plain JSON, as in `queue().message(json!({ "type": "string" }))`
+- Suppliers have modules of their own, as in `cloudflare::r2("state")`
+
+`main` returns the backend, and the program writes the document into the folder in its first argument. Without one it prints the document, which any command takes with [`--definition -`](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#011-compiled_definitions).
+
+## [02]-[SEVERAL_FILES]
+
+Declare modules with `mod`, as in any program. `mod parts;` reads `parts.rs` beside `backend.rs`. Errors name the file and line of the function call.
+
+## [03]-[CARGO]
+
+- Definitions can depend on other crates. Name them under `[dependencies]` at the top of the file
+- Cargo keeps their versions in `.zirbana/Cargo.lock`. Commit that file
+- The file is a workspace of its own, also inside another one. It shares no dependencies or profiles with it
+- Settings in `.cargo/config.toml` of the folder apply to it
+- Cargo builds it for the computer that runs the command, whatever target those settings name

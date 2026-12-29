@@ -1,25 +1,28 @@
 use core::{fmt, num::NonZero};
-use std::{collections::BTreeMap, error::Report};
+use std::collections::{BTreeMap, BTreeSet};
+use std::{error::Report, sync::Arc};
 
+use async_trait::async_trait;
 use itertools::Itertools;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-#[cfg(any(feature = "aws-prices", feature = "azure", feature = "digitalocean", feature = "google"))]
-use zirbana_accounts::Provider;
-use zirbana_accounts::ProviderError;
+use zirbana_accounts::{Provider, ProviderError};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 #[cfg(feature = "aws-prices")]
-pub mod aws;
+mod aws;
 #[cfg(feature = "azure")]
 pub mod azure;
 #[cfg(feature = "digitalocean")]
-pub mod digitalocean;
+mod digitalocean;
 #[cfg(feature = "google")]
 pub mod google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [PRICES]
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -60,8 +63,7 @@ impl Price {
         Some(Self { amount: total(self.amount)?, measure: Measure::Item, first_amount, ..self })
     }
 
-    #[cfg(any(feature = "aws-prices", feature = "azure", feature = "digitalocean", feature = "google"))]
-    fn from_rate(provider: Provider, product: String, (amount, currency): (Decimal, String), unit: &str, limits: &str) -> Result<Self, ProviderError> {
+    pub fn from_rate(provider: Provider, gigabyte: Measure, product: String, (amount, currency): (Decimal, String), unit: &str, limits: &str) -> Result<Self, ProviderError> {
         let normalized = unit.to_ascii_lowercase();
         let mut parts = normalized.rsplit(|letter: char| !letter.is_ascii_alphanumeric()).filter(|word| !matches!(*word, "" | "1" | "item" | "per"));
         let period = match parts.next() {
@@ -71,10 +73,11 @@ impl Price {
             Some("mo" | "month" | "months") => Some(Period::Month),
             _ => None,
         };
-        let measure = match (parts.next(), parts.next(), provider) {
-            (None, None, _) => Some(Measure::Item),
-            (Some("gib" | "giby"), None, _) | (Some("gb"), None, Provider::Aws) => Some(Measure::Gibibyte),
-            (Some("gby"), None, _) | (Some("gb"), None, Provider::Digitalocean) => Some(Measure::Gigabyte),
+        let measure = match (parts.next(), parts.next()) {
+            (None, None) => Some(Measure::Item),
+            (Some("gib" | "giby"), None) => Some(Measure::Gibibyte),
+            (Some("gby"), None) => Some(Measure::Gigabyte),
+            (Some("gb"), None) => Some(gigabyte),
             _ => None,
         };
         let unsupported =
@@ -144,30 +147,92 @@ pub enum Charge {
     Prepaid,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+pub struct Estimate {
+    pub prices: Vec<Price>,
+    #[serde(rename = "priceWarnings", skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl Estimate {
+    #[must_use]
+    pub fn new(subject: &str, list: &Result<Arc<[Product]>, ProviderError>, sells: impl Fn(&Product) -> bool) -> Self {
+        list.as_ref().map_or_else(Self::unknown, |products| Self::of(subject, products.iter().filter(|product| sells(product))))
+    }
+
+    #[must_use]
+    pub fn of<'list>(subject: &str, products: impl IntoIterator<Item = &'list Product>) -> Self {
+        let rates = products.into_iter().flat_map(|product| &product.rates).map(|rate| rate.as_ref().cloned());
+        let (prices, unreadable): (Vec<_>, Vec<_>) = rates.partition_result();
+        let missing = (prices.is_empty() && unreadable.is_empty()).then(|| format!("The price list names no price for {subject}"));
+        Self { prices, warnings: unreadable.into_iter().map(|rate| Report::new(rate).to_string()).chain(missing).collect() }
+    }
+
+    #[must_use]
+    pub fn unknown(reason: &ProviderError) -> Self { Self::default().warn([Report::new(reason).to_string()]) }
+
+    #[must_use]
+    pub fn of_bytes(self, bytes: NonZero<u64>) -> Self { Self { prices: self.prices.into_iter().filter_map(|price| price.of_bytes(bytes)).collect(), ..self } }
+
+    #[must_use]
+    pub fn warn(self, reasons: impl IntoIterator<Item = String>) -> Self { Self { warnings: self.warnings.into_iter().chain(reasons).collect(), ..self } }
+
+    #[must_use]
+    pub const fn is_complete(&self) -> bool { !self.prices.is_empty() && self.warnings.is_empty() }
+
+    #[must_use]
+    pub fn total(&self) -> Option<&Price> {
+        let charged = self.prices.iter().filter(|price| price.charge != Charge::Cap).exactly_one().ok();
+        charged.filter(|price| self.is_complete() && price.measure == Measure::Item)
+    }
+}
+
+impl fmt::Display for Estimate {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.prices.as_slice() {
+            [] => formatter.write_str("no known price"),
+            prices => write!(formatter, "{}", prices.iter().format(", ")),
+        }?;
+        match self.warnings.as_slice() {
+            [] => Ok(()),
+            warnings => write!(formatter, " ({})", warnings.iter().format("; ")),
+        }
+    }
+}
+
+// --- [PRICE_LISTS]
+
+#[async_trait]
+pub trait PriceList: fmt::Debug + Send + Sync {
+    async fn products(&self, query: Query<'_>, at: Timestamp) -> Result<Arc<[Product]>, ProviderError>;
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Query<'query> {
+    pub service: &'query str,
+    pub region: Option<&'query str> = None,
+    pub terms: &'query [(&'query str, &'query str)] = &[],
+}
+
+impl Query<'_> {
+    #[must_use]
+    pub fn selects(&self, product: &Product) -> bool { self.region.is_none_or(|region| product.is_sold_in(region)) && self.terms.iter().all(|(attribute, value)| product.has(attribute, value)) }
+}
+
 #[derive(Debug, Default)]
 pub struct Product {
     pub attributes: BTreeMap<String, String>,
+    pub regions: Option<BTreeSet<String>>,
     pub rates: Vec<Result<Price, ProviderError>>,
 }
 
 impl Product {
     #[must_use]
-    pub fn has(&self, attribute: &str, value: &str) -> bool { self.attributes.get(attribute).is_some_and(|actual| actual.eq_ignore_ascii_case(value)) }
-}
+    pub fn attribute(&self, name: &str) -> Option<&str> { self.attributes.get(name).map(String::as_str) }
 
-#[derive(Debug, Default)]
-pub struct Listing {
-    pub products: Vec<Product>,
-    pub failure: Option<ProviderError>,
-}
+    #[must_use]
+    pub fn has(&self, attribute: &str, value: &str) -> bool { self.attribute(attribute).is_some_and(|actual| actual.eq_ignore_ascii_case(value)) }
 
-impl Listing {
-    pub fn quote(&self, subject: &str, matches: impl Fn(&Product) -> bool) -> (Vec<Price>, Vec<String>) {
-        let rates = self.products.iter().filter(|product| matches(product)).flat_map(|product| &product.rates);
-        let (prices, failures): (Vec<_>, Vec<_>) = rates.map(|rate| rate.as_ref().cloned()).partition_result();
-        let missing = (prices.is_empty() && self.failure.is_none() && failures.is_empty()).then(|| format!("The catalog names no price for {subject}"));
-        (prices, self.failure.iter().chain(failures).map(|failure| Report::new(failure).to_string()).chain(missing).collect())
-    }
-
-    pub fn prices(self) -> Result<Vec<Price>, ProviderError> { self.failure.map(Err).into_iter().chain(self.products.into_iter().flat_map(|product| product.rates)).collect() }
+    #[must_use]
+    pub fn is_sold_in(&self, region: &str) -> bool { self.regions.as_ref().is_none_or(|regions| regions.contains(region)) }
 }

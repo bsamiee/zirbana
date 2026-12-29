@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use itertools::Itertools;
 
 use crate::environment::Scope;
-use crate::errors::{Refusal, repeated};
+use crate::errors::{Refusal, circular, repeated};
 use crate::machine::{AssetOption, Offering, ProviderLocation, ProviderScope};
 use crate::reference::{Address, Id, Kind, Origin, ResourceOptions};
 use crate::schema::{builder, record, words};
-use crate::{names::VariableName, project::cycles, provider::ProviderName, quantities::Size};
+use crate::{names::VariableName, provider::ProviderName, quantities::Size};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -252,8 +252,11 @@ pub struct Image {
 
 pub(crate) fn check(scope: &Scope<'_>) -> Vec<Refusal> {
     let assets = &scope.environment.assets().map(|asset| (asset.address(), asset)).collect::<BTreeMap<_, _>>();
-    let sources = assets.iter().filter_map(|(address, asset)| Some((address, assets.get_key_value(&asset.dependency()?)?.0)));
-    let looped = &cycles(sources);
+    let sources = scope.environment.asset_sites().filter_map(|(at, asset)| {
+        let (field, source) = asset.references().source?;
+        Some((asset.address(), source, Some(at.key(field))))
+    });
+    let circular = circular(&sources.collect_vec(), "is made from");
     let refused = scope.environment.asset_sites().flat_map(|(at, asset)| {
         let (address, offering) = (asset.address(), offering_for_asset(scope, assets, asset));
         let AssetReferences { credential, on, source, .. } = asset.references();
@@ -268,7 +271,6 @@ pub(crate) fn check(scope: &Scope<'_>) -> Vec<Refusal> {
         let unmade = source.and_then(|(field, source)| {
             let reason = match assets.get(&source) {
                 None => scope.absent(source)?,
-                Some(_) if looped.contains_key(&address) => format!("`{address}` is made from itself, through `{source}`"),
                 Some(&held) if held.compatible_with(offering_for_asset(scope, assets, held)?.scope, offering?.scope) => return None,
                 Some(_) => format!("`{source}` is at another provider, account or location than `{address}`"),
             };
@@ -285,7 +287,7 @@ pub(crate) fn check(scope: &Scope<'_>) -> Vec<Refusal> {
     });
     let slots = scope.site.rows("disks", &scope.environment.disks).filter(|(_, disk)| !disk.detached);
     let slots = slots.filter_map(|(at, disk)| Some(((&disk.on, disk.slot.as_ref()?), at.key("slot"))));
-    refused.chain(repeated(slots, |(machine, _)| format!("another disk is attached to `{machine}` at this slot"))).collect()
+    refused.chain(circular).chain(repeated(slots, |(machine, _)| format!("another disk is attached to `{machine}` at this slot"))).collect()
 }
 
 fn offering_for_asset<'document>(scope: &Scope<'document>, assets: &BTreeMap<Address, Asset<'document>>, asset: Asset<'document>) -> Option<Offering<'document>> {

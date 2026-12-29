@@ -1,6 +1,6 @@
 use core::assert_matches;
 
-use bollard::models::{ContainerCreateBody, ContainerUpdateBody, HostConfig, NetworkConnectRequest, NetworkDisconnectRequest};
+use bollard::models::{ContainerConfig, ContainerCreateBody, ContainerUpdateBody, HostConfig, NetworkConnectRequest, NetworkDisconnectRequest};
 use bollard::query_parameters::CreateContainerOptions;
 use futures::{StreamExt, stream};
 use rstest::rstest;
@@ -11,7 +11,7 @@ use zirbana_docker::projects::plan::{Change, Run};
 use zirbana_docker::{ContainerSpec, Docker};
 use zirbana_docker::{containers::Provenance, containers::comparison::Difference};
 
-use crate::{BOUND, ENDING, Outcome, echoing, engine, planned, project, shown, with_settings};
+use super::{BOUND, ENDING, Outcome, echoing, engine, planned, project, shown, with_settings};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -115,30 +115,34 @@ async fn convergence_restores_resource_limits_and_network_aliases() -> Outcome<(
     assert_eq!(engine.converge(&spec).await.map_err(shown)?, id, "a stopped container starts again under its own limit");
     assert_matches!(planned(&engine, &spec).await?, Change::Keep { update: None, run: None, .. }, "after a start");
     engine.api().disconnect_network(&network, NetworkDisconnectRequest { container: id.clone(), force: None }).await?;
-    engine.api().connect_network(&network, NetworkConnectRequest { container: id, endpoint_config: None }).await?;
-    assert_matches!(planned(&engine, &spec).await?, Change::Install(members) if members.first().reasons == [Difference::NETWORKS]);
-    engine.converge(&spec).await.map_err(shown)?;
-    assert_matches!(planned(&engine, &spec).await?, Change::Keep { update: None, run: None, .. }, "after a replacement");
+    engine.api().connect_network(&network, NetworkConnectRequest { container: id.clone(), endpoint_config: None }).await?;
+    assert_matches!(planned(&engine, &spec).await?, Change::Keep { networks: Some(membership), .. } if membership.joins.contains_key(&network));
+    assert_eq!(engine.converge(&spec).await.map_err(shown)?, id, "a running container that lost its alias");
+    assert_matches!(planned(&engine, &spec).await?, Change::Keep { update: None, networks: None, run: None, .. }, "after it joined again");
     Ok(())
 }
 
 #[rstest]
-#[case::as_it_was(None, &[])]
-#[case::with_a_host_folder(Some("/etc:/host:ro"), &["HostConfig.Binds"])]
+#[case::as_it_was(|config, host| (config, host), &[])]
+#[case::with_a_host_folder(|config, host| (config, HostConfig { binds: Some(vec!["/etc:/host:ro".to_owned()]), ..host }), &["HostConfig.Binds"])]
+#[case::with_every_privilege(|config, host| (config, HostConfig { privileged: Some(true), ..host }), &["HostConfig.Privileged"])]
+#[case::with_another_command(|config, host| (ContainerConfig { cmd: Some(vec!["-v".to_owned()]), ..config }, host), &["Config.Cmd"])]
+#[case::with_another_variable(|config, host| (ContainerConfig { env: Some(vec!["EXTRA=manual".to_owned()]), ..config }, host), &["Config.Env"])]
 #[tokio::test]
-async fn copied_labels_do_not_hide_an_extra_bind_mount(#[case] folder: Option<&str>, #[case] named: &[&str]) -> Outcome<()> {
+async fn copied_labels_do_not_hide_what_somebody_changed(#[case] change: fn(ContainerConfig, HostConfig) -> (ContainerConfig, HostConfig), #[case] named: &[&'static str]) -> Outcome<()> {
     let (engine, spec) = (engine()?, ContainerSpec { started: false, ..echoing(&project("comparison")?, "web") });
     let id = engine.converge(&spec).await.map_err(shown)?;
     let held = engine.container(&id).await?.ok_or("the container is gone")?;
     engine.remove(&id).await?;
-    let host = HostConfig { binds: folder.map(|folder| vec![folder.to_owned()]), ..held.host_config.unwrap_or_default() };
-    let copied = with_settings(spec.clone(), serde_json::to_value(held.config)?)?;
+    let (config, host) = change(held.config.unwrap_or_default(), held.host_config.unwrap_or_default());
+    let copied = with_settings(spec.clone(), serde_json::to_value(config)?)?;
     let options = CreateContainerOptions { name: Some(spec.name.clone()), ..CreateContainerOptions::default() };
     engine.api().create_container(Some(options), ContainerCreateBody { host_config: Some(host), ..copied.body }).await?;
     let reasons = match planned(&engine, &spec).await? {
-        Change::Install(members) => members.first().reasons.iter().map(ToString::to_string).collect(),
-        _ => Vec::new(),
+        Change::Install(members) => members.first().reasons.clone(),
+        Change::Keep { update: None, run: None, .. } => Vec::new(),
+        other => return Err(format!("the copy is planned as {other:?}").into()),
     };
-    assert_eq!(reasons, named);
+    assert_eq!(reasons, named.iter().map(|&field| Difference::Field(field.into())).collect::<Vec<_>>());
     Ok(())
 }

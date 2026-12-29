@@ -1,4 +1,4 @@
-use core::{error::Error, num::NonZero, time::Duration};
+use core::{error::Error, marker::PhantomData, num::NonZero, time::Duration};
 use std::collections::BTreeMap;
 use std::error::Report;
 
@@ -6,7 +6,7 @@ use jiff::Timestamp;
 use opentelemetry::propagation::{Extractor, Injector};
 use opentelemetry::{Context, global::get_text_map_propagator, trace::TraceContextExt};
 use serde::{Deserialize, Serialize};
-use serde_json::value::{RawValue, to_raw_value};
+use serde_json::value::{RawValue, Value, to_raw_value};
 use serde_with::As;
 use tracing::Span;
 use tracing_opentelemetry::{OpenTelemetrySpanExt, SetParentError};
@@ -20,17 +20,20 @@ use crate::schedule::{NonnegativeDuration, PositiveDuration};
 // --- [ENQUEUEING]
 
 #[derive(Debug, Clone)]
-pub struct NewJob {
+#[expect(unevaluated_default_field_value, reason = "Each default names no type parameter, so every instance evaluates it alike")]
+pub struct NewJob<M = Value> {
     pub payload: Box<RawValue>,
     pub key: Option<String> = None,
     pub key_retention: Option<PositiveDuration> = None,
     pub delay: Option<PositiveDuration> = None,
     pub headers: BTreeMap<String, String>,
+    pub message: PhantomData<fn(&M)> = PhantomData,
 }
 
-impl NewJob {
-    pub fn new(payload: &impl Serialize) -> serde_json::Result<Self> {
-        let mut job = Self { payload: to_raw_value(payload)?, headers: BTreeMap::new(), .. };
+impl<M> NewJob<M> {
+    pub fn new(message: &M) -> serde_json::Result<Self>
+    where M: Serialize {
+        let mut job = Self { payload: to_raw_value(message)?, headers: BTreeMap::new(), .. };
         let context = Some(Span::current().context()).filter(TraceContextExt::has_active_span).unwrap_or_else(Context::current);
         get_text_map_propagator(|propagator| propagator.inject_context(&context, &mut job));
         Ok(job)
@@ -50,9 +53,15 @@ impl NewJob {
         self.headers.insert(name, value);
         self
     }
+
+    #[must_use]
+    pub fn untyped(self) -> NewJob {
+        let Self { payload, key, key_retention, delay, headers, message: _ } = self;
+        NewJob { payload, key, key_retention, delay, headers, .. }
+    }
 }
 
-impl Injector for NewJob {
+impl<M> Injector for NewJob<M> {
     fn set(&mut self, key: &str, value: String) { self.headers.insert(key.to_lowercase(), value); }
 }
 
@@ -69,9 +78,6 @@ pub struct Lease {
 }
 
 impl Lease {
-    #[must_use]
-    pub const fn completion(&self, outcome: Outcome) -> Completion { Completion { id: self.id, delivery: self.delivery, outcome } }
-
     pub(crate) const fn lost(&self) -> JobsError { JobsError::LeaseLost { id: self.id, delivery: self.delivery } }
 }
 
@@ -133,26 +139,10 @@ impl<E: Error> From<Result<(), E>> for Outcome {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct Completion {
-    pub id: Uuid,
-    pub delivery: Uuid,
-    pub outcome: Outcome,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
-pub struct Cancellation {
-    #[serde(flatten)]
-    pub lease: Lease,
-    pub reason: CancellationReason,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
+#[display(rename_all = "lowercase")]
 pub enum CancellationReason {
     Timeout,
     Shutdown,
@@ -234,6 +224,7 @@ pub enum DeadLetterCause {
     Failed,
     Attempts,
     Diverged,
+    Invalid,
 }
 
 #[derive(Debug, Clone)]

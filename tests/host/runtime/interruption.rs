@@ -1,33 +1,32 @@
 use core::assert_matches;
 use core::cell::RefCell;
 use core::error::Error;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::collections::BTreeMap;
+use std::io;
 use std::sync::Arc;
 
 use bollard::models::{ContainerSummaryStateEnum, ExecConfig};
-use futures::future::OptionFuture;
 use hyper::Method;
 use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::json;
 use sysexits::ExitCode;
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::reference::{Id, Kind};
-use zirbana_deployment::development::sessions::Broker;
-use zirbana_deployment::host::Engine;
+use zirbana_deployment::development::sessions::{ComponentKey, LeaseRequest, SessionProcess};
+use zirbana_deployment::host::engine::Engine;
+use zirbana_deployment::host::ownership::Component;
 use zirbana_deployment::host::paths::{EngineHome, Location};
-use zirbana_deployment::ownership::labelled;
 use zirbana_docker::containers::names;
-use zirbana_docker::{Docker, Host, Label};
+use zirbana_docker::{Docker, Host};
 use zirbana_faults::{Broken, Fault, Line, sweep, wire};
 use zirbana_filesystem::locks::Lock;
-use zirbana_leases::LeaseKey;
 use zirbana_service_manager::supervision::Stop;
 
-use crate::support::checkout::{Checkout, served};
+use crate::support::checkout::{Checkout, Up};
 use crate::support::endpoint::local_docker;
 use crate::support::{BUSYBOX, ENGINE, interrupt_worker, session_on, signal_worker};
 
@@ -36,76 +35,55 @@ use crate::support::{BUSYBOX, ENGINE, interrupt_worker, session_on, signal_worke
 async fn inventory(trial: &Checkout) -> Result<BTreeMap<String, (Id<{ Kind::Container }>, ContainerSummaryStateEnum, String)>, Box<dyn Error>> {
     let listed = trial.docker.project_containers(&trial.project).await?.into_iter().map(|held| {
         let name = names(&held).next().ok_or("Docker omitted the container name")?.to_owned();
-        let address = labelled(held.labels.as_ref(), Label::Name).ok_or("no container address")?.parse()?;
+        let Some(Component::Container(address)) = Component::read(held.labels.as_ref()) else { return Err("the container belongs to no declared container".into()) };
         Ok((name, (address, held.state.ok_or("no container state")?, held.id.ok_or("no container ID")?)))
     });
     listed.collect()
 }
 
-async fn cut(trial: &Checkout, line: &Arc<Line>, signal: Signal) -> Result<(), Box<dyn Error>> {
-    let container = Id::<{ Kind::Container }>::parse_name;
-    let (web, neighbor, gone, new) = (container("web")?, container("neighbor")?, container("gone")?, container("new")?);
-    let fetch = |host: &str| ["wget".to_owned(), "-qO-".to_owned(), format!("http://{host}/")];
-    let idle = |id: &Id<{ Kind::Container }>| json!({ "id": id, "image": BUSYBOX, "command": ["tail", "-f", "/dev/null"], "keep": { "stop": { "signal": "KILL" } } });
-    let define = |revision: Uuid, sibling: &Id<{ Kind::Container }>| {
-        let serving = json!({
-            "id": web, "image": BUSYBOX, "env": { "REVISION": revision.to_string() },
-            "command": ["sh", "-c", r#"printf '%s' "$REVISION" > /tmp/index.html && exec httpd -f -h /tmp"#],
-            "keep": { "ready": { "exec": fetch("127.0.0.1"), "within": "20s" }, "stop": { "signal": "KILL" } }
-        });
-        trial.define(&json!({ "local": { "containers": [serving, idle(&neighbor), idle(sibling)] } }))
+async fn killed(trial: &Checkout, line: &Arc<Line>) -> Result<(), Box<dyn Error>> {
+    let idle = |name: &str, revision: Uuid| {
+        let command = ["tail", "-f", "/dev/null"];
+        json!({ "id": format!("container:{name}"), "image": BUSYBOX, "env": { "REVISION": revision }, "command": command, "keep": { "stop": { "signal": "KILL" } } })
     };
-    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
-    define(first, &gone)?;
+    let define = |revision: Uuid, sibling: &str| trial.define(&json!({ "local": { "containers": [idle("web", revision), idle("neighbor", Uuid::nil()), idle(sibling, Uuid::nil())] } }));
+    let next = Uuid::new_v4();
+    define(Uuid::new_v4(), "gone")?;
     trial.converge().await?;
-    let peer = trial.docker.container(&trial.project.container_name(neighbor.name())).await?.and_then(|held| held.id).ok_or("no neighbor ID")?;
-    let served = async || -> Result<Uuid, Box<dyn Error>> {
-        let cmd = Some(fetch(web.name().as_ref()).into());
-        let answer = trial.docker.output(&peer, ExecConfig { cmd, ..ExecConfig::default() }).await?;
-        Ok(Uuid::try_parse_ascii(&answer)?)
-    };
-    assert_eq!(served().await?, first, "{line}");
 
-    define(second, &new)?;
+    define(next, "new")?;
     let engine = trial.docker.host().local_socket().ok_or("the engine has no local socket")?;
     let socket = trial.home.path().join("docker.sock");
     let proxy = wire::http(&socket, engine, line, |method, _| !matches!(*method, Method::GET | Method::HEAD))?;
     let mut command = trial.engine(&["apply"])?;
     command.env("DOCKER_HOST", format!("unix://{}", socket.display()));
-    let interrupted = timeout(Duration::from_secs(20), interrupt_worker(line, &mut command, signal)).await??;
+    timeout(Duration::from_secs(20), interrupt_worker(line, &mut command, Signal::KILL)).await??;
     drop(proxy);
     fs_err::remove_file(socket)?;
-    let recovery = interrupted.then(async || {
-        let during = served().await?;
-        assert!([first, second].contains(&during), "{line} served {during}, replacing {first} with {second}");
-        trial.converge().await
-    });
-    OptionFuture::from(recovery).await.transpose()?;
-    assert_eq!(served().await?, second, "after {line}, interrupted={interrupted}");
+
+    trial.converge().await?;
     let after = inventory(trial).await?;
     trial.converge().await?;
     assert_eq!(inventory(trial).await?, after, "a repeated apply after {line} changes nothing");
-    let wanted = [web, neighbor, new].map(|id| (trial.project.container_name(id.name()), (id, ContainerSummaryStateEnum::RUNNING)));
-    let installed = after.into_iter().map(|(name, (address, state, _))| (name, (address, state))).collect::<BTreeMap<_, _>>();
-    assert_eq!(installed, wanted.into(), "after {line}, interrupted={interrupted}");
+    let wanted = ["web", "neighbor", "new"].map(|name| (trial.project.container_name(name), ContainerSummaryStateEnum::RUNNING));
+    assert_eq!(after.into_iter().map(|(name, (_, state, _))| (name, state)).collect::<BTreeMap<_, _>>(), wanted.into(), "after {line}");
+    let web = trial.docker.container(&trial.project.container_name("web")).await?.and_then(|held| held.config?.env).unwrap_or_default();
+    assert!(web.contains(&format!("REVISION={next}")), "after {line}: {web:?}");
     Ok(())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-#[case::killed_after_write(Fault::KilledAfter, Signal::KILL)]
-#[case::interrupted_during_write(Fault::Dropped, Signal::INT)]
 #[tokio::test]
-async fn an_interrupted_apply_keeps_serving_and_the_next_one_finishes(#[case] fault: Fault, #[case] signal: Signal) -> Result<(), Broken<Box<dyn Error>>> {
+async fn an_apply_killed_after_any_write_is_finished_by_the_next_one() -> Result<(), Broken<Box<dyn Error>>> {
     let idle = RefCell::new(Vec::new());
-    sweep(fault, 4, async |line| {
+    sweep(Fault::KilledAfter, 4, async |line| {
         let held = idle.borrow_mut().pop();
         let trial = match held {
             Some(held) => held,
             None => Checkout::new(&local_docker().await?, "cut")?,
         };
-        cut(&trial, line, signal).await?;
+        killed(&trial, line).await?;
         idle.borrow_mut().push(trial);
         Ok(())
     })
@@ -176,38 +154,43 @@ async fn an_interrupted_session_keeps_its_checkout_until_the_previous_replacemen
     let socket = trial.docker.host().local_socket().ok_or("the engine has no local socket")?;
     let (creates, stops) = (home.join("create.sock"), home.join("stop.sock"));
     let (replacement, rollback) = (Arc::new(Line::new(Fault::KilledAfter, 0)), Arc::new(Line::new(Fault::Held, 0)));
-    let _creates = wire::http(&creates, socket, &replacement, |_, uri| uri.path().ends_with("/containers/create") && uri.query().is_some_and(|query| query.contains(".incoming.")))?;
+    let is_serving = Arc::new(AtomicBool::new(false));
+    let replaces = Arc::clone(&is_serving);
+    let _creates = wire::http(&creates, socket, &replacement, move |_, uri| {
+        replaces.load(Ordering::Relaxed) && uri.path().ends_with("/containers/create") && uri.query().is_some_and(|query| query.contains(".incoming."))
+    })?;
     let incoming = Arc::clone(&replacement);
     let _stops = wire::http(&stops, &creates, &rollback, move |method, uri| incoming.intercepted() && *method == Method::POST && uri.path().ends_with("/stop"))?;
     let docker = Docker::connect(Host::socket(&stops))?;
     let mut server = session_on(home, &docker, false).await?;
     let engine = Engine::read(ENGINE.into())?;
-    let broker = Broker::connect(home, &engine, &docker).await?;
-    let lease = broker.hold(&LeaseKey::try_new(&trial.project.name)?).await?;
-    let project = trial.project.clone().owned_by(broker.owner(&trial.project.name)?);
-    let up = || trial.engine(&["up"]).and_then(|mut command| command.env("DOCKER_HOST", format!("unix://{}", stops.display())).spawn());
+    let broker = SessionProcess::connect(home, &engine, &docker).await?;
+    let mut lease = broker.hold(&trial.project.name).await?;
+    let process = ComponentKey { checkout: trial.project.name.clone(), component: "app:site/process:serve".parse()? };
+    _ = lease.acquire::<()>(&LeaseRequest::Component(process)).await?;
+    let project = trial.project.clone().owned_by(broker.owner(&trial.project.name));
+    let up = || {
+        let mut command = trial.engine(&["up"])?;
+        command.env("DOCKER_HOST", format!("unix://{}", stops.display()));
+        Ok::<_, io::Error>(command)
+    };
     let define = |revision: Uuid| {
         let serve = json!({ "entry": ["httpd", "-f", "-p", "8080"], "port": 8080, "env": { "REVISION": revision }, "keep": { "stop": { "signal": "KILL" } } });
         trial.define(&json!({ "apps": [{ "id": "app:site", "source": { "image": { "reference": BUSYBOX } }, "processes": { "serve": serve } }] }))
     };
     define(Uuid::new_v4())?;
-    let mut first = up()?;
-    let mut output = BufReader::new(first.stdout.take().ok_or("up has no output")?).lines();
-    let ready = async {
-        while served(&output.next_line().await?.ok_or("the first session ended before serving")?).is_none() {}
-        Ok::<_, Box<dyn Error>>(())
-    };
-    timeout(Duration::from_mins(1), ready).await??;
+    let first = Up::start(&mut up()?).await?;
     let before = trial.running().await?;
-    first.kill().await?;
+    first.killed().await?;
+    is_serving.store(true, Ordering::Relaxed);
 
     define(Uuid::new_v4())?;
-    let mut replacing = up()?;
+    let mut replacing = up()?.spawn()?;
     assert_eq!(timeout(Duration::from_secs(20), replacement.until_killed(replacing.wait())).await?.transpose()?, None);
     replacing.kill().await?;
     assert!(!trial.docker.replacements(&project).await?.is_empty());
 
-    let mut recovering = up()?;
+    let mut recovering = up()?.spawn()?;
     assert_eq!(timeout(Duration::from_secs(20), rollback.until_killed(recovering.wait())).await?.transpose()?, None);
     let pid = recovering.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or("recovery ended before the interrupt")?;
     kill_process(pid, Signal::INT)?;

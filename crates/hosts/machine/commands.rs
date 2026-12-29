@@ -134,8 +134,8 @@ impl Machine {
         };
         let words = iter::chain([OsStr::new(by), folders], names.iter().map(OsStr::new));
         let answer = self.exec(shell(SEARCH, words), &[], privilege).await?;
-        let found = iter::zip(names, self.nul_records::<1>("program search", &answer)?).filter(|(_, [path])| !path.is_empty());
-        Ok(found.map(|(name, [path])| (name, PathBuf::from(OsStr::from_bytes(path)))).collect())
+        let paths = iter::zip(names, self.nul_records::<1>("program search", &answer)?).filter(|(_, [path])| !path.is_empty());
+        Ok(paths.map(|(name, [path])| (name, PathBuf::from(OsStr::from_bytes(path)))).collect())
     }
 }
 
@@ -181,7 +181,7 @@ impl Machine {
     pub(crate) fn nul_records<'reply, const N: usize>(&self, subject: &str, reply: &'reply [u8]) -> Result<Vec<[&'reply [u8]; N]>, MachineError> {
         let fields = match reply {
             [] => Vec::new(),
-            [held @ .., 0] => held.split(|&byte| byte == 0).collect(),
+            [fields @ .., 0] => fields.split(|&byte| byte == 0).collect(),
             _ => return Err(self.malformed(subject, None)),
         };
         match fields.as_chunks() {

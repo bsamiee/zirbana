@@ -1,13 +1,16 @@
 use core::num::NonZero;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use bytesize::KIB;
-use procfs_core::net::InterfaceDeviceStatus;
+use procfs_core::net::{InterfaceDeviceStatus, TcpNetEntries, TcpState};
 use procfs_core::{CpuTime, DiskStats, ExplicitSystemInfo, FromBufRead, FromBufReadSI, FromRead, KernelStats, LoadAverage, Uptime, parse_pressure_record};
 use uuid::Uuid;
 
+use super::network::{Program, Socket};
 use super::storage::Filesystem;
 use super::{Activity, DiskActivity, Distribution, Fact, Host, InterfaceActivity, Memory, Pressure, PressureResource, Swap, platform};
+use crate::commands::{Privilege, shell};
 use crate::errors::MachineError;
 use crate::files::assignments;
 use crate::machine::Machine;
@@ -31,6 +34,8 @@ const PROBES: [&str; 12] = [
     "cat /proc/net/dev",
 ];
 
+const SYSTEM: ExplicitSystemInfo = ExplicitSystemInfo { boot_time_secs: 0, ticks_per_second: 100, page_size: 4096, is_little_endian: true };
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
@@ -42,24 +47,21 @@ pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
     });
     let (_, names) = names?;
     let (operating_system, kernel, architecture) = platform(names.split_ascii_whitespace().next_chunk().map_err(|_| machine.malformed("kernel platform", None))?);
-    let stat = read(machine, stat, |text| {
-        let system = ExplicitSystemInfo { boot_time_secs: 0, ticks_per_second: 100, page_size: 4096, is_little_endian: true };
-        Ok(KernelStats::from_buf_read(text.as_bytes(), &system)?)
-    });
+    let stat = read(machine, stat, |text| Ok(KernelStats::from_buf_read(text.as_bytes(), &SYSTEM)?));
     let pressure = |(resource, report)| {
-        let stalled = read(machine, report, |text| {
+        let pressure = read(machine, report, |text| {
             let record = |scope| text.lines().find(|line| line.starts_with(scope)).map(parse_pressure_record).transpose();
             Ok(Pressure { some: record("some ")?.ok_or("no share of stalled tasks")?, full: record("full ")?.filter(|_| resource != PressureResource::Cpu) })
         });
-        (resource, stalled)
+        (resource, pressure)
     };
     Ok(Host {
         architecture,
         operating_system,
         kernel,
         distribution: read(machine, release, |text| {
-            let mut stated = assignments(text.as_bytes())?;
-            Ok(Distribution { id: stated.remove("ID"), version: stated.remove("VERSION_ID"), name: stated.remove("PRETTY_NAME") })
+            let mut variables = assignments(text.as_bytes())?;
+            Ok(Distribution { id: variables.remove("ID"), version: variables.remove("VERSION_ID"), name: variables.remove("PRETTY_NAME") })
         }),
         boot_id: read(machine, boot, |text| Ok(Uuid::parse_str(text.trim_ascii())?)),
         cpus: stat.and_then(|stats| u32::try_from(stats.cpu_time.len()).ok().and_then(NonZero::new).ok_or_else(|| machine.malformed("online CPU count", None))),
@@ -78,8 +80,8 @@ pub(super) async fn observe(machine: &Machine) -> Result<Host, MachineError> {
             cpu_seconds: stat.and_then(|stats| Ok(modes(&stats.total))),
             disks: read(machine, disks, |text| {
                 const SECTOR: u64 = 512;
-                let used = DiskStats::from_buf_read(text.as_bytes())?.0.into_iter().filter(|disk| disk.reads > 0 || disk.writes > 0);
-                let activity = used.map(|disk| {
+                let active = DiskStats::from_buf_read(text.as_bytes())?.0.into_iter().filter(|disk| disk.reads > 0 || disk.writes > 0);
+                let activity = active.map(|disk| {
                     let [read_bytes, written_bytes] = [disk.sectors_read, disk.sectors_written].map(|sectors| sectors.saturating_mul(SECTOR));
                     let number = Some(format!("{}:{}", disk.major, disk.minor));
                     (disk.name, DiskActivity { number, reads: Some(disk.reads), read_bytes, writes: Some(disk.writes), written_bytes })
@@ -102,7 +104,52 @@ fn read<T>(machine: &Machine, printed: Result<(&'static str, String), MachineErr
 }
 
 fn modes(time: &CpuTime) -> BTreeMap<&'static str, f64> {
-    let stated = [("user", time.user_duration()), ("nice", time.nice_duration()), ("system", time.system_duration()), ("idle", time.idle_duration())].map(|(mode, spent)| (mode, Some(spent)));
-    let reported = [("iowait", time.iowait_duration()), ("interrupt", time.irq_duration()), ("softirq", time.softirq_duration()), ("steal", time.steal_duration())];
-    stated.into_iter().chain(reported).filter_map(|(mode, spent)| Some((mode, spent?.as_secs_f64()))).collect()
+    let modes = [
+        ("user", Some(time.user_duration())),
+        ("nice", Some(time.nice_duration())),
+        ("system", Some(time.system_duration())),
+        ("idle", Some(time.idle_duration())),
+        ("iowait", time.iowait_duration()),
+        ("interrupt", time.irq_duration()),
+        ("softirq", time.softirq_duration()),
+        ("steal", time.steal_duration()),
+    ];
+    modes.into_iter().filter_map(|(mode, spent)| Some((mode, spent?.as_secs_f64()))).collect()
+}
+
+// --- [SOCKETS]
+
+pub(super) async fn sockets(machine: &Machine) -> Result<Vec<Socket>, MachineError> {
+    const TABLES: &str = r"cat /proc/net/tcp
+[ ! -e /proc/net/tcp6 ] || sed 1d /proc/net/tcp6
+echo
+find /proc/[0-9]*/exe /proc/[0-9]*/fd \( -name exe -o -lname 'socket:*' \) -printf '%p %l\n' 2>/dev/null || :";
+    let printed = String::from_utf8_lossy_owned(machine.exec(shell(TABLES, [""; 0]), &[], Privilege::User).await?);
+    let (table, links) = printed.split_once("\n\n").unwrap_or((&printed, ""));
+    let TcpNetEntries(entries) = TcpNetEntries::from_buf_read(table.as_bytes(), &SYSTEM).map_err(|source| machine.malformed("TCP socket table", Some(source.into())))?;
+    let programs = programs(links);
+    let sockets = entries.into_iter().filter_map(|entry| {
+        let peer = match entry.state {
+            TcpState::Listen => None,
+            TcpState::Established => Some(entry.remote_address),
+            _ => return None,
+        };
+        Some(Socket { address: entry.local_address, peer, program: programs.get(&entry.inode).cloned() })
+    });
+    Ok(sockets.collect())
+}
+
+fn programs(links: &str) -> BTreeMap<u64, Program> {
+    let links = links.lines().filter_map(|line| {
+        let (path, target) = line.strip_prefix("/proc/")?.split_once(' ')?;
+        let (pid, link) = path.split_once('/')?;
+        Some((pid.parse::<u32>().ok()?, link, target))
+    });
+    let executables = links.clone().filter(|(_, link, _)| *link == "exe");
+    let names = executables.filter_map(|(pid, _, target)| Some((pid, Path::new(target.trim_end_matches(" (deleted)")).file_name()?.to_str()?))).collect::<BTreeMap<_, _>>();
+    let sockets = links.filter_map(|(pid, _, target)| {
+        let inode = target.strip_prefix("socket:[")?.strip_suffix(']')?.parse().ok()?;
+        Some((inode, Program { pid, name: (*names.get(&pid)?).to_owned() }))
+    });
+    sockets.collect()
 }

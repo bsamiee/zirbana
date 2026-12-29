@@ -65,11 +65,13 @@ impl Login {
         if cached_grant.as_ref().is_none_or(needs_refresh) {
             *cached_grant = None;
             reachability(credential_key).transpose()?;
-            let unissued = |error| match ProviderError::Unissued(Box::new(error)) {
-                error if causes(&error).any(is_unconnected) => record_unreachable(provider, credential_key, error),
-                error => error,
+            let unissued = |error: ProviderError| match error {
+                ProviderError::SignedOut { .. } => record_unreachable(provider, credential_key, error),
+                _ if causes(&error).any(is_unconnected) => record_unreachable(provider, credential_key, ProviderError::Unissued(Box::new(error))),
+                _ => ProviderError::Unissued(Box::new(error)),
             };
             *cached_grant = Some(issuer.issue().await.map_err(unissued)?);
+            record_reachable(credential_key);
         }
         Ok(cached_grant.as_ref().map(|grant| grant.authorization.clone()))
     }
@@ -296,10 +298,10 @@ where T: Deserialize<'body> {
 }
 
 #[must_use]
-pub fn stated(body: Value) -> Value {
+pub fn omit_nulls(body: Value) -> Value {
     match body {
-        Value::Object(fields) => fields.into_iter().filter(|(_, value)| !value.is_null()).map(|(field, value)| (field, stated(value))).collect(),
-        Value::Array(items) => items.into_iter().map(stated).collect(),
+        Value::Object(fields) => fields.into_iter().filter(|(_, value)| !value.is_null()).map(|(field, value)| (field, omit_nulls(value))).collect(),
+        Value::Array(items) => items.into_iter().map(omit_nulls).collect(),
         value => value,
     }
 }
@@ -345,26 +347,30 @@ pub async fn gather<T>(rows: impl Stream<Item = Result<T, ProviderError>>) -> (V
 
 // --- [REACHABILITY]
 
-pub async fn look_once<T>(work: impl Future<Output = T>) -> T { HOST_REACHABILITY.scope(RefCell::default(), work).await }
+pub async fn fail_fast<T>(work: impl Future<Output = T>) -> T { HOST_REACHABILITY.scope(RefCell::default(), work).await }
 
-pub(crate) fn reachability(host: &str) -> Option<Result<(), ProviderError>> {
+#[must_use]
+pub fn reachability(host: &str) -> Option<Result<(), ProviderError>> {
     let found = HOST_REACHABILITY.try_with(|hosts| hosts.borrow().get(host).cloned()).unwrap_or(Some(Ok(())))?;
-    Some(found.map_err(|(provider, source)| ProviderError::Unreachable { provider, source }))
+    Some(found.map_err(|(provider, source)| unreachable(provider, source)))
 }
 
-pub(crate) fn record_reachable(host: &str) { record_reachability(host, Ok(())); }
+pub fn record_reachable(host: &str) { record_reachability(host, Ok(())); }
 
-pub(crate) fn record_unreachable(provider: Provider, host: &str, failure: ProviderError) -> ProviderError {
+#[must_use]
+pub fn record_unreachable(provider: Provider, host: &str, failure: ProviderError) -> ProviderError {
     match reachability(host) {
         Some(Err(earlier)) => earlier,
         Some(Ok(())) => failure,
         None => {
             let source = Arc::new(failure);
             record_reachability(host, Err((provider, Arc::clone(&source))));
-            ProviderError::Unreachable { provider, source }
+            unreachable(provider, source)
         }
     }
 }
+
+fn unreachable(provider: Provider, source: Arc<ProviderError>) -> ProviderError { ProviderError::shared(&*source).unwrap_or(ProviderError::Unreachable { provider, source }) }
 
 fn record_reachability(host: &str, found: Result<(), (Provider, Arc<ProviderError>)>) {
     HOST_REACHABILITY.try_with(|hosts| drop(hosts.borrow_mut().insert(host.to_owned(), found))).unwrap_or_default();

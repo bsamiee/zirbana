@@ -11,9 +11,9 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::errors::{ProviderError, Refusal};
+use crate::errors::ProviderError;
 use crate::http;
-use crate::provider::{Operation, Progress, Provider, Submission};
+use crate::provider::{Operation, OperationReceipt, Progress, Provider, Submission};
 use crate::resource::{Location, Lookup, Observation};
 use crate::supplier::{Kind, Natives, Scope};
 
@@ -124,6 +124,10 @@ struct Named {
 
 // --- [PROJECTS]
 
+pub trait Native<T>: DeserializeOwned {
+    fn identified(&self, id: &str) -> Result<Observation<()>, ProviderError>;
+}
+
 #[derive(Debug, Clone)]
 pub struct Project {
     pub client: Client,
@@ -135,11 +139,11 @@ impl Project {
     #[must_use]
     pub const fn new(client: Client, pool: Option<String>) -> Self { Self { client, pool, location: Location { region: None, zone: None } } }
 
-    pub async fn unchanged<T: Kind<Self, Native = Row>, Native>(&self, found: &Observation<T>, immutable: impl FnOnce(&Native) -> Option<String>) -> Result<(Native, HeaderValue), ProviderError>
-    where Native: DeserializeOwned {
+    pub async fn current<T: Kind<Self, Native = Row>, N: Native<T>>(&self, found: &Observation<T>) -> Result<(N, HeaderValue), ProviderError> {
         let id = &found.identity.id;
-        let (native, etag) = self.client.versioned::<Native>(&T::ENDPOINT.at(id)?, &[]).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
-        (immutable(&native).as_ref() == Some(&found.identity.immutable)).ok_or_else(|| PROVIDER.refuse(id, Refusal::Replaced))?;
+        let versioned = self.client.versioned::<N>(&T::ENDPOINT.at(id)?, &[]).await?;
+        let current = versioned.map(|(native, etag)| native.identified(id).map(|identified| identified.map(|()| (native, etag)))).transpose()?;
+        let (native, etag) = found.confirm(PROVIDER, current)?.observed;
         Ok((native, etag.ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?))
     }
 
@@ -159,8 +163,8 @@ impl Scope for Project {
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(Some(format!("{}/{}", self.client.api.host, self.client.project()))) }
 
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        let id = operation.receipt::<String>(PROVIDER)?;
+    async fn progress(&self, receipt: &OperationReceipt) -> Result<Progress, ProviderError> {
+        let id = receipt.decode::<String>(PROVIDER)?;
         match self.client.find::<Background>(&["operations", &id], &[]).await? {
             None => Ok(Progress::Expired),
             Some(found) if found.id != id => Err(ProviderError::sdk(PROVIDER, "identify the operation")(format!("requested {id}, received {}", found.id))),

@@ -1,8 +1,11 @@
+use std::collections::BTreeSet;
+
 use itertools::{Either, Itertools};
 use nonempty_collections::NEVec;
 use validated::Validated;
 use zirbana::errors::{Refusal, Site, Subject, grouped};
 use zirbana::hosting::{self, ResourceKind, SelfHostedService, ServiceKind, Workload};
+use zirbana::values::View;
 use zirbana::{environment::Environment, names::Name};
 use zirbana::{project::Document, reference::Address};
 
@@ -90,16 +93,22 @@ fn select_instances<'definition>(requests: Vec<RequestedShare>, declared: &'defi
             settings: instance.settings.clone(),
         }
     });
-    let instances = alone.chain(named).sorted_by(|left, right| (left.category, &left.declared).cmp(&(right.category, &right.declared)));
+    let requested = alone.chain(named).collect_vec();
+    let occupied = requested.iter().map(|instance| &instance.name).collect::<BTreeSet<_>>();
+    let retained = native.retained.iter().filter(|(name, _)| !occupied.contains(name));
+    let retained = retained.map(|(name, &kind)| Instance::inferred(name.clone(), kind.server(), Vec::new(), InstanceRequest { kind, stated: None })).collect_vec();
+    let instances = requested.into_iter().chain(retained).sorted_by(|left, right| (left.category, &left.declared).cmp(&(right.category, &right.declared)));
     (instances.collect(), conflicts)
 }
 
 pub(crate) fn local_instances(document: &Document, native: &NativeNames) -> (Vec<Instance>, Vec<Refusal>) {
-    let requests = requested(document, None, native, |_, _| 1);
+    let requests = requested(View { document, environment: None }, native, |_, _| 1);
     let (selected, conflicts) = select_instances(requests, &document.local.instances, native);
     let placed = selected.into_iter().map(|instance| {
         let engine = instance.engine(&document.local.self_hosted, &instance.site(&Subject::Local));
-        engine.and_then(|placed| supported(&instance, Some(placed).filter(|chosen| chosen.is_runnable()), &Subject::Local).map(|()| Instance { placed, ..instance }))
+        engine.and_then(|placed| {
+            supported(&instance, Some(placed).filter(|chosen| chosen.is_runnable()), &Subject::Local).map(|()| Instance { placed, ..instance }.with_defaults(&document.local.postgres))
+        })
     });
     let (instances, unplaced): (Vec<_>, Vec<_>) = placed.partition_result();
     (instances, conflicts.into_iter().chain(unplaced).collect())
@@ -112,7 +121,7 @@ pub(crate) fn instances<'scope>(
     copies: impl Fn(&Name, &Name) -> usize,
 ) -> (Vec<Instance<InstancePlacement<Candidates>>>, Vec<Refusal>) {
     let root = Site::from(&environment.id);
-    let (selected, conflicts) = select_instances(requested(document, Some(environment), native, copies), &environment.instances, native);
+    let (selected, conflicts) = select_instances(requested(View { document, environment: Some(environment) }, native, copies), &environment.instances, native);
     let hosting_overrides = |InstanceRequest { kind, stated }: InstanceRequest<'scope>| {
         let claims = environment.place.iter().filter_map(|row| {
             let claim = match &row.workload {
@@ -147,7 +156,7 @@ pub(crate) fn instances<'scope>(
                 Hosting::Provider(_) | Hosting::Unserved(_) => None,
             };
             supported(&instance, engine, &root.subject).map_err(NEVec::new)?;
-            Ok(Instance { placed: InstancePlacement { hosting, major }, ..instance })
+            Ok(Instance { placed: InstancePlacement { hosting, major }, ..instance }.with_defaults(&environment.postgres))
         })
     });
     let (instances, unplaced): (Vec<_>, Vec<_>) = placed.partition_result();

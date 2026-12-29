@@ -1,23 +1,25 @@
-#[cfg(feature = "ssh")]
-use core::net::Ipv4Addr;
-use core::net::{IpAddr, SocketAddr};
-use core::{num::NonZero, time::Duration};
+use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+use core::{future::ready, num::NonZero, pin::Pin, time::Duration};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::error::Report;
+use std::{error::Report, io};
 
+use bollard::container::LogOutput;
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, EndpointSettings, ExecConfig, HostConfig};
+use futures::TryStreamExt;
 use ipnet::IpNet;
 use itertools::Itertools;
 use procfs_core::net::{TcpNetEntries, TcpState};
 use procfs_core::{ExplicitSystemInfo, FromBufReadSI};
 use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncWrite, Join, join};
 use tokio::time::timeout;
+use tokio_util::io::StreamReader;
 use zirbana_terminal::process::{CommandError, ExitStatus};
 
 use crate::client::Docker;
 #[cfg(feature = "ssh")]
 use crate::client::Host;
-use crate::containers::exec::Limits;
+use crate::containers::exec::{Attached, Limits};
 use crate::containers::ports::served;
 use crate::containers::{is_running, labels, temporary};
 #[cfg(feature = "ssh")]
@@ -38,7 +40,7 @@ impl Docker {
         started.scoped(async |helper| self.unreachable_from(helper.id(), endpoints, window).await).await
     }
 
-    pub async fn unreachable_from(&self, container: &str, endpoints: &BTreeSet<SocketAddr>, window: Duration) -> Result<BTreeMap<SocketAddr, DockerError>, DockerError> {
+    async fn unreachable_from(&self, container: &str, endpoints: &BTreeSet<SocketAddr>, window: Duration) -> Result<BTreeMap<SocketAddr, DockerError>, DockerError> {
         const DIAL_ALL: &str = r#"for dial; do
     { said=$($dial 2>&1); printf '%s\t%s\t%s\n' "$?" "$dial" "${said%%$'\n'*}"; } &
 done
@@ -83,6 +85,39 @@ impl Docker {
             return result;
         }
         run(port).await
+    }
+
+    pub async fn with_stream<T, E: From<DockerError>>(
+        &self,
+        namespace: &Namespace,
+        container: &str,
+        port: NonZero<u16>,
+        work: impl AsyncFnOnce(Join<Pin<Box<dyn AsyncRead + Send>>, Pin<Box<dyn AsyncWrite + Send>>>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let started = temporary::Container::in_network(self, namespace, format!("container:{container}")).await?;
+        let connecting = async |helper: &temporary::Container| {
+            let command = ["nc".to_owned(), Ipv4Addr::LOCALHOST.to_string(), port.to_string()].into();
+            let attached = self.attach_exec(helper.id(), ExecConfig { attach_stdin: Some(true), cmd: Some(command), ..ExecConfig::default() }).await?;
+            Ok(work(attached.into_stream()).await)
+        };
+        started.scoped(connecting).await?
+    }
+}
+
+impl Attached {
+    #[must_use]
+    pub(super) fn into_stream(self) -> Join<Pin<Box<dyn AsyncRead + Send>>, Pin<Box<dyn AsyncWrite + Send>>> {
+        let received = self.output.map_err(io::Error::other).try_filter_map(|frame| {
+            ready(Ok(match frame {
+                LogOutput::StdErr { message } => {
+                    tracing::debug!(message = %String::from_utf8_lossy(&message), "a command in a container reports");
+                    None
+                }
+                frame => Some(frame.into_bytes()),
+            }))
+        });
+        let output: Pin<Box<dyn AsyncRead + Send>> = Box::pin(StreamReader::new(received));
+        join(output, self.input)
     }
 }
 

@@ -13,8 +13,8 @@ use zirbana_faults::abandoned;
 use zirbana_machine::Machine;
 use zirbana_machine::commands::{Privilege, shell};
 use zirbana_service_manager::plan::{Action, Difference};
-use zirbana_service_manager::supervision::{Check, Restart, Scope, Start};
-use zirbana_service_manager::{Control, ProcessState, Readiness, Service, ServiceError, ServiceId, ServiceManager};
+use zirbana_service_manager::supervision::{Check, OnChange, Reload, Restart, Scope, ServiceReload};
+use zirbana_service_manager::{Activation, Control, File, ProcessState, Readiness, Service, ServiceError, ServiceId, ServiceManager};
 use zirbana_ssh::{Client, ClientConfig};
 use zirbana_ssh_tests::Container;
 
@@ -26,9 +26,34 @@ const DEADLINE: Duration = Duration::from_secs(60);
 
 const ENDING: &str = "/usr/bin/true";
 
+const WORD: &str = "/etc/shop/word";
+
 const ENDED: &str = r#"manager=$1; shift; for unit do until test "$(systemctl "$manager" show --property=ActiveState --value "$unit")" = inactive; do sleep 0.05; done; done"#;
 
 const MARK: &str = "/tmp/ready";
+
+const PROBED: &str = "/tmp/probed";
+
+const TAKEN: &str = "/run/shop/taken";
+
+const READER: &str = r#"
+    trap 'cat /etc/shop/word > /run/shop/taken' HUP
+    test "$(stat -c %U:%a /etc/shop/word)" = trial:600 && cat /etc/shop/word > /run/shop/taken
+    while :; do sleep 0.05; done"#;
+
+fn reader(prefix: &str, word: &str) -> Service {
+    let settled = r#"for _ in 1 2 3 4 5 6 7 8 9 10; do sleep 0.1; test "$(cat /run/shop/taken)" != "$(cat /etc/shop/word)" || break; done; test "$(cat /run/shop/taken)" != refused"#;
+    let check = Check::Command(nev!["sh".to_owned(), "-c".to_owned(), settled.to_owned()]);
+    let owner = "trial".parse().ok();
+    Service {
+        id: ServiceId::new(format!("{prefix}reader"), Scope::System),
+        program: "/bin/sh".to_owned(),
+        arguments: vec!["-c".to_owned(), READER.to_owned()],
+        files: [(PathBuf::from(WORD), File { bytes: word.as_bytes().to_vec(), owner, on_change: OnChange::Reload, .. })].into(),
+        readiness: Some(Readiness::Check { check, within: Duration::from_secs(3), runner: Vec::new() }),
+        ..sleeper("reader", Scope::System, "")
+    }
+}
 
 fn marked() -> Readiness {
     Readiness::Check { check: Check::Command(nev!["sh".to_owned(), "-c".to_owned(), format!("test -e {MARK} && sleep 6")]), within: Duration::from_mins(5), runner: Vec::new() }
@@ -38,7 +63,7 @@ fn service() -> impl Strategy<Value = Service> {
     let stated = (
         select(vec![("/usr/bin/sleep", "600"), (ENDING, "")]),
         select(Scope::ALL.to_vec()),
-        select(vec![Start::Boot, Start::Login, Start::Manual]),
+        select(vec![Activation::Automatic, Activation::OnRequest]),
         select(vec![Restart::Never, Restart::OnFailure, Restart::Always]),
         select(vec![None, Some("example.web"), Some("elsewhere.absent")]),
         any::<bool>(),
@@ -54,6 +79,16 @@ fn service() -> impl Strategy<Value = Service> {
         arguments: (!argument.is_empty()).then(|| argument.to_owned()).into_iter().collect(),
         ..sleeper("drawn", scope, "600")
     })
+}
+
+async fn until_taken(container: &Container, word: &str) -> Result<(), Box<dyn Error>> {
+    let taking = async {
+        while container.exec(&["cat", TAKEN])? != word {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    Ok(timeout(Duration::from_secs(10), taking).await??)
 }
 
 pub(super) async fn until_started(services: &ServiceManager, id: &ServiceId, changing: impl Future<Output = Result<(), NEVec<ServiceError>>>) -> Result<ProcessState, Box<dyn Error>> {
@@ -88,7 +123,7 @@ async fn whatever_was_applied_leaves_nothing_to_change() -> Result<(), Box<dyn E
     let ending = |scope| {
         wanted
             .iter()
-            .filter(move |service| service.id.scope == scope && service.program == ENDING && service.schedule.is_none() && service.restart != Restart::Always && service.start != Start::Manual)
+            .filter(move |service| service.id.scope == scope && service.program == ENDING && service.schedule.is_none() && service.restart != Restart::Always && service.start == Activation::Automatic)
     };
     for (scope, manager) in [(Scope::System, "--system"), (Scope::User, "--user")] {
         let units = iter::once(manager.to_owned()).chain(ending(scope).map(|service| format!("{}.service", service.id.name)));
@@ -226,8 +261,173 @@ async fn a_failed_service_holds_back_its_dependents_and_nobody_else(#[case] faul
 }
 
 #[tokio::test]
+async fn a_changed_file_reaches_a_running_program_and_returns_when_the_program_refuses_it() -> Result<(), Box<dyn Error>> {
+    let (container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    container.exec(&["install", "-d", "-m", "777", "/run/shop"])?;
+    let process = async || services.status(Scope::System, "example.reader").await.map(|status| status.unwrap_or_default().process);
+    let words = || Ok::<_, std::io::Error>([container.exec(&["cat", WORD])?, container.exec(&["cat", TAKEN])?]);
+    services.reconcile(PREFIX, &[reader(PREFIX, "first")], PARALLEL).await.map_err(first)?;
+    let started = process().await?;
+    assert_matches!(started, ProcessState::Running { .. });
+    assert_eq!(words()?, ["first"; 2], "the file is there, with its owner, before the program starts");
+
+    services.reconcile(PREFIX, &[reader(PREFIX, "second")], PARALLEL).await.map_err(first)?;
+    assert_eq!((process().await?, words()?), (started, ["second".to_owned(), "second".to_owned()]), "the process stays and holds the new content");
+    let refused = services.reconcile(PREFIX, &[reader(PREFIX, "refused")], PARALLEL).await.map_err(first);
+    assert_matches!(refused, Err(ServiceError::NotReady { .. }));
+    until_taken(&container, "second").await?;
+    assert_eq!((process().await?, words()?), (started, ["second".to_owned(), "second".to_owned()]), "the former file returns without a restart");
+
+    let command = ServiceReload::Program(Reload::Command(nev!["/bin/sh".to_owned(), "-c".to_owned(), format!("test \"$(cat {WORD})\" = third && kill -HUP $MAINPID")]));
+    let commanded = |word: &str| Service { reload: command.clone(), ..reader(PREFIX, word) };
+    services.reconcile(PREFIX, &[commanded("third")], PARALLEL).await.map_err(first)?;
+    let restarted = process().await?;
+    let failed = services.reconcile(PREFIX, &[commanded("fourth")], PARALLEL).await.map_err(first);
+    assert_matches!(failed, Err(ServiceError::Job { .. }), "the command reports the file it cannot take");
+    assert_eq!((process().await?, container.exec(&["cat", WORD])?.as_str()), (restarted, "third"));
+    Ok(())
+}
+
+#[rstest]
+#[case::answering(true, "second")]
+#[case::never_answering(false, "first")]
+#[tokio::test]
+async fn a_reload_cut_short_stays_where_its_program_answers_and_is_undone_elsewhere(#[case] is_ready: bool, #[case] want: &str) -> Result<(), Box<dyn Error>> {
+    let (container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    container.exec(&["install", "-d", "-m", "777", "/run/shop"])?;
+    let process = async || services.status(Scope::System, "example.reader").await.map(|status| status.unwrap_or_default().process);
+    services.reconcile(PREFIX, &[reader(PREFIX, "first")], PARALLEL).await.map_err(first)?;
+    let started = process().await?;
+
+    let check = Check::Command(nev!["sh".to_owned(), "-c".to_owned(), format!("touch {PROBED}; test -e {MARK}")]);
+    let waiting = Service { readiness: Some(Readiness::Check { check, within: Duration::from_mins(5), runner: Vec::new() }), ..reader(PREFIX, "second") };
+    let probing = async {
+        while container.exec(&["test", "-e", PROBED]).is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        ended = services.reconcile(PREFIX, slice::from_ref(&waiting), PARALLEL) => return Err(format!("the change ended before its program answered: {ended:?}").into()),
+        probed = timeout(DEADLINE, probing) => probed?,
+    }
+    if is_ready {
+        container.exec(&["touch", MARK])?;
+    }
+    services.recover(PREFIX, PARALLEL).await.map_err(first)?;
+    assert_eq!((container.exec(&["cat", WORD])?.as_str(), process().await?), (want, started), "neither way needs another process");
+    until_taken(&container, want).await
+}
+
+#[tokio::test]
+async fn a_change_cut_while_it_waits_for_the_files_of_others_leaves_its_service_running() -> Result<(), Box<dyn Error>> {
+    const HOLD: &str = r#"flock "$1" sleep 601 >/dev/null 2>&1 & until ! flock -n "$1" true; do :; done"#;
+    let (container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    let web = |word: &str| Service { files: [(PathBuf::from(WORD), File { bytes: word.as_bytes().to_vec(), .. })].into(), ..sleeper("web", Scope::System, "600") };
+    let process = async || services.status(Scope::System, "example.web").await.map(|status| status.unwrap_or_default().process);
+    services.reconcile(PREFIX, &[web("first")], PARALLEL).await.map_err(first)?;
+    let started = process().await?;
+
+    container.exec(&["sh", "-c", HOLD, "sh", "/var/lib/services/records.lock"])?;
+    let changed = [web("second")];
+    let recording = async {
+        while container.exec(&["test", "-e", "/var/lib/services/example.web.journal"]).is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        ended = services.reconcile(PREFIX, &changed, PARALLEL) => return Err(format!("the change ended while another one held the files: {ended:?}").into()),
+        recorded = timeout(DEADLINE, recording) => recorded?,
+    }
+    container.exec(&["pkill", "--full", "sleep 601"])?;
+    services.recover(PREFIX, PARALLEL).await.map_err(first)?;
+    assert_eq!((process().await?, container.exec(&["cat", WORD])?.as_str()), (started, "first"));
+    let observed = services.observe(PREFIX, &changed).await.map_err(first)?;
+    assert_eq!(services.plan(PREFIX, &changed, &observed).map_err(first)?.interrupted().count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_program_that_ends_when_it_should_reload_gets_its_former_file_back_although_another_process_started() -> Result<(), Box<dyn Error>> {
+    let (container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    let web = |word: &str| {
+        let word = File { bytes: word.as_bytes().to_vec(), on_change: OnChange::Reload, .. };
+        let readiness = Readiness::Check { check: Check::Command(nev!["sleep".to_owned(), "2".to_owned()]), within: Duration::from_secs(10), runner: Vec::new() };
+        Service { files: [(PathBuf::from(WORD), word)].into(), readiness: Some(readiness), ..sleeper("web", Scope::System, "600") }
+    };
+    services.reconcile(PREFIX, &[web("first")], PARALLEL).await.map_err(first)?;
+    let refused = services.reconcile(PREFIX, &[web("second")], PARALLEL).await.map_err(first);
+    assert_matches!(refused, Err(ServiceError::ReloadEnded { .. }));
+    assert_eq!(container.exec(&["cat", WORD])?, "first");
+    assert_matches!(services.status(Scope::System, "example.web").await?.unwrap_or_default().process, ProcessState::Running { .. });
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_file_that_left_with_a_failed_change_returns_over_what_the_new_program_wrote_there() -> Result<(), Box<dyn Error>> {
+    let (container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    let web = |script: &str| Service { program: "/bin/sh".to_owned(), arguments: vec!["-c".to_owned(), script.to_owned()], ..sleeper("web", Scope::System, "") };
+    let former = Service { files: [(PathBuf::from(WORD), File { bytes: b"first".to_vec(), .. })].into(), ..web("exec sleep 600") };
+    services.reconcile(PREFIX, slice::from_ref(&former), PARALLEL).await.map_err(first)?;
+    let readiness = Readiness::Check { check: Check::Tcp(const { NonZero::new(9).unwrap() }), within: Duration::from_secs(2), runner: Vec::new() };
+    let changed = Service { readiness: Some(readiness), ..web(&format!("printf own > {WORD}; exec sleep 700")) };
+    assert_matches!(services.reconcile(PREFIX, &[changed], PARALLEL).await.map_err(first), Err(ServiceError::NotReady { .. }));
+    assert_eq!(container.exec(&["cat", WORD])?, "first");
+    let observed = services.observe(PREFIX, slice::from_ref(&former)).await.map_err(first)?;
+    assert_eq!(actions(&services.plan(PREFIX, slice::from_ref(&former), &observed).map_err(first)?), [Action::Unchanged]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_file_one_service_renewed_is_not_put_back_by_another_one_of_the_same_owner() -> Result<(), Box<dyn Error>> {
+    let (container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    container.exec(&["install", "-d", "-m", "777", "/run/shop"])?;
+    let both = |word: &str| ["api", "web"].map(|name| Service { id: ServiceId::new(format!("{PREFIX}{name}"), Scope::System), ..reader(PREFIX, word) });
+    let alone = async |name: &str, word: &str| {
+        let wanted = both(word);
+        let plan = services.plan(PREFIX, &wanted, &services.observe(PREFIX, &wanted).await.map_err(first)?).map_err(first)?;
+        services.apply(&plan.of(|id| id.name == name), PARALLEL).await.map_err(first)
+    };
+    services.reconcile(PREFIX, &both("old"), PARALLEL).await.map_err(first)?;
+    alone("example.api", "renewed").await?;
+    let refused = alone("example.web", "old").await;
+    assert_matches!(refused, Err(ServiceError::ContestedFile { services: [_, holder], .. }) if holder.name == "example.api");
+    assert_eq!(container.exec(&["cat", WORD])?, "renewed");
+    alone("example.web", "renewed").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_shared_file_stays_until_its_last_service_of_any_prefix_leaves_and_a_foreign_one_is_never_touched() -> Result<(), Box<dyn Error>> {
+    let (container, client) = Container::start().await?;
+    let services = manager(Machine::from(client)).await?;
+    container.exec(&["install", "-d", "-m", "777", "/run/shop"])?;
+    let next = manager(Machine::from(container.connect().await?)).await?;
+    let (own, other) = ([reader(PREFIX, "shared")], [reader("neighbour.", "shared")]);
+    let (first_run, second_run) = tokio::join!(services.reconcile(PREFIX, &own, PARALLEL), next.reconcile("neighbour.", &other, PARALLEL));
+    first_run.and(second_run).map_err(first)?;
+    services.reconcile(PREFIX, &[], PARALLEL).await.map_err(first)?;
+    assert_eq!(container.exec(&["cat", WORD])?, "shared");
+    let refused = services.reconcile(PREFIX, &[reader(PREFIX, "mine")], PARALLEL).await.map_err(first);
+    assert_matches!(refused, Err(ServiceError::ContestedFile { services: [_, holder], .. }) if holder.name == "neighbour.reader");
+    next.reconcile("neighbour.", &[], PARALLEL).await.map_err(first)?;
+    assert_eq!(container.exec(&["find", "/etc/shop", "/var/lib/services/records", "-type", "f"])?, "", "neither the file nor a record of it is left");
+
+    container.exec(&["sh", "-c", &format!("printf shared > {WORD}")])?;
+    assert_matches!(services.reconcile(PREFIX, &own, PARALLEL).await.map_err(first), Err(ServiceError::ForeignFile { path, .. }) if path.as_os_str() == WORD);
+    let observed = services.observe(PREFIX, &[]).await.map_err(first)?;
+    assert_eq!((container.exec(&["cat", WORD])?.as_str(), observed.services.len()), ("shared", 0), "the refusal comes before any change");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_change_dropped_while_its_program_is_sent_leaves_nothing_to_recover() -> Result<(), Box<dyn Error>> {
-    let (_container, client) = Container::start().await?;
+    let (container, client) = Container::start().await?;
     let services = manager(Machine::from(client)).await?;
     let folder = tempfile::TempDir::new()?;
     let source = folder.path().join("program");
@@ -240,11 +440,16 @@ async fn a_change_dropped_while_its_program_is_sent_leaves_nothing_to_recover() 
     fs_err::write(&source, "#!/bin/sh\nexec sleep 600\n")?;
     let wanted = slice::from_ref(&web);
     let plan = services.plan(PREFIX, wanted, &services.observe(PREFIX, wanted).await.map_err(first)?).map_err(first)?;
-    fs_err::remove_file(&source)?;
-    rustix::fs::mkfifoat(rustix::fs::CWD, &source, rustix::fs::Mode::RWXU)?;
-    let sending = fs_err::OpenOptions::new().read(true).write(true).open(&source)?;
-    assert!(timeout(Duration::from_secs(3), services.apply(&plan, PARALLEL)).await.is_err(), "the program never ends");
-    drop(sending);
+    fs_err::OpenOptions::new().write(true).open(&source)?.set_len(1 << 28)?;
+    let arriving = async {
+        while !container.exec(&["find", "/var/lib/programs/.example.web", "-type", "f", "-size", "+0"]).is_ok_and(|found| !found.is_empty()) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        ended = services.apply(&plan, PARALLEL) => return Err(format!("the program arrived before the change was dropped: {ended:?}").into()),
+        arrived = timeout(DEADLINE, arriving) => arrived?,
+    }
 
     let observed = services.observe(PREFIX, slice::from_ref(&held)).await.map_err(first)?;
     let left = services.plan(PREFIX, slice::from_ref(&held), &observed).map_err(first)?;
@@ -275,7 +480,11 @@ async fn a_change_dropped_anywhere_is_finished_by_the_next_run() -> Result<(), B
     let first_run = manager(Machine::from(client)).await?;
     let stated = |prefix: &str, seconds: &str| {
         let named = |name: &str| Service { id: ServiceId::new(format!("{prefix}{name}"), Scope::System), ..sleeper(name, Scope::System, seconds) };
-        [named("db"), named("web"), Service { after: BTreeSet::from([format!("{prefix}db")]), ..named("api") }]
+        let word = File { bytes: seconds.as_bytes().to_vec(), on_change: OnChange::Reload, .. };
+        let reload = ServiceReload::Program(Reload::Command(nev![ENDING.to_owned()]));
+        let relay = Service { files: [(PathBuf::from(format!("/etc/shop/{prefix}relay")), word)].into(), reload, ..sleeper("relay", Scope::System, "600") };
+        let relay = Service { id: ServiceId::new(format!("{prefix}relay"), Scope::System), ..relay };
+        [named("db"), named("web"), relay, Service { after: BTreeSet::from([format!("{prefix}db")]), ..named("api") }]
     };
     let whole = stated("whole.", "600");
     let mut changing = pin!(first_run.reconcile("whole.", &whole, PARALLEL));
@@ -298,7 +507,7 @@ async fn a_change_dropped_anywhere_is_finished_by_the_next_run() -> Result<(), B
         let files = after.iter().map(|service| services.files(service)).collect::<Result<Vec<_>, _>>()?.into_iter().flatten().collect::<BTreeMap<_, _>>();
         let running = after.iter().filter(|service| observed.services.get(&service.id).is_some_and(|status| matches!(status.process, ProcessState::Running { .. }))).count();
         let left = services.plan(&prefix, &after, &observed).map_err(first)?;
-        assert_eq!((held, running, actions(&left)), (files, 3, vec![Action::Unchanged; 3]), "cut {turn} of {CUTS}");
+        assert_eq!((held, running, actions(&left)), (files, 4, vec![Action::Unchanged; 4]), "cut {turn} of {CUTS}");
         Ok::<_, ServiceError>(is_done)
     };
     let worker = async |worker: usize| {

@@ -132,6 +132,13 @@ impl<Machine> ServicePlacement for InstancePlacement<Machine> {
 }
 
 impl<P: ServicePlacement> Instance<P> {
+    pub(crate) fn with_defaults(self, postgres: &BTreeMap<String, SettingValue>) -> Self {
+        match self.placed.engine() {
+            Some(ServiceEngine::Postgres) => Self { settings: self.startup(postgres), ..self },
+            Some(_) | None => self,
+        }
+    }
+
     pub fn postgres_installation(&self) -> Result<Option<Installation>, InvalidSettings> {
         (self.placed.engine() == Some(ServiceEngine::Postgres)).then(|| installation(self.shares.iter().filter_map(Share::database))).transpose()
     }
@@ -156,4 +163,5 @@ pub(crate) use assignment::{instances, local_instances};
 pub(crate) use names::collisions;
 pub use names::{NativeNames, resource_name};
 pub(crate) use requests::owned;
+pub(crate) use requests::unresolved;
 pub use shares::{BucketPolicy, DeliveryMode, DirectSender, MessageBinding, Share, ShareKind};

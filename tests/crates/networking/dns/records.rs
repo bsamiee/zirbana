@@ -25,7 +25,7 @@ const PARAMETERS: [(&str, [&str; 2]); 5] =
 fn after(seconds: u32) -> Timestamp { Timestamp::UNIX_EPOCH + Duration::from_secs(seconds.into()) }
 
 fn published(desired: Vec<RecordSet>) -> Publication {
-    let zone = Zone { domain: "example.com".to_owned(), provider: None, account: None, status: None, visibility: None, name_servers: BTreeSet::new() };
+    let zone = Zone { domain: "example.com".to_owned(), provider: None, account: None, status: None, plan: None, visibility: None, name_servers: BTreeSet::new() };
     Publication::new(Observation::new("held", "held", None, true, zone), Uuid::from_u128(4), desired)
 }
 

@@ -36,6 +36,7 @@
 
           devEnvs = {
             release = sdk // {
+              rust.targets = [ ];
               packages = [ pkgs.local.uv pkgs.unzip pkgs.gnutar pkgs.gzip ];
             };
             engine = {
@@ -79,7 +80,6 @@
             docker = true;
             warm = [
               "cargo test --workspace --no-run"
-              "cargo test -p zirbana-cli --test host --no-run"
               "cargo clippy --workspace --all-targets --all-features"
             ];
             definition = rec {

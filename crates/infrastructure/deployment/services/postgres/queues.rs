@@ -3,9 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use backon::{ExponentialBuilder, Retryable};
 use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
-use sqlx::{Connection, PgConnection};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{Connection, PgConnection, Transaction};
 use zirbana::reference::Kind;
-use zirbana_jobs::postgres::schema::{Contents, Installed, QueueDefinition, QueueLocation, Schema, StreamStorage};
+use zirbana_jobs::postgres::schema::{Installed, QueueDefinition, QueueLocation, Schema, StoredQueue, StreamStorage};
 use zirbana_jobs::postgres::{OutboxRelay, Postgres};
 use zirbana_jobs::{JobsError, PositiveDuration};
 use zirbana_placement::catalog::Generated;
@@ -21,12 +22,13 @@ use zirbana_postgres::{PostgresError, Server};
 use super::DatabaseRequest;
 use crate::DeploymentError;
 use crate::continuity::Database;
-use crate::record::Instance;
-use crate::worker::Transfers;
+use crate::services::postgres::queues::relays::Transfers;
+use crate::state::record::Instance;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub(crate) mod operator;
+pub(crate) mod relays;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -35,19 +37,13 @@ pub(crate) const SCHEMA: &str = "jobs";
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-enum SchemaPlan {
-    Reconcile,
-    Retain,
-    Drained,
-}
-
-#[derive(Debug)]
 pub(super) struct QueueWork<'request> {
     roles: &'request RoleNames,
     relay: &'request str,
     wanted: &'request [QueueDefinition],
     is_draining: bool,
-    schema: SchemaPlan,
+    is_drained: bool,
+    runs_schedules: Option<bool>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -88,7 +84,7 @@ pub(crate) fn roles(share: &Share) -> impl Iterator<Item = String> {
 
 pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>], work: &BTreeMap<&str, QueueWork<'request>>, transfers: &Transfers) -> Vec<LoginSpec<'request>> {
     let declared = requests.iter().filter(|request| request.share.kind.messages().next().is_some()).map(|request| &request.roles);
-    let retired = work.values().filter(|held| held.wanted.is_empty() && !matches!(held.schema, SchemaPlan::Drained)).map(|held| held.roles);
+    let retired = work.values().filter(|held| held.wanted.is_empty() && !held.is_drained).map(|held| held.roles);
     let relays = declared.chain(retired).filter_map(|roles| {
         let direct_connections = OutboxRelay::connections(transfers.partners.get(&roles.writer).copied().unwrap_or_default());
         Some(LoginSpec { role: roles.additional.first()?, direct_connections, pooled_clients: BTreeMap::from([(roles.writer.as_str(), 1)]) })
@@ -101,6 +97,11 @@ pub(super) fn logins<'request>(requests: &'request [DatabaseRequest<'request>], 
         })
     });
     relays.chain(senders).collect()
+}
+
+pub(super) fn first_work<'request>(request: &'request DatabaseRequest<'request>) -> Option<QueueWork<'request>> {
+    let relay = request.roles.additional.first().filter(|_| !request.queues.is_empty())?;
+    Some(QueueWork { roles: &request.roles, relay, wanted: request.queues, is_draining: false, is_drained: false, runs_schedules: None })
 }
 
 // --- [PLANNING]
@@ -126,15 +127,13 @@ pub(super) async fn review<'request>(
     let reviewing = stream::iter(homes).map(async |(database, roles, relay, wanted, exists)| {
         let observed = async {
             let installed = if exists { session(server, database, None, async |connection| Schema::default().installed(connection).await).await? } else { Installed::Absent };
-            let schema = match installed {
+            let is_drained = match installed {
                 Installed::Absent | Installed::Foreign if wanted.is_empty() => return Ok(None),
                 Installed::Foreign => return Err(PostgresError::UnmanagedSchema { schema: SCHEMA.to_owned() }.into()),
-                Installed::Absent | Installed::Behind => SchemaPlan::Reconcile,
-                Installed::Current(queues) if queues.values().any(|queue| queue.holds(Contents::Records) || queue.holds(Contents::Expiring) || !queue.is_retired || queue.destination().is_none()) =>
-                    SchemaPlan::Retain,
-                Installed::Current(_) => SchemaPlan::Drained,
+                Installed::Absent | Installed::Behind => false,
+                Installed::Current(queues) => queues.values().all(|queue| queue.is_drained() && queue.destination().is_some()),
             };
-            Ok(Some(QueueWork { roles, relay, wanted, is_draining: transfers.draining.contains(database), schema }))
+            Ok(Some(QueueWork { roles, relay, wanted, is_draining: transfers.draining.contains(database), is_drained, runs_schedules: transfers.runs_schedules }))
         };
         (database, observed.await)
     });
@@ -148,27 +147,20 @@ pub(super) async fn review<'request>(
 // --- [EXECUTION]
 
 pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<'_>, is_ready: &(dyn Fn(&str) -> bool + Sync)) -> Result<(), DeploymentError> {
-    let QueueWork { roles, relay, wanted, is_draining, .. } = *work;
+    let QueueWork { roles, relay, wanted, is_draining, runs_schedules, .. } = *work;
     let writer = roles.writer.as_str();
     let expected = wanted.iter().flat_map(|queue| &queue.senders).map(String::as_str).collect::<BTreeSet<_>>();
     if let Some(role) = expected.iter().copied().chain([writer, relay]).find(|role| !is_ready(role)) {
         return Err(DeploymentError::Reported(format!("database `{database}` needs role `{role}` before it can install queues")));
     }
-    let schema = Schema::default();
     let change = async |connection: &mut PgConnection| -> Result<(), JobsError> {
         let mut transaction = connection.begin().await?;
-        if matches!(work.schema, SchemaPlan::Reconcile) {
-            Box::pin(schema.reconcile(&mut transaction, Some(relay))).await?;
+        let schema = Schema::default();
+        let queues = schema.declare(&mut transaction, Some(relay), wanted).await?;
+        if let Some(runs) = runs_schedules {
+            schema.run_schedules(&mut *transaction, runs).await?;
         }
-        let held = schema.queues(&mut *transaction).await?;
-        for (retired, _) in held.iter().filter(|(name, queue)| !queue.is_retired && !wanted.iter().any(|wanted| wanted.name == **name)) {
-            schema.retire(&mut *transaction, retired).await?;
-        }
-        for defined in wanted.iter().filter(|wanted| held.get(&wanted.name).is_none_or(|queue| queue.is_retired || queue.definition != **wanted)) {
-            schema.define(&mut *transaction, defined).await?;
-        }
-        let is_declared = is_draining || wanted.iter().any(|queue| matches!(queue.location, QueueLocation::Local { .. }));
-        let receives = is_declared || held.values().any(|queue| queue.holds(Contents::Work));
+        let receives = is_draining || queues.values().any(StoredQueue::needs_worker);
         let granted = expected.iter().map(|&role| (role, Schema::PRODUCER)).chain(receives.then_some((writer, Schema::WORKER))).collect::<BTreeMap<_, _>>();
         grant_schema(&mut transaction, SCHEMA, server.owner, (&granted, &roles.iter().collect::<Vec<_>>())).await?;
         Ok(transaction.commit().await?)
@@ -176,11 +168,18 @@ pub(super) async fn apply(server: &Server<'_>, database: &str, work: &QueueWork<
     session(server, database, None, change).await
 }
 
+pub(crate) async fn hold_deliveries(server: &Server<'_>, database: &str) -> Result<Transaction<'static, sqlx::Postgres>, DeploymentError> {
+    let pool = PgPoolOptions::new().max_connections(1).connect_lazy_with(server.options(database)?);
+    let mut transaction = pool.begin().await.map_err(PostgresError::from)?;
+    let held = Schema::default().hold_deliveries(&mut transaction).await;
+    held.map(|()| transaction).map_err(|source| DeploymentError::Queues { database: database.to_owned(), source })
+}
+
 pub(crate) async fn session<T>(server: &Server<'_>, database: &str, target: Option<u64>, work: impl AsyncFn(&mut PgConnection) -> Result<T, JobsError>) -> Result<T, DeploymentError> {
     let attempt = async || {
         let worked = server.with_cluster(database, target, async |connection| Ok(work(connection).await)).await?;
         worked.map_err(|source| DeploymentError::Queues { database: database.to_owned(), source })
     };
-    let is_blocked = |failure: &DeploymentError| matches!(failure, DeploymentError::Queues { source: JobsError::Schema { source, .. }, .. } if source.code() == Some("55P03"));
+    let is_blocked = |failure: &DeploymentError| matches!(failure, DeploymentError::Queues { source: JobsError::SchemaInUse { .. }, .. });
     attempt.retry(ExponentialBuilder::default().with_jitter()).when(is_blocked).await
 }

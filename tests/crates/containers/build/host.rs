@@ -1,0 +1,84 @@
+use core::error::Error;
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use nonempty_collections::{NEVec, nev};
+use oci_spec::distribution::Reference;
+use oci_spec::image::Platform;
+use secrecy::SecretSlice;
+use uuid::Uuid;
+use zirbana_build::ecosystems::evaluation::{Evaluation, Evaluator};
+use zirbana_build::{Application, Build, BuildError, Capture, Content, Destination, Ecosystem, Image, WorkingTree};
+use zirbana_docker::{Docker, DockerError, Host, Label, Namespace, Project};
+use zirbana_docker_tests::{Object, engine_socket, own, unique_name};
+use zirbana_filesystem::Cache;
+use zirbana_registry::{AuthConfig, Client, PinnedImage};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod applications;
+mod development;
+mod files;
+mod registry;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const NAMESPACE: Namespace = Namespace::new("zirbana-build-tests");
+
+// --- [FIXTURES] ------------------------------------------------------------------------
+
+type Outcome<T> = Result<T, Box<dyn Error>>;
+
+fn engine() -> Result<Docker, DockerError> { Docker::connect(Host::socket(engine_socket()?)) }
+
+fn unique(purpose: &str) -> String { format!("{purpose}-{}", Uuid::new_v4().simple()) }
+
+fn checkout(case: &str) -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/crates/containers/build/host/fixtures").join(case) }
+
+// --- [CAPTURES]
+
+fn application(ecosystem: Ecosystem) -> Application { Application { project: "shop".to_owned(), ecosystem, .. } }
+
+fn evaluating(docker: &Docker, platform: &Platform, secrets: BTreeMap<String, SecretSlice<u8>>) -> io::Result<impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, BuildError>> {
+    let namespace = Namespace::from(unique("zirbana-evaluation"));
+    own(None, &[Object::Labelled(&namespace.key(Label::Project), &Project::helper(namespace.clone()).to_string())])?;
+    let readings = Cache::new(Path::new(env!("CARGO_TARGET_TMPDIR")).join("readings"), env!("CARGO_MANIFEST_DIR").into());
+    let evaluator = Evaluator { cache: readings, namespace, .. };
+    Ok(async move |evaluation: Evaluation<'_>| evaluator.run(docker, platform, evaluation, &secrets).await)
+}
+
+async fn captured(docker: &Docker, case: &str, content: Content, generated: &[(&str, &str)], label: &str) -> Outcome<Capture> {
+    let platform = docker.daemon().await?.platform;
+    let image = Image {
+        content,
+        platforms: NEVec::new(platform.clone()),
+        generated: generated.iter().map(|&(path, text)| (path.to_owned(), text.to_owned())).collect(),
+        labels: BTreeMap::from([(NAMESPACE.key("build"), label.to_owned())]),
+    };
+    Ok(WorkingTree::read(&checkout(case), None).await?.capture(&image, evaluating(docker, &platform, BTreeMap::new())?).await?)
+}
+
+// --- [IMAGES]
+
+fn repository() -> io::Result<Reference> {
+    let name = format!("zirbana/{}", unique("build"));
+    own(None, &[Object::Image(&name)])?;
+    Ok(Reference::with_tag("docker.io".to_owned(), name, String::new()))
+}
+
+async fn loaded(docker: &Docker, capture: &Capture, repository: &Reference) -> Result<PinnedImage, NEVec<BuildError>> {
+    let registry = Client::new(AuthConfig::default());
+    capture.build(&Build { registry: &registry, repository, destination: Destination::Engines(&nev![docker]), .. }).await
+}
+
+async fn built(docker: &Docker, case: &str, content: Content, generated: &[(&str, &str)]) -> Outcome<PinnedImage> {
+    let repository = repository()?;
+    let capture = captured(docker, case, content, generated, repository.repository()).await?;
+    loaded(docker, &capture, &repository).await.map_err(|failures| format!("{failures:?}").into())
+}
+
+fn run(image: &PinnedImage, command: &[&str]) -> io::Result<Output> {
+    Command::new("docker").args(["run", "--rm", "--name", &unique_name("zirbana-build-run")?, &image.reference.whole()]).args(command).output()
+}

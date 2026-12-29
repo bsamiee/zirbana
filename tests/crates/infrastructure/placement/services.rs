@@ -150,12 +150,35 @@ fn most_specific_hosting_rule_selects_provider_and_version(#[case] text: String,
 #[case::a_major_version_the_catalog_lacks(production(&[], r#","instances":[{"service":"postgres","id":"instance:main","major":20}]"#), &["`instance:main` major"])]
 #[case::an_engine_whose_category_a_supplier_serves(backend(R2, &["web"], &[app("shop", FILES)], r#","selfHosted":["rustfs"]"#), &["`environment:production` selfHosted[0]"])]
 #[case::workloads_without_a_machine(backend("", &[], &[app("shop", DB)], ""), &["`environment:production` machines", "`environment:production` machines"])]
+#[case::a_cache_another_backend_grants(
+    production(&[app("shop", r#""sessions":{"cache":{}}"#)],
+        r#","overrides":[{"app":"app:shop","resources":{"sessions":{"granted":"other/production/app:web/cache:views@67e55044-10b1-426f-9247-bb680e5fe0c8"}}}]"#),
+    &["`environment:production` overrides[0].resources.sessions.granted"]
+)]
 #[case::every_fault_of_one_environment(
     production(&[], r#","instances":[{"service":"postgres","id":"instance:main","major":20}],"daemons":[{"id":"daemon:sync","command":["sync"],"logs":{"maxFiles":1}}]"#),
     &["`daemon:sync` logs", "`instance:main` major"]
 )]
 fn unsupported_settings_identify_their_declarations(#[case] text: String, #[case] want: &[&str]) -> Result<(), Failure> {
     assert_refused(planned(&text)?, want, &text);
+    Ok(())
+}
+
+#[rstest]
+#[case::a_default_in_another_spelling(r#","postgres":{"Cron.Database_Name":"other"}"#, "`environment:production` postgres.Cron.Database_Name")]
+#[case::an_instance_over_a_fitting_default(
+    r#","postgres":{"cron.database_name":"shop_db"},"instances":[{"service":"postgres","id":"instance:main","settings":{"cron.database_name":"other"}}]"#,
+    "`instance:main`"
+)]
+fn refused_parameters_identify_the_declaration_that_states_them(#[case] fields: &str, #[case] want: &str) -> Result<(), Failure> {
+    let document = decode(&production(&[app("shop", r#""db":{"postgres":{"extensions":["pg_cron"]}}"#)], fields))?;
+    let environment = target(&document)?;
+    let conflicts = match solved(&document, environment, observed(environment)) {
+        Err(PlanError::Conflicts(conflicts)) => Vec::from(conflicts),
+        placement => placement?.refused.into_values().flatten().collect(),
+    };
+    let refused = conflicts.into_iter().filter_map(|conflict| if let PlacementConflict::Invalid(refusal) = conflict { Some(refusal.at.to_string()) } else { None });
+    assert_eq!(refused.collect::<Vec<_>>(), [want], "{fields}");
     Ok(())
 }
 

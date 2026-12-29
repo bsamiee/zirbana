@@ -8,14 +8,14 @@ use std::sync::OnceLock;
 use backon::{ExponentialBuilder, Retryable};
 use flate2::bufread::MultiGzDecoder;
 use reqwest::{Client, StatusCode};
-use rustix::fs::{CWD, RenameFlags, renameat_with};
 use sha2::{Digest, Sha256};
 use tar::Archive;
+use tempfile::NamedTempFile;
 use tokio::io::{AsyncWrite, AsyncWriteExt, BufWriter};
 use walkdir::WalkDir;
 
 use crate::locks::{Access, Lock};
-use crate::replacement::{clear, commit, parent, sync, temporary_file};
+use crate::replacement::{clear, commit, exchange, parent, prepare_parent, sync};
 use crate::{blocking, digest, existing, replace};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -24,10 +24,10 @@ const RECEIPT: &str = ".sha256";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Artifact<'path> {
-    Executable(&'path Path),
-    Archive { root: &'path Path, executable: &'path Path },
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Artifact {
+    Executable(PathBuf),
+    Archive { root: PathBuf, executable: PathBuf },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -64,38 +64,29 @@ pub struct Download<'url> {
 impl Download<'_> {
     pub async fn read(&self) -> Result<Vec<u8>, DownloadError> { self.write(|| Ok(Vec::new())).await }
 
-    pub async fn is_installed(&self, artifact: Artifact<'_>) -> Result<bool, DownloadError> {
+    pub async fn is_installed(&self, artifact: Artifact) -> Result<bool, DownloadError> {
         let sha256 = self.sha256;
-        Ok(match artifact {
-            Artifact::Executable(file) => {
-                let file = file.to_owned();
-                blocking(move || executable_is_current(&file, sha256)).await?
-            }
-            Artifact::Archive { root, executable } => {
-                let (root, executable) = (root.to_owned(), executable.to_owned());
-                blocking(move || archive_is_current(&root, &executable, sha256)).await?
-            }
-        })
+        let is_current = move || match artifact {
+            Artifact::Executable(file) => executable_is_current(&file, sha256),
+            Artifact::Archive { root, executable } => archive_is_current(&root, &executable, sha256),
+        };
+        Ok(blocking(is_current).await?)
     }
 
-    pub async fn install(&self, artifact: Artifact<'_>) -> Result<(), DownloadError> {
+    pub async fn install(&self, artifact: Artifact) -> Result<(), DownloadError> {
         let sha256 = self.sha256;
         match artifact {
             Artifact::Executable(file) => {
-                let path = path::absolute(file)?;
-                let stage = move || (!executable_is_current(&path, sha256)?).then(|| temporary_file(&path).map(|staged| (staged, path))).transpose();
-                let Some((staged, destination)) = blocking(stage).await? else { return Ok(()) };
+                let Some((staged, path)) = blocking(move || stage_executable(&file, sha256)).await? else { return Ok(()) };
                 self.fetch(staged.as_file()).await?;
-                blocking(move || commit(staged, &destination, 0o755)).await.map_err(DownloadError::Io)
+                Ok(blocking(move || commit(staged, &path, Some(0o755))).await?)
             }
             Artifact::Archive { root, executable } => {
-                let root = path::absolute(root)?;
-                root.file_name().ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "the archive needs its own directory"))?;
-                let [lock, staged] = ["lock", "staged"].map(|name| root.with_added_extension(name));
-                let release = Release { _lock: Lock::acquire_async(lock, Access::Exclusive).await?, staged, root, executable: executable.to_owned(), sha256 };
+                let release = Release::open(&root, executable, sha256).await?;
                 let Some((archive, release)) = blocking(move || release.prepare()).await? else { return Ok(()) };
                 self.fetch(&archive).await?;
-                blocking(move || release.unpack(archive)).await?.ok_or_else(|| DownloadError::MissingExecutable { url: self.url.to_owned(), executable: executable.to_owned() })
+                let url = self.url.to_owned();
+                blocking(move || Ok(release.unpack(archive, url))).await?
             }
         }
     }
@@ -155,21 +146,29 @@ impl Download<'_> {
 }
 
 struct Release {
-    _lock: Lock,
-    staged: PathBuf,
     root: PathBuf,
+    staged: PathBuf,
     executable: PathBuf,
     sha256: [u8; 32],
+    _lock: Lock,
 }
 
 impl Release {
+    async fn open(root: &Path, executable: PathBuf, sha256: [u8; 32]) -> io::Result<Self> {
+        let root = path::absolute(root)?;
+        root.file_name().ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, "the archive needs its own directory"))?;
+        let [lock, staged] = ["lock", "staged"].map(|name| root.with_added_extension(name));
+        Ok(Self { root, staged, executable, sha256, _lock: Lock::acquire_async(lock, Access::Exclusive).await? })
+    }
+
     fn prepare(self) -> io::Result<Option<(File, Self)>> {
-        match archive_is_current(&self.root, &self.executable, self.sha256)? {
+        let is_current = |folder: &Path| archive_is_current(folder, &self.executable, self.sha256);
+        match is_current(&self.root)? {
             true => {
                 drop(self.discard());
                 Ok(None)
             }
-            false if archive_is_current(&self.staged, &self.executable, self.sha256)? => self.publish().map(|()| None),
+            false if is_current(&self.staged)? => self.publish().map(|()| None),
             false => {
                 self.discard()?;
                 tempfile::tempfile_in(parent(&self.root)).map(|archive| Some((archive, self)))
@@ -177,40 +176,44 @@ impl Release {
         }
     }
 
-    fn unpack(self, mut archive: File) -> io::Result<bool> {
-        let unfinished = DropGuard::new(&self, |release| drop(release.discard()));
+    fn unpack(&self, mut archive: File, url: String) -> Result<(), DownloadError> {
+        let unfinished = DropGuard::new(self, |release| drop(release.discard()));
         archive.rewind()?;
         Archive::new(MultiGzDecoder::new(BufReader::new(archive))).unpack(&self.staged)?;
-        if !contains_executable(&self.staged, &self.executable)? {
-            return Ok(false);
-        }
+        contains_executable(&self.staged, &self.executable)?.ok_or_else(|| DownloadError::MissingExecutable { url, executable: self.executable.clone() })?;
         WalkDir::new(&self.staged).contents_first(true).into_iter().try_for_each(|entry| match entry? {
             entry if entry.file_type().is_symlink() => Ok(()),
             entry => sync(entry.path()),
         })?;
-        replace(&self.staged.join(RECEIPT), 0o644, self.sha256.as_slice())?;
+        replace(&self.staged.join(RECEIPT), Some(0o644), self.sha256.as_slice())?;
         DropGuard::dismiss(unfinished);
-        self.publish().map(|()| true)
+        Ok(self.publish()?)
     }
 
     fn publish(&self) -> io::Result<()> {
         match existing(fs_err::symlink_metadata(&self.root))? {
-            Some(_) => renameat_with(CWD, &self.staged, CWD, &self.root, RenameFlags::EXCHANGE).map_err(io::Error::from),
+            Some(_) => exchange(&self.staged, &self.root),
             None => fs_err::rename(&self.staged, &self.root),
         }?;
         sync(parent(&self.root)).inspect(|()| drop(self.discard()))
     }
 
     fn discard(&self) -> io::Result<()> {
-        if existing(fs_err::symlink_metadata(&self.staged))?.is_some_and(|metadata| metadata.is_dir()) {
-            clear(&self.staged.join(RECEIPT))?;
-            sync(&self.staged)?;
-        }
+        clear(&self.staged.join(RECEIPT))?;
+        existing(sync(&self.staged))?;
         clear(&self.staged)
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn stage_executable(file: &Path, sha256: [u8; 32]) -> io::Result<Option<(NamedTempFile, PathBuf)>> {
+    let stage = || {
+        let path = prepare_parent(file)?;
+        NamedTempFile::new_in(parent(&path)).map(|staged| (staged, path))
+    };
+    (!executable_is_current(file, sha256)?).then(stage).transpose()
+}
 
 fn executable_is_current(file: &Path, sha256: [u8; 32]) -> io::Result<bool> {
     let executable = existing(fs_err::symlink_metadata(file))?.is_some_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o7777 == 0o755);

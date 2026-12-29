@@ -1,18 +1,21 @@
-use core::future::{pending, poll_fn};
+use core::future::{pending, ready};
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll, Waker, ready};
+use core::time::Duration;
 use core::{fmt, iter};
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
-use std::{os::unix::process::ExitStatusExt, process::Stdio, task::waker_fn};
+use std::os::unix::process::ExitStatusExt;
+use std::path::Path;
+use std::{process::Stdio, task::waker_fn};
 
-use rustix::process::setsid;
+use rustix::process::Pid;
 use shlex::bytes::Quoter;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, copy};
 use tokio::process::{Child, Command};
-use tokio::signal::unix::{self, SignalKind};
 use tokio_util::sync::ReusableBoxFuture;
 
+use self::group::{Group, pipes, wait};
 use crate::raw_mode::{TerminalError, during};
 use crate::{capture::Capture, console::copy_input};
 
@@ -20,7 +23,7 @@ use crate::{capture::Capture, console::copy_input};
 
 mod foreground;
 mod group;
-mod watchdog;
+mod tree;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -80,6 +83,17 @@ pub struct CommandError {
 
 // --- [PROCESSES]
 
+#[derive(derive_more::Debug)]
+pub enum Streams<'caller> {
+    Inherited,
+    #[debug("Copied")]
+    Copied {
+        input: Option<&'caller [u8]>,
+        stdout: &'caller mut (dyn AsyncWrite + Unpin),
+        stderr: &'caller mut (dyn AsyncWrite + Unpin),
+    },
+}
+
 #[must_use]
 #[derive(derive_more::Debug)]
 #[debug("Process({command})")]
@@ -96,12 +110,13 @@ pub struct Process<Error> {
 
 impl Process<io::Error> {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
-        let (mut group, output, mut errors) = Group::spawn(command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()))?.piped()?;
-        let input = group.child.stdin.take().ok_or(ErrorKind::NotConnected)?;
+        let mut group = Group::spawn(command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
+        let input = group.leader.stdin.take().ok_or(ErrorKind::NotConnected)?;
+        let (exited, output, mut errors) = pipes(&mut group.leader)?;
         let completion = async move {
             let mut stderr = Capture::default();
-            let status = drain_output(group.wait(), copy(&mut errors, &mut stderr)).await?;
-            Ok((status.into(), stderr))
+            let status = drain_output(wait(&mut group.leader, exited), copy(&mut errors, &mut stderr)).await?;
+            Ok((status, stderr))
         };
         let words = iter::once(command.as_std().get_program()).chain(command.as_std().get_args());
         Ok(Self::new(line(words), input, output, completion, io::Error::other))
@@ -221,6 +236,19 @@ impl<Error: core::error::Error + Send + Sync + 'static> AsyncWrite for Process<E
 
 // --- [COMMANDS]
 
+pub async fn run<Stop>(command: Command, streams: Streams<'_>, grace: Duration, stopped: impl Future<Output = Stop>) -> Result<Result<ExitStatus, Stop>, TerminalError> {
+    let mut stopped = pin!(stopped);
+    tokio::select! {
+        biased;
+        reason = &mut stopped => return Ok(Err(reason)),
+        () = ready(()) => (),
+    }
+    match streams {
+        Streams::Inherited => foreground::run(command, grace, stopped).await,
+        Streams::Copied { input, stdout, stderr } => group::run(command, input, (stdout, stderr), grace, stopped).await.map_err(during("run the command")),
+    }
+}
+
 #[must_use]
 pub fn line(words: impl IntoIterator<Item: AsRef<OsStr>>) -> String {
     let words = words.into_iter().collect::<Vec<_>>();
@@ -228,7 +256,7 @@ pub fn line(words: impl IntoIterator<Item: AsRef<OsStr>>) -> String {
     String::from_utf8_lossy_owned(quoted.unwrap_or_default())
 }
 
-fn spawn_child(command: &mut Command) -> io::Result<Child> {
+fn spawn(command: &mut Command) -> io::Result<Child> {
     command.spawn().map_err(|source| {
         let (program, folder) = (command.as_std().get_program().display(), command.as_std().get_current_dir());
         let within = fmt::from_fn(|out| folder.map_or(Ok(()), |folder| write!(out, " in `{}`", folder.display())));
@@ -236,8 +264,24 @@ fn spawn_child(command: &mut Command) -> io::Result<Child> {
     })
 }
 
+fn watchdog(script: &str, supervised: &Command, grace: Duration) -> Command {
+    let mut command = Command::new("sh");
+    let elevation = if is_elevated(supervised) { "sudo -n" } else { "" };
+    command.args(["-c", script, "sh", &grace.as_secs_f64().to_string(), elevation]).current_dir("/").process_group(0);
+    command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    command
+}
+
+fn is_elevated(command: &Command) -> bool { Path::new(command.as_std().get_program()).ends_with("sudo") }
+
+fn pid(child: &Child) -> Option<Pid> { child.id().and_then(|id| Pid::from_raw(id.cast_signed())) }
+
+// --- [PIPES]
+
 #[must_use]
 pub fn is_closed(source: &io::Error) -> bool { matches!(source.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::NotConnected) }
+
+pub fn ignore_closed(written: io::Result<()>) -> io::Result<()> { written.or_else(|source| is_closed(&source).ok_or(source)) }
 
 async fn drain_output<Received, Copied, Error>(receiving: impl Future<Output = Result<Received, Error>>, copying: impl Future<Output = Result<Copied, Error>>) -> Result<Received, Error> {
     let (mut receiving, mut copying) = (pin!(receiving), pin!(copying));
@@ -270,23 +314,3 @@ async fn relay_input_until<Received, Error: From<io::Error>>(
         failed = sending => failed,
     }
 }
-
-// --- [SIGNALS]
-
-pub fn wait_for_signal(kinds: impl IntoIterator<Item = SignalKind>) -> Result<impl Future<Output = SignalKind> + Send + 'static, TerminalError> {
-    let mut listeners = kinds.into_iter().map(|kind| listen(kind).map(|listener| (kind, listener))).collect::<Result<Vec<_>, _>>()?;
-    Ok(poll_fn(move |cx| listeners.iter_mut().find_map(|(kind, listener)| listener.poll_recv(cx).is_ready().then_some(*kind)).map_or(Poll::Pending, Poll::Ready)))
-}
-
-pub(crate) fn listen(kind: SignalKind) -> Result<unix::Signal, TerminalError> { unix::signal(kind).map_err(during("listen for signals")) }
-
-// --- [DAEMONS]
-
-pub fn detach() -> Result<(), TerminalError> { setsid().map(drop).map_err(during("detach the process from its terminal")) }
-
-pub fn raise_file_limit() -> Result<(), TerminalError> { rlimit::increase_nofile_limit(u64::MAX).map(drop).map_err(during("raise the open-file limit")) }
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-pub use foreground::run;
-pub use group::Group;

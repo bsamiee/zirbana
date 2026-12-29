@@ -1,518 +1,716 @@
 use core::fmt;
-use core::future::pending;
-use core::net::Ipv4Addr;
-use core::num::NonZero;
+use core::future::ready;
+use core::pin::pin;
+use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use futures::future::OptionFuture;
-use itertools::Itertools;
-use serde::{Serialize, Serializer};
+use bollard::models::{ContainerSummary, ContainerSummaryStateEnum};
+use futures::future::{LocalBoxFuture, OptionFuture};
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt, StreamExt};
+use jiff::Timestamp;
+use oci_spec::image::Digest;
+use serde::Serialize;
 use serde_json::Value;
-use tokio::net::UnixStream;
-use tokio::sync::OnceCell;
-use zirbana::app::App;
-use zirbana::errors::{Site, Subject};
-use zirbana::names::Name;
+use tokio::sync::RwLock;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::time::sleep;
+use tokio_util::sync::{CancellationToken, DropGuard};
+use zirbana::app::process::Ready;
 use zirbana::project::Document;
-use zirbana::reference::{Address, LOCAL, Segment};
-use zirbana::{container, literal};
-use zirbana_docker::containers::ports::{self, published};
-use zirbana_docker::containers::{labels, name_of};
-use zirbana_docker::projects::Observation;
-use zirbana_docker::{Daemon, Docker, DockerError, Label, Owner, Project};
+use zirbana::reference::{Address, Kind, Producer, Segment};
+use zirbana_build::Watcher;
+use zirbana_docker::Project;
+use zirbana_docker::containers::events::{ContainerEvent, State};
+use zirbana_docker::containers::exec::{Exit, Limits};
 use zirbana_jobs::postgres::RunningRelay;
-use zirbana_leases::{Client, LeaseKey};
-use zirbana_machine::Machine;
-use zirbana_placement::catalog::{ServiceEngine, service_memory};
-use zirbana_placement::resources::Resources;
-use zirbana_placement::services::Instance;
-use zirbana_provisioning::graph::Graph;
-use zirbana_service_manager::supervision::Scope;
-use zirbana_service_manager::{Service, ServiceManager};
+use zirbana_provisioning::graph::Wait;
+use zirbana_provisioning::history::History;
 
-use self::edits::Edits;
-use self::graph::{Reading, here};
-use self::guest::Guest;
-use self::sessions::Broker;
-use self::start::Starting;
-use crate::accounts::{Secrets, requirements};
-use crate::application::process::Launch;
-use crate::apply::{Schedule, execute};
-use crate::changes::Protections;
-use crate::containers::{self, ContainerHost, resolve_images};
-use crate::disclosure::Kept;
-use crate::errors::both;
-use crate::host::paths::EngineHome;
-use crate::host::{Host, Run, released};
-use crate::inventory::supervision::Supervised;
-use crate::machines::bootstrap::{Installation, installations};
-use crate::machines::daemons::{configured, located, manager, planned, refused, service_prefix};
-use crate::ownership::{WorkloadLabel, checkout, home_identity, labelled};
-use crate::plan::local_resources;
-use crate::record::{Record, assign_ports};
-use crate::report::Plan;
-use crate::requests::{Reply, defined, development::Up};
-use crate::rollout::{Applied, Outcome, waiting};
-use crate::services::Services;
-use crate::services::containers::ServiceLifetime;
-use crate::services::ports::Operations;
-use crate::services::postgres::schemas::SchemaInputs;
-use crate::state::{Claim, ClaimStore, Snapshot};
-use crate::values::{Values, deferred};
-use crate::worker::finish;
-use crate::{Definition, DeploymentError, Exchange, worker};
+use self::builds::{Prepared, Source};
+use self::environment::{Attempt, Lease, LocalEnvironment, Scope, is_transient};
+use self::revision::{Capture, Revision};
+use self::start::Drain;
+use crate::DeploymentError;
+use crate::accounts::Secrets;
+use crate::application::workloads::drive_local;
+use crate::errors::class::FailureClass;
+use crate::host::ownership::{Component, checkout};
+use crate::host::progress::{self, Current, Phase, Progress, Serving, Session};
+use crate::host::{Host, Run};
+use crate::plan::report::Plan;
+use crate::releases::Applied;
+use crate::requests::Failure;
+use crate::services::postgres::queues::relays::finish;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+pub(crate) mod access;
+pub mod addresses;
+mod builds;
 pub mod checkouts;
 pub mod cleanup;
-pub mod edits;
+pub mod copies;
+pub mod docker;
+pub(crate) mod environment;
 pub mod fixtures;
 mod graph;
-pub mod guest;
+mod revision;
 pub mod sessions;
+mod settings;
 mod start;
+pub mod telemetry;
+pub mod writers;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Lifetime {
-    Kept,
-    Session,
-    Command,
-}
-
-pub(crate) struct LocalEnvironment<'run> {
-    document: &'run Document,
-    host: &'run Host,
-    recorded: Snapshot,
-    resources: Resources,
-    lifetime: Lifetime,
-    project: Project,
-    bound: NonZero<usize>,
-    pub(crate) held: Secrets,
-    anonymous: OnceCell<zirbana_registry::Client>,
-    registry: OnceCell<zirbana_registry::Client>,
-}
-
-#[derive(Debug, Default, Serialize, schemars::JsonSchema)]
-pub struct Session {
-    #[serde(skip)]
-    checkout: Option<(Name, PathBuf)>,
-    #[serde(skip)]
-    held: Kept<Option<Client<UnixStream>>>,
-    #[serde(skip)]
-    relays: Kept<Vec<RunningRelay>>,
-    pub files: Vec<PathBuf>,
-    pub processes: Vec<Launch>,
-    pub earlier: Vec<Launch>,
-    pub ports: BTreeMap<Name, BTreeMap<NonZero<u16>, NonZero<u16>>>,
-    #[serde(serialize_with = "relocated")]
-    #[schemars(with = "Vec<MovedPort<'static>>")]
-    pub moved: BTreeMap<(Name, NonZero<u16>), NonZero<u16>>,
-    #[serde(skip)]
-    schemas: Kept<BTreeMap<PathBuf, Arc<BTreeMap<PathBuf, Vec<u8>>>>>,
-    #[serde(skip)]
-    pub(crate) record: Kept<Record>,
-    #[serde(flatten)]
-    pub outcome: Outcome,
-}
-
-#[derive(Serialize, schemars::JsonSchema)]
-struct MovedPort<'name> {
-    instance: &'name Name,
-    port: NonZero<u16>,
-    from: NonZero<u16>,
-}
+// --- [REPORTS]
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(transparent)]
-pub struct Followed<'held> {
-    pub session: &'held Session,
+pub struct Update<'session> {
+    pub session: &'session Session,
     #[serde(skip)]
-    told: &'held Session,
+    pub lines: &'session [String],
 }
 
-impl fmt::Display for Followed<'_> {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { session: Session { files, processes, earlier, ports, moved, outcome: Outcome { withheld, failures, .. }, .. }, told } = self;
-        let is_new =
-            |process: &&Launch| told.processes.iter().all(|held| held.reference != process.reference || held.id != process.id || held.image != process.image || held.endpoint() != process.endpoint());
-        ports.iter().filter(|(instance, published)| !published.is_empty() && told.ports.get(*instance) != Some(*published)).try_for_each(|(instance, published)| {
-            writeln!(out, "part {instance}: {}", published.iter().format_with(", ", |(port, native), entry| entry(&format_args!("{}:{native} for port {port}", Ipv4Addr::LOCALHOST))))
-        })?;
-        moved
-            .iter()
-            .filter_map(|((instance, port), before)| Some((instance, port, before, ports.get(instance)?.get(port)?)))
-            .try_for_each(|(instance, port, before, published)| writeln!(out, "port {port} of part {instance} moved from {before}, which another process holds, to {published}"))?;
-        files.iter().filter(|path| !told.files.contains(path)).try_for_each(|path| writeln!(out, "file {}", path.display()))?;
-        processes.iter().filter(is_new).try_for_each(|process| writeln!(out, "{process}"))?;
-        write!(out, "{}", waiting(withheld))?;
-        earlier.iter().try_for_each(|process| writeln!(out, "{} stays at its earlier version", process.reference))?;
-        failures.iter().try_for_each(|failure| writeln!(out, "failed {}", Report::new(failure)))
-    }
+impl fmt::Display for Update<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.lines.iter().try_for_each(|line| writeln!(out, "{line}")) }
 }
 
-impl fmt::Display for Session {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { Followed { session: self, told: &Self::default() }.fmt(out) }
+// --- [EVENTS]
+
+enum Event {
+    Captured(String),
+    Read(Result<Arc<Revision>, DeploymentError>),
+    Built { artifact: Address, source: Digest, built: Result<Prepared, DeploymentError> },
+    Attempted(Box<Attempted>),
+    Container(ContainerEvent),
+    Listed(Vec<ContainerSummary>),
+    Reacted { component: Address, current: Option<Current> },
+    Substituted(BTreeSet<Address>),
+    Lost(DeploymentError),
+    Progress(Progress),
 }
 
-// --- [SESSIONS]
+struct Tasks<'up> {
+    run: Run,
+    reports: UnboundedSender<Event>,
+    events: UnboundedReceiver<Event>,
+    running: FuturesUnordered<LocalBoxFuture<'up, ()>>,
+}
 
-impl Session {
-    pub async fn start(run: &Run, document: &Document, host: &Host) -> Result<Self, DeploymentError> {
-        let session = Secrets::fresh(Self::begun(run, document, host)).await?;
-        let is_serving = session.processes.iter().any(Launch::is_continuous) || document.apps.is_empty() && !session.ports.is_empty();
-        let fatal = session.outcome.failures.iter().find(|failure| !is_serving || matches!(failure, DeploymentError::Ended { .. } | DeploymentError::Session { .. }));
-        match fatal {
-            None => Ok(session),
-            Some(_) => session.finish(Ok(Self::default())).await,
-        }
+impl<'up> Tasks<'up> {
+    fn new(run: &Run) -> Self {
+        let (reports, events) = unbounded_channel();
+        let mailbox = reports.clone();
+        let run = run.watched(move |event| drop(mailbox.send(Event::Progress(event.clone()))));
+        Self { run, reports, events, running: FuturesUnordered::new() }
     }
 
-    async fn begun(run: &Run, document: &Document, host: &Host) -> Result<Self, DeploymentError> {
-        let environment = run.bounded(async || LocalEnvironment::declared(document, host, Lifetime::Session, run.parallel).await).await?;
-        Box::pin(environment.start(run)).await
+    fn start(&self, task: impl AsyncFnOnce(UnboundedSender<Event>) + 'up) {
+        let reports = self.reports.clone();
+        self.running.push(async move { task(reports).await }.boxed_local());
     }
 
-    pub async fn wait(&mut self, home: &Path) -> DeploymentError {
-        tokio::select! {
-            ended = lost(&mut self.held.0) => ended,
-            ended = cleaning(home) => ended,
-        }
-    }
-
-    pub async fn follow(self, run: &Run, host: &Host, edits: Option<Edits>, reply: &mut dyn Reply<Up>) -> Result<(), DeploymentError> {
-        tokio::select! {
-            ended = Box::pin(self.followed(run, host, edits, reply)) => ended,
-            ended = cleaning(&host.home) => Err(ended),
-        }
-    }
-
-    async fn followed(mut self, run: &Run, host: &Host, mut edits: Option<Edits>, reply: &mut dyn Reply<Up>) -> Result<(), DeploymentError> {
-        let mut told = Self::default();
-        let lifetime = run.unlimited();
-        let ended = loop {
-            let waiting = async || {
-                reply.send(&Followed { session: &self, told: &told })?;
-                let edited = OptionFuture::from(edits.as_mut().map(|edits| edits.next(&self.schemas.0)));
-                tokio::select! {
-                    ended = lost(&mut self.held.0) => Err(ended),
-                    Some(()) = edited => Ok(()),
-                }
-            };
-            let waited = lifetime.bounded(waiting).await;
-            match waited {
-                Ok(()) => (self, told) = self.renewed(run, host).await,
-                Err(DeploymentError::Ended { .. }) => break Ok(()),
-                Err(failure) => break Err(failure),
+    async fn next(&mut self) -> Vec<Event> {
+        let mut events = Vec::new();
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.events.recv_many(&mut events, 256) => break events,
+                Some(()) = self.running.next() => (),
             }
-        };
-        self.finish(ended).await
-    }
-
-    async fn renewed(mut self, run: &Run, host: &Host) -> (Self, Self) {
-        let told = Self { files: self.files.clone(), processes: core::mem::take(&mut self.processes), ports: self.ports.clone(), ..Self::default() };
-        let standing = told.processes.iter().filter(|held| held.is_continuous()).chain(&self.earlier);
-        let start = async |lifetime: &Run, definition: &Definition| {
-            let backend = &definition.document().backend;
-            let changed = self.checkout.as_ref().filter(|(current, root)| current != backend || *root != host.root);
-            changed.map_or(Ok(()), |(current, root)| {
-                Err(Site::from(Subject::Backend).refuse(format!("changed from `{current}` in `{}` to `{backend}` in `{}`. Restart `up` to use the new checkout", root.display(), host.root.display())))
-            })?;
-            let session = Box::pin(Self::begun(lifetime, definition.document(), host)).await?;
-            let is_left = |held: &&Launch| {
-                let is_declared = definition.document().app(held.reference.app.name()).is_some_and(|app| app.process(&held.reference.process).is_some());
-                is_declared && session.processes.iter().all(|started| started.reference != held.reference)
-            };
-            let earlier = standing.clone().filter(is_left).cloned().collect();
-            let failures = session.outcome.failures.into_iter().map(|failure| definition.with_source(failure)).collect();
-            Ok::<_, DeploymentError>(Self { earlier, outcome: Outcome { failures, ..session.outcome }, ..session })
-        };
-        let started = Box::pin(defined(&run.renewed(), host, start)).await;
-        let next = match started {
-            Err(failure) => Self { earlier: standing.cloned().collect(), moved: BTreeMap::new(), outcome: Outcome { failures: vec![failure], ..Outcome::default() }, ..self },
-            Ok(next) if next.relays.0.is_empty() && !next.outcome.failures.is_empty() => Self { relays: self.relays, ..next },
-            Ok(next) => {
-                finish(self.relays.0, Ok(())).await.unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "could not end what delivered messages before the edit"));
-                next
-            }
-        };
-        (next, told)
-    }
-
-    pub(crate) async fn finish<T>(self, result: Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let result = DeploymentError::cleaned(result, DeploymentError::all(self.outcome.failures));
-        finish(self.relays.0, result).await
+        }
     }
 }
 
-// --- [ENVIRONMENT]
+// --- [BUILDS]
 
-impl<'run> LocalEnvironment<'run> {
-    pub(crate) fn new(document: &'run Document, host: &'run Host, recorded: Snapshot, resources: Resources, lifetime: Lifetime, bound: NonZero<usize>, held: Secrets) -> Self {
-        Self { document, host, recorded, resources, lifetime, project: checkout(&document.backend, &host.root), bound, held, anonymous: OnceCell::new(), registry: OnceCell::new() }
-    }
+enum Build {
+    Running { source: Digest, _cancelled_on_drop: DropGuard },
+    Ready(Arc<Prepared>),
+    Refused { source: Option<Digest>, failure: Arc<DeploymentError> },
+}
 
-    pub(crate) async fn declared(document: &'run Document, host: &'run Host, lifetime: Lifetime, bound: NonZero<usize>) -> Result<Self, DeploymentError> {
-        let store = ClaimStore::local(document, host);
-        let name = literal!(Name, LOCAL);
-        let apps = lifetime == Lifetime::Session;
-        let active = |address: &Address| apps || matches!(address.root(), Segment::Container(_) | Segment::Daemon(_));
-        let mut settings = requirements::application(document, None, |_| apps).into_iter().filter(|(_, subject)| matches!(subject, Subject::Declared(address) if active(address))).peekable();
-        let secrets = Secrets::application_if(document, None, host, settings.peek().is_some());
-        let (recorded, held) = tokio::join!(store.read(&name), secrets);
-        let (recorded, held) = (recorded?, held?);
-        let values = Values { document, environment: None, secrets: &held.names };
-        let programs = crate::values::programs(document, None).filter(|(address, ..)| active(address));
-        let missing = requirements::unheld(settings, |variable| held.names.contains_key(variable), false);
-        let refused = values.unavailable(programs).into_iter().chain(missing.err().into_iter().flatten());
-        DeploymentError::all(refused.map(DeploymentError::from))?;
-        let resources = local_resources(document, &recorded.native())?;
-        let daemons = located(&Machine::Local, &host.path, resources.daemons, None, bound).await?.complete()?;
-        Ok(Self::new(document, host, recorded, Resources { daemons, ..resources }, lifetime, bound, held))
-    }
-
-    async fn registry(&self) -> Result<(&zirbana_registry::Client, impl Future<Output = Result<&zirbana_registry::Client, DeploymentError>>), DeploymentError> {
-        let first = match self.document.secret_sources(None).suppliers {
-            zirbana::secrets::Source::Environment(_) => self.supplier_registry().await?,
-            _ => self.anonymous.get_or_try_init(async || Secrets::default().registry(self.document, self.host)).await?,
-        };
-        Ok((first, self.supplier_registry()))
-    }
-
-    async fn supplier_registry(&self) -> Result<&zirbana_registry::Client, DeploymentError> {
-        self.registry.get_or_try_init(async || Ok(Secrets::suppliers(self.document, None, self.host).await?.registry(self.document, self.host)?)).await
-    }
-
-    pub(crate) async fn inspect(&self) -> Result<Plan, DeploymentError> { self.planned(&self.recorded, true).await }
-
-    pub(crate) async fn apply(&self, run: &Run) -> Result<Applied, DeploymentError> {
-        self.claimed(run, async |claim| {
-            let mut plan = run.bounded(async || self.planned(&claim.state(), false).await).await?;
-            let graph = plan.graph.take().map(|Kept(graph)| graph).ok_or_else(|| DeploymentError::Unplanned { name: plan.environment.clone() })?;
-            let declared = graph.iter().map(|change| change.address.clone()).chain(self.document.apps.iter().map(|app| Address::from(&app.id))).collect::<BTreeSet<_>>();
-            let forgetting = claim.update(|state| {
-                state.guard(&Protections::stated(self.document, None), |_| true);
-                state.forget(|address| declared.iter().any(|held| held.contains(address)));
-                Ok::<_, DeploymentError>(())
-            });
-            forgetting.await?;
-            Ok(Applied { plan, outcome: Box::pin(self.converge(run, claim, graph, None)).await?.outcome })
-        })
-        .await
-    }
-
-    pub(crate) async fn start(&self, run: &Run) -> Result<Session, DeploymentError> {
-        let docker = self.needs_docker();
-        let lease = OptionFuture::from(docker.then(|| run.bounded(async || Box::pin(self.lease(run)).await.map_err(|source| source.at(here(Some(Segment::Runtime))))))).await.transpose()?;
-        match self.lifetime {
-            Lifetime::Command if lease.is_none() => Ok(Session::default()),
-            _ => self.claimed(run, async |claim| Box::pin(self.converge(run, claim, self.graph(&claim.state(), docker, Reading::default())?, lease)).await).await,
+impl Build {
+    fn source(&self) -> Option<&Digest> {
+        match self {
+            Self::Running { source, .. } => Some(source),
+            Self::Ready(prepared) => Some(&prepared.source),
+            Self::Refused { source, .. } => source.as_ref(),
         }
     }
+}
 
-    async fn lease(&self, run: &Run) -> Result<(Client<UnixStream>, (Docker, Daemon, Owner)), DeploymentError> {
-        let Self { host, recorded, project, .. } = self;
-        tracing::info!(project = project.name, "waiting for the session");
-        OptionFuture::from(self.guest().await?.map(|_| self.claimed(run, async |_| Ok(())))).await.transpose()?;
-        let (docker, daemon) = self.reach().await?;
-        recorded.checkout.as_ref().map_or(Ok(()), |checkout| checkout.require(daemon.info.id.as_deref()))?;
-        let key = LeaseKey::try_new(&project.name).map_err(|source| DeploymentError::Session { exchange: Exchange::Hold, source })?;
-        let broker = Broker::observed(&host.home, &host.engine, &docker, &daemon)?;
-        let owner = broker.owner(&project.name)?;
-        let held = broker.hold(&key).await?;
-        Ok((held, (docker, daemon, owner)))
-    }
+// --- [ATTEMPTS]
 
-    async fn guest(&self) -> Result<Option<Guest<'_>>, DeploymentError> {
-        let managing = self.needs_docker().then(|| Guest::managed(self.document.local.docker, self.host, &self.project));
-        Ok(OptionFuture::from(managing).await.transpose()?.flatten())
-    }
+struct Basis {
+    revision: Arc<Revision>,
+    artifacts: BTreeSet<Address>,
+}
 
-    async fn reach(&self) -> Result<(Docker, Daemon), DeploymentError> {
-        OptionFuture::from(self.guest().await?.map(async |guest| guest.converge(self.bound).await)).await.transpose()?;
-        Box::pin(guest::docker(EngineHome::User(&self.host.home))).await
-    }
+#[derive(Default)]
+struct Attempted {
+    basis: Option<Basis>,
+    history: History<Address, Value, DeploymentError>,
+    failures: Vec<DeploymentError>,
+    completed: BTreeSet<Address>,
+    ended: Option<DeploymentError>,
+    relays: Vec<RunningRelay>,
+}
 
-    async fn claimed<T>(&self, run: &Run, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let entering = async || {
-            let guest = self.guest().await?.map(|guest| guest.asked);
-            let holding = checkouts::locked(EngineHome::User(&self.host.home), &self.project.name).await?;
-            let claim = checkouts::entered(self.host, &holding, ClaimStore::local(self.document, self.host), guest).await?;
-            Ok::<_, DeploymentError>((holding, claim))
-        };
-        let (_holding, claim) = run.bounded(entering).await?;
-        let worked = Box::pin(work(&claim)).await;
-        released(claim, worked).await
-    }
+enum Attempting {
+    Idle(Box<Attempted>),
+    Running { basis: Basis, drain: Drain },
+}
 
-    async fn converge(&self, run: &Run, claim: &Claim, graph: Graph<Address, Value>, leased: Option<(Client<UnixStream>, (Docker, Daemon, Owner))>) -> Result<Session, DeploymentError> {
-        let (mut held, reached) = leased.unzip();
-        let inputs = run.bounded(async || Ok::<_, DeploymentError>(self.schemas().await)).await?;
-        let starting = Starting::new(self, claim, reached, inputs);
-        claim.begin(claim.id(), None);
-        let schedule = Schedule { lost: Some(Box::pin(lost(&mut held))), finish: Some(Box::pin(starting.finish())), .. };
-        let (execution, ended) = execute(run, graph, claim, schedule, async |step| Box::pin(starting.perform(step)).await).await;
-        Ok(Session { held: Kept(held), ..Box::pin(starting.ended(execution, ended)).await })
-    }
+// --- [DRIVER]
 
-    fn apps(&self) -> &'run [App] {
-        match self.lifetime {
-            Lifetime::Session => &self.document.apps,
-            Lifetime::Kept | Lifetime::Command => &[],
+struct Driver<'up> {
+    run: Run,
+    host: &'up Host,
+    tasks: Tasks<'up>,
+    session: Session,
+    lines: Vec<String>,
+    revision: Option<Arc<Revision>>,
+    failure: Option<DeploymentError>,
+    is_reading: bool,
+    builds: BTreeMap<Address, Build>,
+    images: Arc<RwLock<()>>,
+    attempting: Attempting,
+    reacting: BTreeMap<Address, Reacting>,
+    successors: BTreeMap<Address, String>,
+    returned: BTreeSet<Address>,
+    substituted: BTreeSet<Address>,
+    is_changed: bool,
+}
+
+// --- [REACTIONS]
+
+struct Reacting {
+    from: Current,
+    later: Vec<ContainerEvent>,
+}
+
+enum Reaction {
+    None,
+    Attempt,
+    Gone,
+    Succeeded,
+    Withdrawn,
+    Exited { source: Option<Digest>, exit: Exit },
+    Started { source: Option<Digest> },
+}
+
+impl Reaction {
+    fn of(kind: Kind, component: &progress::Component, (id, successor): (&str, Option<&str>), state: State) -> Self {
+        let serves = |serving: &Serving| serving.container.as_deref() == Some(id);
+        match (state, &component.current) {
+            (State::Exited { .. } | State::Removed, _) if successor == Some(id) => Self::Withdrawn,
+            _ if component.update.as_ref().is_some_and(Phase::is_working) => Self::None,
+            (State::Exited { exit, .. }, Current::Serving(serving)) if serves(serving) => Self::Exited { source: serving.source.clone(), exit },
+            (State::Started, Current::Serving(serving)) if serving.container.is_some() && !serves(serving) && matches!(kind, Kind::Process | Kind::Container) => Self::Succeeded,
+            (State::Started, Current::Exited { source, .. }) if matches!(kind, Kind::Process | Kind::Container) => Self::Started { source: source.clone() },
+            (State::Started | State::Removed, Current::Exited { .. }) => Self::Attempt,
+            (
+                State::Created | State::Started | State::Exited { .. } | State::OutOfMemory | State::Healthy | State::Unhealthy | State::Paused | State::Resumed | State::Removed,
+                Current::Absent | Current::Serving(_) | Current::External(_) | Current::Exited { .. } | Current::Completed { .. },
+            ) => Self::None,
         }
-    }
-
-    fn needs_docker(&self) -> bool { !self.resources.containers.is_empty() || !self.resources.instances.is_empty() || !self.resources.volumes.is_empty() || !self.apps().is_empty() }
-
-    fn scopes(&self) -> BTreeSet<Scope> {
-        let expiring = self.resources.containers.iter().any(|container| matches!(container.lifetime, container::Lifetime::Expiring { .. })).then_some(Scope::User);
-        self.resources.daemons.iter().map(|daemon| daemon.scope).chain(expiring).chain(self.has_workloads().then_some(Scope::User)).collect()
-    }
-
-    fn has_workloads(&self) -> bool {
-        self.resources.daemons.iter().any(|daemon| daemon.schedule.is_some()) || self.resources.containers.iter().any(|container| container.run == container::Run::Manual)
-    }
-
-    fn owner(&self, docker: &Docker, daemon: &Daemon) -> Result<Option<Owner>, DeploymentError> {
-        (self.lifetime != Lifetime::Kept).then(|| Ok(Broker::observed(&self.host.home, &self.host.engine, docker, daemon)?.owner(&self.project.name)?)).transpose()
-    }
-
-    async fn schemas(&self) -> (SchemaInputs, Vec<(Address, DeploymentError)>) { SchemaInputs::capture(self.host, &self.resources.instances, self.bound, |_| true).await }
-
-    fn resolved(&self, inputs: &SchemaInputs) -> (Services<'_>, Vec<(Address, DeploymentError)>) {
-        Services::resolve(
-            &self.project,
-            &self.resources.instances,
-            &self.document.local.postgres,
-            self.bound,
-            inputs,
-            |instance| instance.memory.or_else(|| service_memory(instance.category, instance.placed).filter(|_| matches!(instance.placed, ServiceEngine::Valkey | ServiceEngine::Redis))),
-            |_| true,
-        )
-    }
-
-    fn keeps(&self, state: &Snapshot, address: &Address) -> bool { state.protection(address).is_some() && !self.resources.dependencies(self.document).declares(address) }
-
-    fn daemons(&self) -> Result<(ServiceManager, String, Vec<Service>, Vec<(Address, DeploymentError)>), DeploymentError> {
-        let (host, prefix) = (self.host, service_prefix(&self.project));
-        let driver = self.has_workloads().then(|| crate::workloads::Local::service(host, self.document, &self.project)).transpose()?;
-        let values = Values { document: self.document, environment: None, secrets: &self.held.names };
-        let (wanted, failures) = configured(&prefix, &self.resources.daemons, &host.home, &host.root, values, |_| true);
-        Ok((manager(Machine::Local, &host.home), prefix, wanted.into_iter().chain(driver).collect(), failures))
-    }
-
-    async fn supervision(&self, state: &Snapshot) -> Result<(Vec<Installation>, Supervised), DeploymentError> {
-        let (services, prefix, wanted, unresolved) = self.daemons()?;
-        let translated = |failures| refused(failures, &prefix, None);
-        let reading = async {
-            let (observed, plan) = planned(&services, &prefix, &wanted).await.map_err(translated)?;
-            let changes = plan.stages().flatten().filter_map(|change| Some((Address::from(Segment::Daemon(change.service.name.strip_prefix(&prefix)?.parse().ok()?)), change)));
-            let mut read = Supervised::read(&services, &wanted, &observed, state, &self.resources.daemons, changes.filter(|(daemon, _)| !self.keeps(state, daemon)));
-            read.failures.extend(unresolved.into_iter().map(|(owner, error)| error.at(owner)));
-            Ok::<_, DeploymentError>(read)
-        };
-        let scopes = self.scopes();
-        let (installed, supervised) = tokio::join!(installations(self.host, &scopes), reading);
-        both(installed.map_err(translated), supervised)
-    }
-
-    async fn operations(
-        &self,
-        services: &Services<'_>,
-        (docker, daemon, owner): (&Docker, &Daemon, Option<&Owner>),
-        observed: Observation,
-        state: &Snapshot,
-        claim: Option<&Claim>,
-        refused: &BTreeSet<NonZero<u16>>,
-    ) -> Result<(Record, BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, Operations), DeploymentError> {
-        let (Self { host, project, resources, bound, .. }, declared) = (self, self.resources.dependencies(self.document));
-        let awaited = worker::awaited((docker, project), resources.instances.iter().map(Instance::name), &state.services, *bound).await?;
-        let kept = state.kept_units(project, &awaited, |address| declared.declares(address));
-        let serving = observed.containers.iter().filter(|held| name_of(held).is_some_and(|name| kept.contains(name))).filter_map(|held| held.id.clone()).collect();
-        let resolving = async || resolve_images((docker, &daemon.platform), resources.containers.iter().map(|container| container.image.as_ref()), self.registry().await?, *bound).await;
-        let images = OptionFuture::from((!resources.containers.is_empty()).then(resolving)).await.transpose()?.unwrap_or_default();
-        let (placed, misplaced) = state.services.clone().place(resources.instances.iter().map(|instance| (instance, instance.placed)));
-        let renames = self.document.renames(None);
-        let (drawn, undrawn) = services.credentials(placed, &state.volumes, None, &observed, claim.map(|_| (docker, &renames))).await;
-        let unusable = misplaced.into_iter().map(|(address, error)| (address, error.into())).chain(undrawn).unique_by(|(address, _)| address.clone()).collect();
-        let reserve = async |port: Option<NonZero<u16>>| match port {
-            Some(port) => ports::reserve(port).map(|held| held.map(|held| (port, held))),
-            None => ports::unused(&BTreeSet::new()).next().transpose(),
-        };
-        let (record, replaced, _) = assign_ports(drawn, services.ports(), &published(&observed.containers), refused, reserve).await?;
-        let durable = durable(&observed).map(str::to_owned).collect();
-        let home = owner.map_or_else(|| home_identity(EngineHome::User(&host.home)), |owner| Ok(owner.home.clone()))?;
-        let lifetime = owner.map_or(ServiceLifetime::Durable, |owner| ServiceLifetime::Session { owner, durable: &durable });
-        let observed = Observation { serving, home: Some(home), retain_others: owner.is_some(), ..observed };
-        let image = |reference: &_| {
-            let resolved = images.get(reference).ok_or_else(|| DockerError::Missing { subject: ToString::to_string(reference) })?;
-            Ok(resolved.clone()?)
-        };
-        let mounts = containers::mounts(claim, &state.volumes, (docker, project, &observed), None, &resources.containers, &image).await?;
-        let values = Values { document: self.document, environment: None, secrets: &self.held.names };
-        let environments = resources
-            .containers
-            .iter()
-            .filter(|container| !deferred(container.env.values()))
-            .map(|container| {
-                let address = Address::from(&container.id);
-                let environment = values.fixed(&address, &container.env);
-                (address, environment)
-            })
-            .collect();
-        let operations = services
-            .changes(
-                &ContainerHost {
-                    files: host,
-                    docker,
-                    daemon,
-                    machine: None,
-                    declared: &resources.containers,
-                    ingress: None,
-                    private: None,
-                    mounts,
-                    environments,
-                    authorities: BTreeMap::new(),
-                    lifetime,
-                },
-                &record,
-                unusable,
-                observed,
-                image,
-            )
-            .await?;
-        let plan = match operations.unread.as_slice() {
-            [] => operations.plan,
-            _ => operations.plan.without_removals(),
-        };
-        Ok((record, replaced, Operations { plan, ..operations }))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn relocated<S: Serializer>(moved: &BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(moved.iter().map(|((instance, port), before)| MovedPort { instance, port: *port, from: *before }))
+pub async fn inspect(run: &Run, document: &Document, host: &Host) -> Result<Plan, DeploymentError> {
+    run.bounded(async || Box::pin(LocalEnvironment::installed(document, host, run.parallel).await?.inspect()).await).await
 }
 
-async fn cleaning(home: &Path) -> DeploymentError {
-    cleanup::collect_if_due(home).await;
-    pending().await
+pub async fn apply(run: &Run, document: &Document, host: &Host) -> Result<Applied, DeploymentError> {
+    let environment = run.bounded(async || LocalEnvironment::installed(document, host, run.parallel).await).await?;
+    Box::pin(environment.apply(run)).await
 }
 
-async fn lost(held: &mut Option<Client<UnixStream>>) -> DeploymentError {
-    match held {
-        Some(lease) => DeploymentError::Session { exchange: Exchange::Hold, source: lease.closed().await },
-        None => pending().await,
+pub(crate) async fn up(run: &Run, host: &Host, scope: Scope, reply: &mut dyn FnMut(&Update<'_>) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
+    let watcher = Watcher::open(&host.root).map_err(|source| DeploymentError::foreign(FailureClass::Unavailable, source).during("watch the files of the checkout"))?;
+    let tasks = Tasks::new(run);
+    let reading = tasks.run.clone();
+    tasks.start(async move |reports| follow_edits(&reading, host, &scope, watcher, &reports).await);
+    tasks.start(|_| cleanup::collect_if_due(&host.home));
+    let driver = Driver {
+        run: run.clone(),
+        host,
+        tasks,
+        session: Session::default(),
+        lines: Vec::new(),
+        revision: None,
+        failure: None,
+        is_reading: true,
+        builds: BTreeMap::new(),
+        images: Arc::default(),
+        attempting: Attempting::Idle(Box::default()),
+        reacting: BTreeMap::new(),
+        successors: BTreeMap::new(),
+        returned: BTreeSet::new(),
+        substituted: BTreeSet::new(),
+        is_changed: false,
+    };
+    Box::pin(driver.follow(reply)).await
+}
+
+// --- [EDITS]
+
+async fn follow_edits(run: &Run, host: &Host, scope: &Scope, mut watcher: Watcher, reports: &UnboundedSender<Event>) {
+    let (mut captured, mut revision) = (None::<Capture>, None::<Arc<Revision>>);
+    let mut reading = None::<LocalBoxFuture<'_, Result<Arc<Revision>, DeploymentError>>>;
+    loop {
+        tokio::select! {
+            () = watcher.edited() => match Capture::read(host, revision.as_deref(), captured.as_ref()).await {
+                Ok(capture) if captured.as_ref() == Some(&capture) => (),
+                Ok(capture) => {
+                    drop(reports.send(Event::Captured(revision::name(&capture.tree))));
+                    watcher.watch(&capture.tree, capture.named.keys().cloned());
+                    let (run, earlier) = (run.renewed(), revision.clone());
+                    captured = Some(capture.clone());
+                    reading = Some(Secrets::fresh(async move { Revision::read(&run, host, scope, capture, earlier).await }).boxed_local());
+                }
+                Err(failure) => {
+                    reading = None;
+                    drop(reports.send(Event::Read(Err(failure))));
+                }
+            },
+            Some(read) = OptionFuture::from(reading.as_mut()) => {
+                reading = None;
+                if let Ok(read) = &read {
+                    watcher.watch(&read.capture.tree, read.capture.named.keys().cloned());
+                    (captured, revision) = (Some(read.capture.clone()), Some(Arc::clone(read)));
+                }
+                drop(reports.send(Event::Read(read)));
+            }
+        }
     }
 }
 
-fn durable(observed: &Observation) -> impl Iterator<Item = &str> {
-    let outlasts = |labels: Option<&_>| labelled(labels, WorkloadLabel::ServiceEngine).is_some() && labelled(labels, Label::Session).is_none();
-    observed.containers.iter().filter(move |held| outlasts(labels(held))).filter_map(name_of)
+// --- [CONTAINERS]
+
+async fn follow_containers(lease: Lease, project: Project, reports: &UnboundedSender<Event>) {
+    const PAUSE: Duration = Duration::from_secs(1);
+    let (mut since, mut substituted) = (Timestamp::now(), BTreeSet::new());
+    loop {
+        let mut events = pin!(lease.reached.docker.events(&project, since));
+        loop {
+            let event = tokio::select! {
+                event = events.next() => event.map(Some),
+                () = sleep(PAUSE) => Some(None),
+            };
+            let replaced = lease.addresses.substituted().await.unwrap_or_else(|failure| {
+                tracing::warn!(error = %Report::new(failure), "cannot see which programs of this computer stand in for a process");
+                substituted.clone()
+            });
+            if replaced != substituted {
+                drop(reports.send(Event::Substituted(replaced.clone())));
+                substituted = replaced;
+            }
+            match event {
+                Some(Some(Ok(event))) => {
+                    since = event.at;
+                    drop(reports.send(Event::Container(event)));
+                }
+                Some(Some(Err(failure))) => tracing::debug!(error = %Report::new(failure), "the events of the containers end, so the containers are listed and followed from now"),
+                Some(None) => (),
+                None => break,
+            }
+        }
+        sleep(PAUSE).await;
+        let now = Timestamp::now();
+        if let Ok(listed) = lease.reached.docker.project_containers(&project).await {
+            since = now;
+            drop(reports.send(Event::Listed(listed)));
+        }
+    }
+}
+
+impl Driver<'_> {
+    async fn follow(mut self, reply: &mut dyn FnMut(&Update<'_>) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
+        let run = self.run.clone();
+        let following = async {
+            let starting = async || {
+                while !self.session.settled {
+                    self.advance(reply).await?;
+                }
+                Ok::<_, DeploymentError>(())
+            };
+            run.bounded(starting).await?;
+            self.refusal()?;
+            if let Some(revision) = self.revision.clone() {
+                let (run, host) = (self.tasks.run.unlimited(), self.host);
+                self.tasks.start(async move |_| drive_local(&run, &revision.declared.definition().document().backend, host, true).await);
+            }
+            let serving = async || -> Result<(), DeploymentError> {
+                loop {
+                    self.advance(reply).await?;
+                }
+            };
+            run.held(serving).await
+        };
+        let ended = following.await;
+        finish(self.close().await, ended).await
+    }
+
+    async fn advance(&mut self, reply: &mut dyn FnMut(&Update<'_>) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
+        for event in self.tasks.next().await {
+            self.apply(event)?;
+        }
+        self.attempt();
+        self.withhold();
+        self.settle();
+        if core::mem::take(&mut self.is_changed) { reply(&Update { session: &self.session, lines: &core::mem::take(&mut self.lines) }) } else { Ok(()) }
+    }
+
+    fn fold(&mut self, event: &Progress) {
+        self.is_changed |= !event.is_live();
+        self.lines.extend(self.session.apply(event, Timestamp::now()));
+    }
+
+    fn report(&mut self, event: Progress) {
+        self.fold(&event);
+        self.run.progressed(event);
+    }
+
+    fn apply(&mut self, event: Event) -> Result<(), DeploymentError> {
+        match event {
+            Event::Progress(progress) => self.fold(&progress),
+            Event::Captured(revision) => {
+                self.is_reading = true;
+                self.report(Progress::Revision { revision: Some(revision) });
+            }
+            Event::Read(Ok(revision)) => self.read(&revision),
+            Event::Read(Err(failure)) => {
+                self.is_reading = false;
+                self.fail(&failure);
+                self.failure = Some(failure);
+            }
+            Event::Built { artifact, source, built } => self.built(artifact, source, built),
+            Event::Attempted(attempted) => self.attempted(attempted),
+            Event::Container(event) => self.observe(event),
+            Event::Listed(containers) => self.compare(containers),
+            Event::Reacted { component, current } => self.reacted(component, current),
+            Event::Substituted(substituted) => {
+                self.returned.extend(&self.substituted - &substituted);
+                self.substituted = substituted;
+            }
+            Event::Lost(failure) => return Err(failure),
+        }
+        Ok(())
+    }
+
+    fn withhold(&mut self) {
+        while let Some((address, needs)) = self.blocked() {
+            self.change(&address, Phase::Withheld { needs });
+        }
+    }
+
+    fn settle(&mut self) {
+        let is_building = self.builds.values().any(|build| matches!(build, Build::Running { .. }));
+        let is_idle = !self.is_reading && !is_building && matches!(self.attempting, Attempting::Idle(_));
+        if is_idle && !self.session.settled {
+            self.report(Progress::Settled);
+        }
+    }
+
+    fn refusal(&mut self) -> Result<(), DeploymentError> {
+        let serves = |is_counted: fn(Kind) -> bool| self.session.components.iter().any(|(address, component)| matches!(component.current, Current::Serving(_)) && is_counted(address.kind()));
+        let has_apps = self.revision.as_ref().is_some_and(|revision| !revision.sources.is_empty());
+        if serves(if has_apps { |kind| kind == Kind::Process } else { |_| true }) {
+            return Ok(());
+        }
+        let attempted = if let Attempting::Idle(attempted) = &mut self.attempting { core::mem::take(&mut attempted.failures).into_iter().chain(attempted.ended.take()).collect() } else { Vec::new() };
+        let unbuilt = self.builds.values().filter_map(|build| if let Build::Refused { failure, .. } = build { Some(DeploymentError::from(Arc::clone(failure))) } else { None });
+        DeploymentError::all(self.failure.take().into_iter().chain(attempted).chain(unbuilt))
+    }
+
+    async fn close(mut self) -> Vec<RunningRelay> {
+        loop {
+            match &self.attempting {
+                Attempting::Idle(_) => break,
+                Attempting::Running { drain, .. } => drain.supersede(|_| true),
+            }
+            let attempted = self.tasks.next().await.into_iter().find_map(|event| if let Event::Attempted(attempted) = event { Some(attempted) } else { None });
+            attempted.into_iter().for_each(|attempted| self.attempting = Attempting::Idle(attempted));
+        }
+        let lease = self.revision.as_ref().and_then(|revision| revision.lease.as_ref());
+        _ = OptionFuture::from(lease.map(|lease| lease.reached.docker.shutdown())).await;
+        if let Attempting::Idle(attempted) = self.attempting { attempted.relays } else { Vec::new() }
+    }
+
+    fn fail(&mut self, failure: &DeploymentError) { self.report(Progress::Failed { failure: Failure::new(failure, None, None) }); }
+
+    fn change(&mut self, address: &Address, phase: Phase) { self.report(Progress::Change { address: address.clone(), phase }); }
+
+    // --- [REVISIONS]
+
+    fn read(&mut self, revision: &Arc<Revision>) {
+        let earlier = self.revision.replace(Arc::clone(revision));
+        (self.failure, self.is_reading) = (None, false);
+        let opened = revision.lease.clone().filter(|_| earlier.is_none_or(|earlier| earlier.lease.is_none()));
+        opened.into_iter().for_each(|lease| self.hold(lease, revision));
+        let mut former = core::mem::take(&mut self.builds);
+        self.builds = revision.sources.iter().map(|(artifact, source)| (artifact.clone(), self.build(revision, artifact, source, former.remove(artifact)))).collect();
+        if let Attempting::Idle(attempted) = &mut self.attempting
+            && attempted.failures.iter().chain(&attempted.ended).any(is_transient)
+        {
+            attempted.basis = None;
+        }
+    }
+
+    fn hold(&mut self, lease: Lease, revision: &Revision) {
+        let project = checkout(&revision.declared.definition().document().backend, &self.host.root);
+        self.report(Progress::Dashboard { url: lease.session.receiver.dashboard(&project) });
+        let (lost, telemetry, run) = (lease.lost(), lease.session.receiver.events(&project), self.tasks.run.clone());
+        self.tasks.start(async move |reports| drop(reports.send(Event::Lost(lost.await))));
+        self.tasks.start(|_| {
+            telemetry.for_each(move |event| {
+                run.progressed(event);
+                ready(())
+            })
+        });
+        self.tasks.start(async move |reports| follow_containers(lease, project, &reports).await);
+    }
+
+    fn build(&mut self, revision: &Arc<Revision>, artifact: &Address, source: &Result<Source, Arc<DeploymentError>>, former: Option<Build>) -> Build {
+        let source = match source {
+            Ok(source) => source,
+            Err(failure) => {
+                self.change(artifact, Phase::Failed { failure: Failure::new(failure, None, None) });
+                return Build::Refused { source: None, failure: Arc::clone(failure) };
+            }
+        };
+        source.files.iter().for_each(|path| self.report(Progress::Written { address: artifact.clone(), path: path.clone() }));
+        if let Some(former) = former.filter(|former| former.source() == Some(&source.digest)) {
+            return former;
+        }
+        self.change(artifact, Phase::Preparing);
+        let (stop, digest) = (CancellationToken::new(), source.digest.clone());
+        let (stopped, run, host, revision, artifact, images) = (stop.clone(), self.tasks.run.renewed(), self.host, Arc::clone(revision), artifact.clone(), Arc::clone(&self.images));
+        self.tasks.start(async move |reports| {
+            let building = Secrets::fresh(async {
+                let _kept = images.read().await;
+                let (lease, source) = revision.lease.as_ref().zip(revision.source(&artifact)).ok_or(DeploymentError::Unresolved("the captured source of an app"))?;
+                revision.declared.environment(&run, host).build(&run, lease, &artifact, source).await
+            });
+            let built = stopped.run_until_cancelled(Box::pin(building)).await;
+            built.into_iter().for_each(|built| drop(reports.send(Event::Built { artifact: artifact.clone(), source: digest.clone(), built })));
+        });
+        Build::Running { source: source.digest.clone(), _cancelled_on_drop: stop.drop_guard() }
+    }
+
+    fn built(&mut self, artifact: Address, source: Digest, built: Result<Prepared, DeploymentError>) {
+        let is_awaited = |build: &Build| matches!(build, Build::Running { source: awaited, .. } if *awaited == source);
+        if !self.builds.get(&artifact).is_some_and(is_awaited) {
+            return;
+        }
+        let build = match built {
+            Ok(prepared) => {
+                self.change(&artifact, Phase::Completed);
+                Build::Ready(Arc::new(prepared))
+            }
+            Err(failure) => {
+                self.change(&artifact, Phase::Failed { failure: Failure::new(&failure, None, None) });
+                Build::Refused { source: (!is_transient(&failure)).then_some(source), failure: Arc::new(failure) }
+            }
+        };
+        self.builds.insert(artifact, build);
+    }
+
+    // --- [ATTEMPTS]
+
+    fn attempt(&mut self) {
+        let Some(revision) = self.revision.clone() else { return };
+        let prepared = self.builds.iter().filter_map(|(artifact, build)| if let Build::Ready(prepared) = build { Some((artifact.clone(), Arc::clone(prepared))) } else { None });
+        let prepared = prepared.collect::<BTreeMap<_, _>>();
+        let is_new = |basis: &Basis, artifact: &Address| !basis.artifacts.contains(artifact) || revision.source(artifact) != basis.revision.source(artifact);
+        if let Attempting::Running { basis, drain } = &self.attempting {
+            let is_redeclared = revision.redeclares(&basis.revision);
+            let is_superseded = |artifact: &Address| is_redeclared || prepared.contains_key(artifact) && is_new(basis, artifact);
+            if is_redeclared || basis.artifacts.iter().any(is_superseded) {
+                drain.supersede(is_superseded);
+            }
+            return;
+        }
+        let is_due = |attempted: &Attempted| {
+            let is_outdated = |basis: &Basis| revision.redeclares(&basis.revision) || prepared.keys().any(|artifact| is_new(basis, artifact));
+            !self.returned.is_empty() || attempted.basis.as_ref().is_none_or(is_outdated)
+        };
+        let earlier = match &mut self.attempting {
+            Attempting::Idle(attempted) if is_due(attempted) => core::mem::take(&mut **attempted),
+            Attempting::Idle(_) | Attempting::Running { .. } => return,
+        };
+        let exited = self.session.components.iter().filter(|(_, component)| matches!(component.current, Current::Exited { .. })).map(|(address, _)| address.clone());
+        let touched = exited.chain(core::mem::take(&mut self.returned)).collect::<BTreeSet<_>>();
+        let artifacts = prepared.keys().cloned().collect::<BTreeSet<_>>();
+        let drain = Drain::new(artifacts.iter().cloned());
+        self.attempting = Attempting::Running { basis: Basis { revision: Arc::clone(&revision), artifacts: artifacts.clone() }, drain: drain.clone() };
+        let (run, host) = (self.tasks.run.renewed(), self.host);
+        self.tasks.start(async move |reports| {
+            let attempting = Secrets::fresh(async {
+                let Attempted { mut history, relays, .. } = earlier;
+                history.retain(|address| revision.declared.declares(address) && !touched.iter().any(|component| component.contains(address)));
+                let run = run.within(revision.declared.definition().document().timeout);
+                let environment = revision.declared.environment(&run, host);
+                let inputs = revision.inputs(prepared);
+                let attempt = Box::pin(environment.attempt(&run, revision.lease.clone(), inputs, &mut history, drain.clone())).await;
+                let (failures, completed, ended, started) = match attempt {
+                    Ok(Attempt { outcome, completed, ended, relays, .. }) => (outcome.failures, completed, ended, relays),
+                    Err(failure) => (Vec::new(), BTreeSet::new(), Some(failure), None),
+                };
+                let (relays, former) = match started {
+                    Some(started) => (started, relays),
+                    None => (relays, Vec::new()),
+                };
+                finish(former, Ok(())).await.unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "could not end what delivered messages before the edit"));
+                let basis = (!drain.whole.is_cancelled()).then_some(Basis { revision: Arc::clone(&revision), artifacts });
+                drop(reports.send(Event::Attempted(Box::new(Attempted { basis, history, failures, completed, ended, relays }))));
+            });
+            attempting.await;
+        });
+    }
+
+    fn attempted(&mut self, attempted: Box<Attempted>) {
+        attempted.ended.iter().for_each(|failure| self.fail(failure));
+        if let Some(Basis { revision, .. }) = attempted.basis.as_ref().filter(|_| attempted.ended.is_none()) {
+            let is_gone = |address: &Address, component: &progress::Component| {
+                let is_removed = || graph::remover(address, |app| revision.declared.declares(app)).is_some_and(|step| attempted.completed.contains(&step));
+                !revision.declared.declares(address) && (!matches!(component.current, Current::Serving(_)) || is_removed())
+            };
+            let gone = self.session.components.iter().filter(|(address, component)| is_gone(address, component)).map(|(address, _)| address.clone()).collect::<Vec<_>>();
+            gone.iter().for_each(|address| self.leave(address));
+            self.discard(revision);
+        }
+        self.attempting = Attempting::Idle(attempted);
+    }
+
+    fn leave(&mut self, address: &Address) {
+        self.report(Progress::Current { address: address.clone(), current: Current::Absent });
+        self.change(address, Phase::Completed);
+    }
+
+    fn blocked(&self) -> Option<(Address, BTreeMap<Producer, Wait>)> {
+        let is_started = |artifact: &Address| matches!(&self.attempting, Attempting::Running { basis, .. } if basis.artifacts.contains(artifact));
+        let is_refused = |needed: &Address| {
+            let artifact = Address::from(needed.root().clone()).child(Segment::Artifacts);
+            let is_withheld = self.session.components.get(needed).is_some_and(|component| matches!(&component.update, Some(Phase::Withheld { needs }) if !needs.is_empty()));
+            is_withheld || matches!(self.builds.get(&artifact), Some(Build::Refused { .. })) && !is_started(&artifact)
+        };
+        self.session.components.iter().find_map(|(address, component)| match &component.update {
+            Some(Phase::Waiting { needs, .. }) if needs.keys().any(|needed| matches!(needed, Producer::Declared(declared) if is_refused(declared))) => Some((address.clone(), needs.clone())),
+            _ => None,
+        })
+    }
+
+    fn discard(&self, revision: &Arc<Revision>) {
+        let apps = &revision.declared.definition().document().apps;
+        let prepared = self.builds.iter().filter_map(|(artifact, build)| if let Build::Ready(prepared) = build { Some((artifact.clone(), Arc::clone(prepared))) } else { None });
+        let prepared = prepared.collect::<BTreeMap<_, _>>();
+        let Some(cleaning) = Arc::clone(&self.images).try_write_owned().ok().filter(|_| !apps.is_empty() && prepared.len() == apps.len()) else { return };
+        let (run, host, revision) = (self.tasks.run.clone(), self.host, Arc::clone(revision));
+        self.tasks.start(async move |_| {
+            let _cleaning = cleaning;
+            let discarding = OptionFuture::from(revision.lease.as_ref().map(async |lease| revision.declared.environment(&run, host).discard(lease, &prepared).await));
+            let discarded = discarding.await.transpose();
+            discarded.map_or_else(|failure| tracing::warn!(error = %Report::new(failure), "could not remove the images of earlier edits, which stay until the next one"), drop);
+        });
+    }
+
+    // --- [CONTAINERS]
+
+    fn compare(&mut self, containers: Vec<ContainerSummary>) {
+        let at = Timestamp::now();
+        let running =
+            containers.into_iter().filter(|container| container.state == Some(ContainerSummaryStateEnum::RUNNING)).filter_map(|container| Some((container.id?, container.labels.unwrap_or_default())));
+        let running = running.collect::<BTreeMap<_, _>>();
+        let ended = self.session.components.iter().filter_map(|(address, component)| match &component.current {
+            Current::Serving(Serving { source, container: Some(id), .. }) if !running.contains_key(id) => Some((address.clone(), source.clone())),
+            Current::Serving(_) | Current::Absent | Current::External(_) | Current::Exited { .. } | Current::Completed { .. } => None,
+        });
+        let ended = ended.collect::<BTreeMap<_, _>>();
+        for (address, source) in ended {
+            if self.revision.as_ref().is_none_or(|revision| revision.declared.declares(&address)) {
+                self.report(Progress::Current { address: address.clone(), current: Current::Exited { source, status: None, cause: None, output: Vec::new(), at } });
+                self.returned.insert(address);
+            } else {
+                self.leave(&address);
+            }
+        }
+        running.into_iter().for_each(|(id, labels)| self.observe(ContainerEvent { at, name: String::new(), id, labels, state: State::Started }));
+    }
+
+    fn observe(&mut self, event: ContainerEvent) {
+        let Some(address) = Component::read(Some(&event.labels)).map(|component| Address::from(&component)) else { return };
+        if let Some(Reacting { later, .. }) = self.reacting.get_mut(&address) {
+            return later.push(event);
+        }
+        let Some(component) = self.session.components.get(&address).filter(|_| !self.substituted.contains(&address)) else { return };
+        let Some((lease, revision)) = self.revision.as_ref().and_then(|revision| Some((revision.lease.clone()?, Arc::clone(revision)))) else { return };
+        let ContainerEvent { at, id, state, .. } = event;
+        let successor = self.successors.get(&address).cloned();
+        let from = component.current.clone();
+        let reaction = match Reaction::of(address.kind(), component, (&id, successor.as_deref()), state) {
+            Reaction::Exited { .. } | Reaction::Attempt if !revision.declared.declares(&address) => Reaction::Gone,
+            reaction => reaction,
+        };
+        match reaction {
+            Reaction::None => (),
+            Reaction::Gone => self.leave(&address),
+            Reaction::Succeeded => drop(self.successors.insert(address, id)),
+            Reaction::Withdrawn => drop(self.successors.remove(&address)),
+            Reaction::Attempt => drop(self.returned.insert(address)),
+            Reaction::Exited { source, exit: Exit { status, cause } } => {
+                let exited = move |output| Current::Exited { source: source.clone(), status: Some(status), cause: cause.as_ref().map(ToString::to_string), output, at };
+                match self.successors.remove(&address) {
+                    Some(successor) => self.reach(&revision, lease, (address, successor), from, None, Some(exited(Vec::new()))),
+                    None => {
+                        let left = exited(Vec::new());
+                        self.report(Progress::Current { address: address.clone(), current: left.clone() });
+                        self.reacting.insert(address.clone(), Reacting { from: left, later: Vec::new() });
+                        self.tasks.start(async move |reports| {
+                            let limits = Limits { within: Duration::from(Ready::within()) / 16, bytes: 10 << 10, .. };
+                            let printed = lease.reached.docker.tail_logs(&id, 10, limits).await.unwrap_or_default();
+                            let output = printed.lines().map(str::to_owned).collect::<Vec<_>>();
+                            let current = (!output.is_empty()).then(|| exited(output));
+                            drop(reports.send(Event::Reacted { component: address, current }));
+                        });
+                    }
+                }
+            }
+            Reaction::Started { source } => self.reach(&revision, lease, (address, id), from, source, None),
+        }
+    }
+
+    fn reach(&mut self, revision: &Arc<Revision>, lease: Lease, (address, container): (Address, String), from: Current, source: Option<Digest>, otherwise: Option<Current>) {
+        let (run, host, revision) = (self.tasks.run.clone(), self.host, Arc::clone(revision));
+        self.reacting.insert(address.clone(), Reacting { from, later: Vec::new() });
+        self.tasks.start(async move |reports| {
+            let reached = revision.declared.environment(&run, host).reach(&lease.reached.docker, Some(&lease), &address, &container).await;
+            let serving = reached.unwrap_or_else(|failure| {
+                tracing::warn!(%address, error = %Report::new(failure), "the container runs, and its address does not lead there yet");
+                None
+            });
+            let current = serving.map(|(serving, _)| Current::Serving(Serving { source, ..serving })).or(otherwise);
+            drop(reports.send(Event::Reacted { component: address, current }));
+        });
+    }
+
+    fn reacted(&mut self, address: Address, current: Option<Current>) {
+        let Some(Reacting { from, later }) = self.reacting.remove(&address) else { return };
+        let stands = self.session.components.get(&address).is_some_and(|component| component.current == from);
+        if let Some(current) = current.filter(|_| stands) {
+            let returns = matches!((&from, &current), (Current::Exited { .. }, Current::Serving(Serving { restarts: 0, .. })));
+            self.report(Progress::Current { address: address.clone(), current });
+            self.returned.extend(returns.then_some(address));
+        }
+        later.into_iter().for_each(|event| self.observe(event));
+    }
 }

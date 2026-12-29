@@ -1,34 +1,36 @@
-use core::{iter, mem::discriminant, num::NonZero};
+use core::{iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
 
 use crate::app::App;
 use crate::container::Container;
-use crate::daemon::{BACKUP, BACKUP_PRUNE, COLLECTOR, Daemon, LIVENESS, MONITOR, OUTBOX_RELAY, WORKLOADS};
-use crate::errors::{Refusal, Site, Subject, grouped, listed, repeated};
+use crate::daemon::{BACKUP, BACKUP_PRUNE, BACKUP_SANITIZED, COLLECTOR, Daemon, LIVENESS, MONITOR, OUTBOX_RELAY, WORKLOADS};
+use crate::errors::{Refusal, Site, Subject, divided, listed, repeated};
+use crate::grant::Grant;
 use crate::hosting::{HostedService, Instance, Place, SelfHostedService, Workload};
 use crate::machine::assets::{self, Asset, Disk, DiskSnapshot, Image, ReservedAddress};
 use crate::machine::upkeep::Maintenance;
 use crate::machine::{Machine, Reach, Retirement, check_jumps};
 use crate::monitoring::{Monitoring, Objective};
-use crate::names::{Domain, Key, Name, VariableName};
+use crate::names::{Domain, Name, VariableName};
 use crate::network::{Subnet, Vpc};
-use crate::project::{Declaration, DeclarationIndex, Document, cycles};
+use crate::overrides::Override;
+use crate::project::{Declaration, DeclarationIndex, Document};
 use crate::provider::{DnsZone, ProviderName, Store, google};
 use crate::quantities::{Duration, Interval};
-use crate::reference::{Address, Adoption, Id, Kind, Origin, ProcessReference, Segment};
+use crate::reference::{Address, Id, Kind, Origin, ProcessReference, Segment};
 use crate::resource::Request;
-use crate::resource::postgres::{self, check_settings};
+use crate::resource::postgres::check_settings;
 use crate::resource::queue::Role;
 use crate::route::{Addressed, Edge, Ingress, Route};
 use crate::schema::{builder, record};
 use crate::secrets::Sources;
 use crate::telemetry::{Alert, AlertReceiver, Collection, Scrape, Telemetry};
-use crate::values::{ProgramValue, SettingValue};
+use crate::values::{Evaluation, SettingValue};
 use crate::volume::{self, Volume};
 use crate::{app::process::Process, app::source::ImageRepository};
-use crate::{hosting, network, route};
+use crate::{grant, hosting, network, overrides, route};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -105,8 +107,10 @@ pub struct Environment {
     pub objectives: Vec<Objective> = Vec::new(),
     #[schemars(description = "Placement, lifetime, and default rules of unattended monitoring.")]
     pub monitoring: Option<Monitoring> = None,
-    #[schemars(description = "Settings and native resources of one app that differ in this environment.")]
+    #[schemars(description = "Settings of one app that differ here, and the objects its requests are bound to.")]
     pub overrides: Vec<Override> = Vec::new(),
+    #[schemars(description = "Objects that environments of other backends can use.")]
+    pub grants: Vec<Grant> = Vec::new(),
     #[schemars(description = "Containers deployed in this environment.")]
     pub containers: Vec<Container> = Vec::new(),
     #[schemars(description = "Programs to run under the host service manager.")]
@@ -220,7 +224,8 @@ impl Environment {
 
 #[derive(Debug)]
 pub(crate) struct Scope<'document> {
-    document: &'document Document,
+    pub(crate) evaluation: &'document Evaluation<'document>,
+    pub(crate) document: &'document Document,
     pub(crate) environment: &'document Environment,
     pub(crate) site: Site,
     pub(crate) running: Vec<&'document App>,
@@ -233,13 +238,15 @@ pub(crate) struct Scope<'document> {
 
 impl<'document> Scope<'document> {
     pub(crate) fn new(
-        document: &'document Document,
+        evaluation: &'document Evaluation<'document>,
         environment: &'document Environment,
         apps: &'document DeclarationIndex<'document, Id<{ Kind::App }>, App>,
         declarations: &'document [Declaration<'document>],
     ) -> Self {
+        let document = evaluation.view.document;
         let (routes, unaddressed) = environment.addressed_routes(&document.apps);
         Self {
+            evaluation,
             document,
             environment,
             site: Site::from(&environment.id),
@@ -268,24 +275,15 @@ impl<'document> Scope<'document> {
 }
 
 #[record]
-#[schemars(description = "Values of one app that differ in an environment.", transform = builder(&["app"]))]
-pub struct Override {
-    #[schemars(description = "App receiving the overrides.")]
-    pub app: Id<{ Kind::App }>,
-    #[schemars(description = "Replacement values keyed by the app's plain setting names.")]
-    pub settings: BTreeMap<Key, SettingValue> = BTreeMap::new(),
-    #[schemars(description = "Databases and buckets made elsewhere on the server that serves the app, by the app's resource key. \
-        `existing` gives the app a login and changes nothing else. `adopt` takes over the object and the login with its name.")]
-    pub resources: BTreeMap<Key, Origin> = BTreeMap::new(),
-}
-
-#[record]
 #[schemars(description = "Store and policy for recovery copies of durable data.", transform = builder(&["store"]))]
 pub struct Backups {
     #[schemars(description = "Existing bucket, separate from the backend's state.")]
     pub store: Store,
     #[schemars(description = "Copies to take while the engine keeps running. Omit to take copies on request.")]
     pub schedule: Option<BackupSchedule> = None,
+    #[schemars(description = "Sanitized archives to make while the engine keeps running, from which checkouts and previews start. They hold the resources that state `copies`. \
+        Omit to make them on request.")]
+    pub sanitized: Option<BackupSchedule> = None,
     #[schemars(description = "Duration of the object lock placed on every completed archive, starting at upload.")]
     pub lock: Option<Duration> = None,
     #[schemars(description = "Distinct credential used to remove expired archives and unfinished uploads.")]
@@ -318,18 +316,19 @@ impl BackupSchedule {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn check(scopes: &[Scope<'_>]) -> impl Iterator<Item = Refusal> {
+pub(crate) fn check<'document>(scopes: &[Scope<'document>], declared: &Evaluation<'document>) -> impl Iterator<Item = Refusal> {
     let within = scopes.iter().flat_map(|scope| {
         let Scope { environment, site, unaddressed, .. } = scope;
         let zones = divided(environment.zones().map(|(at, zone)| (zone.id(), zone, at)), |zone| format!("`{zone}` is one zone, and `{}` states it differently elsewhere", environment.id));
         check_apps(scope)
             .into_iter()
-            .chain(check_overrides(scope))
+            .chain(overrides::check((scope.evaluation, declared), &environment.overrides, |app| scope.app(app)))
+            .chain(grant::check(scope))
             .chain(check_workloads(site, &environment.containers, &environment.daemons))
             .chain(check_machines(scope))
             .chain(check_retirements(scope))
             .chain(assets::check(scope))
-            .chain(volume::environment(scope))
+            .chain(volume::check(scope.evaluation))
             .chain(network::check(scope))
             .chain(hosting::check(scope))
             .chain(hosting::check_hosted(site, &environment.hosted))
@@ -361,97 +360,27 @@ fn check_apps(scope: &Scope<'_>) -> Vec<Refusal> {
     unknown.chain(listed(&site.key("apps"), stated)).chain(unreceived).collect()
 }
 
-fn check_overrides(scope: &Scope<'_>) -> Vec<Refusal> {
-    let stated = &scope.environment.overrides;
-    let rows = scope.site.rows("overrides", stated).map(|(at, row)| (at, row, scope.app(&row.app))).collect_vec();
-    let refused = rows.iter().flat_map(|(at, row, found)| match found {
-        Ok(found) => found.map_or_default(|app| check_override(at, row, app)),
-        Err(reason) => vec![at.key("app").refuse(reason.clone())],
-    });
-    let taken = rows.iter().filter_map(|(at, row, found)| Some((at, row, found.as_ref().ok()?.as_ref()?)));
-    let taken = taken.flat_map(|(at, row, app)| row.resources.iter().filter_map(move |(key, origin)| Some((app.address(key)?, origin, at.keys(&["resources", key.as_ref()])))));
-    let divided = divided(taken, |address| format!("`{address}` is one object, and another override names a different one"));
-    refused.chain(listed(&scope.site.key("overrides"), stated.iter().map(|row| &row.app))).chain(divided).collect()
-}
-
-fn check_override(at: &Site, Override { app, settings, resources }: &Override, found: &App) -> Vec<Refusal> {
-    let settings = settings.iter().filter_map(|(key, value)| {
-        let reason = match found.settings.get(key).map(|setting| setting.plain(false)) {
-            Some(Some(default)) if discriminant(default) == discriminant(value) => found.unreadable(value)?.to_owned(),
-            Some(Some(default)) => format!("`{app}` states `{key}` as {}, and its generated reader expects that type of value", <&str>::from(default)),
-            Some(None) => format!("`{key}` is a secret, whose value the secret store holds"),
-            None => format!("`{app}` has no setting `{key}`"),
-        };
-        Some(at.keys(&["settings", key.as_ref()]).refuse(reason))
-    });
-    let resources = resources.iter().flat_map(|(key, origin)| {
-        let named = at.keys(&["resources", key.as_ref()]);
-        let refuse = |reason: String| vec![named.clone().refuse(reason)];
-        match (found.resources.get(key), origin) {
-            (None, _) => refuse(format!("`{app}` requests no `{key}`")),
-            (Some(Request::Postgres(held)), Origin::Existing(_)) => {
-                let publishing = found.resources.keys().find(|&sent| found.publishing_database(sent) == Some(key));
-                let publishing = publishing.map(|sent| format!("`{sent}` keeps its messages in tables of `{key}`, and `existing` never changes a database. `adopt` takes it over"));
-                let unread = format!("{} reads `{key}` as `existing`, which never changes a database. Remove this field, or state `adopt` to manage the database", at.subject);
-                let unread = |is_stated: bool| is_stated.then(|| unread.clone());
-                let ignored = found.request_site(key).key("postgres").faults([
-                    (&["structure"], unread(held.structure.is_some())),
-                    (&["extensions"], unread(!held.extensions.is_empty())),
-                    (&["settings"], unread(!held.settings.is_empty())),
-                    (&["limits", "tempFilePercent"], unread(held.limits.temp_file_percent.is_some())),
-                ]);
-                publishing.map_or_default(refuse).into_iter().chain(ignored.map(|refusal| refusal.beside(named.clone()))).collect()
-            }
-            (Some(Request::Postgres(_)), Origin::Adopt(Adoption { id: login, .. })) if postgres::reserves_login(login) =>
-                refuse(format!("PostgreSQL reserves the login `{login}`, which `adopt` takes over with the database. `existing` gives the app a login of its own")),
-            (Some(Request::Postgres(_) | Request::Bucket(_)), Origin::Adopt(Adoption { mark: Some(_), .. })) =>
-                refuse(format!("`{key}` is stored on a server and carries no mark. State its name alone")),
-            (Some(Request::Postgres(_) | Request::Bucket(_)), Origin::Create) => refuse(format!("state the native ID of `{key}` as `existing` or `adopt`")),
-            (Some(Request::Postgres(_) | Request::Bucket(_)), Origin::Existing(_) | Origin::Adopt(_)) => Vec::new(),
-            (Some(_), _) => refuse(format!("`{key}` is neither a database nor a bucket")),
-        }
-    });
-    settings.chain(resources).collect()
-}
-
 // --- [WORKLOADS]
 
-pub(crate) fn check_workloads(root: &Site, containers: &[Container], daemons: &[Daemon]) -> impl Iterator<Item = Refusal> {
-    let targets = daemons.iter().map(|daemon| (&daemon.id, (daemon.scope_at(root), daemon.schedule.is_some()))).collect::<BTreeMap<_, _>>();
-    let looped = cycles(daemons.iter().flat_map(|daemon| daemon.after.iter().map(move |former| (&daemon.id, former))));
+pub(crate) fn check_workloads<'definition>(root: &Site, containers: &'definition [Container], daemons: &'definition [Daemon]) -> impl Iterator<Item = Refusal> + use<'definition> {
+    let is_local = root.subject == Subject::Local;
     let daemons = root.rows("daemons", daemons).flat_map(move |(at, daemon)| {
-        let (id, scope) = (&daemon.id, daemon.scope_at(&at));
-        let unordered = daemon.after.iter().filter_map(|former| match targets.get(former) {
-            None => Some(format!("`{id}` starts after `{former}`, which is not declared beside it")),
-            Some((_, true)) => Some(format!("`{id}` starts after `{former}`, which runs to completion on a schedule")),
-            Some(&(other, false)) => (other != scope)
-                .then(|| format!("`{id}` runs in the `{scope}` scope and `{former}` in the `{other}` scope, whose service managers do not wait for each other. State one `scope` for both")),
-        });
-        let circular = looped.contains_key(id).then(|| format!("`{id}` starts after itself, through what `after` lists"));
-        let ordered = unordered.chain(circular).map(|reason| at.key("after").refuse(reason));
-        let reserved = match id.name().as_ref() {
+        let purpose = match daemon.id.name().as_ref() {
+            WORKLOADS => Some("run scheduled and on-demand commands"),
+            _ if is_local => None,
             BACKUP => Some("archive durable data"),
             BACKUP_PRUNE => Some("expire archives"),
+            BACKUP_SANITIZED => Some("sanitize archives"),
             COLLECTOR => Some("collect observations"),
             LIVENESS => Some("restart unresponsive routed containers"),
             MONITOR => Some("evaluate and deliver alerts"),
             OUTBOX_RELAY => Some("deliver PostgreSQL messages"),
-            WORKLOADS => Some("run scheduled and on-demand commands"),
             _ => None,
         };
-        let reserved = reserved.filter(|_| root.subject != Subject::Local || id.name().as_ref() == WORKLOADS);
-        let reserved = reserved.map(|purpose| at.key("id").refuse(format!("the engine installs a `{id}` of its own to {purpose}. Choose another name")));
-        ordered.chain(daemon.check(&at)).chain(reserved).chain(check_selectors(&at, &daemon.env)).collect_vec()
+        let reserved = purpose.map(|purpose| at.key("id").refuse(format!("the engine installs a `{}` of its own to {purpose}. Choose another name", daemon.id)));
+        daemon.check(&at).chain(reserved)
     });
-    root.rows("containers", containers).flat_map(|(at, container)| container.check(&at).chain(check_selectors(&at, &container.env))).chain(daemons)
-}
-
-fn check_selectors(at: &Site, env: &BTreeMap<impl AsRef<str>, ProgramValue>) -> Vec<Refusal> {
-    let missing = |part: &ProgramValue| match part {
-        ProgramValue::ConnectionField { app, .. } | ProgramValue::AppSetting { app, .. } => app.is_none().then_some("name the app that supplies this value with `app`"),
-        ProgramValue::NamedSecret { .. } | ProgramValue::PublicUrl { .. } | ProgramValue::MachineAddress { .. } | ProgramValue::Text(_) | ProgramValue::Join { .. } => None,
-    };
-    env.iter().flat_map(|(name, value)| value.located(move || at.keys(&["env", name.as_ref()]), missing)).map(|(site, reason)| site.refuse(reason)).collect()
+    root.rows("containers", containers).flat_map(|(at, container)| container.check(&at)).chain(daemons)
 }
 
 // --- [MACHINES]
@@ -482,7 +411,7 @@ fn check_telemetry(scope: &Scope<'_>) -> impl Iterator<Item = Refusal> {
     let scrapes = site.rows("prometheus", &environment.prometheus);
     let endpoints = repeated(scrapes.clone().map(|(at, scrape)| (&scrape.endpoint, at.key("endpoint"))), |endpoint| format!("another entry already reads `{endpoint}`"));
     let targets = repeated(scrapes.map(|(at, scrape)| (scrape.identity(), at.key("instance"))), |target| format!("another endpoint already reports as `{target}`"));
-    let rules = site.rows("alerts", &environment.alerts).filter_map(|(at, alert)| Some((alert.rule.as_ref().split_once('=')?.0, at.key("rule"))));
+    let rules = site.rows("alerts", &environment.alerts).map(|(at, alert)| (alert.rule.name.as_str(), at.key("rule")));
     let objectives = site.rows("objectives", &environment.objectives);
     let names = repeated(objectives.clone().map(|(at, held)| (&held.name, at.key("name"))), |name| format!("another objective is already named `{name}`"));
     let monitor = environment.monitoring.as_ref();
@@ -504,14 +433,18 @@ fn check_telemetry(scope: &Scope<'_>) -> impl Iterator<Item = Refusal> {
 
 // --- [BACKUPS]
 
-fn check_backups(Scope { document, environment, site, .. }: &Scope<'_>) -> Vec<Refusal> {
-    let refused = environment.backup.iter().flat_map(|Backups { store, schedule, lock, deletion }| {
+fn check_backups(Scope { document, environment, site, running, .. }: &Scope<'_>) -> Vec<Refusal> {
+    let refused = environment.backup.iter().flat_map(|Backups { store, schedule, sanitized, lock, deletion }| {
         let at = site.key("backup");
         let unfit = matches!(store, Store::Postgres(_)).then(|| at.key("store").refuse("a PostgreSQL store holds state alone. Backups need object storage"));
         let shared = document.state.as_ref().filter(|state| state.shares_bucket(store));
         let shared = shared.map(|_| at.key("store").refuse("the backend keeps its state in this bucket. Backups need another").beside(Site::from(Subject::Backend).key("state")));
-        let overlong = schedule.filter(|schedule| schedule.limit() > schedule.every.into());
-        let overlong = overlong.map(|BackupSchedule { every, .. }| at.keys(&["schedule", "within"]).refuse(format!("is longer than the {every} between two runs")));
+        let [overlong, overlong_sanitized] = [("schedule", schedule), ("sanitized", sanitized)].map(|(field, schedule)| {
+            let BackupSchedule { every, .. } = schedule.filter(|schedule| schedule.limit() > schedule.every.into())?;
+            Some(at.keys(&[field, "within"]).refuse(format!("is longer than the {every} between two runs")))
+        });
+        let is_empty = sanitized.is_some() && !running.iter().flat_map(|app| app.resources.values()).any(Request::is_copied);
+        let empty = is_empty.then(|| at.key("sanitized").refuse(format!("no database, key-value store or bucket in `{}` states `copies`, so these archives would hold nothing", environment.id)));
         let unsupported = lock.filter(|_| !matches!(store, Store::Aws(_) | Store::Backblaze(_) | Store::Compatible(_)));
         let unsupported = unsupported.map(|_| at.key("lock").refuse("the selected store does not support an object lock on an individual archive"));
         let repeated = deletion.as_ref().filter(|deletion| store.credential_scope() == Some(&deletion.credential));
@@ -519,17 +452,9 @@ fn check_backups(Scope { document, environment, site, .. }: &Scope<'_>) -> Vec<R
         let unknown = deletion
             .as_ref()
             .and_then(|deletion| deletion.on.as_ref())
-            .filter(|machine| schedule.is_none() || !environment.machines.iter().any(|declared| declared.id == **machine))
+            .filter(|machine| schedule.or(*sanitized).is_none() || !environment.machines.iter().any(|declared| declared.id == **machine))
             .map(|machine| at.keys(&["deletion", "on"]).refuse(format!("retention on {machine} needs a declared machine and a backup schedule")));
-        [unfit, shared, overlong, unsupported, repeated, unknown].into_iter().flatten()
+        [unfit, shared, overlong, overlong_sanitized, empty, unsupported, repeated, unknown].into_iter().flatten()
     });
     refused.collect()
-}
-
-// --- [SHARED_OBJECTS]
-
-pub(crate) fn divided<K: Ord, V: PartialEq>(stated: impl IntoIterator<Item = (K, V, Site)>, reason: impl Fn(&K) -> String) -> Vec<Refusal> {
-    let objects = grouped::<_, _, Vec<_>>(stated.into_iter().map(|(object, value, at)| (object, [(value, at)])));
-    let differing = objects.into_iter().filter(|(_, rows)| !rows.iter().map(|(value, _)| value).all_equal());
-    differing.filter_map(|(object, rows)| Refusal::among(rows.into_iter().map(|(_, at)| at), |_| reason(&object))).collect()
 }

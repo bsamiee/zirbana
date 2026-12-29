@@ -11,8 +11,8 @@ use zirbana_accounts::compute_engine::{Location, Native, Path, described, last, 
 use zirbana_accounts::google::{Mutation, Project};
 use zirbana_accounts::{Discovery, Kind, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier, present};
 
-use super::{Capabilities, Claim, NAME, Networks, Reach, named};
-use crate::resources::{NatGateway, Network, Occupant, Peering, PeeringRequest, State, Subnet, SubnetRequest};
+use super::{Claim, NAME, Networks, named};
+use crate::resources::{NatGateway, Network, NetworkCapabilities, NetworkRanges, Occupant, Peering, PeeringRequest, Reach, State, Subnet, SubnetRequest};
 use crate::topology::NetworkSpec;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -29,8 +29,6 @@ const PROVIDER: Provider = Provider::Google;
 
 #[async_trait]
 impl Networks for Project {
-    fn capabilities(&self) -> Capabilities { Capabilities { routes_nat_gateways: false, admits: Reach::Nothing, .. } }
-
     fn fault(&self, spec: &NetworkSpec, claim: Claim<'_>) -> Option<Refusal> {
         Some(match claim {
             Claim::Subnet(range, _) if !range.addr().is_ipv4() || !(4..=29).contains(&range.prefix_len()) => Refusal::Unsupported("a new subnetwork needs an IPv4 range between /4 and /29"),
@@ -87,6 +85,8 @@ impl Kind<Project> for Network {
     const ENDPOINT: &'static str = NAME;
     const MARKS: bool = false;
 
+    fn capabilities() -> NetworkCapabilities { NetworkCapabilities { ranges: NetworkRanges::OfSubnets, routes: &[], admits: Reach::Nothing, .. } }
+
     async fn observe(_: &Project, native: model::Network) -> Result<Observation<Self>, ProviderError> { native.observation(true, Self::default()) }
 
     async fn create(project: &Project, spec: &NetworkSpec, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -126,7 +126,7 @@ impl Kind<Project> for Subnet {
 impl Supplier<Peering> for Project {
     fn list(&self) -> Discovery<'_, Peering> { model::Network::list(self, None).map_ok(|native| stream::iter(peerings(&native).into_iter().map(Ok))).try_flatten().boxed() }
 
-    async fn recover(&self, wanted: &PeeringRequest<'_>, owner: Uuid) -> Result<Option<Observation<Peering>>, ProviderError> {
+    async fn find_order(&self, wanted: &PeeringRequest<'_>, owner: Uuid) -> Result<Option<Observation<Peering>>, ProviderError> {
         let native = Natives::<model::Network>::fetch(self, NAME, wanted.network).await?;
         let held = native.iter().flat_map(peerings).filter(|held| held.observed.remote == wanted.remote);
         Ok(held.max_by_key(|held| held.is_owned_by(owner)))

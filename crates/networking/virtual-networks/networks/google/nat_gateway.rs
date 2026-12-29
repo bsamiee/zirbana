@@ -12,7 +12,7 @@ use zirbana_accounts::{Kind, Lookup, Observation, Operation, ProviderError, Refu
 
 use super::{PROVIDER, is_stale, linked, regional_resource_path};
 use crate::networks::{NAME, named};
-use crate::resources::{NatGateway, NatGatewayRequest, Placement, State, TimeoutSeconds};
+use crate::resources::{NatGateway, NatGatewayCapabilities, NatGatewayRequest, Placement, State, TimeoutSeconds};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -22,6 +22,8 @@ impl Kind<Project> for NatGateway {
 
     const ENDPOINT: &'static str = NAME;
     const MARKS: bool = false;
+
+    fn capabilities() -> NatGatewayCapabilities { NatGatewayCapabilities { replaces_addresses: true, ..NatGatewayCapabilities::default() } }
 
     fn rows<'scope>(project: &'scope Project, _: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Router, ProviderError>> {
         Router::list(project, None).try_filter(|native| ready(!native.nats.is_empty())).boxed()

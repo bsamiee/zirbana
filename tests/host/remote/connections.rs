@@ -18,8 +18,9 @@ use tokio::time::timeout;
 use zirbana::decoding::read;
 use zirbana::literal;
 use zirbana::reference::Address;
-use zirbana_deployment::disclosure::Disclose;
-use zirbana_deployment::drift::{Field, Reading, Report};
+use zirbana_deployment::changes::comparison::{Field, Reading};
+use zirbana_deployment::definition::disclosure::Disclose;
+use zirbana_deployment::plan::drift::Report;
 use zirbana_deployment::rotation::Rotated;
 use zirbana_provisioning::graph::Graph;
 
@@ -51,7 +52,7 @@ async fn an_unapplied_file_edit_keeps_the_installed_mode_as_the_drift_baseline()
     let runtime = "machine:web/runtime".parse::<Address>()?;
     let path = "/etc/banner";
     let declare = |mode: u16, content: &str| {
-        let settings = json!({ "upkeep": { "files": { (path): { "content": content, "mode": mode } } } });
+        let settings = json!({ "upkeep": { "files": { (path): { "content": content, "mode": format!("{mode:04o}") } } } });
         machine.define(&json!([]), &json!({ "machines": [with(machine.named("machine:web"), &settings)] }))
     };
     let (installed, requested, outside) = (0o640, 0o600, 0o644);
@@ -59,11 +60,11 @@ async fn an_unapplied_file_edit_keeps_the_installed_mode_as_the_drift_baseline()
     declare(installed, "Welcome")?;
     machine.converge().await?;
     let state = machine.state().await?.disclosed();
-    let applied = state.record(&runtime).and_then(|record| record.standing.as_ref()?.work.pointer("/upkeep/files"));
+    let applied = state.record(&runtime).and_then(|record| record.current.as_ref()?.work.pointer("/upkeep/files"));
     declare(requested, replacement)?;
     let Plan { changes, drift: edited } = Plan::deserialize(machine.plan().await?)?;
     let planned = changes.iter().find(|change| change.address == runtime).and_then(|change| change.work.pointer("/upkeep/files"));
-    let visible = |mode| json!({ (path): { "mode": mode } });
+    let visible = |mode: u16| json!({ (path): { "mode": format!("{mode:04o}") } });
     assert_eq!((applied, planned), (Some(&visible(installed)), Some(&visible(requested))));
     machine.exec(&["sh", "-c", r#"printf '%s' "$1" > "$2" && chmod "$3" "$2""#, "sh", replacement, path, &format!("{outside:o}")])?;
     let changed = machine.drift().await?;
@@ -76,7 +77,7 @@ async fn an_unapplied_file_edit_keeps_the_installed_mode_as_the_drift_baseline()
     machine.converge().await?;
     let released = machine.drift().await?;
     let name = format!("upkeep.files.{path}.mode");
-    let [installed, requested, outside] = [installed, requested, outside].map(|mode| Reading::from(json!(mode)));
+    let [installed, requested, outside] = [installed, requested, outside].map(|mode| Reading::from(json!(format!("{mode:04o}"))));
     let modes = [&edited, &changed, &withdrawn, &released].map(|report| field(report, &runtime, &name).map(|field| (field.is_drifted(), &field.declared, &field.recorded, &field.observed)));
     assert_eq!(modes, [Some((false, &requested, &installed, &installed)), Some((true, &requested, &installed, &outside)), Some((true, &Reading::Absent, &installed, &outside)), None,],);
     Ok(())
@@ -124,7 +125,7 @@ async fn rotation_preserves_the_login_of_a_declared_alias_before_its_first_enrol
     machine.define(&json!([]), &json!({}))?;
     machine.converge().await?;
     machine.define(&json!([]), &json!({ "machines": [machine.named(web), other] }))?;
-    let rotated = timeout(WITHIN, machine.engine(&["rotate", "production", web, "--json"]).output()).await??;
+    let rotated = timeout(WITHIN, machine.engine(&["rotate", "production", "--apply", web, "--json"]).output()).await??;
     let receipt: Rotated = read(&rotated.stdout)?;
     let refused = receipt.unsupported.keys().exactly_one().map_err(|_| receipt.to_string())?;
     assert_eq!((ExitCode::try_from(rotated.status), refused), (Ok(ExitCode::DataErr), &web.parse::<Address>()?), "{receipt}");

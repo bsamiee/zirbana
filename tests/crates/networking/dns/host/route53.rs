@@ -7,7 +7,7 @@ use zirbana_accounts::{Location, Progress, aws_sdk::AccessKey};
 use zirbana_accounts_tests::{Moto, Outcome, converges, online, orders_once};
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::{DnsError, Publication, ZoneClient, ZoneProvider, zones::Zone};
-use zirbana_docker_tests::cloud;
+use zirbana_docker_tests::Service;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -27,7 +27,7 @@ fn sets(rows: &[(&str, &str, &[&str])]) -> Result<Vec<RecordSet>, DnsError> {
 
 #[test]
 fn route53_orders_once_and_replaces_records_of_every_kind_as_planned() -> Outcome {
-    online(Moto::enveloped(cloud()?), async |internet| {
+    online(Moto::enveloped(Service::moto()?.url()), async |internet| {
         let zones = connected(&internet.address).await;
         orders_once::<Zone, _>(internet, &*zones, async || Ok(()), |()| DOMAIN).await?;
         let parts = format!("\"{}\" \"{}\"", "k".repeat(255), "k".repeat(45));
@@ -41,8 +41,7 @@ fn route53_orders_once_and_replaces_records_of_every_kind_as_planned() -> Outcom
             ("key", "TXT", &[&parts, "\"say \\\"hello\\\"\""]),
         ])?;
         let wanted = sets(&[("www", "A", &["203.0.113.9"]), ("shop", "A", &["203.0.113.9"])])?;
-        let publication =
-            |zone: &ZoneClient, previous: &[RecordSet], desired: &[RecordSet]| Publication { previous: previous.to_vec(), ..Publication::new(zone.zone().clone(), OWNER, desired.to_vec()) };
+        let publication = |zone: &ZoneClient, previous: &[RecordSet], desired: &[RecordSet]| Publication::new(zone.zone().clone(), OWNER, previous.to_vec()).next(desired.to_vec());
         let publish = async |zone: &ZoneClient, [previous, desired]: [&[RecordSet]; 2], resumed| -> Outcome {
             let operations = zone.publish(&publication(zone, previous, desired), resumed).await?;
             for operation in &operations {

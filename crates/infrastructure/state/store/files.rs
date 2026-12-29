@@ -18,6 +18,8 @@ use super::{Store, Stored, failed};
 
 const LOCK_FILE: &str = "~lock";
 
+const STAGED: &str = ".tmp";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, derive_more::Display)]
@@ -56,7 +58,7 @@ impl Store for Files {
         let at = at.cloned();
         self.with_locked_file(key, move |_, file| {
             let unchanged = read_record(&file)?.map(|found| found.version) == at;
-            unchanged.then(|| zirbana_filesystem::replace(&file, 0o600, bytes.as_ref()).map(|()| content_version(&bytes))).transpose()
+            unchanged.then(|| zirbana_filesystem::replace(&file, Some(0o600), bytes.as_ref()).map(|()| content_version(&bytes))).transpose()
         })
         .await
     }
@@ -66,7 +68,8 @@ impl Store for Files {
             let entries = WalkDir::new(folder).min_depth(1).into_iter().filter(|entry| !matches!(entry, Err(absent) if absent.io_error().is_some_and(|source| source.kind() == ErrorKind::NotFound)));
             let files = entries.filter(|entry| !entry.as_ref().is_ok_and(|entry| entry.file_type().is_dir()));
             let keys = files.filter_map(|entry| entry.map(|file| Path::parse(file.path().strip_prefix(root).ok()?.to_str()?).ok()).transpose());
-            Ok(keys.filter(|key| !key.as_ref().is_ok_and(|key| key.as_ref() == LOCK_FILE)).collect::<Result<_, walkdir::Error>>()?)
+            let is_internal = |key: &Path| key.filename().is_some_and(|name| name == LOCK_FILE || name.starts_with(STAGED));
+            Ok(keys.filter(|key| !key.as_ref().is_ok_and(is_internal)).collect::<Result<_, walkdir::Error>>()?)
         })
         .await
     }

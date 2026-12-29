@@ -27,11 +27,17 @@ zirbana-state.workspace = true
 
 [dev-dependencies]
 futures.workspace = true
+http.workspace = true
+object_store = { workspace = true, features = ["aws"] }
 proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
 secrecy.workspace = true
+serde.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "test-util"] }
+zirbana-docker-tests.workspace = true
+zirbana-postgres-tests.workspace = true
+zirbana-state = { workspace = true, features = ["postgres"] }
 
 [lints]
 workspace = true

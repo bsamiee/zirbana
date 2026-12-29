@@ -18,9 +18,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::task;
 use tokio_util::io::ReaderStream;
 
-use crate::errors::RegistryError;
-use crate::manifest::{BlobStream, ContentSource, Manifest, ManifestDocument, Variant, all, decode_oci, encoded, sha256, verified};
-use crate::platforms;
+use crate::content::{BlobStream, ContentSource, all, verified};
+use crate::manifest::{Manifest, ManifestDocument, Variant, decode_oci, encoded, sha256};
+use crate::{errors::RegistryError, platforms};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -30,6 +30,8 @@ mod server;
 // --- [VALUES] --------------------------------------------------------------------------
 
 const INDEX: &str = "index.json";
+
+const BLOBS: &str = "blobs/sha256";
 
 const NAME: &str = "io.containerd.image.name";
 
@@ -57,21 +59,16 @@ impl Layout {
     pub async fn read(archive: NamedTempFile) -> Result<Self, RegistryError> {
         const SUBJECT: &str = "io.containerd.manifest.subject";
         let archive = archive.into_temp_path();
-        let blobs = task::spawn_blocking(move || Blobs::read_archive(archive)).await.map_err(io::Error::from)??;
-        let listed = blobs.locate(INDEX)?.chunks().await?.map_ok(Vec::<u8>::from).try_concat().await?;
-        let index = decode_oci::<ImageIndex>(INDEX, &listed)?;
+        let mut blobs = task::spawn_blocking(move || Blobs::read(archive)).await.map_err(io::Error::from)??;
+        let bytes = blobs.0.remove(INDEX).ok_or_else(|| missing(INDEX))?.chunks().await?.map_ok(Vec::<u8>::from).try_concat().await?;
+        let index = decode_oci::<ImageIndex>(INDEX, &bytes)?;
         let names = index.manifests().iter().filter_map(|entry| entry.annotations().as_ref()?.get(NAME)).filter(|name| !name.contains('@')).cloned().collect();
-        let root = match index
-            .manifests()
-            .iter()
-            .filter(|entry| entry.annotations().as_ref().is_none_or(|annotations| !annotations.contains_key(SUBJECT)))
-            .unique_by(|entry| entry.digest().as_ref())
-            .exactly_one()
-        {
-            Ok(only) => blobs.manifest(only.digest()).await?,
-            Err(_) => ManifestDocument { digest: sha256(&listed), bytes: listed.into(), manifest: Manifest::Index(Box::new(index)) },
+        let images = index.manifests().iter().filter(|entry| entry.annotations().as_ref().is_none_or(|annotations| !annotations.contains_key(SUBJECT)));
+        let root = match images.unique_by(|entry| entry.digest().as_ref()).exactly_one() {
+            Ok(image) => blobs.manifest(image.digest()).await?,
+            Err(_) => ManifestDocument { digest: sha256(&bytes), bytes: bytes.into(), manifest: Manifest::Index(Box::new(index)) },
         };
-        let variants = root.variants(&blobs).await?;
+        let variants = blobs.variants(&root).await?;
         Ok(Self { blobs: Arc::new(blobs.with_manifest(&root)), root, names, variants })
     }
 
@@ -79,7 +76,7 @@ impl Layout {
     where F: FnOnce(&mut Layer<'_>) -> io::Result<()> + Send + 'static {
         let packing = contents.into_iter().map(async |(kind, write)| task::spawn_blocking(move || pack_layer(kind, write)).await.map_err(io::Error::from)?).collect::<Vec<_>>();
         match <[_; 1]>::try_from(all(packing).await?) {
-            Ok([only]) => Ok(only),
+            Ok([layout]) => Ok(layout),
             Err(layouts) => Self::join(layouts, None),
         }
     }
@@ -93,14 +90,14 @@ impl Layout {
 
     pub fn archive(&self) -> Result<impl Stream<Item = Result<Bytes, RegistryError>> + Send + use<>, RegistryError> {
         let root = self.root.descriptor();
-        let named = self.names.iter().map(Some).pad_using(1, |_| None).map(|name| {
+        let entries = self.names.iter().map(Some).pad_using(1, |_| None).map(|name| {
             let mut entry = root.clone();
             entry.set_annotations(name.map(|name| HashMap::from([(NAME.to_owned(), name.clone())])));
             entry
         });
-        let documents = [("oci-layout", Bytes::from_static(br#"{"imageLayoutVersion":"1.0.0"}"#)), (INDEX, ManifestDocument::index(named.collect())?.bytes)];
+        let documents = [("oci-layout", Bytes::from_static(br#"{"imageLayoutVersion":"1.0.0"}"#)), (INDEX, ManifestDocument::index(entries.collect())?.bytes)];
         let documents = documents.map(|(path, bytes)| (path.to_owned(), sha256(&bytes), Blob::Memory(bytes)));
-        let blobs = self.blobs.0.iter().filter_map(|(name, blob)| Some((format!("blobs/sha256/{name}"), name.parse::<Sha256Digest>().ok()?.into(), blob.clone())));
+        let blobs = self.blobs.0.iter().filter_map(|(name, blob)| Some((format!("{BLOBS}/{name}"), name.parse::<Sha256Digest>().ok()?.into(), blob.clone())));
         let members = blobs.chain(documents).collect::<Vec<_>>();
         Ok(stream::iter(members).then(|(path, digest, blob)| member(path, digest, blob)).try_flatten().chain(stream::iter([Ok(Bytes::from_static(&[0; 1024]))])))
     }
@@ -115,8 +112,8 @@ impl Layout {
     pub fn variants(&self) -> &[Variant] { &self.variants }
 
     pub fn variant(&self, platform: &Platform) -> Result<&Variant, RegistryError> {
-        let running = self.variants.iter().filter(|held| platforms::compare(platform, &held.platform).is_some_and(Ordering::is_ge));
-        let best = running.min_by(|one, other| platforms::compare(&other.platform, &one.platform).unwrap_or(Ordering::Equal));
+        let running = self.variants.iter().filter(|variant| platforms::runs(platform, &variant.platform));
+        let best = running.max_by(|one, other| platforms::compare(&one.platform, &other.platform).unwrap_or(Ordering::Equal));
         best.ok_or_else(|| RegistryError::Platform { required: Box::new(platform.clone()), available: self.variants.clone() })
     }
 }
@@ -151,16 +148,16 @@ impl Blob {
 pub(crate) struct Blobs(BTreeMap<String, Blob>);
 
 impl Blobs {
-    fn read_archive(archive: TempPath) -> io::Result<Self> {
+    fn read(archive: TempPath) -> io::Result<Self> {
         let archive = Arc::new(archive);
-        let mut listed = Archive::new(fs_err::File::open(archive.to_path_buf())?);
-        let files = listed.entries_with_seek()?.map(|entry| {
+        let mut entries = Archive::new(fs_err::File::open(archive.to_path_buf())?);
+        let files = entries.entries_with_seek()?.map(|entry| {
             let entry = entry?;
             let path = entry.path()?;
             let path = path.strip_prefix(".").unwrap_or(&path);
             let name = match path.to_str() {
                 Some(INDEX) => Some(INDEX),
-                Some(_) if path.parent() == Some(Path::new("blobs/sha256")) => path.file_name().and_then(|name| name.to_str()).filter(|name| name.parse::<Sha256Digest>().is_ok()),
+                Some(_) if path.parent() == Some(Path::new(BLOBS)) => path.file_name().and_then(|name| name.to_str()).filter(|name| name.parse::<Sha256Digest>().is_ok()),
                 _ => None,
             };
             Ok(name.map(|name| (name.to_owned(), Blob::File { archive: Arc::clone(&archive), offset: entry.raw_file_position(), size: entry.size() })))
@@ -173,18 +170,20 @@ impl Blobs {
         self
     }
 
-    fn locate(&self, name: &str) -> Result<&Blob, RegistryError> { self.0.get(name).ok_or_else(|| RegistryError::Layout { entry: name.to_owned() }) }
+    fn get(&self, id: &Digest) -> Result<&Blob, RegistryError> { self.0.get(id.digest()).ok_or_else(|| missing(id.digest())) }
 }
 
 impl ContentSource for Blobs {
-    async fn manifest(&self, id: &Digest) -> Result<ManifestDocument, RegistryError> { ManifestDocument::decode(id.clone(), self.bytes(id).await?.into()) }
+    async fn manifest(&self, id: &Digest) -> Result<ManifestDocument, RegistryError> { ManifestDocument::decode(id.clone(), self.bytes(id).await?) }
 
-    async fn blob(&self, id: &Digest) -> Result<BlobStream, RegistryError> { self.locate(id.digest())?.chunks().await }
+    async fn blob(&self, id: &Digest) -> Result<BlobStream, RegistryError> { self.get(id)?.chunks().await }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [ARCHIVE]
+
+fn missing(entry: &str) -> RegistryError { RegistryError::Layout { entry: entry.to_owned() } }
 
 async fn member(path: String, digest: Digest, blob: Blob) -> Result<impl Stream<Item = Result<Bytes, RegistryError>> + Send, RegistryError> {
     let (mut header, size) = (Header::new_gnu(), blob.size());

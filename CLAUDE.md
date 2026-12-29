@@ -32,7 +32,6 @@ Use the language guides for implementation, package design and expressions.
 |  [02]   | [Python](docs/python/Python.md)             | [Modules](docs/architecture/Python.md)     | [Python](docs/functional/Python.md)         |
 |  [03]   | [TypeScript](docs/typescript/TypeScript.md) | [Modules](docs/architecture/TypeScript.md) | [TypeScript](docs/functional/TypeScript.md) |
 |  [04]   | [.NET](docs/dotnet/DotNet.md)               | [Assemblies](docs/architecture/CSharp.md)  | [C#](docs/functional/CSharp.md)             |
-|  [05]   | [JavaScript](docs/javascript/JavaScript.md) |                                            | [JavaScript](docs/functional/JavaScript.md) |
 
 Use [MSBuild](docs/dotnet/MSBuild.md) for project files, [Bash](docs/functional/Bash.md) for shell commands and [jq](docs/functional/Jq.md) for JSON filters.
 

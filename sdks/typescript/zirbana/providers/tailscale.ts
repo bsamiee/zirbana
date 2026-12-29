@@ -2,17 +2,17 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#values";
+import { build, type Declared } from "#values";
+
+export type TailnetOptions = {
+    readonly credential?: string;
+};
 
 /** Tailscale network that already connects the machines. */
-function tailnet(tailnet: string, options?: {
-    readonly credential?: string;
-}): {
-    readonly "tailscale.tailnet": {
-        readonly credential?: string;
-        readonly tailnet: string;
-    };
-};
+export interface Tailnet extends Declared<"tailscale.tailnet"> {}
+
+/** Tailscale network that already connects the machines. */
+function tailnet(tailnet: string, options?: TailnetOptions): Tailnet;
 function tailnet(...stated: unknown[]): unknown {
     return build({"arguments":["tailnet"],"builder":"tailscale.tailnet","kind":"Mesh","tag":"tailscale.tailnet"}, stated);
 }

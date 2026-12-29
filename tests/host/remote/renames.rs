@@ -20,17 +20,19 @@ use zirbana::reference::Address;
 use zirbana::secrets::{Identity, Source};
 use zirbana_backup::Archive;
 use zirbana_deployment::accounts::requirements::{self, Scope};
+use zirbana_deployment::definition::Definition;
+use zirbana_deployment::definition::target::Apps;
 use zirbana_deployment::host::Run;
-use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::plan::{Apps, Proposal};
-use zirbana_deployment::rollback::{self, RestoreError};
-use zirbana_deployment::{Definition, DeploymentError, RecordError};
+use zirbana_deployment::host::paths::{EngineHome, Location};
+use zirbana_deployment::plan::Proposal;
+use zirbana_deployment::releases::rollback::{self, RestoreError};
+use zirbana_deployment::{DeploymentError, RecordError};
 use zirbana_faults::Line;
 use zirbana_placement::catalog::{REGION, ServiceEngine};
 use zirbana_state::StateKey;
 
 use crate::support::machine::{Machine, answering, app, with};
-use crate::support::shared::archive_store;
+use crate::support::stores::archive_store;
 use crate::support::{BUSYBOX, succeeded};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -41,7 +43,7 @@ fn copies(name: &str, on: &str, replicas: usize) -> Value { json!({ "workload": 
 
 fn keeping(name: &str, stated: &Value) -> Value {
     let write = "test -s /data/mark || hostname > /data/mark; exec sleep infinity";
-    let serve = json!({ "entry": ["sh", "-c", write], "keep": { "ready": { "exec": ["test", "-s", "/data/mark"] }, "stop": { "within": "1s" } } });
+    let serve = json!({ "entry": ["sh", "-c", write], "keep": { "ready": { "exec": ["test", "-s", "/data/mark"] }, "stop": { "signal": "KILL", "within": "1s" } } });
     let image = json!({ "source": { "image": { "reference": ServiceEngine::Seaweedfs.image().to_string() } } });
     with(with(app(name, &json!({}), &json!({ "serve": serve })), &image), stated)
 }
@@ -199,7 +201,7 @@ async fn a_renamed_volume_and_its_namesake_keep_separate_data_without_repeat_cre
 
     declare(json!([{ "id": archive, "aliases": [files] }]), json!({ "/data": archive }))?;
     machine.converge().await?;
-    let store = EngineHome::User(&machine.path("home")).path(Location::Directory(Directory::Store));
+    let store = EngineHome::User(&machine.path("home")).path(Location::Store);
     fs_err::remove_dir_all(&store)?;
     let creates = Arc::new(Line::intact());
     machine.through(&creates, |method, uri| *method == Method::POST && uri.path().ends_with("/volumes/create"))?;
@@ -251,7 +253,7 @@ async fn after_state_loss_a_reused_bucket_name_cannot_take_another_servers_archi
     declare(&[("first", "archive", Value::Null), ("second", "web", Value::Null)])?;
     machine.converge().await?;
 
-    fs_err::remove_dir_all(EngineHome::User(&machine.path("home")).path(Location::Directory(Directory::Store)))?;
+    fs_err::remove_dir_all(EngineHome::User(&machine.path("home")).path(Location::Store))?;
     declare(&[("first", "archive", Value::Null), ("second", "shop", renamed)])?;
     machine.converge().await?;
     let histories = (history("list", "archive").await?, history("list", "shop").await?);

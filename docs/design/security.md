@@ -122,10 +122,14 @@ For a key you manage, authorize the successor before changing the supplier value
 
 ```sh
 zirbana rotate production app:shop/database:db machine:web
-zirbana rotate production --id <rotation>
+zirbana rotate production app:shop/database:db machine:web --apply
+zirbana rotate production app:shop/database:db --apply --interrupt
+zirbana rotate production --withdraw --apply
 ```
 
-Finish any pending release or restore first. Omit addresses to start a rotation of all supported service and machine credentials.
+Without `--apply`, `rotate` changes nothing. It shows the logins it would replace, the programs a release would replace and how each one is interrupted, the machines whose relay and collector restart, the runs that hold a former login, and what cannot rotate. The engine compares the running environment with its record as it stands once the new logins are issued, so a missing secret source or an unreachable machine appears here as well. A plan with a refusal ends with an error.
+
+Finish any pending release or restore first. Omit addresses to rotate all supported service and machine credentials.
 
 - App addresses select the app's resource logins and credentials it reads through connection fields in `env`
 - Instance addresses select the managed administrator and resource logins
@@ -133,7 +137,7 @@ Finish any pending release or restore first. Omit addresses to start a rotation 
 
 Rotation reports its ID, phase, affected addresses and unsupported operations. Use `--json` for the affected apps and workloads. Supported changes can finish even when another credential requires provider action and the command returns failure.
 
-Rotation holds a [claim on the whole environment](releases.md#04-claims_and_state) and renews it on shared storage. The engine records replacements before issuing them. Until rotation completes, ordinary `apply` refuses to deploy and the controller skips repair. This holds even after an interrupted command releases its claim.
+Rotation holds a [claim on the whole environment](releases.md#04-claims_and_state) while it changes something, and renews it on shared storage. The engine records replacements before issuing them. Until rotation completes, ordinary `apply` refuses to deploy and the controller skips repair. This holds even after an interrupted command releases its claim.
 
 - `issuing` adds replacements alongside the former credentials where they can overlap
 - `moving` activates replacements in state and redeploys affected apps from their running releases
@@ -141,15 +145,20 @@ Rotation holds a [claim on the whole environment](releases.md#04-claims_and_stat
 
 During `moving`, rotation also updates recorded containers and daemons that reference a credential in `env`. It uses the deployed environment, recorded images and current secret sources. Keep the runtime inputs for those releases available.
 
-If a queued, running or unconfirmed [workload run](processes.md#041-scheduled_and_requested_runs) still needs a former service login, rotation stops in `moving` and names the workload and run ID. Follow its status with `zirbana workload runs <address> production`. Resume rotation once that run finishes.
+If a queued, running or unconfirmed [workload run](processes.md#041-scheduled_and_requested_runs) or a running backup still needs a former login, rotation stays in `moving` and waits for its end. It releases the claim meanwhile, so runs and schedules go on, and what they start uses the new login. The former login ends only after rotation has claimed the environment again and found no program, run or backup that holds it. If the definition's `timeout` passes or you stop the command, repeat it later. Follow a run with `zirbana workload runs <address> production`.
 
-Both credentials can remain valid after an interruption. Find the recorded ID and phase with `zirbana state inspect production`. Resume with `--id` alone or repeat the original set of addresses. Any addresses supplied with `--id` must also match that set. After completion, `--id` retrieves the receipt until another rotation starts.
+Both credentials can remain valid after an interruption. Repeat `rotate production --apply` to continue, with the original addresses or without any. Other addresses are refused until the open rotation finishes. Without `--apply`, the same command shows its phase and what is left. After completion, `--id` retrieves the receipt until another rotation starts.
 
-Published ports or mounted volumes can prevent overlapping app or container releases. The engine refuses a move that requires a service interruption. A retained older copy or a client outside the recorded deployment can still hold an old value and lose access at retirement. Update those consumers separately.
+`rotate production --withdraw` shows how to give an open rotation up, and `--apply` does it. This works in `issuing` and `moving`, also while the rotation waits for a run or a backup, as no former login has ended then. Once `retiring` has begun, only finishing it is possible.
+
+- `returning` makes the former logins current again and releases the programs that already took a new one. A program that stops for this needs `--interrupt` once more. Rotation then waits for the runs and backups that hold a new login
+- `withdrawing` ends the new logins and removes the new SSH keys
+
+A program with a published port or a writable volume stops before its replacement starts, and so does a daemon without a schedule. The plan names each of them, and `--apply` refuses before it records or issues a login. Add `--interrupt` to let the named programs stop. The rotation records their addresses and refuses any other interruption it meets later. It never interrupts a container with `keepRunning` and never replaces the containers of a server. A retained older copy or a client outside the recorded deployment can still hold an old value and lose access at retirement. Update those consumers separately.
 
 ### [04.2]-[SERVICE_CREDENTIALS]
 
-PostgreSQL app logins rotate on self-hosted servers and on managed DigitalOcean, RDS, Cloud SQL and Azure Flexible Server instances. A successor assumes the stable role with its settings and connection limit. Retirement resets or disables the old login and ends its sessions. For the separate schema migration role, rotation changes the password in place during `issuing`.
+PostgreSQL app logins rotate on self-hosted servers and on managed DigitalOcean, RDS, Cloud SQL and Azure Flexible Server instances. A successor assumes the stable role with its settings and connection limit. Retirement resets or disables the old login and ends its sessions. For the separate schema migration role, rotation changes the password in place during `retiring`.
 
 For [hosted PostgreSQL](postgresql.md#06-hosted_servers), DigitalOcean supplies the administrator login. RDS supplies one through AWS Secrets Manager when it manages the password. Rotation reports these administrator logins as unsupported. Replace them with the provider. On Cloud SQL and Azure Flexible Server, the engine records its generated administrator password in state. Rotating the instance changes that password in place during retirement and reconnects with the replacement.
 
@@ -191,6 +200,20 @@ PostgreSQL refuses a managed role name already held by another owner. `zirbana c
 Direct [queue senders](jobs-and-streams.md) for another app get a login that can call `send`, `send_batch` and `signal` without reading the receiver's tables.
 
 Separate [cache logins](caches-and-key-value.md) share eviction and memory limits on one server. Separate buckets have their own keys. Apps requesting the same [named bucket](object-storage.md) share one key and can change one another's objects within its policy.
+
+### [05.1]-[OTHER_BACKENDS]
+
+`grants` of an environment lists the databases it offers to environments of other backends, each to `read` or to `write`. So far that covers PostgreSQL on a machine of the environment. Each consumer gets logins of its own there, apart from those of the apps and of other consumers. `apply` at the producer issues them once the consumer's own `apply` has stated its use.
+
+- `read` gives the rights of `shop_db_read`, in read-only transactions
+- `write` gives those of `shop_db_write`: rows, sequences and functions. `readUrl` then has a second login, for reading
+- Neither can create, change or drop a table, or read queues and streams
+
+Row security policies that name the app's roles leave out consumers. Name `shop_db_read` or `shop_db_write` in such a policy, or write it for `PUBLIC`.
+
+One rule divides the server's [connections](postgresql.md#01-database_and_connections) among consumers and its own apps: copies, and the `limits.reservedConnections` of each request. Each consumer reports both with its use.
+
+When the app or its request leaves the definition, the app's logins end. Those of a consumer stay with the data and the server until its last use ends. `zirbana rotate` replaces the logins of the producer's own apps and leaves these as they are. When none of the former readers of a consumer's state is left, the producer's next `apply` issues a new login. The former one works until the consumer's releases run with the new one.
 
 ## [06]-[DEPARTURES]
 

@@ -15,17 +15,16 @@ use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_postgres::installation::Installation;
-use zirbana_provisioning::execution::Exposed;
+use zirbana_provisioning::outputs::Exposed;
+use zirbana_valkey::container::{Container, Engine};
 
 use super::object_storage;
-use crate::inventory::Reached;
-use crate::record::{Backing, Credentials, Instance, LocalVolume, MountPoint, Ownership, Replica, Retained, ShareCredentials, created};
+use crate::DeploymentError;
+use crate::errors::refused;
+use crate::host::ownership::{Component, ServiceRole, WorkloadLabel, labelled};
+use crate::plan::inventory::Reached;
 use crate::state::Snapshot;
-use crate::storage::refused;
-use crate::{
-    DeploymentError,
-    ownership::{WorkloadLabel, labelled},
-};
+use crate::state::record::{Credentials, Instance, MountPoint, Ownership, Replica, Retained, ShareCredentials, VolumeStorage, created};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -35,9 +34,7 @@ pub(super) struct Access {
     owner: Address,
     engine: ServiceEngine,
     ownership: Option<Box<Ownership>>,
-    mount: Option<(Address, Option<Backing>)>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    local: Option<LocalVolume>,
+    mount: Option<(Address, VolumeStorage)>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     archives: BTreeMap<Address, Address>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -66,6 +63,7 @@ impl Access {
         held.administrator = held.administrator.take().or(administrator);
         fill(&mut held.logins, credentials.logins);
         fill(&mut held.generations, credentials.generations);
+        fill(&mut held.data, credentials.data);
         fill(&mut instance.secrets, secrets);
         fill(&mut instance.shares, shares);
         instance.postgres = instance.postgres.take().or(postgres);
@@ -101,11 +99,11 @@ pub(crate) async fn keep(docker: &Docker, project: &Project, state: &Snapshot, n
     let retained = state.service_volume(name);
     let volume = retained.map_or(volume, |(_, held)| held.volume.as_str());
     let named = retained.filter(|(point, _)| point.replica.owner.kind() == Kind::Volume);
-    let mount = named.map(|(point, held)| (point.replica.owner.clone(), held.backing.clone()));
+    let mount = named.map(|(point, held)| (point.replica.owner.clone(), held.storage.clone()));
     let owners = ownership.shares.values().chain(mount.iter().map(|(owner, _)| owner));
     let archives = owners.filter_map(|owner| state.archive_owners.get(owner).map(|original| (owner.clone(), original.clone()))).collect();
-    let Credentials { administrator, logins, generations, .. } = &stored.credentials;
-    let active = || Credentials { logins: logins.clone(), generations: generations.clone(), ..Credentials::default() };
+    let Credentials { administrator, logins, generations, data, .. } = &stored.credentials;
+    let active = || Credentials { logins: logins.clone(), generations: generations.clone(), data: data.clone(), ..Credentials::default() };
     let (credentials, shares) = match ownership.engine {
         ServiceEngine::Valkey | ServiceEngine::Redis => (active(), stored.shares.clone()),
         ServiceEngine::Postgres => (active(), BTreeMap::new()),
@@ -116,7 +114,6 @@ pub(crate) async fn keep(docker: &Docker, project: &Project, state: &Snapshot, n
         engine: ownership.engine,
         ownership: stored.ownership.clone(),
         mount,
-        local: named.and_then(|(_, held)| held.local.clone()),
         archives,
         ports: stored.ports.clone(),
         secrets: stored.secrets.clone(),
@@ -140,13 +137,11 @@ pub(crate) async fn keep(docker: &Docker, project: &Project, state: &Snapshot, n
 }
 
 pub(crate) async fn surviving(project: &Project, state: &Snapshot, machines: &BTreeMap<Name, Reached>, renames: &Renames, bound: NonZero<usize>) -> Result<Option<Box<Snapshot>>, DeploymentError> {
-    let prefix = project.container_name("");
     let hosts = machines.iter().filter_map(|(machine, host)| Some((machine, host.engine.as_ref()?)));
     let volumes = hosts.flat_map(|(machine, (docker, _, observed))| {
-        let prefix = &prefix;
         observed.containers.iter().filter_map(move |container| {
-            let unit = name_of(container)?;
-            let name = Name::try_new(unit.strip_prefix(prefix)?).ok()?;
+            let Component::Service { instance: name, role: ServiceRole::Server } = Component::read(labels(container))? else { return None };
+            let unit = name_of(container).filter(|unit| *unit == project.container_name(&name))?;
             let engine = labelled(labels(container), WorkloadLabel::ServiceEngine)?;
             let mount = container.mounts.iter().flatten().find(|mount| mount.typ.as_deref() == Some("volume"))?;
             let volume = observed.volumes.iter().find(|volume| Some(&volume.name) == mount.name.as_ref())?;
@@ -170,20 +165,18 @@ pub(crate) async fn surviving(project: &Project, state: &Snapshot, machines: &BT
     let instances = state.services.instances.iter().map(|(name, instance)| instance.address(name));
     let mut owners = instances.chain(state.services.owners().cloned()).collect::<BTreeSet<_>>();
     entries.into_iter().try_for_each(|(machine, name, named, volume, target, ownership, mut access)| {
-        let unrecorded = access.mount.as_ref().filter(|(_, backing)| backing.is_none() && access.local.is_none()).map(|(address, _)| address);
-        let sources = ownership.shares.values().chain(unrecorded);
-        let archives = crate::state::renames::archive_owners(sources, core::mem::take(&mut access.archives), renames, |owner| originals.contains(owner))?;
+        let archives = crate::state::renames::archive_owners(ownership.shares.values(), core::mem::take(&mut access.archives), renames, |owner| originals.contains(owner))?;
         let owner = renames.current(&access.owner);
         let mut instance = Instance { ports: core::mem::take(&mut access.ports), ownership: Some(ownership.renamed(renames)), volume: named, ..Instance::default() };
         (owner == instance.address(&name)).then_some(()).ok_or_else(|| refused(&owner, "the surviving volume belongs to another service"))?;
         core::iter::once(&owner)
             .chain(instance.owners())
             .try_for_each(|address| owners.insert(address.clone()).then_some(()).ok_or_else(|| refused(address, "more than one service holds its data")))?;
-        let (owner, path, backing) = match access.mount.take() {
-            None => (owner, target.to_owned(), None),
-            Some((address, backing)) => (renames.current(&address), "/".to_owned(), backing.renamed(renames)),
+        let (owner, path, storage) = match access.mount.take() {
+            None => (owner, target.to_owned(), VolumeStorage::Anonymous),
+            Some((address, storage)) => (renames.current(&address), "/".to_owned(), storage.renamed(renames)),
         };
-        let retained = Retained { volume: volume.name.clone(), created: created(volume), backing, local: access.local.take() };
+        let retained = Retained { volume: volume.name.clone(), created: created(volume), storage };
         access.restore(&mut instance);
         let point = MountPoint { replica: Replica { owner, machine: Some(machine.clone()), number: None }, path };
         match recovered.volumes.0.try_insert(point, retained) {
@@ -204,16 +197,15 @@ async fn running(docker: &Docker, project: &Project, owner: &Address, engine: Se
     let container = observed.containers.iter().filter(|held| relevant(held)).find(|held| held.mounts.iter().flatten().any(|mount| mount.name.as_deref() == Some(volume)));
     let Some(container) = container else { return Ok(None) };
     let login = |(name, password)| (Some(name), BTreeMap::from([(Generated::Password, password)]));
+    let key_value = |engine| Container { docker, namespace: &project.namespace, name: unit, engine };
     let access = match engine {
         ServiceEngine::Postgres => {
-            let name = unit.trim_start_matches(&project.container_name(""));
-            Box::pin(zirbana_postgres::docker::Container { docker, project, name }.administrator()).await?.map(login)
+            let Some(Component::Service { instance, .. }) = Component::read(labels(container)) else { return Ok(None) };
+            Box::pin(zirbana_postgres::docker::Container { docker, project, name: instance.as_ref() }.administrator()).await?.map(login)
         }
-        ServiceEngine::Valkey | ServiceEngine::Redis => zirbana_valkey::container::administrator(docker, &project.namespace, unit).await?.map(login),
-        ServiceEngine::Seaweedfs | ServiceEngine::Rustfs => {
-            let environment = container.config.as_ref().and_then(|config| config.env.as_deref()).unwrap_or_default();
-            Some((None, object_storage::recover(docker, project, engine, unit, environment).await?))
-        }
+        ServiceEngine::Valkey => key_value(Engine::Valkey).administrator().await?.map(login),
+        ServiceEngine::Redis => key_value(Engine::Redis).administrator().await?.map(login),
+        ServiceEngine::Seaweedfs | ServiceEngine::Rustfs => Some((None, object_storage::recover(docker, project, engine, unit).await?)),
         ServiceEngine::Traefik | ServiceEngine::Zitadel | ServiceEngine::Cloudflared => None,
     };
     Ok(access.map(|(administrator, secrets)| Access {
@@ -221,7 +213,6 @@ async fn running(docker: &Docker, project: &Project, owner: &Address, engine: Se
         engine,
         ownership: None,
         mount: None,
-        local: None,
         archives: BTreeMap::new(),
         ports: BTreeMap::new(),
         secrets,

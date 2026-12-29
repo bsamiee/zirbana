@@ -13,7 +13,7 @@ use crate::shell;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const SOURCE: &str = r#"echo '{"packageManager":"pnpm@12.23.0"}' > package.json
+const SOURCE: &str = r#"echo '{"packageManager":"pnpm@12.23.0","scripts":{"build":"true"}}' > package.json
 echo "{lockfileVersion: '9.0', importers: {.: {}}}" > pnpm-lock.yaml
 echo 'serve()' > server.js"#;
 
@@ -32,7 +32,7 @@ async fn source(folder: &Path, committed: &str) -> io::Result<()> {
 
 async fn captured(folder: &Path, change: Change) -> Result<Capture, BuildError> {
     let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into(), .. }, .. };
-    WorkingTree::read(folder).await?.capture(&change(application), async |_: Evaluation<'_>| Ok(Vec::new())).await
+    WorkingTree::read(folder, None).await?.capture(&change(application), async |_: Evaluation<'_>| Ok(Vec::new())).await
 }
 
 async fn digest(folder: &Path, change: Change) -> Result<Digest, BuildError> { Ok(captured(folder, change).await?.definition().digest()) }
@@ -123,7 +123,7 @@ async fn a_mounted_secret_cannot_become_a_public_argument_of_a_capture(#[case] c
         ..
     };
     let image = Image { content: content(application), platforms: nev![platform("linux/amd64")], .. };
-    let capture = WorkingTree::read(home.path()).await?.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await;
+    let capture = WorkingTree::read(home.path(), None).await?.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await;
     assert_matches!(capture, Err(BuildError::Ecosystem(EcosystemError::PublicSecret { name })) if name == secret);
     Ok(())
 }
@@ -150,7 +150,7 @@ async fn a_python_build_cache_changes_the_build_identity_without_changing_the_so
     const PROJECT: &str = r#"echo '[project]' > pyproject.toml; echo 'package = [{ name = "shop", source = { editable = "." } }]' > uv.lock; echo 'serve()' > main.py"#;
     let home = TempDir::new()?;
     shell(home.path(), PROJECT, &[]).await?;
-    let working = WorkingTree::read(home.path()).await?;
+    let working = WorkingTree::read(home.path(), None).await?;
     let capture = async |cache| {
         let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Python { folder: "./".into() }, command: command.clone(), cache, .. };
         let image = Image { content: content(application), platforms: nev![platform("linux/amd64")], .. };
@@ -175,7 +175,7 @@ echo "{lockfileVersion: '9.0', importers: {.: {}, apps/web: {}}}" > pnpm-lock.ya
     let custom = command.is_some();
     let image = image(Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into(), .. }, command, .. });
     let capture = async || {
-        let working = WorkingTree::read(home.path()).await?;
+        let working = WorkingTree::read(home.path(), None).await?;
         working.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await
     };
     let before = capture().await?;
@@ -198,7 +198,7 @@ fn an_evaluation_is_kept_under_a_key_that_each_of_its_inputs_changes() -> Result
         ("uv", "uv.lock", "1", "/repo", "list", false, "linux/arm64"),
     ]
     .map(|(image, path, text, folder, word, network, name)| {
-        let image = &PinnedImage::parse(&format!("{image}@sha256:{}", "0".repeat(64)))?;
+        let image = &format!("{image}@sha256:{}", "0".repeat(64)).parse::<PinnedImage>()?;
         Ok::<_, RegistryError>(Evaluation { image, files: BTreeMap::from([(path, text.as_bytes())]), folder: folder.to_owned(), command: vec![word.to_owned()], network, .. }.key(&platform(name)))
     });
     let (count, distinct) = (keys.len(), keys.into_iter().collect::<Result<HashSet<_>, _>>()?);

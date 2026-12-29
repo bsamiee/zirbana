@@ -10,11 +10,12 @@ use zirbana_deployment::{DeploymentError, requests::telemetry::History};
 use zirbana_mcp::Server;
 use zirbana_service_manager::supervision::Stop;
 use zirbana_telemetry::{OtlpExporter, OtlpReceiver, TelemetryStore, export::Destinations, receive::Limits};
-use zirbana_terminal::{process::wait_for_signal, program::Runtime};
+use zirbana_terminal::{program::Runtime, signals::wait_for_signal};
 
 use super::blocked;
 use crate::arguments::{OutputFormat, ProjectOptions};
 use crate::errors::CliError;
+use crate::output::Output;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -39,20 +40,20 @@ pub(crate) struct TelemetryServer {
     #[arg(long, value_name = "DESTINATION", help = "Forward received telemetry to the collector configured by OTEL_EXPORTER_OTLP_* and retry pending exports for this destination")]
     otlp: Option<String>,
     #[command(flatten)]
-    output: OutputFormat,
+    format: OutputFormat,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn mcp(project: &ProjectOptions) -> Result<ExitCode, CliError> {
-    let host = project.host()?;
-    run_server(async |stopped| Ok(Box::pin(Server::new(host, project.within).serve_stdio(stopped)).await?))
-}
+pub(super) fn mcp(project: &ProjectOptions) -> Result<ExitCode, CliError> { run_server(async |stopped| Ok(Box::pin(Server::new(project.host().await?, project.within).serve_stdio(stopped)).await?)) }
 
-pub(crate) fn telemetry(project: &ProjectOptions, TelemetryServer { history, bind, request_bytes, in_flight, request_timeout, otlp, output }: TelemetryServer) -> Result<ExitCode, CliError> {
-    let host = project.host()?;
+pub(crate) fn telemetry(
+    project: &ProjectOptions,
+    _: &Output,
+    TelemetryServer { history, bind, request_bytes, in_flight, request_timeout, otlp, format }: TelemetryServer,
+) -> Result<ExitCode, CliError> {
     run_server(async |stopped| {
-        let store = TelemetryStore::new(&history.path(&host));
+        let store = TelemetryStore::new(&history.path(&project.host().await?));
         let listening = CliError::during("listen for telemetry");
         let listener = TcpListener::bind(bind).await.map_err(listening)?;
         let defaults = Limits::default();
@@ -60,7 +61,7 @@ pub(crate) fn telemetry(project: &ProjectOptions, TelemetryServer { history, bin
         let collector = otlp.map(|destination| OtlpExporter::new(&Destinations::default(), env::vars_os()).map(|exporter| (destination, exporter))).transpose().map_err(DeploymentError::from)?;
         store.expire(Timestamp::now()).await.map_err(DeploymentError::from)?;
         let dashboard = Dashboard { http: listener.local_addr().map_err(listening)? };
-        output.print(&dashboard, || serde_json::to_string(&dashboard))?;
+        format.print(&dashboard, || serde_json::to_string(&dashboard))?;
         OtlpReceiver::new(store, limits, collector).serve(listener, stopped).await.map_err(CliError::during("serve the telemetry receiver"))
     })
 }

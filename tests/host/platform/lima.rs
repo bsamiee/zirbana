@@ -1,11 +1,12 @@
 use core::assert_matches;
 use core::error::Error;
 use core::iter;
+use core::net::{Ipv4Addr, SocketAddrV4};
 use core::num::NonZero;
 use core::time::Duration;
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
-use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::net::UdpSocket;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
@@ -19,12 +20,11 @@ use tokio::time;
 use tokio_util::task::AbortOnDropHandle;
 use zirbana::local::Docker;
 use zirbana::quantities::Size;
-use zirbana_deployment::development::guest::{configuration, provision};
-use zirbana_deployment::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
+use zirbana_deployment::host::paths::{EngineHome, LIMA_INSTANCE, Location};
 use zirbana_docker::Host;
 use zirbana_lima::instances::Status;
 use zirbana_lima::{Configuration, Lima};
-use zirbana_machine::docker::INSTALLER;
+use zirbana_machine::docker::{INSTALLER, RELEASE};
 use zirbana_service_manager::Manager;
 
 use super::until;
@@ -45,7 +45,7 @@ impl GuestHome {
         let directory = home()?;
         let root = fs_err::canonicalize(directory.path())?;
         let paths = EngineHome::User(&root);
-        let lima = Lima::new(paths.path(Location::Limactl), paths.path(Location::Directory(Directory::Lima)), OsStr::new(Manager::Launchd.default_path())).map_err(io::Error::other)?;
+        let lima = Lima::new(paths.path(Location::Limactl), paths.path(Location::Lima), OsStr::new(Manager::Launchd.default_path())).map_err(io::Error::other)?;
         Ok(Self { _home: directory, root, lima })
     }
 
@@ -66,15 +66,15 @@ impl GuestHome {
             .await
     }
 
-    async fn apply(&self, wanted: &Docker, installer: &str) -> io::Result<()> {
-        let configuration = Configuration { provision: provision(installer.to_owned()), ..configuration(wanted) };
-        let observed = time::timeout(Duration::from_secs(30), self.lima.instance(LIMA_INSTANCE)).await?.map_err(io::Error::other)?;
-        let change = configuration.change(observed.as_ref());
-        time::timeout(Duration::from_secs(120), self.lima.apply(LIMA_INSTANCE, &configuration, &change)).await?.map_err(io::Error::other)
+    async fn apply(&self, wanted: &Docker) -> io::Result<()> {
+        let configuration = Configuration { cpus: wanted.cpus, memory: wanted.memory.map(|Size(bytes)| bytes), ..Configuration::docker(RELEASE, &INSTALLER, "sock/docker.sock") };
+        let observed = self.lima.instance(LIMA_INSTANCE, Duration::from_secs(30)).await.map_err(io::Error::other)?;
+        let change = self.lima.change(&configuration, observed.as_ref()).await.map_err(io::Error::other)?;
+        time::timeout(Duration::from_secs(120), self.lima.apply(LIMA_INSTANCE, &change, |_| {})).await?.map_err(io::Error::other)
     }
 
     async fn allocation(&self) -> io::Result<(Status, Docker, usize)> {
-        let status = self.lima.instance(LIMA_INSTANCE).await.map_err(io::Error::other)?.ok_or(ErrorKind::NotFound)?.status;
+        let status = self.lima.instance(LIMA_INSTANCE, Duration::ZERO).await.map_err(io::Error::other)?.ok_or(ErrorKind::NotFound)?.status;
         let listed = self.text(["list", "--format", "[{{.CPUs}},{{.Memory}},{{len .Config.Mounts}}]", LIMA_INSTANCE]).await?;
         let (cpus, memory, mounts) = serde_path_to_error::deserialize(&mut serde_json::Deserializer::from_str(&listed)).map_err(io::Error::other)?;
         Ok((status, Docker { cpus: Some(cpus), memory: Some(Size(memory)), start: None }, mounts))
@@ -135,7 +135,8 @@ async fn host_to_guest(home: &GuestHome) -> Result<(), Box<dyn Error>> {
     assert!(!address.is_loopback(), "the negative control needs a non-loopback interface");
     let published = time::timeout(Duration::from_secs(3), TcpStream::connect((address, port))).await?;
     assert_matches!(&published, Err(error) if error.kind() == ErrorKind::ConnectionRefused, "{address}:{port}");
-    assert_eq!(time::timeout(Duration::from_secs(3), async { client.get(&url).send().await?.error_for_status()?.text().await }).await??, marker);
+    let answered = time::timeout(Duration::from_secs(3), async { client.get(&url).send().await?.error_for_status()?.text().await }).await??;
+    assert_eq!(answered, marker, "the port still answers on loopback");
     home.shell(&["docker", "--host", DOCKER_SOCKET, "stop", &container]).await?;
     Ok(())
 }
@@ -177,15 +178,15 @@ async fn the_managed_guest_routes_traffic_and_keeps_volume_data_through_resize_a
     let resized = sized(1, 3 << 29);
 
     prepare(&home).await?;
-    let script = String::from_utf8(INSTALLER.read().await?)?;
-    home.apply(&initial, &script).await?;
+    home.apply(&initial).await?;
     let socket = home.paths().path(Location::Guest).join("sock/docker.sock");
-    let docker = Host::VirtualMachine(socket.into()).answer().await?.with_request_timeout(Duration::from_secs(20));
+    let docker = Host::VirtualMachine(socket.into()).ping().await?.with_request_timeout(Duration::from_secs(20));
     assert_eq!(home.allocation().await?, (Status::Running, initial, 0));
+    assert_ne!(home.lima.provisioning_log(LIMA_INSTANCE).await?, "", "what the installation of Docker printed");
     assert_eq!(Some(home.shell(&["getconf", "_NPROCESSORS_ONLN"]).await?.parse::<NonZero<u16>>()?), initial.cpus, "initial CPU allocation");
 
     let boot = home.shell(BOOT).await?;
-    home.apply(&initial, &script).await?;
+    home.apply(&initial).await?;
     assert_eq!(home.shell(BOOT).await?, boot, "an unchanged declaration leaves the guest's kernel running");
 
     assert_eq!(text(home.run(&[], &["uname", "-m"]).await?)?, std::env::consts::ARCH);
@@ -203,7 +204,7 @@ async fn the_managed_guest_routes_traffic_and_keeps_volume_data_through_resize_a
     let read = async || completed(home.run(&["--mount", &mount], &["cat", "/proof/marker"]).await?);
     append(&marker).await?;
 
-    home.apply(&resized, &script).await?;
+    home.apply(&resized).await?;
     assert_eq!(home.allocation().await?, (Status::Running, resized, 0));
     assert_eq!(Some(home.shell(&["getconf", "_NPROCESSORS_ONLN"]).await?.parse::<NonZero<u16>>()?), resized.cpus, "resized CPU allocation");
     let next_boot = home.shell(BOOT).await?;
@@ -215,7 +216,7 @@ async fn the_managed_guest_routes_traffic_and_keeps_volume_data_through_resize_a
 
     home.lima.stop(LIMA_INSTANCE).await?;
     assert_eq!(home.allocation().await?, (Status::Stopped, resized, 0));
-    home.apply(&resized, &script).await?;
+    home.apply(&resized).await?;
     assert_eq!(home.allocation().await?, (Status::Running, resized, 0));
     assert_ne!(home.shell(BOOT).await?, next_boot);
     assert_eq!(docker.api().inspect_volume(&volume).await?.created_at.as_ref(), Some(&first));

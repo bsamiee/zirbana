@@ -3,17 +3,17 @@ use core::fmt;
 use std::collections::BTreeSet;
 use std::error::Report;
 
-use bollard::models::ContainerStateStatusEnum;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use zirbana::machine::StorageDisposition;
-use zirbana::reference::{Address, Id, Kind};
-use zirbana_accounts::{Provider, Recorded};
+use zirbana::reference::{Address, EnvironmentAddress, Id, Kind};
+use zirbana_accounts::{ObjectReference, Provider};
 use zirbana_compute::machines::{DiskRetention, MachineDisk, PowerState, Removal};
 use zirbana_dns::records::RecordSet;
+use zirbana_state::records::Fingerprint;
 
-use crate::machines::removal::Emptying;
-use crate::record::{MountPoint, Retained};
+use crate::continuity::recovery::former::Retention;
+use crate::state::record::{MountPoint, Retained};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -29,14 +29,6 @@ pub enum Target {
     Network { machine: Id<{ Kind::Machine }>, name: String, id: String },
     #[display("volume {name} on {machine}")]
     Volume { machine: Id<{ Kind::Machine }>, name: String },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum Stage {
-    Workload,
-    ServiceFrontend,
-    Service,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -72,35 +64,15 @@ impl ProviderImpact {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum Effect {
-    Container {
-        owner: Option<Address>,
-        stage: Stage,
-        #[schemars(with = "Option<String>")]
-        status: Option<ContainerStateStatusEnum>,
-        before: BTreeSet<String>,
-        volumes: BTreeSet<String>,
-    },
-    Network {
-        before: BTreeSet<String>,
-    },
+    Container(ContainerRemoval),
+    Network(NetworkRemoval),
     Units,
     Machine(ProviderImpact),
-    Host {
-        emptying: Emptying,
-        firewall: bool,
-        sysctls: bool,
-    },
+    Host(HostCleanup),
     Records(BTreeSet<RecordSet>),
     Object(Option<String>),
-    Order {
-        object: Recorded,
-        found: Option<String>,
-        machine: Option<ProviderImpact>,
-    },
-    Storage {
-        volumes: Vec<(MountPoint, Retained)>,
-        data: BTreeSet<Address>,
-    },
+    Order { object: ObjectReference, found: Option<String>, machine: Option<ProviderImpact> },
+    Storage { volumes: Vec<(MountPoint, Retained)>, data: BTreeSet<Address>, identities: BTreeSet<(String, Fingerprint)> },
     Abandoned(Address),
 }
 
@@ -113,8 +85,7 @@ impl Effect {
         match (self, found) {
             (Self::Records(reviewed), Self::Records(found)) => found.is_subset(reviewed),
             (Self::Machine(reviewed), Self::Machine(found)) => reviewed.confirms(found),
-            (Self::Host { emptying, firewall, sysctls }, Self::Host { emptying: found, firewall: rules, sysctls: profile }) =>
-                (!rules || *firewall) && (!profile || *sysctls) && emptying.is_confirmed(found),
+            (Self::Host(reviewed), Self::Host(current)) => reviewed.is_confirmed(current),
             (Self::Object(_), Self::Object(None)) => true,
             (Self::Order { object: reviewed, found: expected, machine: planned }, Self::Order { object, found, machine }) =>
                 reviewed == object
@@ -124,10 +95,9 @@ impl Effect {
                         (None, None) => true,
                         _ => false,
                     },
-            (Self::Network { before }, Self::Network { before: left }) => left.is_subset(before),
-            (Self::Storage { volumes, data }, Self::Storage { volumes: held, data: left }) => volumes == held && left.is_subset(data),
-            (Self::Container { owner, stage, status, before, volumes }, Self::Container { owner: held, stage: level, status: now, before: left, volumes: stored }) =>
-                owner == held && stage == level && (status == now || *now != Some(ContainerStateStatusEnum::RUNNING)) && left.is_subset(before) && stored.is_subset(volumes),
+            (Self::Network(reviewed), Self::Network(current)) => current.before.is_subset(&reviewed.before),
+            (Self::Storage { volumes, data, identities }, Self::Storage { volumes: held, data: left, identities: current }) => volumes == held && left.is_subset(data) && current.is_subset(identities),
+            (Self::Container(reviewed), Self::Container(current)) => reviewed.is_confirmed(current),
             (reviewed, found) => reviewed == found,
         }
     }
@@ -140,8 +110,10 @@ pub enum Reason {
     Declared,
     #[display("it holds the data of {}, which stays until `destroy --delete` names it", _0.iter().format(", "))]
     Data(BTreeSet<Address>),
-    #[display("{}", _0.as_ref().map_or_else(|| "no record names an owner of its data".to_owned(), |owner| format!("it holds what {owner} stored. Name {owner} with `--delete`")))]
-    Stored(Option<String>),
+    #[display("it holds what {_0} stored. Name {_0} with `--delete`")]
+    Stored(Address),
+    #[display("no record names an owner of its data{}", _0.as_ref().map_or_default(|container| format!(", which {container} stored")))]
+    Unrecorded(Option<String>),
     #[display("owned by a development session")]
     Session,
     #[display("an ingress controller owns its traffic. Apply a definition without its route first")]
@@ -160,6 +132,10 @@ pub enum Reason {
     Attached(BTreeSet<String>),
     #[display("{}", super::protected(_0))]
     Protected(Address),
+    #[display("{object} is in use by {}. End those uses first", users.iter().format(", "))]
+    Granted { object: Box<Address>, users: BTreeSet<EnvironmentAddress> },
+    #[display("{_0} {_1}")]
+    Restoring(Box<Address>, Retention),
     #[display("its provider no longer has its server. Drop it from `machines`, and list a server this environment created in `retireMachines` for `destroy` to forget it")]
     Vanished,
     #[display("the definition dropped it, so nothing on it was read. Declare it again to remove what still runs there")]
@@ -247,14 +223,8 @@ impl fmt::Display for Outcome {
 impl fmt::Display for Effect {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Container { status, volumes, .. } => {
-                let status = status.filter(|status| *status != ContainerStateStatusEnum::EMPTY);
-                out.write_str("remove it")?;
-                status.iter().try_for_each(|status| write!(out, " ({status})"))?;
-                out.write_str(" and discard its writable layer")?;
-                volumes.iter().try_for_each(|volume| write!(out, " and its volume {volume}"))
-            }
-            Self::Network { .. } => out.write_str("remove it"),
+            Self::Container(removal) => removal.fmt(out),
+            Self::Network(removal) => removal.fmt(out),
             Self::Units => out.write_str("stop and remove what the supervisor runs for it"),
             Self::Machine(ProviderImpact { provider, id, allocation: None, .. }) => write!(out, "forget {provider} server {id}, which its provider no longer holds"),
             Self::Machine(ProviderImpact { provider, id, allocation: Some(Allocation { removal: Removal::TermEnd, .. }), .. }) =>
@@ -271,11 +241,7 @@ impl fmt::Display for Effect {
                     kept => write!(out, ". It leaves {}, which can cost money", kept.iter().format(", ")),
                 }
             }
-            Self::Host { emptying, firewall, sysctls } => {
-                emptying.fmt(out)?;
-                let mut changes = firewall.then_some("firewall rules").into_iter().chain(sysctls.then_some("kernel settings at boot"));
-                changes.try_for_each(|field| write!(out, ". Remove this environment's {field}"))
-            }
+            Self::Host(cleanup) => cleanup.fmt(out),
             Self::Records(records) if records.is_empty() => out.write_str("forget it, as its zone holds no record of it"),
             Self::Records(records) => write!(out, "withdraw {}", records.iter().map(RecordSet::key).format(", ")),
             Self::Object(Some(object)) => write!(out, "delete {object}"),
@@ -288,9 +254,9 @@ impl fmt::Display for Effect {
                 object.scope.iter().try_for_each(|scope| write!(out, " at {}", scope.provider))?;
                 object.account.iter().try_for_each(|account| write!(out, " in account {account}"))
             }
-            Self::Storage { volumes, data } => {
-                let actions = volumes.iter().format_with(", ", |(point, held), emit| match (&held.backing, &point.replica.machine) {
-                    (Some(backing), _) => emit(&format_args!("delete volume {} holding {point} and its directory {} on {}", held.volume, backing.directory, backing.disk)),
+            Self::Storage { volumes, data, .. } => {
+                let actions = volumes.iter().format_with(", ", |(point, held), emit| match (held.storage.directory(), &point.replica.machine) {
+                    (Some((disk, directory)), _) => emit(&format_args!("delete volume {} holding {point} and its directory {directory} on {disk}", held.volume)),
                     (None, Some(_)) => emit(&format_args!("delete volume {} holding {point}", held.volume)),
                     (None, None) => emit(&format_args!("forget volume {} holding {point} and leave its files on the machine", held.volume)),
                 });
@@ -302,3 +268,8 @@ impl fmt::Display for Effect {
         }
     }
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use super::hosts::{HostCleanup, HostSetting};
+pub use super::workloads::{ContainerRemoval, NetworkRemoval, Stage};

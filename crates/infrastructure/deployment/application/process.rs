@@ -10,14 +10,14 @@ use itertools::Itertools;
 use oci_spec::image::Digest;
 use zirbana::app::App;
 use zirbana::reference::ProcessReference;
-use zirbana_docker::containers::{is_running, labels, names, ports};
+use zirbana_docker::containers::{Revision, is_running, labels, names, ports};
 use zirbana_docker::projects::plan::{Change, Plan, Resource};
 use zirbana_docker::{ContainerSpec, DockerError};
 
 use super::container::{ProcessContainer, Workload};
 use super::{AppHost, application};
 use crate::DeploymentError;
-use crate::ownership::{NAMESPACE, WorkloadLabel, has_same_owner, labelled};
+use crate::host::ownership::{NAMESPACE, WorkloadLabel, has_same_owner, labelled};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -32,43 +32,18 @@ pub struct Launch {
     #[schemars(with = "String")]
     pub image: Digest,
     pub predecessor: Option<String>,
-    outcome: Outcome,
-}
-
-#[derive(Debug, Clone, serde::Serialize, schemars::JsonSchema)]
-#[serde(rename_all = "camelCase")]
-enum Outcome {
-    Ready { endpoint: Option<SocketAddr> },
-    Completed,
-}
-
-impl Launch {
-    pub(crate) const fn completed(reference: ProcessReference, name: String, image: Digest) -> Self {
-        Self { reference, replica: None, name, id: None, port: None, image, predecessor: None, outcome: Outcome::Completed }
-    }
-
-    #[must_use]
-    pub const fn is_continuous(&self) -> bool { matches!(self.outcome, Outcome::Ready { .. }) }
-
-    #[must_use]
-    pub const fn endpoint(&self) -> Option<SocketAddr> {
-        match self.outcome {
-            Outcome::Ready { endpoint } => endpoint,
-            Outcome::Completed => None,
-        }
-    }
+    #[schemars(with = "Option<String>")]
+    pub endpoint: Option<SocketAddr>,
 }
 
 impl core::fmt::Display for Launch {
     fn fmt(&self, out: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        let Self { reference, replica, image, outcome, .. } = self;
+        let Self { reference, replica, image, endpoint, .. } = self;
         write!(out, "{reference}")?;
         replica.iter().try_for_each(|replica| write!(out, " replica {replica}"))?;
-        match outcome {
-            Outcome::Ready { endpoint: Some(endpoint) } => write!(out, " ready at {endpoint} ({image})"),
-            Outcome::Ready { endpoint: None } => write!(out, " ready ({image})"),
-            Outcome::Completed => write!(out, " completed ({image})"),
-        }
+        write!(out, " ready")?;
+        endpoint.iter().try_for_each(|endpoint| write!(out, " at {endpoint}"))?;
+        write!(out, " ({image})")
     }
 }
 
@@ -77,9 +52,13 @@ impl core::fmt::Display for Launch {
 impl AppHost<'_> {
     pub(crate) async fn launch(self, workload: &Workload<'_>, replicas: &[Option<NonZero<usize>>], desired: &BTreeSet<String>) -> Result<(Vec<Launch>, Vec<DeploymentError>), DeploymentError> {
         let containers = replicas.iter().map(|&replica| workload.container(self, replica, replicas.len())).collect::<Result<Vec<_>, _>>()?;
-        let launching = containers.into_iter().map(|process| {
+        let launching = containers.into_iter().map(async |process| {
             let replaces = self.holder(&process.spec, workload.app, desired);
-            Box::pin(self.replace(ProcessContainer { spec: Box::new(ContainerSpec { replaces, ..*process.spec }), ..process }))
+            let revision = match (&workload.process.develop, &process.spec.revision) {
+                (Some(_), Some(revision)) => Some(self.updating(&process.spec.name, revision).await?),
+                (Some(_), None) | (None, _) => process.spec.revision.clone(),
+            };
+            Box::pin(self.replace(ProcessContainer { spec: Box::new(ContainerSpec { replaces, revision, ..*process.spec }), ..process })).await
         });
         Ok(join_all(launching).await.into_iter().partition_result())
     }
@@ -108,7 +87,15 @@ impl AppHost<'_> {
         }?;
         let predecessors = OptionFuture::from((installs || !observed.replacing(project).is_empty()).then(|| docker.predecessors(project, &id))).await;
         let predecessor = predecessors.transpose()?.and_then(|held| held.into_iter().next());
-        Ok(Launch { reference, replica, name: spec.name, id: Some(id), port, image: spec.image.digest, predecessor, outcome: Outcome::Ready { endpoint } })
+        Ok(Launch { reference, replica, name: spec.name, id: Some(id), port, image: spec.image.digest, predecessor, endpoint })
+    }
+
+    async fn updating(self, name: &str, revision: &Revision) -> Result<Revision, DeploymentError> {
+        let update = match self.observed.revision(name) {
+            Some(current) if *current != revision.digest => revision.since(current).await?.map(|files| (current.clone(), files)),
+            Some(_) | None => None,
+        };
+        Ok(Revision { update, ..revision.clone() })
     }
 
     async fn endpoint(self, name: &str, id: &str, target: NonZero<u16>, installed: bool) -> Result<SocketAddr, DeploymentError> {

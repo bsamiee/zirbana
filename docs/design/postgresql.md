@@ -32,6 +32,7 @@ App `shop` with resource `db` gets database `shop_db`. Run `zirbana connect app:
 |  [02]   | `shop_db_read`  | Always            | Read tables and sequences, call `STABLE` or `IMMUTABLE` functions unless `SECURITY DEFINER` |
 |  [03]   | `shop_db_owner` | `structure`       | Own the database and its objects for schema changes                                         |
 |  [04]   | `shop_db_mover` | Queues or streams | Deliver [messages](jobs-and-streams.md) from the schema `jobs`                              |
+|  [05]   | `shop_db_write` | Grant to `write`  | Read and write rows for [other backends](security.md#051-other_backends), without a login   |
 
 Without `structure`, the writer owns the database, can create tables and normally bypasses row security on its own tables. With `structure`, policies bind the writer, which can create temporary tables but cannot create permanent tables or `TRUNCATE` them. [`existing`](definition.md#031-databases_and_buckets) grants access to another owner's tables. Use `adopt` to take ownership.
 
@@ -196,7 +197,7 @@ In the library, `Server::repack` runs PostgreSQL 19's native [`REPACK`](https://
 
 ## [06]-[HOSTED_SERVERS]
 
-`hosted` on a backend, environment or instance selects a managed PostgreSQL supplier. New orders use one node and the newest major in the offer unless the instance states `major`. The offer can differ from the bundled PostgreSQL 19. The engine keeps the recorded major and manages logins, grants and session defaults per database.
+`hosted` on a backend, environment or instance selects a managed PostgreSQL supplier. New orders use one node and the newest major in the offer unless the instance states `major`. The offer can differ from the bundled PostgreSQL 19, and the engine refuses servers before PostgreSQL 18. The engine keeps the recorded major and manages logins, grants and session defaults per database.
 
 | [INDEX] | [CHOICE]                                                                    | [SERVER]           | [POOL_URL_REACHES]       |
 | :-----: | :-------------------------------------------------------------------------- | :----------------- | :----------------------- |
@@ -204,6 +205,8 @@ In the library, `Server::repack` runs PostgreSQL 19's native [`REPACK`](https://
 |  [02]   | `aws.rds({ region, class })`                                                | RDS                | Server                   |
 |  [03]   | `google.cloudSql({ project, region, tier })`                                | Cloud SQL          | Server                   |
 |  [04]   | `azure.flexibleServer({ subscription, region, resourceGroup, tier, size })` | Flexible Server    | Server                   |
+
+The pools of a DigitalOcean cluster share its connections. An `apply` of the whole environment divides them among its apps. An `apply` for one app leaves the pools of the others as they are and refuses a new pool while those hold every connection.
 
 Where `poolUrl` reaches the server, pool connections in the app. The [managed databases library](../../crates/databases/managed-databases/README.md) exposes offers, server changes, backup lookup and restore without a project.
 
@@ -221,18 +224,18 @@ For suppliers with `admits`, the engine allows connections from machines used by
 - Plans flag access from every IPv4 address (`0.0.0.0/0`), even when the rule stays unchanged
 - `existing` leaves access rules in place and refuses a declared range they exclude
 
-Database work can add the operator's address temporarily, even during a deletion plan. The engine requests the previous rules again after success, failure, cancellation or timeout. Cleanup can outlast the command deadline. If cleanup fails, the command reports it alongside any database error. An interruption can leave the temporary address until the next apply.
+Database work can [add the operator's address](../../crates/databases/managed-databases/README.md#051-this_computer) temporarily, even during a deletion plan. The engine takes that address out again after success, failure, cancellation or timeout, and keeps rules that others added meanwhile. Cleanup can outlast the command deadline. If cleanup fails, the command reports it alongside any database error. An interruption can leave the temporary address until the next apply.
 
-RDS uses `securityGroups`. Supply groups that grant access to the apps' machines and to the operator. Omitting the field uses the default group of the VPC.
+RDS uses `securityGroups`. Supply groups that grant access to the apps' machines and to the operator. Omitting the field uses the default group of the VPC. That group admits its own members, and the plan warns that its rules may admit others.
 
 ### [06.2]-[CONNECTION]
 
-Apps reach the public endpoint over TLS. When the supplier returns a certificate authority, the engine supplies its file at `/etc/ssl/<instance>.pem`. URLs use `verify-full` with a hostname and `verify-ca` with an IP address. Without a supplier authority, Azure URLs use `require`, which encrypts the connection without authenticating the server. Drivers that do not load the authority from the URL need it in their TLS configuration.
+Apps reach the public endpoint over TLS. When the supplier returns a certificate authority, each app and container finds it at `/etc/ssl/<instance>.pem`, and a daemon at [a path of its own](processes.md#012-files). URLs use `verify-full` with a hostname and `verify-ca` with an IP address. Azure and DigitalOcean's Advanced Edition hold certificates of public authorities. Their URLs state `sslmode=verify-full&sslrootcert=system`, so the program needs the public roots and gets no file. The engine checks the same certificate before it signs in, also to read metrics. If a supplier does not say who issued its certificate, URLs use `require`, which encrypts the connection without authenticating the server. Drivers that do not load the authority from the URL need it in their TLS configuration.
 
 | [INDEX] | [REQUEST]                                | [RESULT]                                                                            |
 | :-----: | :--------------------------------------- | :---------------------------------------------------------------------------------- |
 |  [01]   | `structure`, queues or streams           | Refused. Apps can create tables in a database they own                              |
-|  [02]   | Extension on a server not yet ordered    | Refused before purchase. Use a server with a known extension catalog                |
+|  [02]   | Extension on a server not yet ordered    | Checked at RDS before purchase. Elsewhere, declare it once the server runs          |
 |  [03]   | Another size                             | Resizes the server and interrupts connections. Node count stays the same            |
 |  [04]   | Another supplier, region, account, major | Refused, as is a move to or from a machine                                          |
 |  [05]   | `postgres` settings of the environment   | Self-hosted servers only                                                            |
@@ -245,12 +248,35 @@ Deletion requests a final RDS snapshot for a primary and a final Cloud SQL backu
 
 ## [07]-[NAMED_QUERIES]
 
-Set `queries` to a folder in a Node or Python app and run `zirbana generate`. PostgreSQL prepares each [named query](../SHAPE.md#03-app_access) as the app login in a temporary database with the declared schema and extensions. Preparation describes parameters and columns. Privilege and data errors can first emerge when the app runs the query.
+Set `queries` to a folder in a Node, Python, C# or Rust app and run `zirbana generate`. PostgreSQL prepares each [named query](../SHAPE.md#03-app_access) as the app login in a temporary database with the declared schema and extensions. Preparation describes parameters and columns, and each `<name>.sql` becomes a function for the driver of the app. Privilege and data errors can first emerge when the app runs the query.
 
-- Node query functions use a Postgres.js client or transaction. Columns keep SQL names and bypass client name transforms
-- Give duplicate result columns distinct SQL aliases. Rename Python query files that generate the same row name
-- For typed rows, import `class_row` from `psycopg.rows` and give `RawCursor` a `row_factory=class_row(queries.db.SearchRow)` for `db.search`
-- Descriptions map domains to their base types. Custom types rely on driver codecs, and Node's `Date` annotation omits the `Infinity` value
+| [INDEX] | [APP]  | [DRIVER]    | [CALL]                                           | [LARGE_RESULT]                                      |
+| :-----: | :----- | :---------- | :----------------------------------------------- | :-------------------------------------------------- |
+|  [01]   | Node   | Postgres.js | `queries.db.search(sql, 'guestbook')`            | `queries.db.search(sql, 'guestbook').cursor(100)`   |
+|  [02]   | Python | Psycopg     | `queries.db.search(connection, "guestbook")`     | `queries.db.search.stream(connection, "guestbook")` |
+|  [03]   | C#     | Npgsql      | `Queries.Db.SearchAsync(source, "guestbook")`    | Reads rows as they arrive                           |
+|  [04]   | Rust   | `sqlx`      | `db::search(Some("guestbook")).fetch_all(&pool)` | `db::search(Some("guestbook")).fetch(&pool)`        |
+
+Calls on a connection with an open transaction run in it. `AsyncConnection` of Psycopg and `NpgsqlDataSource` work too.
+
+One run reports every wrong file with its app and database, and changes no generated file while one is left:
+- Statements that PostgreSQL refuses, with line and column. The others are still described
+- Columns that share a name in one result. Give each its own with `AS`
+- Files whose names become one in the language of the app, such as `find-user.sql` and `findUser.sql` in C#
+- In Rust, types that `sqlx` reads only with a feature the app lacks, or not at all
+
+Types say what the driver delivers. Columns can be null unless [PostgreSQL proves otherwise](../../crates/databases/postgres/README.md#061-statement_description). Parameters accept null, except those of a domain that refuses it. Enumerations have a type with their labels, and domains the type they are based on.
+
+- In Node, `bigint` and `numeric` columns are strings. Settings of the client for types and names have no effect on a named query
+- `Date` in Node holds milliseconds. Cast the column to `text` to keep microseconds, as a cursor for the next page needs
+- `infinity` fails a query in Node that reads it as a `Date`
+- Numbers inside JSON round where a double cannot hold them, in Node, Python and Rust
+- Psycopg reads an `interval` as `timedelta`, in which a month has 30 days. Cast it to `text` to keep months
+- C# reads `numeric` as `decimal` if its declaration needs 28 digits at most, and as `Queries.Numeric` otherwise
+- Composite types and most types of extensions arrive as PostgreSQL's text. In Rust, the statement has to cast them to `text`
+- A Python `datetime` with a time zone is refused for a `timestamp` parameter. One without a zone is read in the zone of the session for `timestamptz`
+- `BigDecimal` of `sqlx` keeps the value of a `numeric` and not its number of decimal places. A 12.5 written back becomes 12.5000
+- In Rust, write `$1::json` for a parameter of type `json`, as `sqlx` sends each document as `jsonb`
 
 ## [08]-[NOT_BUILT]
 
@@ -259,12 +285,11 @@ Set `queries` to a folder in a Node or Python app and run `zirbana generate`. Po
 - Online backfills need a stable key order and progress committed with the rows. Keep both representations through the rollback window
 - Record the objects and types each release needs so a compatible schema addition can permit rollback
 - Retire partitions by declared age. Finish an interrupted concurrent detach before starting another
-- Query generators need enum labels, array elements and other catalog types to match the values that drivers return
-- Resolve PostgreSQL 19 and required extensions per offer before ordering. Distinguish unknown availability from an unsupported choice
 - Hosted schema plans need a temporary database on the selected server to match its extensions, settings and collation
 - Give change streams a snapshot and matching WAL position. Acknowledge commits after the consumer stores them
 - Bound slot retention to protect the primary's disk. A lost slot requires a new snapshot
-- Major upgrades need the [movement protocol](backup-and-movement.md#07-not_built), including a retained source and an explicit cutover
+- Major upgrades need the [movement protocol](backup-and-movement.md#08-not_built), including a retained source and an explicit cutover
+- Plans do not refuse a hosted PostgreSQL older than 18 yet. The library does, so `apply` fails when it reads the server
 
 Place standbys where they can survive loss of the primary. For acknowledged writes that must survive, wait for a [synchronous flush](https://www.postgresql.org/docs/19/warm-standby.html) there. Promotion requires proof that the former primary cannot write. After asynchronous replication, compare durable replica positions with known commits and report any uncertain loss.
 

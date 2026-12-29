@@ -5,13 +5,13 @@ use aws_sdk_s3::primitives::SdkBody;
 use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn};
 use aws_smithy_runtime_api::{client::orchestrator::HttpRequest, client::result::ConnectorError};
 use uuid::Uuid;
-use zirbana_accounts::{Location, Lookup, Recorded, Supplier};
-use zirbana_docker_tests::cloud;
+use zirbana_accounts::{Location, Lookup, ObjectReference, Supplier};
+use zirbana_docker_tests::Service;
 use zirbana_faults::{Line, wire};
 use zirbana_object_storage::ObjectStorage;
 use zirbana_object_storage::buckets::{Bucket, BucketSpec};
 
-use crate::{Failure, REGION, config, every_fault, intact};
+use super::{Failure, REGION, config, every_fault, intact};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -49,10 +49,10 @@ fn account(endpoint: &str, line: &Arc<Line>) -> ObjectStorage {
     ObjectStorage::aws(&config, Location { region: Some(REGION.to_owned()), zone: None })
 }
 
-async fn reconcile_bucket(buckets: &dyn Supplier<Bucket>, name: &str, spec: &BucketSpec, owner: Uuid) -> Result<Recorded, Failure> {
+async fn reconcile_bucket(buckets: &dyn Supplier<Bucket>, name: &str, spec: &BucketSpec, owner: Uuid) -> Result<ObjectReference, Failure> {
     buckets.create((name, spec), owner).await?;
-    let found = buckets.made(&(name, spec), owner).await?.ok_or("the bucket was not made")?;
-    let held = Recorded { identity: found.identity, owner: Some(owner), account: None, scope: None };
+    let found = buckets.recover(&(name, spec), owner).await?.ok_or("the bucket was not made")?;
+    let held = ObjectReference { identity: found.identity, owner: Some(owner), account: None, scope: None };
     buckets.change(&held, spec, Uuid::new_v4()).await?;
     Ok(held)
 }
@@ -61,7 +61,7 @@ async fn reconcile_bucket(buckets: &dyn Supplier<Bucket>, name: &str, spec: &Buc
 
 #[tokio::test]
 async fn a_bucket_cut_at_any_request_is_made_changed_and_removed_once_beside_another_writer() -> Result<(), Failure> {
-    let endpoint = cloud()?;
+    let endpoint = Service::moto()?.url();
     let whole = account(&endpoint, &intact());
     let spec = BucketSpec { public: true, append_only: true, expiration_days: NonZero::new(30), ..BucketSpec::default() };
     let making = every_fault(4, async |line| {

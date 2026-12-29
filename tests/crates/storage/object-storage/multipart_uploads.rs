@@ -7,7 +7,7 @@ use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
 use aws_smithy_runtime_api::{client::result::ConnectorError, http::StatusCode};
 use rstest::rstest;
 use zirbana_accounts::{ProviderError, aws_sdk::AccessKey};
-use zirbana_object_storage::{AddressingStyle, ObjectStorage};
+use zirbana_object_storage::{Endpoint, ObjectStorage};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -48,7 +48,7 @@ async fn only_selected_uploads_are_probed_and_aborted(#[case] key: &str, #[case]
     let shared = asked.clone();
     let client = http_client_fn(move |_, _| SharedHttpConnector::new(shared.clone()));
     let login = AccessKey { id: "current", secret: "secret", session_token: None };
-    let storage = ObjectStorage::compatible("http://store.example", "us-east-1", login, AddressingStyle::Path).configured(|config| config.http_client(client));
+    let storage = ObjectStorage::compatible(&Endpoint::compatible("http://store.example", "us-east-1"), login).configured(|config| config.http_client(client));
     let failed = storage.abort_uploads("files", "", |held, received| held == key && received <= DateTime::from_secs(until), NonZero::<usize>::MIN).await?;
     assert_eq!(failed.len(), 0, "{failed:?}");
     assert_eq!(*asked.0.lock(), want, "uploads of {key} until second {until}");

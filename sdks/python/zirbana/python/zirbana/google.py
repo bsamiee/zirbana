@@ -48,7 +48,6 @@ class Compute(Declaration):
     __slots__ = ()
 
 
-
 def compute(
     *,
     machine_type: str,
@@ -77,7 +76,6 @@ class CloudSql(Declaration):
     """Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams."""
 
     __slots__ = ()
-
 
 
 def cloud_sql(
@@ -109,7 +107,6 @@ class Vpc(Declaration):
     __slots__ = ()
 
 
-
 def vpc(project: str, /, *, credential: str | None = None) -> Vpc:
     """Google Cloud VPC network of a project. Each of its subnets states a region."""
     return build(Vpc, {"project": project, "credential": credential}, tag="google.vpc")
@@ -119,7 +116,6 @@ class SecretManager(Declaration):
     """A Google Secret Manager version holding a JSON object of string values."""
 
     __slots__ = ()
-
 
 
 def secret_manager(
@@ -151,7 +147,6 @@ class Storage(Declaration):
     __slots__ = ()
 
 
-
 def storage(bucket: str, /, *, credential: str | None = None) -> Storage:
     """Existing Google Cloud Storage bucket.
 
@@ -166,7 +161,6 @@ class Dns(Declaration):
     """Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain."""
 
     __slots__ = ()
-
 
 
 def dns(

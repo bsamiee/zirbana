@@ -1,20 +1,21 @@
-use core::{fmt, str::FromStr};
-
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use serde_with::DeserializeFromStr;
+use serde::Deserialize;
 use uuid::Uuid;
 use zirbana::errors::InvalidValue;
 use zirbana::names::{Key, Name};
 use zirbana::reference::{Address, Id, Kind, LOCAL, Segment};
+use zirbana_backup::Versions;
 use zirbana_managed_databases::servers::Point;
 
 use super::releases::{Review, reviewed};
 use super::{Moment, Reply, declared, report_variants};
 use crate::DeploymentError;
-use crate::continuity::{self, Backups, Database, data, pruning, removal, restoration, service_restore};
+use crate::continuity::recovery::{self, former};
+use crate::continuity::rehearsal::{self, Rehearsal};
+use crate::continuity::removal::{self, Source};
+use crate::continuity::{self, ArchiveId, Backups, Database, Selector, pruning, restoration, sanitized};
+use crate::definition::target::Target;
 use crate::host::{Host, Run};
-use crate::plan::Target;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -27,8 +28,11 @@ pub struct BackupCreate {
     pub environment: Name,
     #[command(flatten)]
     pub database: Option<Database>,
-    #[arg(long, conflicts_with_all = ["name", "instance"], help = "Archive this declared bucket or volume address")]
+    #[arg(long, conflicts_with_all = ["name", "instance"], help = "Archive this declared bucket or volume address. With --sanitized, any resource that states `copies`")]
     pub resource: Option<Address>,
+    #[arg(long, conflicts_with_all = ["name", "instance"], help = "Make archives without what `copies` of each resource leaves out, from which checkouts and previews start")]
+    #[serde(default)]
+    pub sanitized: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
@@ -38,8 +42,11 @@ pub struct BackupList {
     pub environment: Name,
     #[command(flatten)]
     pub database: Option<Database>,
-    #[arg(long, conflicts_with_all = ["name", "instance"], help = "List archives of this bucket or volume address")]
+    #[arg(long, conflicts_with_all = ["name", "instance"], help = "List archives of this bucket or volume address. With --sanitized, of any resource that states `copies`")]
     pub resource: Option<Address>,
+    #[arg(long, conflicts_with_all = ["name", "instance"], help = "List the sanitized archives")]
+    #[serde(default)]
+    pub sanitized: bool,
     #[arg(long, help = "Include older versions, including archives hidden by a delete marker")]
     #[serde(default)]
     pub versions: bool,
@@ -68,53 +75,6 @@ pub struct BackupTest {
     pub machine: Option<Id<{ Kind::Machine }>>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum Verification {
-    Database(Box<continuity::Recovery>),
-    Resource { resource: Address, archive: Uuid, version: Option<String>, machine: Option<Name>, bytes: u64 },
-}
-
-impl fmt::Display for Verification {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Database(recovery) => recovery.fmt(out),
-            Self::Resource { resource, archive, version, machine, bytes } => {
-                write!(out, "Restored {resource} from archive {archive}")?;
-                version.iter().try_for_each(|version| write!(out, "@{version}"))?;
-                machine.iter().try_for_each(|machine| write!(out, " on {machine}"))?;
-                writeln!(out, " in temporary storage. Verified {bytes} archive bytes")
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, DeserializeFromStr, JsonSchema)]
-#[schemars(with = "String", description = "Archive UUID, UUID@VERSION or latest")]
-pub enum ArchiveId {
-    Exact {
-        id: Uuid,
-        version: Option<String>,
-    },
-    #[default]
-    Latest,
-}
-
-impl FromStr for ArchiveId {
-    type Err = &'static str;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match (text, text.split_once('@')) {
-            ("latest", _) => Ok(Self::Latest),
-            (_, Some((_, ""))) => Err("expected an archive version after @"),
-            (_, versioned) => {
-                let (id, version) = versioned.map_or((text, None), |(id, version)| (id, Some(version.to_owned())));
-                id.parse().map(|id| Self::Exact { id, version }).map_err(|_| "expected an archive UUID, UUID@VERSION or latest")
-            }
-        }
-    }
-}
-
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct BackupRemove {
@@ -129,8 +89,11 @@ pub struct BackupRemove {
     pub positional_archive: Option<ArchiveId>,
     #[arg(long, help = "Archive UUID or UUID@VERSION from backup list")]
     pub archive: Option<ArchiveId>,
-    #[arg(long, conflicts_with_all = ["instance", "database", "positional_archive"], requires = "archive", help = "Address of an archived bucket or volume")]
+    #[arg(long, conflicts_with_all = ["instance", "database", "positional_archive"], requires = "archive", help = "Address of an archived bucket or volume, or with --sanitized of any resource")]
     pub resource: Option<Address>,
+    #[arg(long, requires = "resource", help = "Remove a sanitized archive")]
+    #[serde(default)]
+    pub sanitized: bool,
     #[command(flatten)]
     #[serde(flatten)]
     pub review: Review,
@@ -177,8 +140,7 @@ pub struct BackupRestore {
 }
 
 enum RestoreSelection {
-    Services(Option<(Database, ArchiveId)>),
-    Resource(Address, ArchiveId),
+    Archives(Option<(Selector, ArchiveId)>),
     Hosted(Name, Point),
     HostedBackups(Name),
 }
@@ -198,77 +160,79 @@ pub struct BackupForget {
 // --- [REPORTS]
 
 report_variants!(RemoveReport {
-    Receipt(crate::runs::RunHandle),
+    Receipt(crate::releases::runs::RunHandle),
     Plan(removal::Removal),
     ArchiveRemoved(removal::Removed),
 } Recorded);
 
 report_variants!(RestoreReport {
-    Receipt(crate::runs::RunHandle),
-    LocalPlan(service_restore::Restoration),
-    ServiceRestored(service_restore::Restored),
-    ResourcePlan(continuity::DataRestoration),
-    ResourceRestored(continuity::DataRestored),
+    Receipt(crate::releases::runs::RunHandle),
+    Plan(recovery::Restoration),
+    DataRestored(recovery::Restored),
     HostedPlan(restoration::Restoration),
     Restored(restoration::Restored),
     HostedBackups(restoration::Restorable),
 } Recorded);
 
 report_variants!(ForgetReport {
-    Receipt(crate::runs::RunHandle),
-    Plan(service_restore::FormerData),
-    FormerDataRemoved(service_restore::Forgotten),
+    Receipt(crate::releases::runs::RunHandle),
+    Plan(former::Plan),
+    FormerDataRemoved(former::Forgotten),
 } Recorded);
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [ARCHIVES]
 
-pub(super) async fn create(BackupCreate { environment, database, resource }: BackupCreate, lifetime: &Run, host: &Host, reply: &mut dyn Reply<BackupCreate>) -> Result<(), DeploymentError> {
+pub(super) async fn create(BackupCreate { environment, database, resource, sanitized }: BackupCreate, lifetime: &Run, host: &Host, reply: &mut dyn Reply<BackupCreate>) -> Result<(), DeploymentError> {
     declared(lifetime, host, Some(&environment), async |run, document| {
-        let backups = Box::pin(continuity::backup(run, document, &environment, host, database.as_ref(), resource.as_ref())).await?;
+        let backups = if sanitized {
+            Box::pin(sanitized::create(run, document, &environment, host, resource.as_ref())).await
+        } else {
+            Box::pin(continuity::backup(run, document, &environment, host, selected(database, resource).as_ref())).await
+        }?;
         reply.send_partial(backups, Backups::failures)
     })
     .await
 }
 
-pub(super) async fn list(BackupList { environment, database, resource, versions }: BackupList, lifetime: &Run, host: &Host) -> Result<Backups, DeploymentError> {
-    declared(lifetime, host, Some(&environment), async |run, document| continuity::backups(run, document, &environment, host, database.as_ref(), resource.as_ref(), versions).await).await
+pub(super) async fn list(BackupList { environment, database, resource, sanitized, versions }: BackupList, lifetime: &Run, host: &Host) -> Result<Backups, DeploymentError> {
+    declared(lifetime, host, Some(&environment), async |run, document| {
+        let versions = if versions { Versions::All } else { Versions::Current };
+        if sanitized {
+            sanitized::list(run, document, &environment, host, resource.as_ref(), versions).await
+        } else {
+            continuity::backups(run, document, &environment, host, selected(database, resource).as_ref(), versions).await
+        }
+    })
+    .await
 }
 
-pub(super) async fn test(request: BackupTest, lifetime: &Run, host: &Host) -> Result<Verification, DeploymentError> {
+pub(super) async fn test(request: BackupTest, lifetime: &Run, host: &Host) -> Result<Rehearsal, DeploymentError> {
     let BackupTest { environment, instance, database, archive, positional_archive, resource, live, machine } = request;
-    let selected = archive.or(positional_archive);
-    declared(lifetime, host, environment.name(), async |run, document| {
-        let machine = machine.as_ref().map(Id::name);
-        let recovery = match (&environment, live, resource, instance, database) {
-            (_, Some(address), None, None, None) if selected.is_none() && machine.is_none() => continuity::recover(run, document, &environment, host, &address).await?,
-            (Target::Named(environment), None, None, Some(instance), Some(name)) =>
-                continuity::verify(run, document, environment, host, &Database { instance, name }, selected.unwrap_or_default(), machine).await?,
-            (Target::Named(environment), None, Some(resource), None, None) => {
-                let (verified, machine) = Box::pin(data::rehearsal::verify(run, document, environment, host, &resource, selected.unwrap_or_default(), machine)).await?;
-                return Ok(Verification::Resource { resource, archive: verified.id, version: verified.version, machine, bytes: verified.bytes });
-            }
-            _ =>
-                return Err(DeploymentError::Destination {
-                    name: "backup source".to_owned(),
-                    reason: "use --live alone, or name an environment with a service and database or a --resource address".to_owned(),
-                }),
-        };
-        Ok(Verification::Database(Box::new(recovery)))
+    let requested = archive.or(positional_archive);
+    let named = instance.zip(database).map(|(instance, name)| Database { instance, name });
+    declared(lifetime, host, environment.name(), async |run, document| match (&environment, live, selected(named, resource)) {
+        (_, Some(address), None) if requested.is_none() && machine.is_none() => rehearsal::recover(run, document, &environment, host, &address).await,
+        (Target::Named(environment), None, Some(selector)) => {
+            let archive = (&requested.unwrap_or_default(), Uuid::new_v4());
+            Box::pin(rehearsal::verify(run, document, environment, host, &selector, archive, machine.as_ref().map(Id::name))).await
+        }
+        _ => Err(DeploymentError::Destination { name: "backup source".to_owned(), reason: "use --live alone, or name an environment with a service and database or a --resource address".to_owned() }),
     })
     .await
 }
 
 pub(super) async fn remove(
-    BackupRemove { environment, instance, database, archive, positional_archive, resource, review }: BackupRemove,
+    BackupRemove { environment, instance, database, archive, positional_archive, resource, sanitized, review }: BackupRemove,
     lifetime: &Run,
     host: &Host,
     reply: &mut dyn Reply<BackupRemove>,
 ) -> Result<(), DeploymentError> {
     let (source, selected) = match (instance, database, resource, archive, positional_archive) {
-        (Some(instance), Some(name), None, Some(archive), None) | (Some(instance), Some(name), None, None, Some(archive)) => Ok((removal::Source::Database(Database { instance, name }), archive)),
-        (None, None, Some(resource), Some(archive), None) => Ok((removal::Source::Resource(resource), archive)),
+        (Some(instance), Some(name), None, Some(archive), None) | (Some(instance), Some(name), None, None, Some(archive)) if !sanitized =>
+            Ok((Source::Original(Selector::Database(Database { instance, name })), archive)),
+        (None, None, Some(resource), Some(archive), None) => Ok((if sanitized { Source::Sanitized(resource) } else { Source::Original(Selector::Resource(resource)) }, archive)),
         _ => Err(DeploymentError::Destination { name: environment.to_string(), reason: "name a service and database with an archive UUID, or use --resource with --archive".to_owned() }),
     }?;
     let mode = review.resolve(host).await?;
@@ -298,7 +262,7 @@ pub(super) async fn restore(request: BackupRestore, lifetime: &Run, host: &Host,
     let target = (request.instance, request.database, request.resource);
     let source = (request.backup, request.archive, request.at);
     let selection = match (target, source, keep_until) {
-        ((None, None, None), (None, None | Some(ArchiveId::Latest), None), _) => RestoreSelection::Services(None),
+        ((None, None, None), (None, None | Some(ArchiveId::Latest), None), _) => RestoreSelection::Archives(None),
         ((None, None, Some(address)), (None, archive, None), _) => {
             match address.segments() {
                 [Segment::Volume(_)] => Ok(()),
@@ -307,12 +271,12 @@ pub(super) async fn restore(request: BackupRestore, lifetime: &Run, host: &Host,
                 _ => Err(InvalidValue::withheld("a volume, named bucket or app bucket address")),
             }
             .map_err(|error| DeploymentError::Destination { name: address.to_string(), reason: format!("expected {}", error.expected) })?;
-            RestoreSelection::Resource(address, archive.unwrap_or_default())
+            RestoreSelection::Archives(Some((Selector::Resource(address), archive.unwrap_or_default())))
         }
-        ((Some(instance), Some(name), None), (None, archive, None), _) => RestoreSelection::Services(Some((Database { instance, name }, archive.unwrap_or_default()))),
+        ((Some(instance), Some(name), None), (None, archive, None), _) => RestoreSelection::Archives(Some((Selector::Database(Database { instance, name }), archive.unwrap_or_default()))),
         ((Some(instance), Some(name), None), (Some(id), None, None), _) => {
             let archive = id.parse().map_err(|reason: &str| DeploymentError::Destination { name: id, reason: reason.to_owned() })?;
-            RestoreSelection::Services(Some((Database { instance, name }, archive)))
+            RestoreSelection::Archives(Some((Selector::Database(Database { instance, name }), archive)))
         }
         ((Some(instance), None, None), (Some(id), None, None), None) => RestoreSelection::Hosted(instance, Point::Backup(id)),
         ((Some(instance), None, None), (None, None, Some(Moment(at))), None) => RestoreSelection::Hosted(instance, Point::Time(at)),
@@ -328,12 +292,8 @@ pub(super) async fn restore(request: BackupRestore, lifetime: &Run, host: &Host,
     let mode = review.resolve(host).await?;
     let keep_until = keep_until.map(|Moment(at)| at);
     declared(lifetime, host, Some(&environment), async |run, document| match selection {
-        RestoreSelection::Resource(address, archive) => {
-            let plan = Box::pin(data::restore_plan(run, document, &environment, host, &address, archive, keep_until)).await?;
-            Box::pin(reviewed(mode, plan, None, run, document, host, reply)).await
-        }
-        RestoreSelection::Services(selected) => {
-            let plan = Box::pin(service_restore::plan(run, document, &environment, host, selected, keep_until)).await?;
+        RestoreSelection::Archives(selection) => {
+            let plan = Box::pin(recovery::plan(run, document, &environment, host, selection, keep_until)).await?;
             Box::pin(reviewed(mode, plan, None, run, document, host, reply)).await
         }
         RestoreSelection::Hosted(instance, point) => {
@@ -348,9 +308,12 @@ pub(super) async fn restore(request: BackupRestore, lifetime: &Run, host: &Host,
 pub(super) async fn forget(BackupForget { environment, id, review }: BackupForget, lifetime: &Run, host: &Host, reply: &mut dyn Reply<BackupForget>) -> Result<(), DeploymentError> {
     let mode = review.resolve(host).await?;
     declared(lifetime, host, Some(&environment), async |run, document| {
-        let plan = Box::pin(service_restore::former(run, document, &environment, host, id)).await?;
-
+        let plan = Box::pin(former::plan(run, document, &environment, host, id)).await?;
         Box::pin(reviewed(mode, plan, None, run, document, host, reply)).await
     })
     .await
 }
+
+// --- [SELECTION]
+
+fn selected(database: Option<Database>, resource: Option<Address>) -> Option<Selector> { database.map(Selector::Database).or(resource.map(Selector::Resource)) }

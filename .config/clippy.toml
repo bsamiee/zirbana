@@ -4,11 +4,16 @@
 
 avoid-breaking-exported-api = false
 
+# --- [DOCUMENTATION]
+
+doc-valid-idents = ["..", "BigQuery", "DigitalOcean", "NetBird", "OpenBao", "PagerDuty"]
+
 # --- [EXPRESSIONS]
 
 allow-mixed-uninlined-format-args            = false
 check-inconsistent-struct-field-initializers = true
 enforce-iter-loop-reborrow                   = true
+future-size-threshold                        = 32768
 lint-commented-code                          = true
 matches-for-let-else                         = "AllTypes"
 

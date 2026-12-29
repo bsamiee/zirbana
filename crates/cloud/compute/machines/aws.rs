@@ -8,12 +8,11 @@ use aws_sdk_ec2::types::{
     VolumeType,
 };
 use aws_smithy_types::base64;
-use futures::future::OptionFuture;
 use itertools::{Either, Itertools};
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, read_error, write_error};
 use zirbana_accounts::ec2::{Regional, filter, made, owner_tags, tag};
-use zirbana_accounts::{Kind, Location, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission};
+use zirbana_accounts::{Kind, Location, MutationBatch, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Removal, Request};
 use crate::disks::{DiskKind, check_exclusive, owned_disks};
@@ -85,7 +84,7 @@ impl Kind<Account> for Machine {
         let observed = Self {
             state: state.as_str().to_owned(),
             power,
-            size,
+            size: Some(size),
             hardware: Hardware { vcpus: vcpus.or(specification.vcpus), architectures, ..specification },
             disks: ephemeral.into_iter().chain(disks).collect(),
             ephemeral_data,
@@ -93,6 +92,7 @@ impl Kind<Account> for Machine {
             public,
             private,
             removal: if is_unstoppable { Removal::Running } else { Removal::Stopped },
+            ..
         };
         let found = native.observation(power.is_settled(), observed)?;
         Ok(Observation {
@@ -183,18 +183,26 @@ impl Kind<Account> for Machine {
     async fn check_removal(account: &Account, found: &Observation<Self>) -> Result<(), ProviderError> { check_exclusive(account, found, None).await }
 
     async fn delete(account: &Account, found: &Observation<Self>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
-        OptionFuture::from((found.observed.removal == Removal::Running).then(|| cancel_spot_request(account, found))).await.transpose()?;
-        Natives::<<Self as Kind<Account>>::Native>::erase(account, <Self as Kind<Account>>::ENDPOINT, found, request).await
+        let renewing = match found.observed.removal {
+            Removal::Running => persistent_spot_requests(account, found).await?,
+            Removal::Stopped | Removal::TermEnd => Vec::new(),
+        };
+        let cancelled = MutationBatch::default().then(renewing.into_iter().map(|request| cancel_spot_request(account, &found.location, request))).await?;
+        cancelled.then([Natives::<Regional<types::Instance>>::erase(account, <Self as Kind<Account>>::ENDPOINT, found, request)]).await.map(|sent| sent.operation)
     }
 }
 
-async fn cancel_spot_request(account: &Account, found: &Observation<Machine>) -> Result<(), ProviderError> {
-    let read = Client::new(&account.at(&found.location)).describe_spot_instance_requests().filters(filter("instance-id", &found.identity.id)).send();
-    let requests = read.await.map_err(read_error("read the Spot request of the instance"))?.spot_instance_requests.unwrap_or_default();
-    let is_open = |held: &SpotInstanceRequest| matches!(held.state(), Some(SpotInstanceState::Open | SpotInstanceState::Active | SpotInstanceState::Disabled));
-    let renewing = requests.into_iter().filter(|held| is_open(held) && held.r#type() == Some(&SpotInstanceType::Persistent)).filter_map(|held| held.spot_instance_request_id).collect::<Vec<_>>();
-    let cancelled = (!renewing.is_empty()).then(|| account.writer(&found.location).cancel_spot_instance_requests().set_spot_instance_request_ids(Some(renewing)).send());
-    OptionFuture::from(cancelled).await.transpose().map(drop).map_err(write_error("cancel the Spot request, which launches another instance for a terminated one"))
+async fn persistent_spot_requests(account: &Account, found: &Observation<Machine>) -> Result<Vec<String>, ProviderError> {
+    let read = Client::new(&account.at(&found.location)).describe_spot_instance_requests().filters(filter("instance-id", &found.identity.id)).send().await;
+    let requests = read.map_err(read_error("read the Spot request of the instance"))?.spot_instance_requests.unwrap_or_default();
+    let is_open = |request: &SpotInstanceRequest| matches!(request.state(), Some(SpotInstanceState::Open | SpotInstanceState::Active | SpotInstanceState::Disabled));
+    let renewing = requests.into_iter().filter(|request| is_open(request) && request.r#type() == Some(&SpotInstanceType::Persistent));
+    Ok(renewing.filter_map(|request| request.spot_instance_request_id).collect())
+}
+
+async fn cancel_spot_request(account: &Account, location: &Location, request: String) -> Result<Option<Operation>, ProviderError> {
+    let call = account.writer(location).cancel_spot_instance_requests().spot_instance_request_ids(request);
+    call.send().await.map(|_| None).map_err(write_error("cancel the Spot request, which launches another instance for a terminated one"))
 }
 
 pub(crate) fn zone(account: &Account) -> (Option<String>, Option<String>) {

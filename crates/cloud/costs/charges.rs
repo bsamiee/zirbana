@@ -123,8 +123,8 @@ pub struct Charge {
 impl fmt::Display for Charge {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(out, "{} · {} {} · {}", self.period_start, self.billed_cost, self.billing_currency, self.category)?;
-        let named = [&self.region_id, &self.service_name, &self.sku_id, &self.resource_id, &self.resource_group, &self.sub_account_id, &self.description];
-        named.into_iter().flatten().try_for_each(|part| write!(out, " · {part}"))?;
+        let parts = [&self.region_id, &self.service_name, &self.sku_id, &self.resource_id, &self.resource_group, &self.sub_account_id, &self.description];
+        parts.into_iter().flatten().try_for_each(|part| write!(out, " · {part}"))?;
         self.owner.iter().try_for_each(|owner| write!(out, " · {owner}"))?;
         out.write_str(if self.estimated { " · estimated" } else { "" })
     }

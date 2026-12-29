@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use sqlx::{Connection, PgConnection, types::Json};
 
-use crate::{connection::execute, errors::PostgresError};
+use crate::{errors::PostgresError, server::execute};
 
 // --- [VALUES] --------------------------------------------------------------------------
 

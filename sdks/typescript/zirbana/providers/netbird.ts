@@ -2,22 +2,21 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#values";
+import { build, type Declared } from "#values";
+
+export type NetworkOptions = {
+    readonly credential?: string;
+};
+
+/** NetBird network that already connects the machines. */
+export interface Network extends Declared<"netbird.network"> {}
 
 /**
  * NetBird network that already connects the machines.
  *
  * @param endpoint Management API root over HTTPS, including its API path. Hosted and self-managed endpoints use the same contract.
  */
-function network(endpoint: string, options?: {
-    readonly credential?: string;
-}): {
-    readonly "netbird.network": {
-        readonly credential?: string;
-        /** Management API root over HTTPS, including its API path. Hosted and self-managed endpoints use the same contract. */
-        readonly endpoint: string;
-    };
-};
+function network(endpoint: string, options?: NetworkOptions): Network;
 function network(...stated: unknown[]): unknown {
     return build({"arguments":["endpoint"],"builder":"netbird.network","kind":"Mesh","tag":"netbird.network"}, stated);
 }

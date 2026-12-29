@@ -9,7 +9,7 @@ use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts::aws::{Account, write_error};
 use zirbana_accounts::ec2::{self, Native, filter, made, owner_tags, tag};
-use zirbana_accounts::{Discovery, Location, Lookup, MutationBatch, Observation, Operation, Owner, ProviderError, Refusal, Replay, Resource, Scope, Standing, Submission, Supplier, present};
+use zirbana_accounts::{Discovery, Location, Lookup, MutationBatch, Observation, Operation, Owner, ProviderError, Refusal, Replay, Resource, Scope, Submission, Supplier, SyncStatus, present};
 
 use super::{PROVIDER, missing};
 use crate::resources::{NatGateway, NatGatewayRequest, Placement, State, TimeoutSeconds};
@@ -22,7 +22,7 @@ const RESERVED: (&str, &str) = ("reserved-for", "nat-gateway");
 
 #[async_trait]
 impl Supplier<NatGateway> for Account {
-    fn list(&self) -> Discovery<'_, NatGateway> { gateways(self).try_filter(|found| ready(NatGateway::removal(found) != Standing::Settled)).boxed() }
+    fn list(&self) -> Discovery<'_, NatGateway> { gateways(self).try_filter(|found| ready(NatGateway::removal(found) != SyncStatus::Synced)).boxed() }
 
     async fn find(&self, lookup: Lookup<'_>) -> Result<Option<Observation<NatGateway>>, ProviderError> { lookup.select(PROVIDER, gateways(self)).await }
 
@@ -106,7 +106,7 @@ fn observed(named: &impl Native, native: Option<&types::NatGateway>, reserved: O
 
 async fn create_gateway(account: &Account, location: &Location, wanted: &NatGatewayRequest<'_>, allocations: Vec<String>, owner: Uuid) -> Result<Submission, ProviderError> {
     let mut allocations = allocations.into_iter();
-    let creation = account.writer(location).create_nat_gateway().subnet_id(wanted.subnet).set_allocation_id(allocations.next());
+    let creation = account.writer(location).create_nat_gateway().client_token(owner.to_string()).subnet_id(wanted.subnet).set_allocation_id(allocations.next());
     let creation = creation.set_secondary_allocation_ids(Some(allocations.collect::<Vec<_>>()).filter(|others| !others.is_empty()));
     let created = creation.tag_specifications(owner_tags(ResourceType::Natgateway, owner)).send().await.map_err(write_error("create the NAT gateway"))?;
     made(created.nat_gateway.and_then(|native| native.nat_gateway_id), owner)

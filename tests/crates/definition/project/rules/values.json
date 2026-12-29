@@ -1,13 +1,22 @@
 {
     "schema": { "admitted": "<version>", "excluded": ["<version>.1"] },
     "backend": "studio",
+    "exchange": { "aws.s3": { "bucket": "exchange" } },
     "delivery": { "github.delivery": { "production": "environment:production", "runner": { "admitted": "self-hosted", "excluded": [" "] } } },
     "apps": [
         {
             "id": "app:shop",
             "source": { "node": { "path": "./shop" } },
             "env": {
-                "LABEL": { "join": { "parts": ["item-", { "join": { "parts": [{ "admitted": "blue", "excluded": [{ "join": { "parts": [false] } }] }] } }] } }
+                "LABEL": { "join": { "parts": ["item-", { "join": { "parts": [{ "admitted": "blue", "excluded": [{ "join": { "parts": [0.5] } }] }] } }] } },
+                "RATIO": { "admitted": "0.25", "excluded": [0.25, null, { "object": {} }, { "array": [] }] },
+                "SHAPE": { "json": { "value": { "admitted": { "object": { "json": 0.25, "proxy": null, "size": 18446744073709551615 } }, "excluded": [{ "json": 0.25 }, { "object": [1] }, { "object": {}, "array": [] }, [1]] } } }
+            },
+            "files": {
+                "/etc/shop.pem": {
+                    "admitted": { "content": { "secret": { "name": "KEY" } }, "owner": "shop:tls", "mode": "0440" },
+                    "excluded": [{}, { "owner": "shop" }, { "content": "x", "owner": "a:b:c" }, { "content": "x", "mode": 440 }, { "content": "x", "mode": "0680" }, { "content": "x", "mode": "40" }, { "content": "x", "change": "later" }, { "secret": { "name": "KEY" }, "owner": "shop" }, { "mode": "0600", "text": "x" }, ["x"]]
+                }
             },
             "resources": {
                 "db": {
@@ -44,6 +53,17 @@
                 {
                     "admitted": { "id": "container:data", "image": "busybox:1.37.0", "existing": "data" },
                     "excluded": [{ "id": "container:data", "image": "busybox:1.37.0", "existing": "data", "adopt": "data" }, { "id": "container:data", "image": "busybox:1.37.0", "existing": "" }, { "id": "container:data", "image": "busybox:1.37.0", "adopt": "" }, { "id": "container:data", "image": "busybox:1.37.0", "mark": "0198c0de-0000-7000-8000-000000000001" }]
+                }
+            ],
+            "overrides": [
+                {
+                    "app": "app:shop",
+                    "resources": {
+                        "db": {
+                            "admitted": { "granted": "studio/live/app:web/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8" },
+                            "excluded": [{}, { "existing": "db", "granted": "studio/live/app:web/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8" }, { "adopt": "db", "mark": "0198c0de-0000-7000-8000-000000000001" }, { "existing": "db/old" }]
+                        }
+                    }
                 }
             ],
             "place": [{ "workload": "app:shop/process:web", "on": { "admitted": ["machine:socket"], "excluded": [[]] } }],

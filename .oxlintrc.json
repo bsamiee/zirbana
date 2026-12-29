@@ -6,6 +6,7 @@
   "rules": {
     "max-lines": "off",
     "max-lines-per-function": "off",
+    "oxc/no-map-spread": "off",
     "no-empty": "error",
     "no-undef": "off",
     "no-underscore-dangle": "off",
@@ -24,11 +25,12 @@
     "unicorn/prefer-event-target": "off"
   },
   "ignorePatterns": [
+    "crates/definition/configuration/typescript/queries.ts",
     "examples/guestbook/api",
-    "sdks/typescript/zirbana/{database,definition}.ts",
+    "sdks/typescript/zirbana/{connections,definition}.ts",
     "sdks/typescript/zirbana/providers",
-    "tests/fixtures/definitions/queue-homes/moved/misuse.ts",
-    "tests/host/fixtures/queries"
+    "tests/crates/definition/configuration/queries",
+    "tests/fixtures/definitions/queue-homes/moved/misuse.ts"
   ],
   "overrides": [
     {

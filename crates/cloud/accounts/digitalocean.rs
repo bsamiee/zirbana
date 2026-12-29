@@ -1,22 +1,20 @@
 use core::num::NonZero;
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use derive_more::Deref;
-use futures::{StreamExt, TryStreamExt, future::OptionFuture, stream, stream::BoxStream};
+use futures::{StreamExt, TryFutureExt, TryStreamExt, stream, stream::BoxStream};
 use itertools::Itertools;
 use reqwest::{Method, StatusCode};
 use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value, json};
-use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-use crate::errors::ProviderError;
-use crate::http::{self, stated};
-use crate::provider::{Operation, Progress, Provider, Submission};
+use crate::errors::{ProviderError, Refusal, present};
+use crate::http::{self, omit_nulls};
+use crate::provider::{MutationBatch, Operation, OperationReceipt, Progress, Provider, Submission};
 use crate::resource::{Location, Lookup, Observation, Owner};
-use crate::supplier::{Kind, Natives, Scope};
+use crate::supplier::{Cache, Kind, Natives, Scope};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -30,11 +28,11 @@ const PROVIDER: Provider = Provider::Digitalocean;
 pub struct Client {
     #[deref]
     api: http::Client,
-    team: Arc<OnceCell<Option<String>>>,
+    pub cache: Cache,
 }
 
 impl From<http::Client> for Client {
-    fn from(api: http::Client) -> Self { Self { api, team: Arc::default() } }
+    fn from(api: http::Client) -> Self { Self { api, cache: Cache::default() } }
 }
 
 impl Client {
@@ -62,17 +60,21 @@ impl Client {
 
     pub async fn account(&self) -> Result<Account, ProviderError> { self.get::<Answer<_>>(["account"], &[]).await.map(|answer| answer.item) }
 
-    pub async fn team(&self) -> Result<Option<String>, ProviderError> { self.team.get_or_try_init(async || self.account().await.map(|account| account.team().map(str::to_owned))).await.cloned() }
+    pub async fn team(&self) -> Result<Option<String>, ProviderError> { self.cache.get("team", async || self.account().await.map(|account| account.team().map(str::to_owned))).await }
 
     pub async fn tag<'id>(&self, tag: &str, kind: &str, ids: impl IntoIterator<Item = &'id str>) -> Result<(), ProviderError> {
         match self.submit(Method::POST, ["tags"], Some(&json!({ "name": tag }))).await {
             Err(error) if error.status() == Some(StatusCode::CONFLICT) => Ok(()),
             answered => answered,
         }?;
-        match ids.into_iter().map(|id| json!({ "resource_id": id, "resource_type": kind })).collect::<Vec<_>>().as_slice() {
+        match resources(kind, ids).as_slice() {
             [] => Ok(()),
             resources => self.submit(Method::POST, ["tags", tag, "resources"], Some(&json!({ "resources": resources }))).await,
         }
+    }
+
+    pub async fn untag<'id>(&self, tag: &str, kind: &str, ids: impl IntoIterator<Item = &'id str>) -> Result<(), ProviderError> {
+        present(self.submit(Method::DELETE, ["tags", tag, "resources"], Some(&json!({ "resources": resources(kind, ids) }))).await).map(drop)
     }
 }
 
@@ -139,17 +141,17 @@ impl Team {
     pub const fn new(client: Client, region: Option<String>) -> Self { Self { client, location: Location { region, zone: None } } }
 
     pub async fn post(&self, path: &[&str], body: Value) -> Result<Submission, ProviderError> {
-        let Answer { links, item } = self.client.write::<Answer<Map<_, _>>>(Method::POST, path.iter().copied(), &stated(body)).await?;
+        let Answer { links, item } = self.client.write::<Answer<Map<_, _>>>(Method::POST, path.iter().copied(), &omit_nulls(body)).await?;
         let id = ["id", "ip", "name"].into_iter().find_map(|field| match item.get(field)? {
             Value::String(id) => Some(id.clone()),
             Value::Number(id) => Some(id.to_string()),
             _ => None,
         });
-        Ok(Submission { id, operation: links.actions.into_iter().next().map(Operation::from) })
+        Ok(Submission { id, operation: Operation::collect(links.actions.into_iter().map(Operation::from)) })
     }
 
     pub async fn act<T: Kind<Self, Native = Value>>(&self, id: &str, body: Value) -> Result<Operation, ProviderError> {
-        self.client.write::<Answer<Action>>(Method::POST, T::ENDPOINT.at(id).into_iter().chain(["actions"]), &stated(body)).await.map(|started| started.item.into())
+        self.client.write::<Answer<Action>>(Method::POST, T::ENDPOINT.at(id).into_iter().chain(["actions"]), &omit_nulls(body)).await.map(|started| started.item.into())
     }
 }
 
@@ -161,8 +163,8 @@ impl Scope for Team {
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { self.client.team().await }
 
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
-        let id = operation.receipt::<NonZero<u64>>(PROVIDER)?;
+    async fn progress(&self, receipt: &OperationReceipt) -> Result<Progress, ProviderError> {
+        let id = receipt.decode::<NonZero<u64>>(PROVIDER)?;
         let Some(found) = self.client.find::<Answer<Action>>(["actions", &id.to_string()]).await? else { return Ok(Progress::Expired) };
         (found.item.id == id).ok_or_else(|| ProviderError::sdk(PROVIDER, "read the action")(format!("requested action {id}, received {}", found.item.id)))?;
         match found.item.status.as_deref() {
@@ -198,11 +200,14 @@ impl Natives<Value> for Team {
     async fn fetch(&self, endpoint: Endpoint, id: &str) -> Result<Option<Value>, ProviderError> { Ok(self.client.find::<Answer<Value>>(endpoint.at(id)).await?.map(|answer| answer.item)) }
 
     async fn tag<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let id = found.identity.id.as_str();
+        let (id, tag) = (found.identity.id.as_str(), owner_tag(owner));
         let kind = endpoint.tagged_as.ok_or_else(|| PROVIDER.unmarkable(id))?;
-        self.client.tag(&owner_tag(owner), kind, [id]).await?;
-        let former = found.owning_request().filter(|former| *former != owner).map(owner_tag);
-        OptionFuture::from(former.as_deref().map(|former| self.client.delete(["tags", former]))).await.transpose().map(|_| None).map_err(ProviderError::unconfirmed)
+        let native = self.fetch(endpoint, id).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
+        let tags = native.get("tags").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+        let former = tags.filter(|held| *held != tag && held.split_once(':').is_some_and(|(key, _)| key == Owner::KEY));
+        let untagged = former.map(|former| self.client.untag(former, kind, [id]).map_ok(|()| None)).collect::<Vec<_>>();
+        let tagged = MutationBatch::default().then([self.client.tag(&tag, kind, [id]).map_ok(|()| None)]).await?;
+        tagged.then(untagged).await.map(|sent| sent.operation)
     }
 
     async fn erase<T: Sync>(&self, endpoint: Endpoint, found: &Observation<T>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
@@ -212,16 +217,17 @@ impl Natives<Value> for Team {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn resources<'id>(kind: &str, ids: impl IntoIterator<Item = &'id str>) -> Vec<Value> { ids.into_iter().map(|id| json!({ "resource_id": id, "resource_type": kind })).collect() }
+
 #[must_use]
 pub fn network_tag(network: &str) -> String { format!("vpc:{network}") }
 
 #[must_use]
 pub fn owner_tag(owner: Uuid) -> String { format!("{}:{owner}", Owner::KEY) }
 
-pub fn marked<'tag>(tags: impl IntoIterator<Item = &'tag String>) -> Option<Owner> {
-    let marks = tags.into_iter().filter_map(|tag| Owner::among(tag.split_once(':')));
-    marks.min_by_key(Owner::is_nobody)
-}
+pub fn marks<'tag>(tags: impl IntoIterator<Item = &'tag String>) -> impl Iterator<Item = (&'tag str, &'tag str)> { tags.into_iter().filter_map(|tag| tag.split_once(':')) }
+
+pub fn marked<'tag>(tags: impl IntoIterator<Item = &'tag String>) -> Option<Owner> { Owner::among(marks(tags)) }
 
 fn decode_item<'wire, D, T>(response: D) -> Result<T, D::Error>
 where

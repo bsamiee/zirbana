@@ -2,34 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#values";
-
-/** Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams. */
-export type CloudSql = {
-    /** Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone. */
-    readonly admits?: ReadonlyArray<import("#definition").Admission>;
-    readonly credential?: string;
-    /** The Google Cloud project ID. */
-    readonly project: string;
-    /** The Google Cloud region. */
-    readonly region: string;
-    /** The Cloud SQL instance tier. */
-    readonly tier: string;
-};
-
-/** A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing. */
-export type Compute = {
-    /** Credential variable prefix for Google Cloud. */
-    readonly credential?: string;
-    /** Image and network of the instance to create. */
-    readonly launch?: Launch;
-    /** The Compute Engine machine type name. */
-    readonly machineType: string;
-    /** The Google Cloud project ID. */
-    readonly project: string;
-    /** The Compute Engine zone. */
-    readonly zone: string;
-};
+import { build, type Declared } from "#values";
 
 /** Image and network of a Compute Engine instance to create. */
 export type Launch = {
@@ -43,7 +16,103 @@ export type Launch = {
     readonly subnetwork?: string;
 };
 
-export type Zone = {
+export type ComputeOptions = {
+    /** Credential variable prefix for Google Cloud. */
+    readonly credential?: string;
+    /** Image and network of the instance to create. */
+    readonly launch?: Launch;
+    /** The Compute Engine machine type name. */
+    readonly machineType: string;
+    /** The Google Cloud project ID. */
+    readonly project: string;
+    /** The Compute Engine zone. */
+    readonly zone: string;
+};
+
+/** A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing. */
+export interface Compute extends Declared<"google.compute"> {}
+
+/** A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing. */
+function compute(options: ComputeOptions): Compute;
+function compute(...stated: unknown[]): unknown {
+    return build({"builder":"google.compute","kind":"Capacity","tag":"google.compute"}, stated);
+}
+
+export type CloudSqlOptions = {
+    /** Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone. */
+    readonly admits?: ReadonlyArray<import("#definition").Admission>;
+    readonly credential?: string;
+    /** The Google Cloud project ID. */
+    readonly project: string;
+    /** The Google Cloud region. */
+    readonly region: string;
+    /** The Cloud SQL instance tier. */
+    readonly tier: string;
+};
+
+/** Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams. */
+export interface CloudSql extends Declared<"google.cloudSql"> {}
+
+/** Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams. */
+function cloudSql(options: CloudSqlOptions): CloudSql;
+function cloudSql(...stated: unknown[]): unknown {
+    return build({"builder":"google.cloudSql","kind":"HostedService","tag":"google.cloudSql"}, stated);
+}
+
+export type VpcOptions = {
+    readonly credential?: string;
+};
+
+/** Google Cloud VPC network of a project. Each of its subnets states a region. */
+export interface Vpc extends Declared<"google.vpc"> {}
+
+/** Google Cloud VPC network of a project. Each of its subnets states a region. */
+function vpc(project: string, options?: VpcOptions): Vpc;
+function vpc(...stated: unknown[]): unknown {
+    return build({"arguments":["project"],"builder":"google.vpc","kind":"NetworkProvider","tag":"google.vpc"}, stated);
+}
+
+export type SecretManagerOptions = {
+    /** Credential variable prefix. Omit to allow Google Application Default Credentials. */
+    readonly credential?: string;
+    /** API endpoint for a regional secret. Omit to use the global endpoint. */
+    readonly endpoint?: string;
+    /** Version number or alias. Omit to read latest. */
+    readonly version?: string;
+};
+
+/** A Google Secret Manager version holding a JSON object of string values. */
+export interface SecretManager extends Declared<"google.secretManager"> {}
+
+/**
+ * A Google Secret Manager version holding a JSON object of string values.
+ *
+ * @param secret Full secret resource name, such as projects/my-project/secrets/application.
+ */
+function secretManager(secret: string, options?: SecretManagerOptions): SecretManager;
+function secretManager(...stated: unknown[]): unknown {
+    return build({"arguments":["secret"],"builder":"google.secretManager","kind":"SecretSource","tag":"google.secretManager"}, stated);
+}
+
+export type StorageOptions = {
+    /** Credential variable prefix for the bucket's account. */
+    readonly credential?: string;
+};
+
+/** Existing Google Cloud Storage bucket. */
+export interface Storage extends Declared<"google.storage"> {}
+
+/**
+ * Existing Google Cloud Storage bucket.
+ *
+ * @param bucket Provider-assigned bucket name.
+ */
+function storage(bucket: string, options?: StorageOptions): Storage;
+function storage(...stated: unknown[]): unknown {
+    return build({"arguments":["bucket"],"builder":"google.storage","kind":"Store","tag":"google.storage"}, stated);
+}
+
+export type DnsOptions = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
@@ -51,8 +120,6 @@ export type Zone = {
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Domain of the zone. The document writes it as `zone:<domain>`. */
-    readonly id: `zone:${string}`;
     /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
     readonly mark?: string;
     readonly project: string;
@@ -60,91 +127,15 @@ export type Zone = {
     readonly protect?: boolean;
 };
 
-/** A Compute Engine instance in a Google Cloud project and zone. Without `launch`, the plan prices the offering and creates nothing. */
-function compute(options: Compute): {
-    readonly "google.compute": Compute;
-};
-function compute(...stated: unknown[]): unknown {
-    return build({"builder":"google.compute","kind":"Capacity","tag":"google.compute"}, stated);
-}
-
-/** Cloud SQL for PostgreSQL in a Google Cloud project and region. New servers require databases without extensions, schema files, queues or streams. */
-function cloudSql(options: CloudSql): {
-    readonly "google.cloudSql": CloudSql;
-};
-function cloudSql(...stated: unknown[]): unknown {
-    return build({"builder":"google.cloudSql","kind":"HostedService","tag":"google.cloudSql"}, stated);
-}
-
-/** Google Cloud VPC network of a project. Each of its subnets states a region. */
-function vpc(project: string, options?: {
-    readonly credential?: string;
-}): {
-    readonly "google.vpc": {
-        readonly credential?: string;
-        readonly project: string;
-    };
-};
-function vpc(...stated: unknown[]): unknown {
-    return build({"arguments":["project"],"builder":"google.vpc","kind":"NetworkProvider","tag":"google.vpc"}, stated);
-}
-
-/**
- * A Google Secret Manager version holding a JSON object of string values.
- *
- * @param secret Full secret resource name, such as projects/my-project/secrets/application.
- */
-function secretManager(secret: string, options?: {
-    /** Credential variable prefix. Omit to allow Google Application Default Credentials. */
-    readonly credential?: string;
-    /** API endpoint for a regional secret. Omit to use the global endpoint. */
-    readonly endpoint?: string;
-    /** Version number or alias. Omit to read latest. */
-    readonly version?: string;
-}): {
-    readonly "google.secretManager": {
-        /** Credential variable prefix. Omit to allow Google Application Default Credentials. */
-        readonly credential?: string;
-        /** API endpoint for a regional secret. Omit to use the global endpoint. */
-        readonly endpoint?: string;
-        /** Full secret resource name, such as projects/my-project/secrets/application. */
-        readonly secret: string;
-        /** Version number or alias. Omit to read latest. */
-        readonly version?: string;
-    };
-};
-function secretManager(...stated: unknown[]): unknown {
-    return build({"arguments":["secret"],"builder":"google.secretManager","kind":"SecretSource","tag":"google.secretManager"}, stated);
-}
-
-/**
- * Existing Google Cloud Storage bucket.
- *
- * @param bucket Provider-assigned bucket name.
- */
-function storage(bucket: string, options?: Pick<import("#definition").AccountBucket, "credential">): {
-    readonly "google.storage": import("#definition").AccountBucket;
-};
-function storage(...stated: unknown[]): unknown {
-    return build({"arguments":["bucket"],"builder":"google.storage","kind":"Store","tag":"google.storage"}, stated);
-}
+/** Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain. */
+export interface Dns extends Declared<"google.dns"> {}
 
 /**
  * Cloud DNS public managed zone in its Google Cloud project. State its name or ID as `existing` or `adopt` when the project holds several zones of the domain.
  *
  * @param domain Domain of the zone. The document writes it as `zone:<domain>`.
  */
-function dns(domain: string, options: Pick<Zone,
-    | "adopt"
-    | "aliases"
-    | "credential"
-    | "existing"
-    | "mark"
-    | "project"
-    | "protect"
->): {
-    readonly "google.dns": Zone;
-};
+function dns(domain: string, options: DnsOptions): Dns;
 function dns(...stated: unknown[]): unknown {
     return build({"arguments":["id"],"builder":"google.dns","identity":["id","zone"],"kind":"Zone","tag":"google.dns"}, stated);
 }

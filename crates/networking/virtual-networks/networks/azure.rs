@@ -8,10 +8,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{NETWORK_API, NETWORK_INTERFACES, Reference, ResourceType, Revision, Subscription, VIRTUAL_MACHINES, is_pending};
-use zirbana_accounts::{Identity, Kind, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier, azure, http::stated};
+use zirbana_accounts::{Identity, Kind, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Submission, Supplier, azure, http::omit_nulls};
 
 use super::{Claim, NAME, Networks, named};
-use crate::resources::{Network, Occupant, Peering, PeeringRequest, Protocol, State, Subnet, SubnetRequest};
+use crate::resources::{Network, NetworkCapabilities, Occupant, Peering, PeeringRequest, Protocol, State, Subnet, SubnetRequest};
 use crate::topology::NetworkSpec;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -55,7 +55,6 @@ struct NativeSubnet {
     #[serde(default)]
     address_prefixes: BTreeSet<IpNet>,
     network_security_group: Option<Reference>,
-    nat_gateway: Option<Reference>,
     #[serde(default)]
     ip_configurations: Vec<Reference>,
     #[serde(default)]
@@ -126,6 +125,8 @@ impl Kind<Subscription> for Network {
     type Native = azure::Resource<Value>;
 
     const ENDPOINT: ResourceType = NETWORKS;
+
+    fn capabilities() -> NetworkCapabilities { NetworkCapabilities { routes: &[], .. } }
 
     fn id(account: &Subscription, _: &&NetworkSpec, owner: Uuid) -> Result<Option<String>, ProviderError> { sibling_resource_id(account, NETWORKS, owner).map(Some) }
 
@@ -216,7 +217,7 @@ impl Kind<Subscription> for Peering {
             State::Stale => {
                 let mut url = account.url(PEERINGS, id)?;
                 url.query_pairs_mut().append_pair("syncRemoteAddressSpace", "true");
-                account.client.change(Method::Put, &url, native.etag.as_deref().map(Revision::Match), attempt, Some(&stated(json!(native)))).await
+                account.client.change(Method::Put, &url, native.etag.as_deref().map(Revision::Match), attempt, Some(&omit_nulls(json!(native)))).await
             }
             State::Pending | State::Active | State::Deleting => Ok(None),
         }

@@ -16,7 +16,7 @@ Each server keeps one copy on one machine. Its buckets share the disk without pe
 
 Configure an S3 client with the generated endpoint, bucket, region, credentials, `forcePathStyle` and `requestChecksumCalculation`. The endpoint speaks HTTP on its machine and across the environment's private paths. A [route](routes.md) cannot target a bucket. Even a presigned URL needs a reachable endpoint. Serve objects and accept uploads through an app process for outside clients.
 
-[Object storage](../../crates/storage/object-storage/README.md) manages S3, R2, Spaces and B2 buckets without a deployment. `Supplier<Bucket>` reports unread settings separately. `tenants::Server` manages users and keys on SeaweedFS and RustFS. After partial failure, read the server again and apply the remaining changes.
+[Object storage](../../crates/storage/object-storage/README.md) manages S3, R2, Spaces and B2 buckets without a deployment. `Supplier<Bucket>` reports unread settings separately. `container::ServerConfig` describes a SeaweedFS or RustFS container, and `tenants::Server` manages its users and keys. The engine decides which instance runs, where, and for which apps. After partial failure, read the server again and apply the remaining changes.
 
 ## [01]-[OPTIONS]
 
@@ -31,7 +31,7 @@ Apps can list, read and write objects in their buckets. Changing bucket settings
 - Listed origins can send GET, HEAD, PUT, POST and DELETE with any header and read the `ETag` used to complete multipart uploads
 - Cross-origin requests need a reachable endpoint and object access through a signature or public policy
 
-`lock` protects a visible key and retains its versions. The proxy adds `If-None-Match: *` to PUT and POST requests. Replacing a visible object returns 412. The app key loses deletion and tag access. Governance retention holds each version from its write time for `expire`. The maximum and the default without expiry are 36,500 days.
+`lock` protects a visible key and retains its versions. The proxy adds `If-None-Match: *` to PUT and POST requests, so apps need not send it. Replacing a visible object returns 412. [RustFS](../../crates/storage/object-storage/README.md#052-locked_buckets) also refuses a write without the header. SeaweedFS relies on the proxy. The app key loses deletion and tag access. Governance retention holds each version from its write time for `expire`. The maximum and the default without expiry are 36,500 days.
 
 - Expiry hides the current object and frees its key. The hidden version becomes eligible for deletion after the same interval and any hold
 - Enabling `lock` covers existing versions. An earlier open multipart upload blocks completion until the app finishes or aborts it
@@ -50,9 +50,11 @@ Bucket archives copy visible objects, their content headers, user metadata and s
 
 ### [02.2]-[RESTORE_CONDITIONS]
 
-Pause independent writers during capture and recovery. Include clients that complete multipart uploads or edit tags, retention or holds. A listing can mix writes from different times. No transaction spans the bucket.
+Pause independent writers while a capture lists the bucket, or until it ends if the bucket keeps no versions, and during the whole recovery. Include clients that complete multipart uploads or edit tags, retention or holds. A listing can mix writes from different times. No transaction spans the bucket.
 
-Preview [recovery](backup-and-movement.md#053-volumes_and_buckets) with `zirbana backup restore production --resource bucket:media --archive "$ARCHIVE"`. Review the keys and conditions for the destination server before applying. Plans report the required headers as `supported` for the [catalog versions](../../crates/infrastructure/placement/images.toml) of SeaweedFS and RustFS. Recovery derives support from the selected software without probing the endpoint.
+Captures read the objects of their listing. A bucket with `lock` keeps versions, so an object replaced or deleted after the listing is read as it was. In other buckets, a backup fails with the name of such an object.
+
+Preview [recovery](backup-and-movement.md#053-volumes_and_buckets) with `zirbana backup restore production --resource bucket:media --archive "$ARCHIVE"`. Review the keys and conditions for the destination server before applying. Plans report the conditions as `supported` for the [catalog versions](../../crates/infrastructure/placement/images.toml) of SeaweedFS and RustFS. Recovery derives support from the selected software without probing the endpoint.
 
 | [INDEX] | [CHANGE]                          | [REQUEST]                                | [CONDITION]                       |
 | :-----: | :-------------------------------- | :--------------------------------------- | :-------------------------------- |
@@ -60,11 +62,9 @@ Preview [recovery](backup-and-movement.md#053-volumes_and_buckets) with `zirbana
 |  [02]   | Replace a changed object          | `PutObject` or `CompleteMultipartUpload` | `If-Match` with the reviewed ETag |
 |  [03]   | Remove a key absent from the copy | `DeleteObject`                           | `If-Match` with the reviewed ETag |
 
-In the CLI's `--json` preview and completed result, read `bucket.operations` for the reviewed changes by key and `bucket.conditions` for the destination `store` and its requirements. The archive location has no effect on these conditions. In a combined restore, each bucket appears under `resources[].bucket`.
+In the CLI's `--json` preview and completed result, read `bucket.operations` for the reviewed changes by key and `bucket.conditions` for the destination `provider` and what it enforces. The archive location has no effect on these conditions. In a combined restore, each bucket appears under `resources[].bucket`.
 
-For `add` and `replace`, read `header` and `enforcement` under both `putObject` and `completeMultipartUpload`. Multipart uploads send the condition at completion. For a `remove` operation, read those fields under `deleteObject`. Unused conditions are `null`.
-
-Header `ifNoneMatchAny` requires an absent key. Header `ifMatchEtag` compares the visible object's ETag with `replace.current.etag` or `remove.etag` in the operation for that key.
+Each of `add`, `replace` and `remove` is `supported`, `requested` or `unsupported` for the condition in the table, or `null` when the restore has no such change. Multipart uploads send the condition at completion. `If-Match` compares the visible object's ETag with `replace.current.etag` or `remove.etag` in the operation for that key.
 
 Before replacement or removal, recovery rereads the visible revision, including properties and any holds the server reports. For these operations, `etagOmissions` lists properties outside the ETag comparison for the selected server. The list is empty for additions alone. On SeaweedFS and RustFS it can include the following properties.
 
@@ -97,5 +97,8 @@ Definitions accept `aws.objectStorage`, `cloudflare.objectStorage` and `digitalo
 - Copy metadata, versions, delete markers and holds. Record new version IDs and refuse a move that would lose history or shorten a hold
 - Compare checksums of the bytes. Equal ETags or sizes cannot establish equal content
 - At cutover, finish or abort multipart uploads and stop writes through former keys and presigned URLs
+- Apps receive no certificate authority with a bucket. Clients refuse a store whose certificate comes from a private authority, unless the image trusts that authority
+- A canceled upload of a large object leaves its parts at the store, billed until a lifecycle rule or `abort_uploads` of the [library](../../crates/storage/object-storage/README.md) removes them
+- SeaweedFS creates no volume on a disk with less than 1 % free. Writes then hang until their time limit or end with `SlowDown`, and no message names the disk
 
 [S3 Object Lock](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lock.html) lets a new version or delete marker hide a held version. App policies must also require conditional writes and deny deletion. [R2 bucket locks](https://developers.cloudflare.com/r2/buckets/bucket-locks/) prevent both changes. Concurrent uploads through the B2 adapter can replace each other.

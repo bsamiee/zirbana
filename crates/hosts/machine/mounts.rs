@@ -1,13 +1,15 @@
-use core::time::Duration;
+use core::{convert::identity, time::Duration};
 use std::path::{Path, PathBuf};
 
-use futures::future::{OptionFuture, join};
+use futures::future::join;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zirbana_terminal::process::ExitStatus;
 
 use crate::commands::{Privilege, shell};
-use crate::facts::storage::{BlockDevice, Filesystem};
-use crate::files::{Content, Placement};
+use crate::facts::storage::{BlockDevice, Filesystem, mount_table};
+use crate::files::Node;
+use crate::units::{Unit, Units};
 use crate::{Machine, MachineError};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -25,27 +27,26 @@ pub enum Format {
 }
 
 impl Format {
-    const fn tools(self) -> (&'static str, &'static str, &'static str) {
-        match self {
-            Self::Ext4 => ("e2fsprogs", "mkfs.ext4", "resize2fs"),
-            Self::Xfs => ("xfsprogs", "mkfs.xfs", "xfs_growfs"),
-        }
-    }
-
     pub async fn install(self, machine: &Machine, within: Duration) -> Result<(), MachineError> {
-        let (package, _, grow) = self.tools();
-        machine.ensure_program(grow, package, within).await
+        let (package, program) = match self {
+            Self::Ext4 => ("e2fsprogs", "resize2fs"),
+            Self::Xfs => ("xfsprogs", "xfs_growfs"),
+        };
+        machine.ensure_program(program, package, within).await
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DirectoryChange<T> {
-    Inspect,
-    Read { name: String },
-    Create { name: String, record: T },
-    Keep { name: String, record: T },
-    PreviewRemoval { name: String },
-    Remove { name: String },
+pub enum Expected {
+    Any,
+    Ordered(Uuid),
+    Recorded(Mount),
+}
+
+struct Device {
+    number: String,
+    format: String,
+    is_linked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +57,8 @@ pub struct Mount {
 }
 
 impl Mount {
+    // --- [SELECTION]
+
     #[must_use]
     pub fn filesystem(device: &BlockDevice, path: &Path, format: Format) -> Option<Self> {
         let uuid = device.uuid.as_deref()?.parse().ok()?;
@@ -69,167 +72,153 @@ impl Mount {
             && (device.mounts.is_empty() || device.mounts.iter().any(|mounted| mounted == path) && device.mounted_at(machine, path).await?))
     }
 
-    pub async fn prepare(machine: &Machine, device: &BlockDevice, path: &Path, format: Format, previous: Option<&Self>, initialize: Option<Uuid>) -> Result<(Self, Filesystem), MachineError> {
+    // --- [PREPARATION]
+
+    pub async fn prepare(machine: &Machine, device: &BlockDevice, path: &Path, format: Format, expected: Expected) -> Result<(Self, Filesystem), MachineError> {
         let refuse = |reason| machine.failed(format!("mount `{}` at `{}`: {reason}", device.path.display(), path.display()), None);
         Self::available(machine, device, path).await?.ok_or_else(|| refuse("the device must be a writable whole disk with no other root mounts"))?;
-        let (_, make, grow) = format.tools();
-        let mount = match (Self::filesystem(device, path, format), previous) {
-            (Some(mount), _) if initialize.is_some_and(|uuid| uuid != mount.uuid) => return Err(refuse("the filesystem UUID differs from the disk order")),
-            (Some(mount), held) if held.is_none_or(|prior| mount == *prior) => mount,
-            (_, Some(_)) => return Err(refuse("the recorded filesystem is missing or has changed")),
-            (None, None)
-                if let Some(uuid) = initialize
-                    && device.filesystem.is_none()
-                    && device.uuid.is_none()
-                    && device.mounts.is_empty() =>
-            {
-                const CREATE: &str = r#"
-                    set -e
-                    exec 9<"$4"
-                    flock 9
-                    number=$(lsblk --raw --noheadings --output MAJ:MIN -- "$4")
-                    test "$number" = "$5"
-                    serial=$(lsblk --nodeps --noheadings --output SERIAL -- "$4")
-                    test "$serial" = "$6"
-                    mounted=$(lsblk --raw --noheadings --output MOUNTPOINTS -- "$4")
-                    test -z "$mounted"
-                    owner=$(blkid -c /dev/null -t "UUID=$7" -o device) || test "$?" = 2
-                    case $owner in
-                        "$4") exit 0;;
-                        "") ;;
-                        *) printf 'filesystem UUID %s belongs to %s\n' "$7" "$owner" >&2; exit 1;;
-                    esac
-                    signatures=$(wipefs --noheadings --output TYPE -- "$4")
-                    test -z "$signatures"
-                    exec "$1" "$2" "$3" -- "$4""#;
-                let (option, value) = match format {
-                    Format::Ext4 => ("-U", uuid.to_string()),
-                    Format::Xfs => ("-m", format!("uuid={uuid}")),
-                };
-                let serial = device.serial.as_deref().unwrap_or_default();
-                let command = shell(CREATE, [Path::new(make), Path::new(option), Path::new(&value), &device.path, Path::new(&device.device_number), Path::new(serial), Path::new(&uuid.to_string())]);
-                machine.exec(command, &[], Privilege::Root).await?;
-                Self { path: path.to_owned(), uuid, format }
+        let is_blank = device.filesystem.is_none() && device.uuid.is_none() && device.mounts.is_empty();
+        let mount = match (Self::filesystem(device, path, format), expected) {
+            (Some(mount), Expected::Any) => mount,
+            (Some(mount), Expected::Ordered(uuid)) if mount.uuid == uuid => mount,
+            (Some(mount), Expected::Recorded(recorded)) if mount == recorded => mount,
+            (None, Expected::Ordered(uuid)) if is_blank => {
+                let mount = Self { path: path.to_owned(), uuid, format };
+                mount.create(machine, device).await?;
+                mount
             }
-            (_, None) => return Err(refuse("the disk needs an existing filesystem of the declared type")),
+            (Some(_), Expected::Ordered(_)) => return Err(refuse("the filesystem UUID differs from the disk order")),
+            (Some(_) | None, Expected::Recorded(_)) => return Err(refuse("the recorded filesystem is missing or has changed")),
+            (None, Expected::Any | Expected::Ordered(_)) => return Err(refuse("the disk needs an existing filesystem of the declared type")),
         };
-        mount.persist(machine, device).await?;
+        mount.attach(machine, device).await?;
         device.mounted_at(machine, path).await?.ok_or_else(|| refuse("the mount points to another device"))?;
-        let source = match format {
-            Format::Ext4 => &device.path,
-            Format::Xfs => path,
+        let grow = match format {
+            Format::Ext4 => shell(r#"exec resize2fs -- "$1""#, [&device.path]),
+            Format::Xfs => shell(r#"exec xfs_growfs -- "$1""#, [path]),
         };
-        machine.exec(shell(r#"exec "$1" -- "$2""#, [Path::new(grow), source]), &[], Privilege::Root).await?;
+        machine.exec(grow, &[], Privilege::Root).await?;
         let mounted = Filesystem::observe(machine, path).await?;
         (!mounted.read_only && mounted.mount == path).ok_or_else(|| refuse("the filesystem is not mounted read-write"))?;
         Ok((mount, mounted))
     }
 
+    async fn create(&self, machine: &Machine, device: &BlockDevice) -> Result<(), MachineError> {
+        let refuse = |reason: &str| machine.failed(format!("create a filesystem on `{}`: {reason}", device.path.display()), None);
+        let creating = async {
+            let reply = machine.run(shell(r#"exec blkid -c /dev/null -t "UUID=$1" -o device"#, [self.uuid.to_string()]), &[], Privilege::Root).await?;
+            match reply.status {
+                ExitStatus::Exited(2) => (),
+                _ => {
+                    let devices = machine.require_success(reply, || format!("find filesystem `{}`", self.uuid))?;
+                    let holder = String::from_utf8_lossy(devices.trim_ascii());
+                    return (Path::new(&*holder) == device.path).ok_or_else(|| refuse(&format!("`{holder}` already has UUID {}", self.uuid)));
+                }
+            }
+            BlockDevice::observe(machine).await?.contains(device).ok_or_else(|| refuse("the device changed"))?;
+            let signatures = machine.exec(shell(r#"exec wipefs --noheadings --output TYPE -- "$1""#, [&device.path]), &[], Privilege::Root).await?;
+            signatures.trim_ascii().is_empty().ok_or_else(|| refuse(&format!("it has signatures of {}", String::from_utf8_lossy(signatures.trim_ascii()))))?;
+            let make = match self.format {
+                Format::Ext4 => r#"exec mkfs.ext4 -U "$1" -- "$2""#,
+                Format::Xfs => r#"exec mkfs.xfs -m uuid="$1" -- "$2""#,
+            };
+            machine.exec(shell(make, [Path::new(&self.uuid.to_string()), &device.path]), &[], Privilege::Root).await.map(drop)
+        };
+        machine.while_locked(&device.path, Privilege::Root, creating, identity).await
+    }
+
+    async fn attach(&self, machine: &Machine, device: &BlockDevice) -> Result<(), MachineError> {
+        let refuse = |reason| machine.failed(format!("mount a filesystem at `{}`: {reason}", self.path.display()), None);
+        let (units, _) = self.units(machine).await?;
+        match self.device_on(machine, device).await? {
+            Device { is_linked: true, .. } => (),
+            Device { number, .. } => drop(machine.exec(["udevadm", "trigger", "--settle", &format!("/sys/dev/block/{number}")], &[], Privilege::Root).await?),
+        }
+        match mount_table(machine).await?.get(&self.path) {
+            Some(mounted) if mounted.fs_type == "autofs" || mounted.majmin == device.device_number => (),
+            Some(_) => return Err(refuse("another filesystem is mounted there")),
+            None => match machine.observe::<()>([self.path.as_path()], Privilege::Root).await?.remove(&self.path) {
+                None => (),
+                Some(Node::Folder) => {
+                    let entry = machine.exec(shell(r#"exec find "$1" -mindepth 1 -maxdepth 1 -print -quit"#, [&self.path]), &[], Privilege::Root).await?;
+                    entry.is_empty().ok_or_else(|| refuse("the folder has contents"))?;
+                }
+                Some(Node::File(_) | Node::Link { .. } | Node::Other) => return Err(refuse("the path is no folder")),
+            },
+        }
+        units.install(machine).await?;
+        units.start(machine).await
+    }
+
+    // --- [BOOT]
+
     pub async fn persists(&self, machine: &Machine, device: &BlockDevice) -> Result<bool, MachineError> {
-        let (units, linked) = self.device_units(machine, device).await?;
-        let [automount, mount] = units.each_ref().map(|(unit, _)| unit.file_name().unwrap_or_default());
-        let local = Path::new("/etc/systemd/system/local-fs.target.wants");
-        let links = [local.join(automount), local.join(mount), Path::new("/etc/systemd/system/docker.service.wants").join(automount)];
-        let (read, enabled) = join(machine.read_all(units.iter().map(|(path, _)| path.as_path()), Privilege::Root), machine.existing(links.iter().map(PathBuf::as_path), Privilege::Root)).await;
-        let (read, enabled) = (read?, enabled?);
-        Ok(linked && units.iter().all(|(unit, config)| read.get(unit) == Some(config)) && enabled.len() == links.len())
+        let (device, units) = join(self.device_on(machine, device), self.units(machine)).await;
+        Ok(device?.is_linked && units?.0.are_installed(machine).await?)
     }
 
     pub async fn release(&self, machine: &Machine) -> Result<(), MachineError> {
-        let units = self.installed(machine).await?;
-        OptionFuture::from((!units.is_empty()).then(async || {
-            unit_command(machine, "stop", &units).await?;
-            unit_command(machine, "disable", &units).await?;
-            machine.place(units.into_iter().map(|path| Placement { path, content: Content::Absent }).collect(), Privilege::Root).await?;
-            machine.exec(["systemctl", "daemon-reload"], &[], Privilege::Root).await?;
-            machine.remove_empty([self.path.as_path()], Privilege::Root).await
-        }))
-        .await
-        .transpose()
-        .map(drop)
+        match self.units(machine).await? {
+            (units, true) => {
+                units.remove(machine).await?;
+                machine.remove_empty([self.path.as_path()], Privilege::Root).await
+            }
+            (_, false) => Ok(()),
+        }
     }
 
     pub async fn disable(&self, machine: &Machine) -> Result<(), MachineError> {
-        let units = self.installed(machine).await?;
-        OptionFuture::from((!units.is_empty()).then(|| unit_command(machine, "disable", &units))).await.transpose().map(drop)
+        match self.units(machine).await? {
+            (units, true) => units.disable(machine).await,
+            (_, false) => Ok(()),
+        }
     }
 
-    async fn device_units(&self, machine: &Machine, device: &BlockDevice) -> Result<([(PathBuf, Vec<u8>); 2], bool), MachineError> {
-        const DEVICE: &str = r#"
-            set -e
-            found=$(blkid -c /dev/null -t "UUID=$1" -o device)
-            test "$found" -ef "$2"
-            test "$(blkid -p -s TYPE -o value -- "$2")" = "$3"
-            test ! "/dev/disk/by-uuid/$1" -ef "$2" || printf linked"#;
-        let expected = self.uuid;
-        let command = shell(DEVICE, [Path::new(&expected.to_string()), &device.path, Path::new(&self.format.to_string())]);
-        let (devices, units) = join(machine.exec(command, &[], Privilege::Root), self.units(machine)).await;
-        let linked = devices.map_err(|source| machine.failed(format!("find the sole device with filesystem UUID {expected} at `{}`", device.path.display()), Some(source.into())))?;
-        Ok((units?, !linked.is_empty()))
-    }
-
-    async fn persist(&self, machine: &Machine, device: &BlockDevice) -> Result<(), MachineError> {
-        const START: &str = r#"
-            set -e
-            test ! -L "$1"
-            mounted=$(findmnt --first-only --noheadings --output UUID --types "$2" --mountpoint "$1") || :
-            case $mounted in
-                "$3") ;;
-                "") findmnt --types autofs --mountpoint "$1" >/dev/null || {
-                    ! findmnt --mountpoint "$1" >/dev/null || exit 1
-                    mkdir -p -- "$1"
-                    test -z "$(find "$1" -mindepth 1 -maxdepth 1 -print -quit)"
-                };;
-                *) exit 1;;
-            esac
-            test "/dev/disk/by-uuid/$3" -ef "$4"
-            shift 4
-            exec systemctl enable --now "$@""#;
-        let (units, linked) = self.device_units(machine, device).await?;
-        OptionFuture::from((!linked).then(async || machine.exec(["udevadm", "trigger", "--settle", &format!("/sys/dev/block/{}", device.device_number)], &[], Privilege::Root).await))
-            .await
-            .transpose()?;
-        let held = machine.read_all(units.iter().map(|(path, _)| path.as_path()), Privilege::Root).await?;
-        let replacement = units
-            .iter()
-            .filter_map(|(unit, config)| match held.get(unit) {
-                None => Some(Ok(Placement { path: unit.clone(), content: Content::File { bytes: config.clone(), mode: 0o644 } })),
-                Some(held) if held == config => None,
-                Some(_) => Some(Err(machine.failed(format!("replace the mount unit `{}`", unit.display()), None))),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        machine.place(replacement, Privilege::Root).await?;
-        let [(automount, _), (mount, _)] = units;
-        let (format, uuid) = (self.format.to_string(), self.uuid.to_string());
-        machine.exec(shell(START, [self.path.as_path(), Path::new(&format), Path::new(&uuid), &device.path, &automount, &mount]), &[], Privilege::Root).await.map(drop)
-    }
-
-    async fn installed(&self, machine: &Machine) -> Result<Vec<PathBuf>, MachineError> {
-        let units = self.units(machine).await?;
-        let held = machine.read_all(units.iter().map(|(path, _)| path.as_path()), Privilege::Root).await?;
-        units
-            .into_iter()
-            .filter_map(|(unit, config)| {
-                let stored = held.get(&unit)?;
-                Some((stored == &config).ok_or_else(|| machine.failed(format!("disable the replaced mount unit `{}`", unit.display()), None)).map(|()| unit))
-            })
-            .collect()
-    }
-
-    async fn units(&self, machine: &Machine) -> Result<[(PathBuf, Vec<u8>); 2], MachineError> {
+    async fn units(&self, machine: &Machine) -> Result<(Units, bool), MachineError> {
         let path = self.path.to_str().filter(|path| self.path.is_absolute() && !path.contains(['\n', '\r'])).ok_or_else(|| machine.malformed("absolute mount path", None))?;
         let name = machine.exec(["systemd-escape", "--path", "--", path], &[], Privilege::User).await?;
         let name = str::from_utf8(&name).map_err(|source| machine.malformed("mount unit name", Some(source.into())))?.trim_ascii();
         let path = path.replace('%', "%%");
-        let automount = format!("[Unit]\nBefore=docker.service\n\n[Automount]\nWhere={path}\n\n[Install]\nWantedBy=local-fs.target docker.service\n");
-        let mount = format!("[Mount]\nWhat=/dev/disk/by-uuid/{}\nWhere={path}\nType={}\nOptions=nofail\n\n[Install]\nWantedBy=local-fs.target\n", self.uuid, self.format);
-        Ok([("automount", automount), ("mount", mount)].map(|(kind, config)| (Path::new("/etc/systemd/system").join(format!("{name}.{kind}")), config.into_bytes())))
+        let units = vec![
+            Unit { name: format!("{name}.automount"), settings: format!("[Unit]\nBefore=docker.service\n\n[Automount]\nWhere={path}\n"), targets: &["local-fs.target", "docker.service"] },
+            Unit {
+                name: format!("{name}.mount"),
+                settings: format!("[Mount]\nWhat=/dev/disk/by-uuid/{}\nWhere={path}\nType={}\nOptions=nofail\n", self.uuid, self.format),
+                targets: &["local-fs.target"],
+            },
+        ];
+        let paths = units.iter().map(Unit::path).collect::<Vec<_>>();
+        let nodes = machine.observe::<[u8; 32]>(paths.iter().map(PathBuf::as_path), Privilege::Root).await?;
+        let foreign = units.iter().find(|unit| nodes.get(&unit.path()).is_some_and(|node| !node.matches(&unit.content())));
+        foreign.map_or(Ok(()), |unit| Err(machine.failed(format!("change `{}`, which holds other settings", unit.path().display()), None)))?;
+        Ok((Units(units), !nodes.is_empty()))
+    }
+
+    // --- [DEVICE]
+
+    async fn device(&self, machine: &Machine) -> Result<Device, MachineError> {
+        const DEVICE: &str = r#"
+            set -e
+            device=$(blkid -c /dev/null -t "UUID=$1" -o device)
+            mountpoint -x -- "$device"
+            blkid -p -s TYPE -o value -- "$device"
+            test ! "/dev/disk/by-uuid/$1" -ef "$device" || echo linked"#;
+        let reply = machine.exec(shell(DEVICE, [self.uuid.to_string()]), &[], Privilege::Root).await;
+        let reply = reply.map_err(|source| machine.failed(format!("find the sole device with filesystem UUID {}", self.uuid), Some(source.into())))?;
+        match str::from_utf8(&reply).map_or_default(|reply| reply.lines().collect::<Vec<_>>()).as_slice() {
+            [number, format, linked @ ..] => Ok(Device { number: (*number).to_owned(), format: (*format).to_owned(), is_linked: !linked.is_empty() }),
+            [] | [_] => Err(machine.malformed("device of a filesystem", None)),
+        }
+    }
+
+    async fn device_on(&self, machine: &Machine, expected: &BlockDevice) -> Result<Device, MachineError> {
+        let device = self.device(machine).await?;
+        (device.number == expected.device_number && device.format == self.format.to_string())
+            .then_some(device)
+            .ok_or_else(|| machine.failed(format!("find filesystem {} at `{}`", self.uuid, expected.path.display()), None))
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [EXPORTS] -------------------------------------------------------------------------
 
-async fn unit_command(machine: &Machine, command: &str, units: &[PathBuf]) -> Result<(), MachineError> {
-    let arguments = ["systemctl", command].map(std::ffi::OsStr::new).into_iter().chain(units.iter().filter_map(|path| path.file_name()));
-    machine.exec(arguments, &[], Privilege::Root).await.map(drop)
-}
+pub use directories::Directories;

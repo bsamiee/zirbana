@@ -1,0 +1,11 @@
+[project]
+name = "geo"
+dynamic = ["version"]
+requires-python = ">=3.14"
+
+[tool.hatch.version]
+path = "src/geo/__init__.py"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

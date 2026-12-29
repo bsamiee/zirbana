@@ -11,7 +11,7 @@ use tokio::process::Command;
 use zirbana::errors::Subject;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::DeploymentError;
-use zirbana_deployment::record::Instance;
+use zirbana_deployment::state::record::Instance;
 use zirbana_jobs::postgres::OutboxRelay;
 use zirbana_jobs::postgres::schema::{Definition, Schema, StoredQueue};
 use zirbana_jobs::{InitialPosition, JobsError, NewJob, Outcome, Postgres, Worker, WorkerConfig};
@@ -19,14 +19,14 @@ use zirbana_jobs_tests::work;
 use zirbana_placement::catalog::Generated;
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_postgres::schema::installation::{SchemaChange, reconcile};
-use zirbana_postgres::{Endpoints, PostgresError};
+use zirbana_postgres::{PostgresError, installation::LOCK_TIMEOUT};
+use zirbana_postgres_tests::{login, options, sqlstate, until};
 
-use super::server::{login, options, sqlstate, until};
 use crate::support::ENGINE;
 use crate::support::endpoint::docker_host;
 #[cfg(target_os = "linux")]
 use crate::support::machine::{Machine, app, unrouted};
-use crate::support::services::{LocalServices, credential, deployment_failure, endpoints, shared};
+use crate::support::services::{LocalServices, credential, deployment_failure, postgres, shared};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -48,11 +48,15 @@ struct Database {
 
 impl Database {
     fn open(held: &Instance, name: &str) -> Result<Self, Box<dyn Error>> {
-        let address = endpoints(held)?;
+        let server = postgres(held)?;
         let role = engine_role(name, EngineRole::Mover);
-        let mover = Endpoints { administrator: &role, superuser: false, password: credential(held, &role, Generated::Password)?, ..address };
+        let mover = zirbana_postgres::Connection { user: &role, password: credential(held, &role, Generated::Password)?, database: name, ..server.administrator };
         let pool = |login| PgPoolOptions::new().max_connections(2).connect_lazy_with(login);
-        Ok(Self { app: pool(options(address.server, name, credential(held, name, Generated::Password)?, name)), admin: pool(address.options(name)?), mover: mover.options(name)? })
+        Ok(Self {
+            app: pool(options(server.administrator.port, name, credential(held, name, Generated::Password)?, name)),
+            admin: pool(server.options(name)?),
+            mover: mover.maintenance_options(LOCK_TIMEOUT)?,
+        })
     }
 
     async fn send(&self, queue: &str, number: i32) -> Result<(), JobsError> { Schema::default().send(&self.app, queue, &NewJob::new(&number)?).await.map(drop) }
@@ -94,9 +98,9 @@ impl Database {
 async fn handled(worker: &Worker, count: usize) -> Result<Vec<i32>, Box<dyn Error>> {
     let mut numbers = Vec::new();
     while numbers.len() < count {
-        let envelope = work(worker).await?;
-        numbers.push(envelope.decode()?);
-        worker.complete(envelope.lease.completion(Outcome::Completed)).await?;
+        let delivery = work(worker).await?;
+        numbers.push(delivery.envelope().decode()?);
+        delivery.complete(Outcome::Completed).await?;
     }
     Ok(numbers)
 }
@@ -110,7 +114,7 @@ async fn administered(server: &mut PgConnection, statements: &[&'static str]) ->
 
 fn uploads() -> Value { json!({"name": UPLOADS, "retention": "3d"}) }
 
-fn postgres() -> Value { json!({"postgres": {}}) }
+fn database_request() -> Value { json!({"postgres": {}}) }
 
 // --- [HOMES]
 
@@ -142,7 +146,7 @@ impl Backend {
         let before = self.homes().await?;
         let refusal = deployment_failure(place(&self.case, Some(receiver)).await);
         let named = match &refusal {
-            Some(DeploymentError::At { source: deref!(DeploymentError::Unsupported { reason, .. }), .. }) =>
+            Some(DeploymentError::At { source: deref!(DeploymentError::Shared(deref!(DeploymentError::Unsupported { reason, .. }))), .. }) =>
                 ["api_db", "media_db", "media_spare", "archive_db"].into_iter().filter(|home| reason.contains(home)).collect::<Vec<_>>(),
             _ => Vec::new(),
         };
@@ -155,9 +159,9 @@ impl Backend {
 async fn place(case: &LocalServices, receiver: Option<(&str, &str)>) -> Result<(), Box<dyn Error>> {
     let inbox = |app| receiver.filter(|(selected, _)| *selected == app).map(|(_, key)| ("inbox", json!({"receive": {"queue": uploads(), "database": key}})));
     let apps = json!({
-        "api": Value::from_iter(once(("db", postgres())).chain(receiver.map(|_| (UPLOADS, json!({"queue": uploads()}))))),
-        "media": Value::from_iter([("db", postgres()), ("spare", postgres())].into_iter().chain(inbox("media"))),
-        "archive": Value::from_iter(once(("db", postgres())).chain(inbox("archive")))
+        "api": Value::from_iter(once(("db", database_request())).chain(receiver.map(|_| (UPLOADS, json!({"queue": uploads()}))))),
+        "media": Value::from_iter([("db", database_request()), ("spare", database_request())].into_iter().chain(inbox("media"))),
+        "archive": Value::from_iter(once(("db", database_request())).chain(inbox("archive")))
     });
     case.apply(apps, shared(ResourceKind::Postgres, &[])).await
 }
@@ -193,7 +197,7 @@ async fn a_queue_moves_once_no_home_holds_its_work_and_each_send_is_handled_once
     let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let backend = Backend { case, api: Database::open(&held, "api_db")?, media: Database::open(&held, "media_db")?, archive: Database::open(&held, "archive_db")? };
     let Backend { api, media, archive, .. } = &backend;
-    let mut server = PgConnection::connect_with(&endpoints(&held)?.options("postgres")?).await?;
+    let mut server = PgConnection::connect_with(&postgres(&held)?.options("postgres")?).await?;
 
     api.send(UPLOADS, 1).await?;
     backend.refused(SPARE, &["api_db"]).await?;
@@ -215,9 +219,9 @@ async fn a_queue_moves_once_no_home_holds_its_work_and_each_send_is_handled_once
     api.relay(media, UPLOADS).await?;
     let worker = media.worker(UPLOADS);
     let running = work(&worker).await?;
-    assert_eq!(running.decode::<i32>()?, 3, "the restored source sends 1 and 2 again, and their receipts drop them");
+    assert_eq!(running.envelope().decode::<i32>()?, 3, "the restored source sends 1 and 2 again, and their receipts drop them");
     backend.refused(ARCHIVE, &["media_db"]).await?;
-    worker.complete(running.lease.completion(Outcome::Completed)).await?;
+    running.complete(Outcome::Completed).await?;
     drop(worker);
     backend.refused(ARCHIVE, &["media_db"]).await?;
     place(&backend.case, None).await?;
@@ -226,7 +230,7 @@ async fn a_queue_moves_once_no_home_holds_its_work_and_each_send_is_handled_once
     administered(&mut server, &["ALTER DATABASE media_db ALLOW_CONNECTIONS false"]).await?;
     let unread = deployment_failure(place(&backend.case, Some(ARCHIVE)).await);
     administered(&mut server, &["ALTER DATABASE media_db ALLOW_CONNECTIONS true"]).await?;
-    assert_matches!(&unread, Some(DeploymentError::At { source: deref!(DeploymentError::Postgres(PostgresError::Session { database, .. })), .. }) if database == "media_db");
+    assert_matches!(&unread, Some(DeploymentError::At { source: deref!(DeploymentError::Shared(deref!(DeploymentError::Postgres(PostgresError::Session { database, .. })))), .. }) if database == "media_db");
     assert_eq!(backend.homes().await?, drained, "uploads after a move past a home that cannot be read");
 
     place(&backend.case, Some(ARCHIVE)).await?;
@@ -246,12 +250,12 @@ async fn an_app_whose_queue_is_withdrawn_keeps_its_access_until_the_last_job_is_
     let case = LocalServices::new("host-withdrawal").await?;
     let events = || json!({"stream": {"retention": "5d"}});
     let serving = json!({
-        "api": {"db": postgres(), "events": events(), "jobs": {"queue": {"retention": "3d"}}, "uploads": {"queue": uploads()}},
-        "media": {"db": postgres(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}}
+        "api": {"db": database_request(), "events": events(), "jobs": {"queue": {"retention": "3d"}}, "uploads": {"queue": uploads()}},
+        "media": {"db": database_request(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}}
     });
     case.apply(serving, shared(ResourceKind::Postgres, &[])).await?;
     let apps = |draft: Option<Value>| {
-        let kept = [("api", json!({"db": postgres(), "events": events()})), ("media", json!({"db": postgres()}))];
+        let kept = [("api", json!({"db": database_request(), "events": events()})), ("media", json!({"db": database_request()}))];
         Value::from_iter(kept.into_iter().chain(draft.map(|resources| ("draft", resources))))
     };
     let withdraw = || case.apply(apps(None), shared(ResourceKind::Postgres, &[]));
@@ -275,15 +279,15 @@ async fn an_app_whose_queue_is_withdrawn_keeps_its_access_until_the_last_job_is_
         assert_eq!(access, [["JB006", "JB005"], ["JB006", "00000"], ["JB006", "00000"]], "sending and leasing after {deployment}, with an upload still at api_db");
         assert_eq!(relays().await?, limits, "sessions each relay may open after {deployment}, with an upload still to carry");
     }
-    publisher.complete(running.lease.completion(Outcome::Completed)).await?;
+    running.complete(Outcome::Completed).await?;
     api.send(EVENTS, 1).await?;
     api.relay(&media, UPLOADS).await?;
     let receiver = media.worker(UPLOADS);
     let late = work(&receiver).await?;
-    assert_eq!(late.decode::<i32>()?, 1, "the upload that reached its home after the withdrawal");
+    assert_eq!(late.envelope().decode::<i32>()?, 1, "the upload that reached its home after the withdrawal");
 
     withdraw().await?;
-    receiver.complete(late.lease.completion(Outcome::Completed)).await?;
+    late.complete(Outcome::Completed).await?;
     assert_eq!(handled(&publisher, 1).await?, [2], "the job that waited through three deployments");
     drop((receiver, publisher));
 
@@ -300,8 +304,8 @@ async fn an_app_whose_queue_is_withdrawn_keeps_its_access_until_the_last_job_is_
 #[tokio::test]
 async fn a_withdrawn_sender_loses_its_relay_login_after_the_last_route_drains() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("outbox-withdrawal").await?;
-    let api = app("api", &json!({"db": postgres(), "uploads": {"queue": uploads()}}), &json!({"serve": unrouted("api")}));
-    let media = app("media", &json!({"db": postgres(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}}), &json!({"serve": unrouted("media")}));
+    let api = app("api", &json!({"db": database_request(), "uploads": {"queue": uploads()}}), &json!({"serve": unrouted("api")}));
+    let media = app("media", &json!({"db": database_request(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}}), &json!({"serve": unrouted("media")}));
     let environment = |apps: &[&str]| json!({"instances": [{"id": "instance:rows", "service": "postgres", "serves": apps}]});
     machine.define(&json!([api, media]), &environment(&["app:api", "app:media"]))?;
     machine.converge().await?;
@@ -321,8 +325,8 @@ async fn a_withdrawn_sender_loses_its_relay_login_after_the_last_route_drains() 
 #[tokio::test]
 async fn a_recorded_database_that_was_dropped_by_hand_is_named_by_the_next_command_that_relays() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-dropped").await?;
-    let media = json!({"db": postgres(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}});
-    let (whole, left) = (json!({"api": {"db": postgres(), "uploads": {"queue": uploads()}}, "media": media}), json!({"media": media}));
+    let media = json!({"db": database_request(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}});
+    let (whole, left) = (json!({"api": {"db": database_request(), "uploads": {"queue": uploads()}}, "media": media}), json!({"media": media}));
     for resources in [&whole, &left] {
         case.apply(resources.clone(), shared(ResourceKind::Postgres, &[])).await?;
     }
@@ -341,8 +345,7 @@ async fn a_recorded_database_that_was_dropped_by_hand_is_named_by_the_next_comma
     };
     let before = relayed().await?;
     let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
-    let address = endpoints(&held)?;
-    sqlx::raw_sql("DROP DATABASE api_db WITH (FORCE)").execute(&mut login(address.server, "postgres", address.password, "postgres").await?).await?;
+    sqlx::raw_sql("DROP DATABASE api_db WITH (FORCE)").execute(&mut PgConnection::connect_with(&postgres(&held)?.options("postgres")?).await?).await?;
     let after = relayed().await?;
     assert_eq!([&before, &after].map(|told| [told.contains("api_db"), told.contains("media_db")]), [[false; 2], [true, false]], "{before}\n{after}");
     Ok(())
@@ -351,14 +354,14 @@ async fn a_recorded_database_that_was_dropped_by_hand_is_named_by_the_next_comma
 #[tokio::test]
 async fn a_server_that_leaves_with_its_queue_runs_until_it_has_the_uploads_sent_to_it() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-awaited").await?;
-    let receiving = json!({"db": postgres(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}});
-    case.apply(json!({"api": {"db": postgres(), "uploads": {"queue": uploads()}}, "media": receiving}), json!({})).await?;
+    let receiving = json!({"db": database_request(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}});
+    case.apply(json!({"api": {"db": database_request(), "uploads": {"queue": uploads()}}, "media": receiving}), json!({})).await?;
     let held = case.recorded().await?;
     let on = |database: &str| held.iter().find(|(_, server)| server.shares.contains_key(database)).ok_or("a server without a record");
     let ((_, sender), (name, home)) = (on("api_db")?, on("media_db")?);
     let (api, media, unit) = (Database::open(sender, "api_db")?, Database::open(home, "media_db")?, case.project.container_name(name));
     let left = async || -> Result<bool, Box<dyn Error>> {
-        case.apply(json!({"api": {"db": postgres()}}), json!({})).await?;
+        case.apply(json!({"api": {"db": database_request()}}), json!({})).await?;
         Ok(case.docker.container(&unit).await?.is_some())
     };
     api.send(UPLOADS, 1).await?;
@@ -373,8 +376,8 @@ async fn a_server_that_leaves_with_its_queue_runs_until_it_has_the_uploads_sent_
 async fn a_home_on_another_server_keeps_room_for_the_relay_of_a_sender_that_was_withdrawn() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-servers").await?;
     let apps = |sends: bool| {
-        let api = once(("db", postgres())).chain(sends.then(|| (UPLOADS, json!({"queue": uploads()}))));
-        json!({"api": Value::from_iter(api), "media": {"db": postgres(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}}})
+        let api = once(("db", database_request())).chain(sends.then(|| (UPLOADS, json!({"queue": uploads()}))));
+        json!({"api": Value::from_iter(api), "media": {"db": database_request(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}}})
     };
     case.apply(apps(true), json!({})).await?;
     let held = case.recorded().await?;
@@ -400,7 +403,7 @@ async fn an_upgrade_refused_at_a_grant_leaves_the_former_definition_serving_and_
     deploy().await?;
     let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
     let inbox = Database::open(&held, INBOX)?;
-    let mut producer = login(endpoints(&held)?.server, PRODUCER, credential(&held, PRODUCER, Generated::Password)?, INBOX).await?;
+    let mut producer = login(postgres(&held)?.administrator.port, PRODUCER, credential(&held, PRODUCER, Generated::Password)?, INBOX).await?;
 
     let current = Schema::default().definition();
     let former = Definition { declaration: format!("{}{FORMER}", current.declaration), ..current };
@@ -418,7 +421,7 @@ async fn an_upgrade_refused_at_a_grant_leaves_the_former_definition_serving_and_
     let refusal = deployment_failure(deploy().await);
     assert_matches!(
         &refusal,
-        Some(DeploymentError::At { source: deref!(DeploymentError::Queues { database, source: JobsError::Store { cause, .. } }), .. })
+        Some(DeploymentError::At { source: deref!(DeploymentError::Shared(deref!(DeploymentError::Queues { database, source: JobsError::Store { cause, .. } }))), .. })
             if database == INBOX && cause.as_database_error().and_then(sqlx::error::DatabaseError::code).as_deref() == Some("P0001")
     );
     let recovered = async |statement: &'static str| sqlstate(sqlx::query(statement).execute(&inbox.app).await);
@@ -428,7 +431,7 @@ async fn an_upgrade_refused_at_a_grant_leaves_the_former_definition_serving_and_
     sqlx::raw_sql("DROP EVENT TRIGGER refusing").execute(&inbox.admin).await?;
     deploy().await?;
     assert_eq!(schema.send(&mut producer, UPLOADS, &waiting).await?, sent, "a repeated send after the upgrade");
-    worker.complete(running.lease.completion(Outcome::Completed)).await?;
+    running.complete(Outcome::Completed).await?;
     assert_eq!(handled(&worker, 1).await?, [2], "the job that waited through the upgrade");
     assert_eq!(recovered(RECOVER_BY_REQUEST).await?, None, "a function of the new definition by the worker");
     assert_eq!(sqlstate(sqlx::query(RECOVER_BY_REQUEST).execute(&mut producer).await)?.as_deref(), Some("42501"), "that function by the producer");

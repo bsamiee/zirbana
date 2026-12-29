@@ -91,6 +91,13 @@ fn mutate(objects: &mut Objects, call: &Call, path: &[&str], place: &str) -> Res
             Ok(json!({ "id": id, "status": "pending" }))
         }
         ("POST", [owner @ .., "setLabels"]) => edited(objects, &owner.join("/"), &json!({ "labels": at(&call.body, "/labels") })),
+        ("POST", [server @ .., "setDiskAutoDelete"]) => {
+            let server = server.join("/");
+            let mut disks = at(objects.resources.get(&server).ok_or(StatusCode::NOT_FOUND)?, "/disks").clone();
+            let disk = disks.as_array_mut().into_iter().flatten().find(|disk| call.parameter("deviceName") == disk["deviceName"].as_str()).ok_or(StatusCode::BAD_REQUEST)?;
+            *disk = merged(disk.take(), &json!({ "autoDelete": call.parameter("autoDelete") == Some("true") }));
+            edited(objects, &server, &json!({ "disks": disks }))
+        }
         ("POST", [disk @ .., "resize"]) => edited(objects, &disk.join("/"), &json!({ "sizeGb": at(&call.body, "/sizeGb") })),
         ("POST", [owner @ .., "addPeering" | "removePeering"]) => {
             let (owner, added, name) = (owner.join("/"), at(&call.body, "/networkPeering"), at(&call.body, "/name"));
@@ -144,6 +151,12 @@ fn mutate(objects: &mut Objects, call: &Call, path: &[&str], place: &str) -> Res
             let next = json!({ "fingerprint": format!("{:08}", objects.next_id()) });
             *interface = merged(merged(merged(interface.take(), &call.body), &left), &next);
             edited(objects, &owner, &json!({ "networkInterfaces": interfaces }))
+        }
+        ("PATCH", [.., "managedZones", _]) => {
+            objects.edit(place, &call.body).ok_or(StatusCode::NOT_FOUND)?;
+            let id = objects.next_id().to_string();
+            objects.insert(format!("{place}/operations/{id}"), json!({ "id": id, "status": "done" }));
+            Ok(json!({ "id": id, "status": "pending" }))
         }
         ("PATCH", _) => edited(objects, place, &call.body),
         ("DELETE", ["v1", "projects", project, "instances", name]) if call.parameter("enableFinalBackup") == Some("true") => {

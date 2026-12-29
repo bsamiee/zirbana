@@ -20,14 +20,14 @@ use crate::{DeploymentError, inspection};
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Inspect {
-    #[arg(help = "The named environment")]
+    #[arg(help = "The environment, such as production or local")]
     pub environment: Name,
 }
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Revisions {
-    #[arg(help = "The named environment")]
+    #[arg(help = "The environment, such as production or local")]
     pub environment: Name,
     #[arg(long, help = "Maximum number of revisions to return")]
     pub limit: Option<NonZero<usize>>,
@@ -49,9 +49,14 @@ pub struct Settle {
     pub environment: Name,
     #[arg(help = "The open request, as `state inspect` lists it")]
     pub request: Uuid,
-    #[arg(long, value_name = "OBJECT", help = "The native ID of the object the request made")]
+    #[arg(long, value_name = "OBJECT", help = "The native ID of the object the request made. It is recorded once its supplier shows it")]
     pub id: Option<String>,
-    #[arg(long, conflicts_with = "id", required_unless_present = "id", help = "Record that the request made nothing, so the next apply orders again")]
+    #[arg(
+        long,
+        conflicts_with = "id",
+        required_unless_present = "id",
+        help = "Close a request that made nothing, so the next apply orders again. Its supplier or machine is asked first, and nothing changes where it shows the object or cannot be asked"
+    )]
     #[serde(default)]
     pub absent: bool,
 }
@@ -68,7 +73,7 @@ pub struct Adopt {
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Unlock {
-    #[arg(help = "The named environment. A local environment ends the claims of stopped commands itself")]
+    #[arg(help = "The environment, such as production or local. A local one ends the claims of stopped commands itself")]
     pub environment: Name,
     #[arg(value_name = "ADDRESS", help = "End claims found on the first read that overlap these addresses, such as `app:shop`. Omit for the whole environment")]
     #[serde(default)]

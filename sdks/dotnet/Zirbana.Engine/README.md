@@ -1,6 +1,6 @@
 # [ZIRBANA_ENGINE]
 
-`Zirbana.Engine` handles the jobs of a [Zirbana](https://github.com/bsamiee/zirbana) backend in .NET, gives tests a real PostgreSQL database and runs `zirbana` commands from a program. Zirbana runs a company's apps and their services from one definition, on a laptop and on Linux machines.
+`Zirbana.Engine` handles the jobs of a [Zirbana](https://github.com/bsamiee/zirbana) backend in .NET, gives tests the real services of an app and runs `zirbana` commands from a program. Zirbana runs a company's apps and their services from one definition, on a laptop and on Linux machines.
 
 Download the [installation bundle](https://github.com/bsamiee/zirbana/blob/main/README.md#01-start). Add `<add key="local" value="vendor/zirbana" />` to `packageSources` in the repository's `NuGet.Config` and keep the packages in that repository. Replace `Mail` with the project folder.
 
@@ -57,14 +57,19 @@ Jobs run at least once, and attempts of one job can overlap. For a single delive
 - Resolve pending effects with the supplier before `queue discard` deletes their keys and receipts
 - Seeking a stream back replaces delivery history and can repeat effects
 - State a `Timeout`. Without one, a handler that hangs keeps its job and slot forever
+- `Slots` counts handlers. Requests that one handler makes at once share its slot, so limit them yourself
+- `job.Enqueued` is the time the job arrived, also on a later attempt. Compare it with an age limit to skip stale jobs
 - Pass `cancelled` on. Handlers that ignore it run on beside the next attempt
 - When the host signals `stopping`, handlers have `GracePeriod` to finish, 8 seconds by default. Unfinished jobs can run again
+- The drain itself signals `cancelled` only once that time is over
+- For a longer wait use `SleepAsync` or `WaitAsync`, which suspend the job and let the worker go
+- What a handler records and returns within `GracePeriod` after its `Timeout` still counts
 - `WorkAsync` and `SubscribeAsync` wait for handlers that ignore cancellation, even after the grace period
 - Allow `GracePeriod` plus one lease in `HostOptions.ShutdownTimeout` for settlement. The default grace and lease can need 38 seconds
 - `WorkAsync` throws after handler cleanup if the engine exits unexpectedly. Restart depends on the host and container settings
 - Set `Failed` to call your logger for a failed attempt. The worker ends if `Failed` throws
 - Add the `ActivitySource` named `Zirbana` to OpenTelemetry for one span per attempt
-- With an object schema in `message`, `Job<ReceiptsMessage>.Payload` has the generated type. Without a schema it is a `JsonElement`
+- With a schema in `message`, `Job<ReceiptsMessage>.Payload` has the generated type, and a payload that does not match it fails before your handler runs. Without a schema it is a `JsonElement`
 - `Json` states how payloads, signals and results of steps are read. Trimmed apps set the options of their `JsonSerializerContext`
 - `Schedules` sends jobs at the times of a cron expression, as in `Schedules = [new("0 4 * * * [Europe/Vienna]", "digest")]`
 
@@ -99,6 +104,7 @@ await engine.WorkAsync(Resources.Receipts.Read(), async (job, cancelled) =>
 - Decoding errors fail the step even when the handler catches the exception
 - Calls of the same kind and name count within their enclosing step. Replaying a recorded parent skips its children
 - Unfinished parents must read their recorded children again before finishing
+- Handlers that branch on the time or another reading can take another branch on a retry. Record the reading in a step
 - When `SleepAsync` or `WaitAsync` suspends the job, let `OperationCanceledException` pass. A recorded timeout raises `TimeoutException`
 - When you catch the exception of a failed step, return `Outcome.Failed` or `Outcome.Retry`, as the attempt can no longer complete
 
@@ -151,31 +157,74 @@ await engine.SubscribeAsync(
 
 ## [02]-[TEST]
 
-`FixtureAsync` creates a PostgreSQL database for one scope and deletes it at the end of the scope. The test project references the app and this package, and the app references `Zirbana`.
+`FixtureAsync` leases the services of an app for one scope. Each lease has data and logins of its own, which go when the scope ends. The test project references the app and this package, and the app references `Zirbana`. Read a connection by its resource:
 
 ```csharp
 using Npgsql;
 using Zirbana;
 using Zirbana.ShopApp;
 
-await using Fixture db = await new Engine().FixtureAsync(Resources.Db);
-await using NpgsqlDataSource source = NpgsqlDataSource.Create(db.Connection.PoolConnectionString);
-await using NpgsqlCommand command = source.CreateCommand("SELECT count(*) FROM orders");
-Console.WriteLine(await command.ExecuteScalarAsync());
+await using Fixture shop = await new Engine().FixtureAsync([Resources.Db, Resources.Receipts]);
+await using NpgsqlConnection connection = new((string)shop[Resources.Db].PoolConnectionString);
+await connection.OpenAsync();
+await using NpgsqlTransaction transaction = await connection.BeginTransactionAsync();
+await using NpgsqlCommand order = new("INSERT INTO orders (id) VALUES ('a')", connection, transaction);
+await order.ExecuteNonQueryAsync();
+await shop[Resources.Receipts].SendAsync(connection, new { order = "a" });
+await transaction.CommitAsync();
 ```
 
-This database has the tables, extensions and settings of `Resources.Db`. [Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) lists what a fixture contains and what it cannot test.
+Tests run at once, in one process and in many. They share servers and see their own data alone. Pass the token of the test, such as `TestContext.Current.CancellationToken` of xUnit, and its timeout ends the wait too. Declare clients after the fixture, so they close before their services go. On a new computer, the first fixture starts Docker and downloads the images of its servers, which can take minutes.
 
-- Fixtures hold no rows and no queue. Test jobs and other services under `zirbana exec app:shop -- <command>`
-- `dedicated: true` starts a server for one fixture, to count connections or change logins
-- `Variables` holds the connection under the names the app reads. Pass it to `AddInMemoryCollection` or a child process to test the whole app
-- `FixtureAsync` throws `FixtureException` on refusal. Read the JSON-RPC code from `Code` and any error data from `Detail` (`JsonElement?`)
+One fixture for all tests of a class is an `IAsyncLifetime` of xUnit, which the class takes as `IClassFixture<Shop>`:
+
+```csharp
+public sealed class Shop : IAsyncLifetime
+{
+    public Fixture Services { get; private set; } = null!;
+
+    public async ValueTask InitializeAsync() => Services = await new Engine().FixtureAsync([Resources.Db, Resources.Receipts]);
+
+    public ValueTask DisposeAsync() => Services.DisposeAsync();
+}
+```
+
+`Variables` has the environment variables that the app reads those resources from. Pass them to an app that runs in the test process and reads `Resources.Load(name => builder.Configuration[name])`:
+
+```csharp
+await using WebApplicationFactory<Program> app = new WebApplicationFactory<Program>().WithWebHostBuilder(host =>
+{
+    foreach ((string name, string value) in shop.Variables) host.UseSetting(name, value);
+});
+```
+
+Lease the app itself to run all its processes, with everything they use. A test can end any of them, for example a worker in the middle of a step.
+
+```csharp
+await using Fixture api = await engine.FixtureAsync(Resources.App, cancellationToken);
+using HttpClient client = new() { BaseAddress = new(api[Processes.Web].Url) };
+await api.CrashAsync(Processes.Worker);
+```
+
+`OwnFixtureAsync` starts servers for one fixture, which can go away and come back. `StopAsync`, `CrashAsync` and `StartAsync` keep address, logins and data. In a fixture of more than one resource, pass the one to act on.
+
+```csharp
+await using OwnFixture db = await engine.OwnFixtureAsync([Resources.Db], cancellationToken);
+await db.CrashAsync();
+await db.StartAsync();
+```
+
+- `Resources.Receipts.Queue` sends and receives, whichever side the app has. Lease and read it in place of `Resources.Receipts` to send to a handler or work off what the app sent
+- `DisposeAsync` writes a release that failed to standard error, so the failure of the test stays the one you see. `ReleaseAsync` throws it
+- `FixtureException` names what the engine refused, with its code in `Code` and the path of an invalid field in `Detail`
 - For malformed connection values, inspect `ResourceException.Faults`
 - Tests find the project once `zirbana generate` ran there. Tests outside of it set `Directory` of the `Engine`
+- `Environment` of the `Engine` sets variables for a leased app, which otherwise has those of your first fixture
+- [Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) says what a fixture contains and what it cannot test
 
 ## [03]-[COMMANDS]
 
-`Engine.InvokeAsync` takes typed operation arguments and returns a result or a failure with any partial result. Project commands search upward from `Directory` for the nearest definition. This example starts a deployment and follows its run.
+`Engine.InvokeAsync` takes typed operation arguments and returns a result or a failure with any partial result. Project commands search upward from `Directory` for the nearest definition. To use a [compiled definition](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#011-compiled_definitions) in its place, pass `definition:` with the result of `Requests.Config`. This example starts a deployment and follows its run.
 
 ```csharp
 using Zirbana;
@@ -209,10 +258,11 @@ Passing an already cancelled token throws `OperationCanceledException` before la
 
 Read `ExitStatus` and `Diagnostics` from the `OperationException`. When `error.Follow is { } follow`, reconnect with `await engine.InvokeAsync(Requests.RunFollow, follow)`. Follow, resume and cancel preserve the original run and cursor before the first event. For `Requests.Apply`, pass `IProgress<Progress>` so the SDK can learn the run ID before the receipt arrives. Repeating the deployment can start another run.
 
-Live progress can extend beyond the report page. An unreadable event, a gap or a change of run stops progress. The SDK advances `Follow.After` when `Report` returns for a `ProgressRunEvent`. With `Progress<T>`, callbacks can still be pending. Set `After` to the last sequence you processed without a gap, even when `Follow.After` is higher.
+Live progress can extend beyond the report page. Events this version cannot read are passed over. Behind a gap in the run sequence, later events still arrive, and `Follow.After` stays before the gap. The SDK advances `Follow.After` when `Report` returns for a `ProgressRunEvent`. With `Progress<T>`, callbacks can still be pending. Set `After` to the last sequence you processed without a gap, even when `Follow.After` is higher.
 
 - For `Exec`, `Connect` and `Logs`, inspect `Result.ExitCode`, `Result.Signal` and `Result.Interruption` even on a completed call
-- While `Requests.Up` follows local edits, read `ProgressSession.Value` for the current processes and ports
+- While `Requests.Up` follows local edits, read `ProgressCurrent.Current` for each process with its ports
+- `ProgressSettled` says that all processes run from your latest edit, or failed on it
 - `RunAsync` returns [command](https://github.com/bsamiee/zirbana/blob/main/cli/README.md) output and exit status
 - `Command` returns a `ProcessStartInfo` for `Process.Start`, for `logs --follow` and commands that need a terminal
 

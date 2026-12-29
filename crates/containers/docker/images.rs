@@ -1,8 +1,8 @@
-use core::num::NonZero;
-use std::io;
+use core::{future::ready, num::NonZero};
+use std::{collections::HashMap, io};
 
 use backon::{ExponentialBuilder, Retryable};
-use bollard::models::{ImageConfig, ImageInspect, ImageSummary};
+use bollard::models::{CreateImageInfo, ImageConfig, ImageInspect, ImageSummary};
 use bollard::query_parameters::{CreateImageOptions, ExportImageOptions, ImportImageOptions, InspectImageOptions, ListImagesOptions, RemoveImageOptions, TagImageOptions};
 use bollard::{auth::DockerCredentials, errors::Error};
 use futures::{StreamExt, TryStreamExt, future, stream};
@@ -24,7 +24,9 @@ use {
 };
 
 use crate::client::Docker;
+use crate::containers::output::Stream;
 use crate::errors::{DockerError, allow_missing, combine_failures};
+use crate::progress::{Event, Reporter, Step};
 use crate::projects::filters;
 #[cfg(feature = "ssh")]
 use crate::{client::Host, errors::ConnectionError};
@@ -68,9 +70,71 @@ impl Image {
 
     #[must_use]
     pub fn portable(&self) -> String { self.digests.first().cloned().unwrap_or_else(|| self.id.to_string()) }
+}
 
-    #[must_use]
-    pub fn reference(&self) -> PinnedImage { PinnedImage { reference: self.id.to_string(), digest: self.id.clone(), credential: None } }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::EnumString)]
+enum LayerStatus {
+    #[strum(serialize = "Pulling fs layer")]
+    Waiting,
+    Downloading,
+    #[strum(serialize = "Download complete")]
+    Downloaded,
+    #[strum(serialize = "Already exists")]
+    Existing,
+    Extracting,
+    #[strum(serialize = "Pull complete")]
+    Extracted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateLimit {
+    Wait,
+    Refuse,
+}
+
+impl RateLimit {
+    fn repeats(self, refusal: &Error) -> usize {
+        const CUT: &str = "connection reset by peer";
+        let (Error::DockerResponseServerError { message, .. } | Error::DockerStreamError { error: message }) = refusal else { return 0 };
+        let cause = message.rsplit(": ").next().unwrap_or(message);
+        match (cause.split(' ').next().and_then(|code| code.parse::<u16>().ok()), self) {
+            (Some(429), Self::Wait) => 6,
+            (Some(500 | 502..=504), _) => 3,
+            _ if cause == CUT => 3,
+            _ => 0,
+        }
+    }
+}
+
+struct Pull<'pull> {
+    image: &'pull Step,
+    reporter: &'pull Reporter,
+    layers: HashMap<String, LayerStatus>,
+}
+
+impl Pull<'_> {
+    fn record(&mut self, CreateImageInfo { id, status, progress_detail, .. }: CreateImageInfo) {
+        let Some(text) = status.filter(|text| !text.is_empty()) else { return };
+        let Some((id, status)) = id.zip(text.parse::<LayerStatus>().ok()) else {
+            return self.reporter.report(self.image, Event::Output { stream: Stream::Stdout, text });
+        };
+        let earlier = self.layers.get(&id).copied();
+        if earlier > Some(status) {
+            return;
+        }
+        let (layer, extraction) = (self.image.part(&id, &id), format!("extracting {id}"));
+        let extraction = self.image.part(&extraction, &extraction);
+        let progress = match status {
+            LayerStatus::Waiting => Some((layer, Event::Started)),
+            LayerStatus::Downloading => progress_detail.map(|detail| (layer, Event::advanced(detail.current.unwrap_or_default(), detail.total.unwrap_or_default()))),
+            LayerStatus::Downloaded => Some((layer, Event::Completed { cached: false })),
+            LayerStatus::Existing => Some((layer, Event::Completed { cached: true })),
+            LayerStatus::Extracting => Some((extraction, Event::Started)),
+            LayerStatus::Extracted => (earlier == Some(LayerStatus::Extracting)).then_some((extraction, Event::Completed { cached: false })),
+        };
+        progress.into_iter().for_each(|(step, event)| self.reporter.report(&step, event));
+        self.layers.insert(id, status);
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -103,32 +167,42 @@ impl Docker {
         match observe().await? {
             Some(held) => Ok(held),
             None => {
-                match (self.pull(&image.reference, platform, image.credential.as_ref()).await, image.mirror()) {
-                    (Err(refused), Some(mirror)) => self.pull(&mirror, platform, None).await.map_err(|_| refused),
-                    (pulled, _) => pulled,
+                let (origin, credential) = (&image.reference.whole(), image.credential.as_ref());
+                match image.mirror() {
+                    None => self.pull(origin, origin, platform, credential, RateLimit::Wait).await,
+                    Some(mirror) => match self.pull(origin, origin, platform, credential, RateLimit::Refuse).await {
+                        Err(refused) => self.pull(origin, &mirror.whole(), platform, None, RateLimit::Wait).await.map_err(|_| refused),
+                        pulled => pulled,
+                    },
                 }?;
-                observe().await?.ok_or_else(|| DockerError::ImageChanged { image: image.reference.clone(), digest: image.digest.clone() })
+                observe().await?.ok_or_else(|| DockerError::ImageChanged { image: origin.clone(), digest: image.digest.clone() })
             }
         }
     }
 
-    async fn pull(&self, reference: &str, platform: Option<&Platform>, credential: Option<&Credential>) -> Result<(), DockerError> {
+    async fn pull(&self, name: &str, reference: &str, platform: Option<&Platform>, credential: Option<&Credential>, rate_limit: RateLimit) -> Result<(), DockerError> {
         let platform = platform.map_or_default(|platform| platforms::display(platform).to_string());
         let options = CreateImageOptions { from_image: Some(reference.to_owned()), platform, ..CreateImageOptions::default() };
-        let credential = credential.map(credentials);
-        let pulling = || self.api().create_image(Some(options.clone()), None, credential.clone()).try_for_each(async |_| Ok(()));
-        let repeated = pulling.retry(ExponentialBuilder::default().with_jitter()).when(is_transient);
+        let (credential, reporter, image) = (credential.map(credentials), Reporter::new(self.observer.clone()), Step::new(&format!("pulling {name}")));
+        reporter.report(&image, Event::Started);
+        let pulling = || {
+            let pull = Pull { image: &image, reporter: &reporter, layers: HashMap::new() };
+            let reports = self.api().create_image(Some(options.clone()), None, credential.clone());
+            reports.try_fold(pull, |mut pull, report| {
+                pull.record(report);
+                ready(Ok(pull))
+            })
+        };
+        let mut repeats = 0;
+        let repeated = pulling.retry(ExponentialBuilder::default().with_jitter().without_max_times()).when(|refusal| {
+            repeats += 1;
+            repeats <= rate_limit.repeats(refusal)
+        });
         let reported = repeated.notify(|refusal, pause| tracing::debug!(image = reference, error = %refusal, seconds = pause.as_secs_f64(), "pulling again after a pause"));
-        reported.await.map_err(DockerError::operation("pull", reference))
+        let pulled = reported.await.map(drop).map_err(DockerError::operation("pull", reference));
+        reporter.report(&image, Event::from(&pulled));
+        pulled
     }
-}
-
-fn is_transient(refusal: &Error) -> bool {
-    const CUT: &str = "connection reset by peer";
-    let (Error::DockerResponseServerError { message, .. } | Error::DockerStreamError { error: message }) = refusal else { return false };
-    let cause = message.rsplit(": ").next().unwrap_or(message);
-    let status = cause.split(' ').next().and_then(|code| code.parse::<u16>().ok());
-    cause == CUT || matches!(status, Some(500 | 502..=504))
 }
 
 fn credentials(credential: &Credential) -> DockerCredentials {
@@ -183,7 +257,7 @@ impl Docker {
         let tagged = future::join_all(names.iter().map(|name| self.tag_image(&digest, name))).await.into_iter().collect();
         match served {
             None => tagged,
-            Some(served) => DockerError::cleaned(tagged, allow_missing(self.api().remove_image(&served, None::<RemoveImageOptions>, None).await).map(drop)),
+            Some(served) => DockerError::cleaned(tagged, self.remove_image(&served).await),
         }
     }
 
@@ -193,9 +267,10 @@ impl Docker {
         let listener = TcpListener::bind(loopback).await?;
         let forward = client.forward_remote(loopback.into(), Some(listener.local_addr()?.into())).await.map_err(ConnectionError::from)?;
         let served = format!("{}/{}@{}", forward.address(), layout.digest().digest(), layout.digest());
+        let name = layout.names().first().cloned().unwrap_or_else(|| layout.digest().to_string());
         tokio::select! {
             Err(stopped) = layout.serve(listener) => Err(stopped.into()),
-            pulled = self.pull(&served, Some(platform), None) => pulled.map(|()| served),
+            pulled = self.pull(&name, &served, Some(platform), None, RateLimit::Refuse) => pulled.map(|()| served),
         }
     }
 }
@@ -208,6 +283,8 @@ impl Docker {
         let target = TagImageOptions { repo: Some(format!("{}/{}", name.registry(), name.repository())), tag: name.tag().map(str::to_owned) };
         self.api().tag_image(held, Some(target)).await.map_err(DockerError::operation("tag image", held))
     }
+
+    pub async fn remove_image(&self, name: &str) -> Result<(), DockerError> { allow_missing(self.api().remove_image(name, None::<RemoveImageOptions>, None).await).map(drop) }
 
     pub async fn prune_images(&self, pattern: Option<&str>, keep: impl Fn(&Image, &str) -> bool, bound: NonZero<usize>) -> Result<Vec<String>, NEVec<DockerError>> {
         let chosen = ListImagesOptions { filters: pattern.map(|pattern| filters("reference", vec![pattern.to_owned()])), ..ListImagesOptions::default() };

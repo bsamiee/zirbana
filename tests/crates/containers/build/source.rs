@@ -1,11 +1,14 @@
+use core::time::Duration;
 use core::{assert_matches, error::Error};
+use std::collections::{BTreeMap, BTreeSet};
 use std::{io, path::PathBuf};
 
 use nonempty_collections::nev;
 use oci_spec::image::{Arch, Os};
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_build::{BuildError, Content, Dockerfile, Image, Refusal, SourceError, WorkingTree, ecosystems::evaluation::Evaluation};
+use tokio::time::sleep;
+use zirbana_build::{BuildError, Content, Dockerfile, Edit, Image, Refusal, SourceError, WorkingTree, ecosystems::evaluation::Evaluation};
 use zirbana_registry::platforms;
 
 use crate::shell;
@@ -35,6 +38,11 @@ printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%064d\nsize 123\n
 
 const POINTER_IN_THE_INDEX: &str = "git add -A; git commit -qm large; cp apps/web/model.bin .git/pointer
 git config filter.lfs.clean 'cat > /dev/null; cat .git/pointer'; echo content > apps/web/model.bin; touch -d '1 hour ago' apps/web/model.bin; git add -A";
+
+const TEXT_IN_A_LARGE_FILE: &str = r"echo '*.bin filter=lfs text' > .gitattributes
+printf 'content\r\n' > apps/web/model.bin; touch -d '1 hour ago' apps/web/model.bin; git add -A";
+
+const FETCHED: &str = "cp apps/web/model.bin .git/pointer; git config filter.lfs.clean 'cat > /dev/null; cat .git/pointer'; git add -A; git commit -qm large";
 
 const SUBMODULE: &str = "for name in leaf origin; do git init -qb main ../$name; echo first > ../$name/file.txt; git -C ../$name add -A; git -C ../$name commit -qm first; done
 git -C ../origin submodule --quiet add ../leaf leaf; git -C ../origin commit -qm leaf
@@ -89,27 +97,78 @@ async fn captured_paths(working: &WorkingTree, paths: &[&str]) -> Result<String,
 async fn a_snapshot_is_what_git_adds_in_a_copy_and_the_checkout_stays_as_it_was(#[case] changes: &[&str], #[case] project: &str, #[case] paths: &[&str]) -> Result<(), Box<dyn Error>> {
     let (_home, folder) = checkout(changes).await?;
     let (held, added) = (shell(&folder, CHECKSUMS, &[]).await?, shell(&folder, GIT_TREE, &[project, &paths.join(" ")]).await?);
-    let working = WorkingTree::read(&folder.join(project)).await?;
+    let working = WorkingTree::read(&folder.join(project), None).await?;
     assert_eq!(shell(&folder, CHECKSUMS, &[]).await?, held, "the files of the checkout and of its repository");
     shell(&folder, "rm -r apps", &[]).await?;
     assert_eq!(captured_paths(&working, paths).await?, added, "{paths:?} of `{project}`, whatever changes after the reading");
     Ok(())
 }
 
+#[rstest]
+#[case::files(
+    &[],
+    "echo other > apps/web/index.js; echo new > apps/web/new.js; rm apps/api/main.py; chmod +x apps/web/package.json",
+    &[("web/index.js", Edit::Modified), ("web/new.js", Edit::Created), ("api/main.py", Edit::Removed), ("web/package.json", Edit::Modified)]
+)]
+#[case::file_of_the_same_size_and_time(&[], "touch -r apps/web/index.js time; echo abc > apps/web/index.js; touch -r time apps/web/index.js", &[("web/index.js", Edit::Modified)])]
+#[case::folder_in_place_of_a_file(
+    &[],
+    "rm apps/web/index.js; mkdir apps/web/index.js; echo new > apps/web/index.js/main.js",
+    &[("web/index.js", Edit::Removed), ("web/index.js/main.js", Edit::Created)]
+)]
+#[case::commit_of_what_was_captured(&["echo new > apps/web/new.js"], "git add -A; git commit -qm second", &[])]
+#[case::other_branch(&[DIVERGED], "git checkout -q other", &[("web/index.js", Edit::Modified)])]
+#[case::folder_that_ignores_itself(&["mkdir apps/cache; echo new > apps/cache/new.txt"], "echo '*' > apps/cache/.gitignore", &[("cache/new.txt", Edit::Removed)])]
+#[case::attributes(&[r"printf 'new\r\n' > apps/web/new.txt"], "echo '*.txt text' > apps/.gitattributes", &[(".gitattributes", Edit::Created), ("web/new.txt", Edit::Modified)])]
+#[case::attributes_above_the_project(&[r"printf 'new\r\n' > apps/web/new.txt"], "echo '*.txt text' > .gitattributes", &[("web/new.txt", Edit::Modified)])]
+#[case::content_of_a_large_file(&[POINTER, FETCHED], "echo content > apps/web/model.bin; touch -d '1 hour ago' apps/web/model.bin; git add -A", &[("web/model.bin", Edit::Created)])]
+#[case::large_text_file_touched_alone(&[POINTER, POINTER_IN_THE_INDEX, TEXT_IN_A_LARGE_FILE], "touch apps/web/model.bin", &[])]
+#[case::commit_in_a_submodule(&[SUBMODULE], "echo third > apps/sub/file.txt; git -C apps/sub commit -qam third", &[("sub/file.txt", Edit::Modified)])]
+#[case::folder_outside_git(&["rm -r .git"], "echo other > apps/web/index.js", &[("web/index.js", Edit::Modified)])]
+#[case::jujutsu_workspace(&[JUJUTSU], "echo other > apps/web/index.js", &[("web/index.js", Edit::Modified)])]
+#[tokio::test]
+async fn a_later_capture_is_what_a_first_one_reads_and_names_each_edit(#[case] changes: &[&str], #[case] edit: &str, #[case] edits: &[(&str, Edit)]) -> Result<(), Box<dyn Error>> {
+    let (_home, folder) = checkout(changes).await?;
+    let project = folder.join("apps");
+    let earlier = WorkingTree::read(&project, None).await?;
+    shell(&folder, edit, &[]).await?;
+    let later = WorkingTree::read(&project, Some(&earlier)).await?;
+    let first = WorkingTree::read(&project, None).await?;
+    assert_eq!((later.tree(), later.paths().collect::<BTreeSet<_>>()), (first.tree(), first.paths().collect()), "after `{edit}`");
+    let edits = edits.iter().map(|&(path, change)| (PathBuf::from(path), change)).collect::<BTreeMap<_, _>>();
+    assert_eq!([later.changes(&earlier).await?, first.changes(&earlier).await?], [edits.clone(), edits], "in the objects of the earlier capture and in others, after `{edit}`");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_later_capture_reads_the_edited_file_alone() -> Result<(), Box<dyn Error>> {
+    let (home, folder) = checkout(&[r#"echo '*.js filter=seen' > .gitattributes; echo new > apps/web/new.js
+git config filter.seen.clean "cat; echo read >> '$PWD/../reads'""#])
+    .await?;
+    let reads = || fs_err::read_to_string(home.path().join("reads")).map(|reads| reads.lines().count());
+    sleep(Duration::from_secs(3)).await;
+    let earlier = WorkingTree::read(&folder, None).await?;
+    let before = reads()?;
+    shell(&folder, "echo other > apps/web/index.js", &[]).await?;
+    let later = WorkingTree::read(&folder, Some(&earlier)).await?;
+    assert_eq!((later.changes(&earlier).await?, reads()?), (BTreeMap::from([("apps/web/index.js".into(), Edit::Modified)]), before + 1));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_handoff_preserves_the_reviewed_tree_and_refuses_only_the_unavailable_inputs() -> Result<(), Box<dyn Error>> {
     let (_home, folder) = checkout(&[POINTER]).await?;
-    let working = WorkingTree::read(&folder.join("apps")).await?;
+    let working = WorkingTree::read(&folder.join("apps"), None).await?;
     let (archive, bytes) = working.archive().await?;
     let staged = archive.materialize(bytes).await?;
-    let restored = WorkingTree::read(staged.path()).await?;
+    let restored = WorkingTree::read(staged.path(), None).await?;
     let selected = || [PathBuf::from("api")].into();
     assert_eq!(restored.scope(selected()).await?.tree(), working.scope(selected()).await?.tree());
-    let api = WorkingTree::read(&staged.path().join("api")).await?;
-    let original = WorkingTree::read(&folder.join("apps/api")).await?;
+    let api = WorkingTree::read(&staged.path().join("api"), None).await?;
+    let original = WorkingTree::read(&folder.join("apps/api"), None).await?;
     assert_eq!(api.scope([PathBuf::new()].into()).await?.tree(), original.tree());
     assert_matches!(
-        WorkingTree::read(&staged.path().join("web")).await?.scope([PathBuf::from("model.bin")].into()).await,
+        WorkingTree::read(&staged.path().join("web"), None).await?.scope([PathBuf::from("model.bin")].into()).await,
         Err(SourceError::Refused { paths }) if paths.len().get() == 1 && paths.first().0.as_slice() == b"model.bin" && paths.first().1 == Refusal::LfsPointer
     );
     assert_eq!(restored.tree(), working.tree());
@@ -121,10 +180,10 @@ async fn a_dockerfile_can_exclude_every_unavailable_file_in_its_context_after_ha
     let (_home, folder) = checkout(&[POINTER, "mkdir assets; mv apps/web/model.bin assets; echo 'FROM scratch' > Dockerfile; echo '*.bin' > Dockerfile.dockerignore"]).await?;
     let image = Image { content: Content::Dockerfile(Dockerfile { path: "Dockerfile".into(), context: Some("assets".into()), .. }), platforms: nev![platforms::new(Os::Linux, Arch::Amd64, None)], .. };
     let capture = async |tree: &WorkingTree| tree.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await;
-    let working = WorkingTree::read(&folder).await?;
+    let working = WorkingTree::read(&folder, None).await?;
     let (archive, bytes) = working.archive().await?;
     let staged = archive.materialize(bytes).await?;
-    let restored = WorkingTree::read(staged.path()).await?;
+    let restored = WorkingTree::read(staged.path(), None).await?;
     assert_eq!(capture(&working).await?.definition().digest(), capture(&restored).await?.definition().digest());
     Ok(())
 }
@@ -142,10 +201,10 @@ printf 'sub\n!{include}\nsub/leaf/?.txt\n' > apps/Pick.dockerignore
 printf 'sub/**\n!sub/leaf\nsub/leaf/**\n!*.txt\n!api/main.py\n' > apps/Skip.dockerignore"
     );
     let (_home, folder) = checkout(&[SUBMODULE, edit, &rules]).await?;
-    let working = WorkingTree::read(&folder).await?;
+    let working = WorkingTree::read(&folder, None).await?;
     let (archive, bytes) = working.archive().await?;
     let staged = archive.materialize(bytes).await?;
-    let restored = WorkingTree::read(&staged.path().join("apps")).await?;
+    let restored = WorkingTree::read(&staged.path().join("apps"), None).await?;
     let capture = async |tree: &WorkingTree, path: &str| {
         let image = Image { content: Content::Dockerfile(Dockerfile { path: path.into(), .. }), platforms: nev![platforms::new(Os::Linux, Arch::Amd64, None)], .. };
         tree.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await
@@ -181,6 +240,7 @@ printf 'sub/**\n!sub/leaf\nsub/leaf/**\n!*.txt\n!api/main.py\n' > apps/Skip.dock
 #[case::folder_inside_a_submodule_with_a_new_file(&[SUBMODULE, "echo new > apps/sub/new.txt"], &["sub/leaf"], &[("sub", Refusal::DirtySubmodule)])]
 #[case::submodule_with_no_checkout(&[SUBMODULE, "git submodule --quiet deinit -f apps/sub"], &[""], &[("sub", Refusal::Uninitialized)])]
 #[case::repository_without_a_commit(&["git init -q apps/nest"], &[""], &[("nest", Refusal::DirtySubmodule)])]
+#[case::new_folder_closed_to_its_reader(&["mkdir apps/shut; echo new > apps/shut/new.txt; chmod a-r apps/shut"], &[""], &[("shut", Refusal::Unreadable)])]
 #[case::each_ignored_or_absent_path(&["echo ignored > apps/web/debug.log"], &["", "web/debug.log", "web/none"], &[("web/debug.log", Refusal::Absent), ("web/none", Refusal::Absent)])]
 #[case::folder_beside_the_project(&[], &["../libs"], &[("../libs", Refusal::Absent)])]
 #[tokio::test]
@@ -190,7 +250,8 @@ async fn paths_no_builder_can_take_are_refused_by_name_and_those_beside_them_are
     #[case] refusals: &[(&str, Refusal)],
 ) -> Result<(), Box<dyn Error>> {
     let (_home, folder) = checkout(changes).await?;
-    let working = WorkingTree::read(&folder.join("apps")).await?;
+    let working = WorkingTree::read(&folder.join("apps"), None).await?;
+    shell(&folder, "chmod -R u+rwX .", &[]).await?;
     let refused = match captured_paths(&working, asked).await {
         Err(SourceError::Refused { paths }) => paths.into_iter().map(|(path, reason)| (path.to_string(), reason)).collect::<Vec<_>>(),
         other => return Err(format!("{other:?}").into()),

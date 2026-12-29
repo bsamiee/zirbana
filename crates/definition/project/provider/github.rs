@@ -31,6 +31,12 @@ impl Delivery {
         let Self::GitHub(github) = self;
         core::iter::once((&github.production, ["github.delivery", "production"].as_slice()))
             .chain(github.preview.as_ref().map(|policy| (&policy.environment, ["github.delivery", "preview", "environment"].as_slice())))
+            .chain(self.preview_data())
+    }
+
+    pub(crate) fn preview_data(&self) -> Option<(&Id<{ Kind::Environment }>, &'static [&'static str])> {
+        let Self::GitHub(github) = self;
+        Some((github.preview.as_ref()?.data.as_ref()?, ["github.delivery", "preview", "data"].as_slice()))
     }
 }
 
@@ -83,6 +89,10 @@ pub struct PreviewPolicy {
     pub environment: Id<{ Kind::Environment }>,
     #[schemars(description = "Maximum lifetime from pull request creation.")]
     pub lifetime: Duration,
+    #[schemars(description = "Environment whose newest sanitized archive a new preview starts from. Omit to start with the schema and seeds.")]
+    pub data: Option<Id<{ Kind::Environment }>> = None,
+    #[schemars(description = "Run the schedules of processes and queues in previews that start from `data`. Defaults to `false`, so no preview repeats what the original does by the clock.")]
+    pub schedules: bool = false,
     #[schemars(description = "Application secret source for previews. Keys are scoped to each preview's environment name.")]
     pub application_secrets: Option<Source> = None,
 }

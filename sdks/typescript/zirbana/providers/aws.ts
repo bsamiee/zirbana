@@ -2,21 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#values";
-
-/** An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing. */
-export type Ec2 = {
-    /** Credential variable prefix for the AWS account. */
-    readonly credential?: string;
-    /** The EC2 instance type, such as `c8g.large`. */
-    readonly instanceType: string;
-    /** Image and network of the instance to create. */
-    readonly launch?: Launch;
-    /** The AWS region. */
-    readonly region: string;
-    /** An Availability Zone in that region. Omit it to discover all zone offerings. */
-    readonly zone?: string;
-};
+import { build, type Declared } from "#values";
 
 /** Image and network of an EC2 instance to create. */
 export type Launch = {
@@ -32,8 +18,29 @@ export type Launch = {
     readonly subnet?: string;
 };
 
-/** Amazon RDS for PostgreSQL in an AWS region. New servers require databases without extensions, schema files, queues or streams. */
-export type Rds = {
+export type Ec2Options = {
+    /** Credential variable prefix for the AWS account. */
+    readonly credential?: string;
+    /** The EC2 instance type, such as `c8g.large`. */
+    readonly instanceType: string;
+    /** Image and network of the instance to create. */
+    readonly launch?: Launch;
+    /** The AWS region. */
+    readonly region: string;
+    /** An Availability Zone in that region. Omit it to discover all zone offerings. */
+    readonly zone?: string;
+};
+
+/** An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing. */
+export interface Ec2 extends Declared<"aws.ec2"> {}
+
+/** An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing. */
+function ec2(options: Ec2Options): Ec2;
+function ec2(...stated: unknown[]): unknown {
+    return build({"builder":"aws.ec2","kind":"Capacity","tag":"aws.ec2"}, stated);
+}
+
+export type RdsOptions = {
     /** The RDS database instance class. */
     readonly class: string;
     readonly credential?: string;
@@ -43,15 +50,83 @@ export type Rds = {
     readonly securityGroups?: ReadonlyArray<string>;
 };
 
-export type S3 = {
-    readonly bucket: string;
+/** Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, and require databases without schema files, queues or streams. */
+export interface Rds extends Declared<"aws.rds"> {}
+
+/** Amazon RDS for PostgreSQL in an AWS region. New servers take the extensions RDS lists for their version, and require databases without schema files, queues or streams. */
+function rds(options: RdsOptions): Rds;
+function rds(...stated: unknown[]): unknown {
+    return build({"builder":"aws.rds","kind":"HostedService","tag":"aws.rds"}, stated);
+}
+
+export type ObjectStorageOptions = {
+    /** Credential variable prefix for the provider account. */
+    readonly credential?: string;
+    /** Provider region for the bucket. */
+    readonly region: string;
+};
+
+/** Amazon S3 for app object storage. Provisioning is unavailable. */
+export interface ObjectStorage extends Declared<"aws.objectStorage"> {}
+
+/** Amazon S3 for app object storage. Provisioning is unavailable. */
+function objectStorage(options: ObjectStorageOptions): ObjectStorage;
+function objectStorage(...stated: unknown[]): unknown {
+    return build({"builder":"aws.objectStorage","kind":"HostedService","tag":"aws.objectStorage"}, stated);
+}
+
+export type VpcOptions = {
+    readonly credential?: string;
+};
+
+/** Amazon VPC in one region. */
+export interface Vpc extends Declared<"aws.vpc"> {}
+
+/** Amazon VPC in one region. */
+function vpc(region: string, options?: VpcOptions): Vpc;
+function vpc(...stated: unknown[]): unknown {
+    return build({"arguments":["region"],"builder":"aws.vpc","kind":"NetworkProvider","tag":"aws.vpc"}, stated);
+}
+
+export type SecretsManagerOptions = {
+    /** Credential variable prefix. Omit to allow the machine's AWS identity. */
+    readonly credential?: string;
+    /** AWS region. Omit to use the region of the active AWS configuration. */
+    readonly region?: string;
+    /** Version stage. Omit to read AWSCURRENT. */
+    readonly stage?: string;
+};
+
+/** An AWS Secrets Manager secret holding a JSON object of string values. */
+export interface SecretsManager extends Declared<"aws.secretsManager"> {}
+
+/**
+ * An AWS Secrets Manager secret holding a JSON object of string values.
+ *
+ * @param secret Secret name or ARN.
+ */
+function secretsManager(secret: string, options?: SecretsManagerOptions): SecretsManager;
+function secretsManager(...stated: unknown[]): unknown {
+    return build({"arguments":["secret"],"builder":"aws.secretsManager","kind":"SecretSource","tag":"aws.secretsManager"}, stated);
+}
+
+export type S3Options = {
     /** Prefix for this bucket's AWS credentials. */
     readonly credential?: string;
     /** AWS region. When omitted the AWS SDK resolves the region. */
     readonly region?: string;
 };
 
-export type Zone = {
+/** An existing Amazon S3 bucket. */
+export interface S3 extends Declared<"aws.s3"> {}
+
+/** An existing Amazon S3 bucket. */
+function s3(bucket: string, options?: S3Options): S3;
+function s3(...stated: unknown[]): unknown {
+    return build({"arguments":["bucket"],"builder":"aws.s3","kind":"Store","tag":"aws.s3"}, stated);
+}
+
+export type Route53Options = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
@@ -59,8 +134,6 @@ export type Zone = {
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Domain of the zone. The document writes it as `zone:<domain>`. */
-    readonly id: `zone:${string}`;
     /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
     readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
@@ -69,95 +142,15 @@ export type Zone = {
     readonly region?: string;
 };
 
-/** An EC2 instance in an AWS region. Without `launch`, the plan prices the offering and creates nothing. */
-function ec2(options: Ec2): {
-    readonly "aws.ec2": Ec2;
-};
-function ec2(...stated: unknown[]): unknown {
-    return build({"builder":"aws.ec2","kind":"Capacity","tag":"aws.ec2"}, stated);
-}
-
-/** Amazon RDS for PostgreSQL in an AWS region. New servers require databases without extensions, schema files, queues or streams. */
-function rds(options: Rds): {
-    readonly "aws.rds": Rds;
-};
-function rds(...stated: unknown[]): unknown {
-    return build({"builder":"aws.rds","kind":"HostedService","tag":"aws.rds"}, stated);
-}
-
-/** Amazon S3 for app object storage. Provisioning is unavailable. */
-function objectStorage(options: import("#definition").ObjectStorage): {
-    readonly "aws.objectStorage": import("#definition").ObjectStorage;
-};
-function objectStorage(...stated: unknown[]): unknown {
-    return build({"builder":"aws.objectStorage","kind":"HostedService","tag":"aws.objectStorage"}, stated);
-}
-
-/** Amazon VPC in one region. */
-function vpc(region: string, options?: {
-    readonly credential?: string;
-}): {
-    readonly "aws.vpc": {
-        readonly credential?: string;
-        readonly region: string;
-    };
-};
-function vpc(...stated: unknown[]): unknown {
-    return build({"arguments":["region"],"builder":"aws.vpc","kind":"NetworkProvider","tag":"aws.vpc"}, stated);
-}
-
-/**
- * An AWS Secrets Manager secret holding a JSON object of string values.
- *
- * @param secret Secret name or ARN.
- */
-function secretsManager(secret: string, options?: {
-    /** Credential variable prefix. Omit to allow the machine's AWS identity. */
-    readonly credential?: string;
-    /** AWS region. Omit to use the region of the active AWS configuration. */
-    readonly region?: string;
-    /** Version stage. Omit to read AWSCURRENT. */
-    readonly stage?: string;
-}): {
-    readonly "aws.secretsManager": {
-        /** Credential variable prefix. Omit to allow the machine's AWS identity. */
-        readonly credential?: string;
-        /** AWS region. Omit to use the region of the active AWS configuration. */
-        readonly region?: string;
-        /** Secret name or ARN. */
-        readonly secret: string;
-        /** Version stage. Omit to read AWSCURRENT. */
-        readonly stage?: string;
-    };
-};
-function secretsManager(...stated: unknown[]): unknown {
-    return build({"arguments":["secret"],"builder":"aws.secretsManager","kind":"SecretSource","tag":"aws.secretsManager"}, stated);
-}
-
-/** An existing Amazon S3 bucket. */
-function s3(bucket: string, options?: Pick<S3, "credential" | "region">): {
-    readonly "aws.s3": S3;
-};
-function s3(...stated: unknown[]): unknown {
-    return build({"arguments":["bucket"],"builder":"aws.s3","kind":"Store","tag":"aws.s3"}, stated);
-}
+/** Amazon Route 53 public hosted zone. State its hosted zone ID as `existing` or `adopt` when the account holds several zones of the domain. */
+export interface Route53 extends Declared<"aws.route53"> {}
 
 /**
  * Amazon Route 53 public hosted zone. State its hosted zone ID as `existing` or `adopt` when the account holds several zones of the domain.
  *
  * @param domain Domain of the zone. The document writes it as `zone:<domain>`.
  */
-function route53(domain: string, options?: Pick<Zone,
-    | "adopt"
-    | "aliases"
-    | "credential"
-    | "existing"
-    | "mark"
-    | "protect"
-    | "region"
->): {
-    readonly "aws.route53": Zone;
-};
+function route53(domain: string, options?: Route53Options): Route53;
 function route53(...stated: unknown[]): unknown {
     return build({"arguments":["id"],"builder":"aws.route53","identity":["id","zone"],"kind":"Zone","tag":"aws.route53"}, stated);
 }

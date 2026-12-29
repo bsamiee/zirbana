@@ -8,7 +8,7 @@ use uuid::Uuid;
 use zirbana_virtual_networks::topology::{NetworkSpec, Part, ResourceKey, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
-use crate::ec2::account;
+use super::ec2::account;
 
 // --- [TESTS] ---------------------------------------------------------------------------
 

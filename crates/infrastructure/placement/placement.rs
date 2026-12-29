@@ -8,30 +8,47 @@ use validated::Validated;
 use zirbana::errors::{Refusal, Site, Subject, grouped};
 use zirbana::hosting::{Place, Replicas, Workload};
 use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
-use zirbana::volume::Volume;
+use zirbana::values::View;
+use zirbana::volume::{self, Volume};
 use zirbana::{container::Container, daemon::Daemon, environment::Environment};
 use zirbana::{names::Name, project::Document, quantities::Size};
 use zirbana_service_manager::supervision::Scope;
 
-use crate::catalog::{ServiceEngine, service_memory};
+use crate::catalog::{Routing, ServiceEngine, interface, service_memory};
 use crate::dependencies::{Dependencies, Link, Relation};
 use crate::errors::PlacementConflict;
 use crate::network::{PrivatePath, Routes};
-use crate::resources::{Os, Resources, Run};
+use crate::resources::{Os, Resources, Run, runs};
 use crate::scheduling::{Choice, Workloads};
 use crate::selection::Selection;
-use crate::services::{Instance, InstancePlacement, NativeNames, ServicePlacement, Share, collisions, instances};
+use crate::services::{Instance, InstancePlacement, NativeNames, ServicePlacement, Share, collisions, instances, local_instances, reverse_proxy, unresolved};
 use crate::supervision::{resolve_container, resolve_daemon};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Intent {
-    pub resources: Resources<Candidates, InstancePlacement<Candidates>>,
-    pub processes: Vec<Run<Candidates>>,
+pub struct Intent<M = Candidates, P = InstancePlacement<Candidates>> {
+    pub resources: Resources<M, P>,
+    pub processes: Vec<Run<M>>,
     pub routes: Vec<Addressed>,
     pub ingress: Option<Id<{ Kind::Machine }>>,
     pub dependencies: Dependencies,
+}
+
+impl Intent<(), ServiceEngine> {
+    pub fn local(document: &Document, os: Os, native: &NativeNames) -> Result<Self, NEVec<Refusal>> {
+        let (view, local) = (View { document, environment: None }, &document.local);
+        let (mut instances, refused) = local_instances(document, native);
+        let is_fronted = instances.iter().any(|instance| instance.placed.is_runnable() && interface(instance.category).routing == Routing::Proxied);
+        instances.extend(is_fronted.then(|| reverse_proxy(None, |engine| engine)));
+        let refused = refused.into_iter().chain(unresolved(view)).chain(collisions(&instances, &Subject::Local)).chain(volume::unmounted(view));
+        let refused = refused.map(Err).collect::<Validated<(), _>>();
+        let daemons = local.daemons.iter().map(|daemon| resolve_daemon(daemon, os, Scope::User)).collect();
+        let (containers, volumes) = (local.containers.iter().map(resolve_container).collect(), local.volumes.clone());
+        let resources = refused.map2(daemons, |(), daemons| Resources { containers, daemons, instances, volumes }).ok()?;
+        let (processes, dependencies) = (runs(&document.apps).collect(), Dependencies::new(view, &resources));
+        Ok(Self { resources, processes, routes: Vec::new(), ingress: None, dependencies })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,7 +136,7 @@ impl Candidates {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub fn placed(document: &Document, environment: &Environment, native: &NativeNames) -> Result<Intent, NEVec<Refusal>> {
-    let here = document.apps.iter().filter(|app| environment.runs(&app.id)).collect_vec();
+    let view = View { document, environment: Some(environment) };
     let on = |workload: Workload| candidates(environment, &workload, environment.place.iter().find(|row| row.workload == workload));
     let containers = environment.containers.iter().map(|stated| on((&stated.id).into()).map(|on| Container { on, ..resolve_container(stated) }));
     let daemons = environment.daemons.iter().map(|stated| {
@@ -129,7 +146,7 @@ pub fn placed(document: &Document, environment: &Environment, native: &NativeNam
     let (routes, unaddressed) = environment.addressed_routes(&document.apps);
     let routes = routes.into_iter().map(|(_, route)| route).collect_vec();
     let answering = &routes.iter().filter_map(|routed| routed.route.target.declared()).collect::<BTreeSet<_>>();
-    let running = here.iter().flat_map(|app| {
+    let running = view.apps().flat_map(|app| {
         app.processes().map(move |(name, process)| {
             let reference = ProcessReference { app: app.id.clone(), process: name.clone() };
             let published = process.port.filter(|_| !environment.preview && !answering.contains(&Address::from(&reference)));
@@ -154,16 +171,16 @@ pub fn placed(document: &Document, environment: &Environment, native: &NativeNam
         });
         on.map(|on| Volume { on, ..volume.clone() })
     });
-    let refused = placing.into_iter().chain(unaddressed).chain(collisions(&instances, &Subject::from(&environment.id)));
+    let refused = placing.into_iter().chain(unresolved(view)).chain(unaddressed).chain(collisions(&instances, &Subject::from(&environment.id)));
     let volumes = refused.map(Err).chain(volumes).collect::<Validated<Vec<_>, _>>();
     let resolved = volumes.map4(containers.collect(), daemons.collect(), running, |volumes, containers, daemons, processes| (Resources { containers, daemons, instances, volumes }, processes));
     let (resources, processes) = resolved.ok()?;
     let ingress = environment.ingress.as_ref().map(|edge| edge.machine.clone());
-    let mut dependencies = Dependencies::new(here, &resources, false);
+    let mut dependencies = Dependencies::new(view, &resources);
     dependencies.links.extend(routes.iter().flat_map(|routed| {
         let route = Segment::Route(routed.address.fqdn.clone());
         let entered = ingress.as_ref().map(|machine| Link::new(route.clone(), Relation::RunsOn, machine));
-        routed.route.target.declared().map(|workload| Link::new(workload.clone(), Relation::Configures, route)).into_iter().chain(entered)
+        routed.route.target.declared().map(|workload| Link::new(workload.clone(), Relation::Serves, route)).into_iter().chain(entered)
     }));
     Ok(Intent { resources, processes, routes, ingress, dependencies })
 }

@@ -7,13 +7,12 @@ import os
 from pathlib import Path
 from subprocess import CompletedProcess, DEVNULL, PIPE, Popen, TimeoutExpired
 import sys
-from typing import cast, IO, TypedDict, Unpack
+from typing import cast, IO, override, TypedDict, Unpack
 lazy from asyncio import create_task, gather, StreamReader, StreamWriter
 lazy from asyncio.subprocess import create_subprocess_exec, Process
 lazy from importlib.metadata import distribution, PackageNotFoundError
 lazy from json import dumps, loads
-lazy from uuid import UUID
-lazy from zirbana.operations import _PROGRESS_PREFIX, Operation, OperationResult, Progress, RUN_CANCEL, RUN_FOLLOW, RUN_RESUME, RunFollowInput
+lazy from zirbana.operations import _PROGRESS_PREFIX, Backend, Operation, OperationResult, Progress, RUN_CANCEL, RUN_FOLLOW, RUN_RESUME, RunFollowInput
 
 # --- [TYPES] ----------------------------------------------------------------------------
 
@@ -29,12 +28,16 @@ class OperationError(RuntimeError):
 
     def __init__(self, operation: str, status: int, diagnostics: str, follow: RunFollowInput | None) -> None:
         """Keep the exit status, diagnostic output and any position from which to follow the run."""
+        super().__init__(operation, status, diagnostics, follow)
         self.operation = operation
         self.status = status
         self.diagnostics = diagnostics
         self.follow = follow
-        details = f"\n{diagnostics}" if diagnostics else ""
-        super().__init__(f"Operation {operation} ended with {status} before returning a result{details}")
+
+    @override
+    def __str__(self) -> str:
+        """Name the operation and its exit status, with the diagnostics below."""
+        return f"Operation {self.operation} ended with {self.status} before returning a result" + (f"\n{self.diagnostics}" if self.diagnostics else "")
 
 
 def _executable() -> Path:
@@ -94,15 +97,10 @@ class Engine:
             return CompletedProcess(child.args, child.returncode, output, errors)
 
     async def invoke[Input, Output](
-        self,
-        operation: Operation[Input, Output],
-        arguments: Input,
-        /,
-        *,
-        on_progress: Callable[[Progress], Awaitable[None] | None] | None = None,
+        self, operation: Operation[Input, Output], arguments: Input, /, *, definition: Backend | None = None, on_progress: Callable[[Progress], Awaitable[None] | None] | None = None
     ) -> OperationResult[Output]:
-        """Call an operation and deliver its progress while it runs. Cancelling the await ends this invocation."""
-        request = dumps(arguments, allow_nan=False).encode()
+        """Call an operation and deliver its progress while it runs. `definition`, as `CONFIG` returns it, takes the place of the one in `directory`. Cancelling the await ends this invocation."""
+        request = "\n".join(dumps(value, allow_nan=False) for value in (arguments, definition) if value is not None).encode()
         initial = cast("RunFollowInput", arguments).copy() if operation.name in {RUN_FOLLOW.name, RUN_CANCEL.name, RUN_RESUME.name} else None
         child = await self.start_async("--progress", "none" if on_progress is None else "json", "internal", "operation", operation.name, stdin=PIPE, stdout=PIPE, stderr=PIPE, limit=sys.maxsize)
         writer, output, errors = cast("tuple[StreamWriter, StreamReader, StreamReader]", (child.stdin, child.stdout, child.stderr))
@@ -138,8 +136,8 @@ def _result(reply: object) -> None:
     match reply:
         case {"status": "completed", "result": _}:
             return
-        case {"status": "failed"}:
-            _phase(reply)
+        case {"status": "failed", "failure": _}:
+            return
         case _:
             raise ValueError
 
@@ -153,14 +151,11 @@ async def _operations_progress(stream: StreamReader, on_progress: Callable[[Prog
         if not line.startswith(prefix):
             diagnostics.extend(line)
             continue
-        if on_progress is None:
+        event = _decode(line[len(prefix) :])
+        if event is None:
             continue
-        try:
-            event: object = loads(line[len(prefix) :])
-            position = _position(event, follow)
-        except ValueError, RecursionError:
-            on_progress = None
-            continue
+        follow = _name(follow, event)
+        position = _advance(follow, event)
         action = on_progress(cast("Progress", event))
         if action is not None:
             await action
@@ -168,57 +163,27 @@ async def _operations_progress(stream: StreamReader, on_progress: Callable[[Prog
     return diagnostics.decode(errors="replace").rstrip(), follow
 
 
-def _position(event: object, follow: RunFollowInput | None) -> RunFollowInput | None:
+def _decode(text: bytes) -> object:
+    try:
+        return loads(text)
+    except ValueError, RecursionError:
+        return None
+
+
+def _name(follow: RunFollowInput | None, event: object) -> RunFollowInput | None:
     match event:
-        case {"kind": "session", "value": dict()} | {"kind": "bucketRestore", "address": str(), "conditions": dict()}:
-            return follow
-        case {"kind": "slackRetry", "receiver": str(), "delivery": str(), "occurrence": str(), "part": int(part)} if _counter(part, 0, 2**32):
-            return follow
-        case {"kind": "change", "address": str(), "phase": phase}:
-            _phase(phase)
-            return follow
-        case {"kind": "run" | "runEvent", "id": str(run), "environment": str(environment)}:
-            if follow is None:
-                run = str(UUID(run))
-            elif follow.get("environment", "local") != environment or (follow["id"] != run and UUID(follow["id"]) != UUID(run)):
-                raise ValueError
-            match event:
-                case {"kind": "run"}:
-                    return {**(follow or {}), "id": run, "environment": environment}
-                case {"sequence": int(sequence), "attempt": int(attempt), "at": str(), "address": str(), "phase": phase} if (
-                    _counter(attempt) and _counter(sequence) and (follow is None or sequence == (follow.get("after") or 0) + 1)
-                ):
-                    _phase(phase)
-                    return {"id": run, "environment": environment, "after": sequence}
-                case _:
-                    raise ValueError
+        case {"kind": "run", "id": str(run), "environment": str(environment)}:
+            return {**(follow or {}), "id": run, "environment": environment}
         case _:
-            raise ValueError
+            return follow
 
 
-def _phase(phase: object) -> None:
-    match phase:
-        case {"status": "started", "request": str(request), "resumed": bool()}:
-            UUID(request)
-            return
-        case {"status": "completed"} | {"status": "submitted", "object": str() | None}:
-            return
-        case {"status": "failed", "failure": {"class": str(), "message": str(), "cancelled": bool(), "diagnostics": list(), "next": dict() | None}}:
-            return
-        case {"status": "waiting" | "withheld", "needs": list() as needs} if all(isinstance(address, str) for address in needs):
-            match phase:
-                case {"status": "withheld"} | {"retryIn": None}:
-                    return
-                case {"retryIn": {"secs": int(seconds), "nanos": int(nanos)}} if _counter(seconds, 0) and _counter(nanos, 0, 10**9):
-                    return
-                case _:
-                    raise ValueError
+def _advance(follow: RunFollowInput | None, event: object) -> RunFollowInput | None:
+    match event:
+        case {"kind": "runEvent", "id": str(run), "sequence": int(sequence)} if follow is not None and run == follow["id"] and sequence == (follow.get("after") or 0) + 1:
+            return {**follow, "after": sequence}
         case _:
-            raise ValueError
-
-
-def _counter(value: int, minimum: int = 1, limit: int = 2**64) -> bool:
-    return not isinstance(value, bool) and minimum <= value < limit
+            return follow
 
 
 # --- [EXPORTS] --------------------------------------------------------------------------

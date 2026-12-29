@@ -1,6 +1,7 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod delivery;
+pub mod postgres;
 pub mod schedules;
 mod store;
 pub mod versions;

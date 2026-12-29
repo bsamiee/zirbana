@@ -1,0 +1,42 @@
+use bollard_buildkit_proto::pb::{Definition, DiffOp, FileAction, FileActionMkFile, FileOp, Input, LowerDiffInput, Op, OpMetadata, SourceOp, UpperDiffInput, file_action::Action, op};
+use itertools::Itertools;
+use prost::{DecodeError, Message};
+use zirbana_registry::sha256;
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) fn file(path: String, data: Vec<u8>) -> Definition {
+    let written = FileActionMkFile { path, mode: 0o644, data, ..FileActionMkFile::default() };
+    let actions = vec![FileAction { input: -1, secondary_input: -1, output: 0, action: Some(Action::Mkfile(written)) }];
+    definition(op::Op::File(FileOp { actions }), Vec::new(), Definition::default())
+}
+
+pub(super) fn local(name: &str, session: &str, shared_key: &str) -> Definition {
+    let attributes = [("local.session", session), ("local.sharedkeyhint", shared_key)].map(|(key, value)| (key.to_owned(), value.to_owned()));
+    definition(op::Op::Source(SourceOp { identifier: format!("local://{name}"), attrs: attributes.into() }), Vec::new(), Definition::default())
+}
+
+pub(super) fn difference(lower: Definition, upper: Definition) -> Result<Definition, DecodeError> {
+    Ok(match (result(&lower)?, result(&upper)?) {
+        (Some(below), Some(above)) => {
+            let operation = DiffOp { lower: Some(LowerDiffInput { input: 0 }), upper: Some(UpperDiffInput { input: 1 }) };
+            let stages = Definition { def: lower.def.into_iter().chain(upper.def).unique().collect(), metadata: lower.metadata.into_iter().chain(upper.metadata).collect(), source: None };
+            definition(op::Op::Diff(operation), vec![below, above], stages)
+        }
+        (None, _) | (_, None) => upper,
+    })
+}
+
+fn result(stage: &Definition) -> Result<Option<Input>, DecodeError> {
+    let last = stage.def.last().map(|last| Op::decode(last.as_slice())).transpose()?;
+    Ok(last.and_then(|last| last.inputs.into_iter().next()))
+}
+
+fn definition(operation: op::Op, inputs: Vec<Input>, Definition { mut def, mut metadata, .. }: Definition) -> Definition {
+    let encoded = Op { inputs, op: Some(operation), ..Op::default() }.encode_to_vec();
+    let digest = sha256(&encoded).to_string();
+    let last = Op { inputs: vec![Input { digest: digest.clone(), index: 0 }], ..Op::default() }.encode_to_vec();
+    def.extend([encoded, last]);
+    metadata.insert(digest, OpMetadata::default());
+    Definition { def, metadata, source: None }
+}

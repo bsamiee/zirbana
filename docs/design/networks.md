@@ -68,6 +68,7 @@ Set `upkeep: { firewall: true }` on a machine to install one host-wide nftables 
 - `connection.private: true` also admits SSH from private sources. Only machines with this setting in a declared subnet can omit `operators`
 - Private proxy access requires a private source and destination. Public proxy ports accept all sources
 - New forwarded connections with destination NAT require a public proxy port or a private source and destination
+- Machines of [another backend](#041-other_backends) reach the port of a database server they hold a grant for, and no other
 
 Live rules preserve the applying SSH session. Include jump hosts and controllers in the sources for future logins. `apply` opens the new policy alongside the previous one. A partial or interrupted run can leave both policies active across reboots.
 
@@ -79,7 +80,7 @@ Declare nonoverlapping CIDR blocks and subnets. Blocks of peered networks must b
 
 Declare each machine in one provider subnet within its account and location, or supply an existing interface or subnet in launch settings. New AWS subnets need an Availability Zone and Google Cloud subnets a region. New machines join at launch. Listing an existing machine describes its attachment and never moves it. [Inventory](providers.md#031-inventory) lists native networks and subnets in configured scopes.
 
-AWS `ipv6: true` requests a provider-assigned range on a VPC and part of that range on a subnet. New AWS networks get an internet gateway and a route in the main table, including for other subnets using it. Set `launch.publicIp: false` to omit a public IPv4 address. Google Cloud assigns one only with `launch.externalIp: true`.
+AWS `ipv6: true` requests a provider-assigned range on a VPC and part of that range on a subnet. For each declared public subnet, the engine puts the internet gateway route in a table for that subnet. The VPC’s main table stays unchanged. Set `launch.publicIp: false` to omit a public IPv4 address. Google Cloud assigns one only with `launch.externalIp: true`.
 
 Declare `peers: [other]` once to connect networks of one supplier in both directions. AWS, Azure and Google Cloud allow different accounts. DigitalOcean requires one. When AWS reports a failed peering, `apply` reports its reason and removal treats it as gone.
 
@@ -106,6 +107,24 @@ Set `network: tailscale.tailnet('example.com')` or `network: netbird.network('ht
 
 Before supplying a remote service address to a container, deployment tries its ports from the source machine's application network. It selects an address that reaches all required ports. The proxy uses Docker DNS on its own machine and fixed private port bindings on others.
 
+### [04.1]-[OTHER_BACKENDS]
+
+A grant opens a path to the database server beside its login. Neither definition states an address. Each environment reports the SSH host key and the private addresses of its machines, and the plan of the other side selects a path for each machine from them.
+
+| [INDEX] | [SERVER_ON]                     | [PATH]                           | [OPEN_TO]                         |
+| :-----: | :------------------------------ | :------------------------------- | :-------------------------------- |
+|  [01]   | Machine both backends deploy to | Docker network of both           | Containers of apps with the grant |
+|  [02]   | Machine on a network of both    | Its private address, without TLS | Private addresses of the consumer |
+
+- A machine is the same for both when they recorded the same SSH host key
+- A network is common when both name the same mesh or supplier network, or when either side declares a peering between their networks
+- For a network without `provider`, the blocks each side declares have to contain the address of the other. Unrelated networks with equal blocks look common that way, and `provider` tells them apart
+- Without a managed firewall on its machine, a server with a private address answers every machine on that network
+
+The first grant to an environment on another machine gives the server a private address, which restarts its container. The plan lists the new address without naming the restart. Joining a Docker network leaves the container running. A server that got a private address keeps it after the grant ends, and the managed firewall then closes its port.
+
+When the server has not opened a path yet, the consumer's plan names the machine and the `apply` to run in the other backend. When no path can exist, it lists the networks of both machines and what would connect them.
+
 ## [05]-[CHANGES_AND_REMOVAL]
 
 Changing a subnet range declares a new subnet. A disjoint former subnet stays with its machines until removal. An overlapping replacement must remove the former subnet, its route table and NAT gateway first. Plans refuse replacement of protected, borrowed, adopted, occupied or unfinished resources. DigitalOcean's default subnet cannot change range.
@@ -119,3 +138,5 @@ Review `zirbana destroy production` for remaining occupants before removal. Dest
 - Enroll and remove mesh peers during deployment to connect newly ordered machines without manual enrollment
 - Generate WireGuard keys on each machine to keep private keys out of deployment state
 - Keep former mesh paths through a move until clients and workloads reach their destinations, as deployment itself can use those paths
+- Grant a database at a supplier. Its allowlist then needs the public addresses of the consumer's machines, or those of their NAT gateway. Plans refuse such a grant until then
+- Supply a granted database to programs outside containers, which reach it over loopback on the same machine

@@ -17,14 +17,15 @@ use serde_json::json;
 use tokio::process::Command;
 use tokio::time::timeout;
 use zirbana::reference::Address;
-use zirbana_deployment::drift::{Field, Reading};
+use zirbana_deployment::changes::comparison::{Field, Reading};
 use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::inspection::RepairReport;
 use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_faults::{Fault, Line};
 use zirbana_placement::catalog::Generated;
 use zirbana_state::Holder;
-use zirbana_valkey::{ADMINISTRATOR, container::Engine};
+use zirbana_valkey::ADMINISTRATOR;
+use zirbana_valkey::container::{Container, Engine};
 
 use crate::support::machine::{Machine, WITHIN, answering, app, field, unrouted, with};
 use crate::support::services::secret;
@@ -95,7 +96,7 @@ fn release(machine: &Machine, word: &str) -> io::Result<()> {
 
 #[tokio::test]
 async fn drift_reports_a_limit_added_to_an_unlimited_service() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("limits").await?;
+    let machine = Machine::with_engine("limits").await?;
     let instance = json!({ "id": "instance:store", "service": "kv", "serves": ["app:web"] });
     let web = app("web", &json!({ "keys": { "kv": {} } }), &json!({ "serve": unrouted("ready") }));
     machine.define(&json!([web]), &json!({ "instances": [instance] }))?;
@@ -104,7 +105,8 @@ async fn drift_reports_a_limit_added_to_an_unlimited_service() -> Result<(), Box
     let held = machine.state().await?;
     let store = held.services.instances.get("store").ok_or("missing service record")?;
     let engine = Engine::Valkey;
-    let original = engine.sample(&machine.docker, &server).await?.info.get("maxmemory").ok_or("missing server limit")?.parse::<u64>()?;
+    let statistics = Container { docker: &machine.docker, namespace: &machine.project.namespace, name: &server, engine }.statistics().await?;
+    let original = statistics.max_memory().ok_or("missing server limit")?;
     let reduced = original / 4;
     let env = vec![format!("{}={}", Engine::PASSWORD_VARIABLE, secret(store, Generated::Password)?.expose_secret())];
     let command = [format!("{engine}-cli"), "-e".into(), "--user".into(), ADMINISTRATOR.into(), "CONFIG".into(), "SET".into(), "maxmemory".into(), reduced.to_string()];
@@ -127,7 +129,7 @@ async fn drift_reports_a_limit_added_to_an_unlimited_service() -> Result<(), Box
 
 #[tokio::test]
 async fn a_withdrawn_kernel_profile_is_removed_after_preparation_loses_its_worker() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("interrupted-upkeep").await?;
+    let machine = Machine::with_engine("interrupted-upkeep").await?;
     let hostname = machine.exec(&["cat", "/proc/sys/kernel/hostname"])?;
     let upkeep = json!({ "upkeep": { "sysctls": { "kernel.hostname": hostname } } });
     let apps = json!([app("web", &json!({}), &json!({ "serve": unrouted("ready") }))]);
@@ -151,7 +153,7 @@ async fn a_withdrawn_kernel_profile_is_removed_after_preparation_loses_its_worke
 #[case::by_docker_going_away(Ending::WithoutDocker)]
 #[tokio::test]
 async fn a_release_left_open_is_named_by_a_repair_that_creates_nothing_and_finished_by_the_next_apply(#[case] ending: Ending) -> Result<(), Box<dyn Error>> {
-    let (machine, line) = (Machine::start("repair").await?, Arc::new(Line::new(ending.fault(), 0)));
+    let (machine, line) = (Machine::with_engine("repair").await?, Arc::new(Line::new(ending.fault(), 0)));
     release(&machine, "former")?;
     machine.converge().await?;
 
@@ -183,7 +185,7 @@ async fn a_release_left_open_is_named_by_a_repair_that_creates_nothing_and_finis
 
 #[tokio::test]
 async fn a_release_that_meets_a_full_disk_names_it_keeps_what_ran_and_finishes_once_there_is_room() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("full").await?;
+    let machine = Machine::with_engine("full").await?;
     let define = |seconds: &str| machine.define(&json!([]), &json!({ "daemons": [{ "id": "daemon:agent", "command": ["sleep", seconds] }] }));
     let folder = EngineHome::System.path(Location::Data).display().to_string();
     let running = || machine.exec(&["sh", "-c", &format!(r"tr '\0' '\n' < /proc/$(systemctl show --property=MainPID --value {}agent.service)/cmdline | tail -n 1", service_prefix(&machine.project))]);

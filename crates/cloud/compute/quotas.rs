@@ -1,6 +1,8 @@
+use core::future::ready;
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
+use futures::{StreamExt, stream, stream::BoxStream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -25,8 +27,8 @@ pub(crate) mod incus;
 
 #[async_trait]
 pub trait Allowance: Scope {
-    async fn quotas(&self, order: Order<'_>, _: Timestamp) -> Result<Vec<Result<Quota, ProviderError>>, ProviderError> {
-        Err(self.provider().refuse(order, Refusal::Unsupported("the provider reports no account quota")))
+    fn quotas<'order>(&'order self, order: Order<'order>, _: Timestamp) -> BoxStream<'order, Result<Quota, ProviderError>> {
+        stream::once(ready(Err(self.provider().refuse(order, Refusal::Unsupported("the provider reports no account quota"))))).boxed()
     }
 
     async fn reservations(&self, _: &Size, _: Timestamp) -> Result<Vec<Reservation>, ProviderError> { Ok(Vec::new()) }
@@ -40,22 +42,23 @@ pub enum Order<'input> {
     Disk(disks::Request<'input>),
     #[display("a snapshot")]
     Snapshot,
+    #[display("an image")]
+    Image,
     #[display("an address")]
     Address(AddressFamily<'input>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
-#[display("{name} ({scope}) {used}/{limit} in use{}, {required} required", observed.map_or_default(|at| format!(" at {at}")))]
+#[display("{name} ({scope}) {used}/{limit} in use at {observed}, {required} required")]
 pub struct Quota {
     pub scope: QuotaScope,
     pub name: String,
     pub used: u64,
     pub limit: u64,
     pub required: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Option<String>")]
-    pub observed: Option<Timestamp>,
+    #[schemars(with = "String")]
+    pub observed: Timestamp,
     #[serde(default)]
     pub counts_reservations: bool,
 }
@@ -69,12 +72,12 @@ pub struct QuotaScope {
 }
 
 impl QuotaScope {
-    pub fn quota(&self, name: &str, used: Option<u64>, limit: Option<u64>, required: Option<u64>) -> Result<Quota, ProviderError> {
+    pub fn quota(&self, name: &str, used: Option<u64>, limit: Option<u64>, required: Option<u64>, observed: Timestamp) -> Result<Quota, ProviderError> {
         let (Some(used), Some(limit), Some(required)) = (used, limit, required) else {
             let [usage, ceiling, demand] = [used, limit, required].map(|count| count.map_or_else(|| "unreported".to_owned(), |count| count.to_string()));
             return Err(ProviderError::sdk(self.provider, "read a quota")(format!("{name} ({self}) has usage {usage}, limit {ceiling} and demand {demand}")));
         };
-        Ok(Quota { scope: self.clone(), name: name.to_owned(), used, limit, required, observed: None, counts_reservations: false })
+        Ok(Quota { scope: self.clone(), name: name.to_owned(), used, limit, required, observed, counts_reservations: false })
     }
 }
 

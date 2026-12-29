@@ -1,16 +1,19 @@
+use std::collections::BTreeMap;
+
 use heck::ToLowerCamelCase;
+use itertools::Itertools;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
-use crate::app::Setting;
 use crate::app::source::Source;
+use crate::errors::grouped;
 use crate::hosting::{ResourceKind, ServiceKind};
 use crate::names::{Key, VariableName};
+use crate::reference::Kind;
 use crate::resource::queue::Queue;
 use crate::resource::{Identity, Request};
-use crate::schema::Annotation;
-use crate::values::SettingValue;
+use crate::schema::{Annotation, Outputs};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -59,20 +62,32 @@ pub enum Interface {
     IdentityPublicClient,
     IdentityConfidentialClient,
     Process,
+    Endpoint,
 }
 
 impl Interface {
-    pub(crate) fn program() -> Annotation<'static> {
-        let fields = Self::VARIANTS.iter().map(|interface| {
-            let tag = match (interface, interface.kind()) {
-                (Self::QueueReceiver, _) => "receive".to_owned(),
-                (Self::IdentityPublicClient | Self::IdentityConfidentialClient, _) => interface.to_string().to_lower_camel_case(),
-                (_, ServiceKind::Resource(kind)) => kind.to_string(),
-                (_, kind) => kind.to_string(),
-            };
-            (tag, interface.properties().iter().map(move |&field| (field.to_string().to_lower_camel_case(), interface.encoding(field))))
+    #[must_use]
+    pub fn outputs() -> Annotation<'static> {
+        let requested = Self::VARIANTS.iter().filter_map(|interface| {
+            let builder = interface.request_word().unwrap_or_else(|| interface.kind().to_string());
+            Some(((builder, interface.segment()?), interface.properties().iter().map(|&property| (property, interface.encoding(property))).collect_vec()))
         });
-        Annotation::Program(crate::errors::grouped(fields))
+        let declared = DECLARED.iter().filter(|(kind, _)| *kind != Kind::Route).map(|&(kind, fields)| ((kind.to_string(), kind), fields.to_vec()));
+        let outputs = grouped::<_, _, BTreeMap<_, _>>(requested.chain(declared).map(|(producer, fields)| (producer, fields.into_iter().map(|(property, encoding)| (property.member(), encoding)))));
+        Annotation::Outputs(outputs.into_iter().map(|((builder, segment), fields)| (builder, Outputs { segment: segment.to_string(), fields })).collect())
+    }
+
+    const fn segment(self) -> Option<Kind> {
+        match self {
+            Self::RelationalDatabase => Some(Kind::Database),
+            Self::ObjectStorage => Some(Kind::Bucket),
+            Self::Cache => Some(Kind::Cache),
+            Self::KeyValue => Some(Kind::Kv),
+            Self::Queue | Self::QueueSender | Self::QueueReceiver => Some(Kind::Queue),
+            Self::Stream => Some(Kind::Stream),
+            Self::Identity | Self::IdentityPublicClient | Self::IdentityConfidentialClient => Some(Kind::Identity),
+            Self::Process | Self::Endpoint => None,
+        }
     }
 
     const fn new(request: &Request, source: &Source) -> Self {
@@ -106,33 +121,81 @@ impl Interface {
             Self::IdentityPublicClient => (ServiceKind::Resource(ResourceKind::Identity), Some("public-client"), "Identity provider that signs users in to this app, which holds no secret."),
             Self::IdentityConfidentialClient => (ServiceKind::Resource(ResourceKind::Identity), Some("confidential-client"), "Identity provider that signs users in to this app."),
             Self::Process => (ServiceKind::Process, None, "Process of another app."),
+            Self::Endpoint => (ServiceKind::Process, None, "Process of an app that runs for a test."),
         }
     }
 
-    const fn kind(self) -> ServiceKind { self.terms().0 }
+    #[must_use]
+    pub const fn kind(self) -> ServiceKind { self.terms().0 }
 
     #[must_use]
     pub const fn role(self) -> Option<&'static str> { self.terms().1 }
 
     #[must_use]
+    pub fn request_word(self) -> Option<String> {
+        match self {
+            Self::RelationalDatabase | Self::ObjectStorage | Self::Cache | Self::KeyValue | Self::Queue | Self::Stream => Some(self.kind().to_string()),
+            Self::QueueReceiver => Some("receive".to_owned()),
+            Self::QueueSender | Self::Identity | Self::IdentityPublicClient | Self::IdentityConfidentialClient | Self::Process | Self::Endpoint => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn leased(self) -> Self {
+        match self {
+            Self::Queue | Self::QueueSender | Self::QueueReceiver => Self::Queue,
+            Self::RelationalDatabase
+            | Self::ObjectStorage
+            | Self::Cache
+            | Self::KeyValue
+            | Self::Stream
+            | Self::Identity
+            | Self::IdentityPublicClient
+            | Self::IdentityConfidentialClient
+            | Self::Process
+            | Self::Endpoint => self,
+        }
+    }
+
+    #[must_use]
     pub const fn description(self) -> &'static str { self.terms().2 }
+
+    #[must_use]
+    pub const fn capabilities(self) -> &'static [Capability] {
+        match self {
+            Self::Queue => &[Capability::Sender, Capability::Receiver],
+            Self::QueueSender => &[Capability::Sender],
+            Self::QueueReceiver => &[Capability::Receiver],
+            Self::Stream => &[Capability::Sender, Capability::Subscriber],
+            Self::RelationalDatabase
+            | Self::ObjectStorage
+            | Self::Cache
+            | Self::KeyValue
+            | Self::Identity
+            | Self::IdentityPublicClient
+            | Self::IdentityConfidentialClient
+            | Self::Process
+            | Self::Endpoint => &[],
+        }
+    }
 
     #[must_use]
     pub const fn properties(self) -> &'static [Property] {
         use Property::{
-            AccessKeyId, App, Audience, Bucket, Callback, ClientId, ClientSecret, Database, DiscoveryUrl, Endpoint, ForcePathStyle, Host, Issuer, JwksUrl, Name, Password, PoolUrl, Port, Prefix,
-            ReadUrl, Region, RequestChecksumCalculation, Scopes, SecretAccessKey, Store, Tls, Url, User,
+            AccessKeyId, App, Audience, Authority, Bucket, Callback, ClientId, ClientSecret, Database, DiscoveryUrl, Endpoint, ForcePathStyle, Host, Issuer, JwksUrl, Name, Password, PoolUrl, Port,
+            Prefix, PublicUrl, ReadUrl, Region, RequestChecksumCalculation, Scopes, SecretAccessKey, Store, Tls, Url, User,
         };
         match self {
-            Self::RelationalDatabase => &[Host, Port, User, Password, Database, Url, PoolUrl, ReadUrl, Tls],
-            Self::ObjectStorage => &[Endpoint, Region, Bucket, AccessKeyId, SecretAccessKey, Tls, ForcePathStyle, RequestChecksumCalculation],
-            Self::Cache | Self::KeyValue => &[Host, Port, User, Password, Prefix, Url, Tls],
+            Self::RelationalDatabase => &[Host, Port, User, Password, Database, Url, PoolUrl, ReadUrl, Tls, Authority],
+            Self::ObjectStorage => &[Endpoint, Region, Bucket, AccessKeyId, SecretAccessKey, Tls, Authority, ForcePathStyle, RequestChecksumCalculation],
+            Self::Cache | Self::KeyValue => &[Host, Port, User, Password, Prefix, Url, Tls, Authority],
             Self::Queue | Self::QueueSender | Self::QueueReceiver => &[Store, Url, PoolUrl, Name, Tls],
             Self::Stream => &[Store, Url, PoolUrl, Name, App, Tls],
             Self::Identity => &[Issuer, DiscoveryUrl, JwksUrl, Audience, Tls],
             Self::IdentityPublicClient => &[Issuer, DiscoveryUrl, JwksUrl, Audience, Tls, ClientId, Callback],
             Self::IdentityConfidentialClient => &[Issuer, DiscoveryUrl, JwksUrl, Audience, Tls, ClientId, ClientSecret, Callback, Scopes],
             Self::Process => &[Host, Port, Url],
+            Self::Endpoint => &[Host, Port, Url, PublicUrl],
         }
     }
 
@@ -146,9 +209,12 @@ impl Interface {
             Property::Store => Some("Service that holds the messages, such as `postgres`."),
             Property::App => Some("Name of this app, which starts the name of each of its subscriptions."),
             Property::Tls => Some("Whether the server proves its name with a certificate."),
+            Property::Authority => Some("File of the certificate authority to trust the server by. Absent without TLS, or when the system trusts the certificate."),
             Property::RequestChecksumCalculation => Some("When an S3 client sends a checksum, `WHEN_REQUIRED` or `WHEN_SUPPORTED`."),
             Property::Audience => Some("Value the `aud` claim of a token must hold."),
             Property::Scopes => Some("Scopes to request, separated by spaces."),
+            Property::PublicUrl if matches!(self, Self::Endpoint) => Some("Address with a host name of its own, which keeps its cookies apart from those of another lease."),
+            Property::PublicUrl => Some("Origin of the public route that reaches it, or its local address on the development computer."),
             _ => None,
         }
     }
@@ -156,7 +222,7 @@ impl Interface {
     #[must_use]
     pub const fn encoding(self, property: Property) -> Encoding {
         match property {
-            Property::Url if matches!(self, Self::Process) => Encoding::Text,
+            Property::Url if matches!(self, Self::Process | Self::Endpoint) => Encoding::Text,
             Property::Password | Property::Url | Property::PoolUrl | Property::ReadUrl | Property::SecretAccessKey | Property::ClientSecret => Encoding::Secret,
             Property::Port => Encoding::Port,
             Property::Tls | Property::ForcePathStyle => Encoding::Flag,
@@ -165,13 +231,25 @@ impl Interface {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, strum::VariantArray, derive_more::Display)]
+pub enum Capability {
+    Sender,
+    Receiver,
+    Subscriber,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, JsonSchema, derive_more::Display)]
 #[serde(rename_all = "camelCase")]
 pub enum Encoding {
+    #[display("text")]
     Text,
+    #[display("private text")]
     Secret,
+    #[display("a port")]
     Port,
+    #[display("a boolean")]
     Flag,
+    #[display("a whole number")]
     Integer,
 }
 
@@ -183,16 +261,22 @@ impl Encoding {
             Self::Text | Self::Port | Self::Flag | Self::Integer => true,
         }
     }
-}
 
-impl From<&Setting> for Encoding {
-    fn from(value: &Setting) -> Self {
-        match value.plain(false) {
-            None => Self::Secret,
-            Some(SettingValue::Text(_)) => Self::Text,
-            Some(SettingValue::Integer(_)) => Self::Integer,
-            Some(SettingValue::Boolean(_)) => Self::Flag,
+    pub(crate) const fn shared(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Text, Self::Text) => Some(Self::Text),
+            (Self::Secret, Self::Secret | Self::Text) | (Self::Text, Self::Secret) => Some(Self::Secret),
+            (Self::Port, Self::Port) => Some(Self::Port),
+            (Self::Integer, Self::Integer | Self::Port) | (Self::Port, Self::Integer) => Some(Self::Integer),
+            (Self::Flag, Self::Flag) => Some(Self::Flag),
+            (Self::Text | Self::Secret, Self::Port | Self::Integer | Self::Flag) | (Self::Port | Self::Integer, Self::Text | Self::Secret | Self::Flag) | (Self::Flag, _) => None,
         }
+    }
+
+    pub(crate) fn of(producer: Kind, property: Property) -> Option<Self> {
+        let requested = Interface::VARIANTS.iter().filter(|interface| interface.segment() == Some(producer)).find(|interface| interface.properties().contains(&property));
+        let declared = DECLARED.iter().filter(|(kind, _)| *kind == producer).flat_map(|(_, fields)| fields.iter());
+        requested.map(|interface| interface.encoding(property)).or_else(|| declared.copied().find_map(|(held, encoding)| (held == property).then_some(encoding)))
     }
 }
 
@@ -221,6 +305,7 @@ pub enum Property {
     App,
     ReadUrl,
     Tls,
+    Authority,
     Issuer,
     DiscoveryUrl,
     JwksUrl,
@@ -229,9 +314,25 @@ pub enum Property {
     ClientSecret,
     Callback,
     Scopes,
+    PublicUrl,
+    Value,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+impl Property {
+    #[must_use]
+    pub const fn is_nullable(self) -> bool { matches!(self, Self::Authority) }
 
-#[must_use]
-pub fn properties(kind: ServiceKind) -> &'static [Property] { Interface::VARIANTS.iter().find(|interface| interface.kind() == kind).map_or(&[], |interface| interface.properties()) }
+    #[must_use]
+    pub fn member(self) -> String { self.to_string().to_lower_camel_case() }
+}
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ENDPOINT: &[(Property, Encoding)] = &[(Property::Host, Encoding::Text), (Property::Port, Encoding::Port), (Property::Url, Encoding::Text), (Property::PublicUrl, Encoding::Text)];
+
+pub const DECLARED: &[(Kind, &[(Property, Encoding)])] = &[
+    (Kind::Container, ENDPOINT),
+    (Kind::Machine, &[(Property::Host, Encoding::Text)]),
+    (Kind::Process, ENDPOINT),
+    (Kind::Route, &[(Property::Host, Encoding::Text), (Property::Url, Encoding::Text)]),
+];

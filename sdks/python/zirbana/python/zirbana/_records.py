@@ -14,15 +14,23 @@ lazy from zirbana._lists import ListOf
 __all__ = [
     "ArchiveDeletion",
     "BackupSchedule",
+    "BindingAdopt",
+    "BindingEndpoint",
+    "BindingExisting",
+    "BindingGranted",
     "BootDisk",
     "BuildImages",
     "BurnRate",
+    "Copies",
     "DiskPlacementResourceGroup",
     "DiskPlacementStoragePool",
     "DiskSlotDevice",
     "DiskSlotLun",
     "Docker",
+    "DockerfileDevelopment",
     "ExtensionNameVersion",
+    "ExternalEndpoint",
+    "ExternalEndpointFields",
     "Heartbeat",
     "HostFile",
     "HostIdentityHostAuthority",
@@ -33,16 +41,19 @@ __all__ = [
     "MachineConnection",
     "Maintenance",
     "Message",
-    "Origin",
+    "PostgresCopies",
     "PostgresLimits",
     "Process",
     "ProcessRunSchedule",
     "ProcessRunSeed",
+    "ProgramFile",
     "ReadyExec",
     "ReadyHttp",
     "ReadyTcp",
     "RegistryConnectionAuthority",
     "Rehearsals",
+    "ReloadCommand",
+    "ReloadSignal",
     "RequestProcess",
     "Schedule",
     "SealedFileIdentityFile",
@@ -52,6 +63,7 @@ __all__ = [
     "SshAlgorithms",
     "Stop",
     "Structure",
+    "Subschema",
     "Supervision",
     "SystemPackages",
     "Upkeep",
@@ -77,6 +89,30 @@ class BackupSchedule(TypedDict):
     """Longest time one run may take before it is ended, so that it holds no later one back. Defaults to `every`, which it cannot exceed."""
 
 
+class BindingAdopt(TypedDict):
+    """Database or bucket on that server to take over. The engine then manages it as one it created."""
+
+    adopt: str
+
+
+class BindingEndpoint(TypedDict):
+    """Endpoint of an object nobody manages here."""
+
+    endpoint: zirbana.ExternalEndpoint
+
+
+class BindingExisting(TypedDict):
+    """Database or bucket on that server to use. The engine gives the app a login and never changes or removes the object."""
+
+    existing: str
+
+
+class BindingGranted(TypedDict):
+    """Object another environment grants to this one, at the revision you reviewed: `<backend>/<environment>/<address>@<revision>`."""
+
+    granted: zirbana.RecordedAddress
+
+
 class BootDisk(TypedDict):
     """Capacity and optional provider disk type for the boot disk of a new machine."""
 
@@ -97,6 +133,13 @@ class BurnRate(TypedDict):
     name: str
     severity: NotRequired[zirbana.Severity]
     short: zirbana.Duration
+
+
+class Copies(TypedDict):
+    """What a sanitized copy of an environment's data, from which a checkout or preview starts, leaves out."""
+
+    omit: NotRequired[ListOf[str]]
+    """Keys or object names that stay behind, such as `session:*`, as the app writes them."""
 
 
 class DiskPlacementResourceGroup(TypedDict):
@@ -126,9 +169,67 @@ class Docker(TypedDict):
     """Automatic Docker startup policy. Omit to start Docker on first use."""
 
 
+class DockerfileDevelopment(TypedDict):
+    """Dockerfile stage for development and the source `up` copies into its containers."""
+
+    sync: Mapping[str, zirbana.MountPath]
+    """Absolute path in the container by folder or file of the build context, relative to the repository root. The image is built without them, so an edit there leaves it alone. Manifests and lockfiles stay in the build, and an edit of one builds it again, as every other edit in the context does."""
+    target: NotRequired[str]
+    """Stage with the dependencies and tools of development. Defaults to `target` of the Dockerfile."""
+
+
 class ExtensionNameVersion(TypedDict):
     name: str
     version: str
+
+
+class ExternalEndpoint(TypedDict):
+    """Endpoint of a database, cache, key-value store, bucket or program that runs elsewhere."""
+
+    account: NotRequired[str]
+    """Supplier account the endpoint is expected in. `up` refuses a database server it finds in another one."""
+    fields: zirbana.ExternalEndpointFields
+    """Fields of the connection by name. A `url` also supplies the host, port, login, database and TLS it states, and stands in for `poolUrl` and `readUrl`."""
+    owner: zirbana.DataOwner
+    """Who owns the data there."""
+    schema: NotRequired[zirbana.SchemaAuthority]
+    """What the engine may change in the database. The default `read` changes nothing there, and `reconcile` is refused so far."""
+
+
+class ExternalEndpointFields(TypedDict):
+    """Fields of the connection by name. A `url` also supplies the host, port, login, database and TLS it states, and stands in for `poolUrl` and `readUrl`."""
+
+    accessKeyId: NotRequired[zirbana.Expression]
+    app: NotRequired[zirbana.Expression]
+    audience: NotRequired[zirbana.Expression]
+    authority: NotRequired[zirbana.Expression]
+    bucket: NotRequired[zirbana.Expression]
+    callback: NotRequired[zirbana.Expression]
+    clientId: NotRequired[zirbana.Expression]
+    clientSecret: NotRequired[zirbana.Expression]
+    database: NotRequired[zirbana.Expression]
+    discoveryUrl: NotRequired[zirbana.Expression]
+    endpoint: NotRequired[zirbana.Expression]
+    forcePathStyle: NotRequired[zirbana.Expression]
+    host: NotRequired[zirbana.Expression]
+    issuer: NotRequired[zirbana.Expression]
+    jwksUrl: NotRequired[zirbana.Expression]
+    name: NotRequired[zirbana.Expression]
+    password: NotRequired[zirbana.Expression]
+    poolUrl: NotRequired[zirbana.Expression]
+    port: NotRequired[zirbana.Expression]
+    prefix: NotRequired[zirbana.Expression]
+    publicUrl: NotRequired[zirbana.Expression]
+    readUrl: NotRequired[zirbana.Expression]
+    region: NotRequired[zirbana.Expression]
+    requestChecksumCalculation: NotRequired[zirbana.Expression]
+    scopes: NotRequired[zirbana.Expression]
+    secretAccessKey: NotRequired[zirbana.Expression]
+    store: NotRequired[zirbana.Expression]
+    tls: NotRequired[zirbana.Expression]
+    url: NotRequired[zirbana.Expression]
+    user: NotRequired[zirbana.Expression]
+    value: NotRequired[zirbana.Expression]
 
 
 class Heartbeat(TypedDict):
@@ -139,11 +240,11 @@ class Heartbeat(TypedDict):
 
 
 class HostFile(TypedDict):
-    """Contents and POSIX mode of a host file. Keep secrets in secret sources."""
+    """Contents and mode of a host file. Keep secrets in secret sources."""
 
     content: str
-    mode: NotRequired[int]
-    """POSIX permission bits as a whole number. Defaults to 420 (0644)."""
+    mode: NotRequired[zirbana.FileMode]
+    """Permissions. Defaults to `0644`."""
 
 
 class HostIdentityHostAuthority(TypedDict):
@@ -163,6 +264,8 @@ class Lifecycle(TypedDict):
 
     ready: NotRequired[zirbana.Ready]
     """Readiness probe. By default the health check of the image decides, then a connection to `port`. Without either, it is ready once it runs."""
+    reload: NotRequired[zirbana.Reload]
+    """How the program takes up a file whose `change` is `reload`. By default it gets the signal `HUP`."""
     stop: NotRequired[zirbana.Stop]
     """Shutdown signal and grace period."""
 
@@ -223,35 +326,30 @@ class Maintenance(TypedDict):
     """How long the window stays open. Work already dispatched finishes before another host starts."""
 
 
-class Message(TypedDict):
-    """JSON Schema of a value. State one type: `type` with its `properties` or `items`, `enum`, `const`, `anyOf` or `oneOf`."""
-
-    anyOf: NotRequired[ListOf[zirbana.Message]]
-    """Types it can have."""
-    const: NotRequired[zirbana.SettingValue]
-    """The one value it can have."""
-    description: NotRequired[str]
-    """Comment that the generated type carries."""
-    enum: NotRequired[ListOf[zirbana.SettingValue]]
-    """Every value it can have."""
-    items: NotRequired[zirbana.Message]
-    """Type of each item of an array."""
-    oneOf: NotRequired[ListOf[zirbana.Message]]
-    """Types it can have, exactly one at a time."""
-    properties: NotRequired[Mapping[str, zirbana.Message]]
-    """Fields of an object by name."""
-    required: NotRequired[ListOf[str]]
-    """Names of the fields that every object has. The others can be absent."""
-    type: NotRequired[zirbana.JsonType]
+Message = TypedDict("Message", {
+    "$defs": """NotRequired[Mapping[str, zirbana.Subschema]]""",
+    "$ref": """NotRequired[str]""",
+    "additionalProperties": """NotRequired[bool | zirbana.Subschema]""",
+    "anyOf": """NotRequired[ListOf[zirbana.Subschema]]""",
+    "const": """NotRequired[zirbana.SettingValue]""",
+    "description": """NotRequired[str]""",
+    "enum": """NotRequired[ListOf[zirbana.SettingValue]]""",
+    "items": """NotRequired[zirbana.Subschema]""",
+    "oneOf": """NotRequired[ListOf[zirbana.Subschema]]""",
+    "properties": """NotRequired[Mapping[str, zirbana.Subschema]]""",
+    "required": """NotRequired[ListOf[str]]""",
+    "type": """NotRequired[zirbana.JsonType]""",
+})
+"""JSON Schema of a message. State one type: `type` with its `properties` or `items`, `enum`, `const`, `anyOf`, `oneOf`, or a `$ref` to one of its `$defs`."""
 
 
-class Origin(TypedDict):
-    adopt: NotRequired[str]
-    """Native ID of an existing object to take over. The engine then manages it as one it created."""
-    existing: NotRequired[str]
-    """Native ID of an object to read. The engine uses it and never changes or removes it."""
-    mark: NotRequired[str]
-    """UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused."""
+class PostgresCopies(TypedDict):
+    """What a sanitized copy of a database, from which a checkout or preview starts, leaves out and changes."""
+
+    omit: NotRequired[ListOf[str]]
+    """Tables whose rows stay behind, such as `audit.*`. The copy has them empty."""
+    sanitize: NotRequired[str]
+    """Folder of SQL files relative to the application source. They run in name order in an isolated server before `omit` empties its tables, as an administrator from whom row-level security hides nothing."""
 
 
 class PostgresLimits(TypedDict):
@@ -266,14 +364,22 @@ class PostgresLimits(TypedDict):
 class Process(TypedDict):
     """Application process or one-time task. Continuous processes restart after exit."""
 
+    after: NotRequired[ListOf[zirbana.App | zirbana.ProcessHandle | zirbana.Container | zirbana.Daemon]]
+    """Processes, containers and daemons that must be ready before this one starts. An app stands for its only process."""
     cpus: NotRequired[zirbana.Cpus]
     """CPUs requested and limited per replica, such as `2` or `0.5`. Omit for no limit."""
+    develop: NotRequired[ListOf[str]]
+    """Development server to run in place of `entry` under `up`, such as `[\"pnpm\", \"dev\"]`. It gets edited files in place and reloads by itself. By default an edited version starts beside the running one and takes over once it is ready."""
     entry: NotRequired[ListOf[str]]
     """Command and arguments to run inside the image. Omit to use the source's default entry point or the image's configured command."""
-    env: NotRequired[Mapping[str, zirbana.ProgramValue]]
+    env: NotRequired[Mapping[str, zirbana.Expression]]
     """Environment values for this process. These replace app environment values under the same variable names."""
+    files: NotRequired[Mapping[str, zirbana.Expression | zirbana.ProgramFile]]
+    """Files for this process, by absolute path in its container. These replace app files at the same path."""
     gpus: NotRequired[int]
     """Number of GPUs required per replica. Omit to request none."""
+    inputs: NotRequired[ListOf[str]]
+    """Files and folders whose changes run a release task again during development, relative to the repository root. By default every source file of the app counts."""
     keep: NotRequired[zirbana.Lifecycle]
     """Readiness criteria and shutdown behavior."""
     memory: NotRequired[zirbana.Size]
@@ -294,6 +400,19 @@ class ProcessRunSchedule(TypedDict):
 
 class ProcessRunSeed(TypedDict):
     seed: str | zirbana.Postgres
+
+
+class ProgramFile(TypedDict):
+    """File a program reads, with its owner, its mode and what the program needs when it changes."""
+
+    change: NotRequired[zirbana.OnChange]
+    """What the program needs when the contents change while it runs. Another path, owner or mode restarts it."""
+    content: zirbana.Expression
+    """Contents of the file. One private part makes all of it private."""
+    mode: NotRequired[zirbana.FileMode]
+    """Permissions. Defaults to `0600` for private contents and `0644` for public ones."""
+    owner: NotRequired[str]
+    """Owner as `user` or `user:group`, each by name or number. Defaults to the user the program runs as."""
 
 
 class ReadyExec(TypedDict):
@@ -334,6 +453,18 @@ class Rehearsals(TypedDict):
     """Maximum time for one rehearsal. Defaults to the interval between attempts."""
 
 
+class ReloadCommand(TypedDict):
+    """Command that reloads it and fails when it cannot."""
+
+    command: ListOf[str]
+
+
+class ReloadSignal(TypedDict):
+    """Signal for its main process. Nothing reports when the program has handled it, so a readiness check right after it can still see the old state."""
+
+    signal: zirbana.Signal
+
+
 class RequestProcess(TypedDict):
     """Another app's process, reached through its address."""
 
@@ -357,12 +488,14 @@ class SealedFileIdentityFile(TypedDict):
 
 
 class SecretSources(TypedDict):
-    """Independent sources for application values, supplier credentials and state credentials. Omitted environment fields inherit the backend's choice."""
+    """Independent sources for application values and for the credentials of suppliers, state and exchange. Omitted environment fields inherit the backend's choice."""
 
     application: NotRequired[zirbana.SecretSource]
     """Program settings, build inputs, telemetry headers and alert destinations."""
+    exchange: NotRequired[zirbana.SecretSource]
+    """Credentials of the store in `exchange`. Omit to use those of `state`."""
     state: NotRequired[zirbana.SecretSource]
-    """State store credentials and the ZIRBANA_ROOT_KEY identity."""
+    """State store credentials and the `ZIRBANA_ROOT_KEY` identity."""
     suppliers: NotRequired[zirbana.SecretSource]
     """Machine keys, cloud and registry logins, archive and deletion credentials."""
 
@@ -412,6 +545,22 @@ class Structure(TypedDict):
     """Longest wait of one statement for a lock that blocks the app. Defaults to 3 seconds."""
 
 
+Subschema = TypedDict("Subschema", {
+    "$ref": """NotRequired[str]""",
+    "additionalProperties": """NotRequired[bool | zirbana.Subschema]""",
+    "anyOf": """NotRequired[ListOf[zirbana.Subschema]]""",
+    "const": """NotRequired[zirbana.SettingValue]""",
+    "description": """NotRequired[str]""",
+    "enum": """NotRequired[ListOf[zirbana.SettingValue]]""",
+    "items": """NotRequired[zirbana.Subschema]""",
+    "oneOf": """NotRequired[ListOf[zirbana.Subschema]]""",
+    "properties": """NotRequired[Mapping[str, zirbana.Subschema]]""",
+    "required": """NotRequired[ListOf[str]]""",
+    "type": """NotRequired[zirbana.JsonType]""",
+})
+"""JSON Schema of a part of a message. State one type, as for the message itself."""
+
+
 class Supervision(TypedDict):
     """Startup, restart, readiness, and shutdown settings for a daemon."""
 
@@ -419,6 +568,8 @@ class Supervision(TypedDict):
     """Maximum number of start attempts. Unlimited by default."""
     ready: NotRequired[zirbana.Readiness]
     """Readiness probe. A daemon is ready at startup by default."""
+    reload: NotRequired[zirbana.ServiceReload]
+    """How the daemon takes up a file whose `change` is `reload`. By default it gets the signal `HUP`. `notify` needs `ready` to be `notify` as well."""
     restart: NotRequired[zirbana.Restart]
     """Restart policy after exit. Daemons restart after failure by default."""
     start: NotRequired[zirbana.Start]

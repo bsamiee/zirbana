@@ -8,15 +8,15 @@ use tokio::process::Command;
 use uuid::Uuid;
 use zirbana_accounts::Provider;
 use zirbana_accounts_tests::Outcome;
+use zirbana_dns::changes::Capabilities;
 use zirbana_dns::propagation::{Expectation, Propagation, propagation, resolver};
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::{Visibility, Zone};
 use zirbana_dns::{DnsError, Publication, ZoneClient};
-use zirbana_docker_tests::{docker, named};
+use zirbana_docker_tests::{docker, image, unique_name};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const IMAGE: &str = "registry.k8s.io/coredns/coredns:v1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26";
 const NAME_SERVER_DIRECTORY: &str = "NAME_SERVERS";
 const ENTER_NAMESPACE: &str = r#"mount --bind "$NAME_SERVERS/resolv.conf" /etc/resolv.conf && ip link set lo up && exec "$0" --exact "$1" --nocapture"#;
 const WITHIN: Duration = Duration::from_secs(30);
@@ -124,8 +124,8 @@ async fn with_name_servers(case: &str, run: impl AsyncFnOnce(&Path) -> Outcome) 
         while !lines.next_line().await?.ok_or("the name servers ended before they served")?.starts_with("CoreDNS-") {}
         return run(home).await;
     }
-    let (home, name) = (TempDir::new()?, named("zirbana-name-servers")?);
-    docker(&["create", "--name", &name, IMAGE], "")?;
+    let (home, name) = (TempDir::new()?, unique_name("zirbana-name-servers")?);
+    docker(&["create", "--name", &name, &image("coredns")?], "")?;
     docker(&["cp", &format!("{name}:/coredns"), &home.path().display().to_string()], "")?;
     let files = [
         ("Corefile", COREDNS_CONFIG.to_owned()),
@@ -156,8 +156,8 @@ async fn the_answers_of_the_delegated_servers_alone_prove_a_set_published_or_wit
             let sets = sets.into_iter().collect::<Result<Vec<_>, DnsError>>()?;
             let expected = sets.into_iter().flat_map(|set| [Expectation::Published(set.clone()), Expectation::Withdrawn(set)]).collect();
             let listed = ["held.ns.test".to_owned()].into();
-            let zone = Zone { domain, provider: Some(Provider::Cloudflare), account: None, status: None, visibility: Some(Visibility::Public), name_servers: listed };
-            let seen = propagation(&resolver()?, &zone, expected).await?;
+            let zone = Zone { domain, provider: Some(Provider::Cloudflare), account: None, status: None, plan: None, visibility: Some(Visibility::Public), name_servers: listed };
+            let seen = propagation(&resolver()?, &zone, Capabilities { flattens_cnames: true, ..Capabilities::default() }, expected).await?;
             let verdicts = seen.iter().map(Propagation::is_proven).collect::<Vec<_>>();
             let want = ANSWERS.map(|(.., held)| proven(held)).concat();
             assert_eq!((verdicts, zone.is_delegated().await?), (want, is_delegated), "published, withdrawn and delegated for\n{}", seen.iter().format("\n"));
@@ -178,15 +178,15 @@ async fn a_direct_route_cannot_retire_the_proxy_while_one_address_family_still_u
         };
         let ipv4 = switch("switch.live.test", "A", "203.0.113.9")?;
         let ipv6 = switch("switch.live.test", "AAAA", "2001:db8::1")?;
-        let proxied = ipv4.desired.iter().chain(&ipv6.desired).cloned().map(RecordSet::proxied).collect::<Result<_, _>>()?;
-        let dual = Publication { previous: proxied, ..ipv4.clone() };
+        let proxied = ipv4.desired().iter().chain(ipv6.desired()).cloned().map(RecordSet::proxied).collect::<Result<_, _>>()?;
+        let dual = Publication::new(ipv4.zone.clone(), ipv4.owner, proxied).next(ipv4.desired().to_vec());
         let pending = async |direct: &Publication| -> Outcome<Vec<Expectation>> {
-            match client.confirm(direct, &[], WITHIN).await {
+            match client.probe(direct).await {
                 Err(DnsError::Unconfirmed { unproven, .. }) => Ok(unproven.into_iter().map(|seen| seen.expected).collect()),
                 outcome => Err(format!("one family is still proxied, got {outcome:?}").into()),
             }
         };
-        let missing = |other: &Publication| other.desired.iter().map(|set| Expectation::Absent(set.key().clone())).collect::<Vec<_>>();
+        let missing = |other: &Publication| other.desired().iter().map(|set| Expectation::Absent(set.key().clone())).collect::<Vec<_>>();
         assert_eq!(
             [pending(&ipv4).await?, pending(&ipv6).await?, pending(&dual).await?],
             [missing(&ipv6), missing(&ipv4), missing(&ipv6)],
@@ -206,9 +206,9 @@ async fn a_change_settles_once_the_address_that_answers_serves_it() -> Outcome {
         let proxied = vec![RecordSet::parse("www.live.test", "CNAME", Ttl::Automatic, ["origin.example.net."])?.proxied()?];
         let changes = [(2, direct("203.0.113.7")?, direct("203.0.113.9")?, Some("203.0.113.9")), (3, direct("203.0.113.9")?, proxied.clone(), Some("104.16.0.1")), (4, proxied, Vec::new(), None)];
         for (serial, previous, desired, served) in changes {
-            let publication = Publication { previous, ..Publication::new(client.zone().clone(), Uuid::nil(), desired) };
-            let early = client.confirm(&publication, &[], WITHIN).await;
-            assert_matches!(early, Err(DnsError::Unconfirmed { .. }), "{:?} is still served beside a silent address", publication.previous);
+            let publication = Publication::new(client.zone().clone(), Uuid::nil(), previous).next(desired);
+            let early = client.probe(&publication).await;
+            assert_matches!(early, Err(DnsError::Unconfirmed { .. }), "{:?} is still served beside a silent address", publication.previous());
             let records = served.map_or_default(|address| format!("www A {address}"));
             fs_err::write(home.join("live"), zone_file("held.ns.test.", serial, &records))?;
             client.settle(&client.plan(&publication, false).await?, WITHIN).await?;

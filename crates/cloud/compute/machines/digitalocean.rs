@@ -90,7 +90,7 @@ impl Kind<Team> for Machine {
         let observed = Self {
             state: droplet.status,
             power,
-            size: droplet.size_slug,
+            size: Some(droplet.size_slug),
             hardware: Hardware { gpus: droplet.size.and_then(|size| size.gpu_info.map_or(Some(0), |gpus| gpus.count)), ..Hardware::sized(droplet.vcpus, droplet.memory) },
             disks: iter::once(MachineDisk { retention: DiskRetention::Delete, boot: true, .. }).chain(data).collect(),
             public: addresses("public"),
@@ -102,7 +102,7 @@ impl Kind<Team> for Machine {
         Ok(Observation { name: Some(droplet.name), location, ..Observation::new(id.clone(), id, owner, is_ready, observed) })
     }
 
-    async fn recover(team: &Team, request: &Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn find_order(team: &Team, request: &Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         let listings = <Self as Kind<Team>>::ENDPOINT.listings.iter().map(|(collection, kind)| team.client.rows([*collection], kind.iter().copied().chain([("name", request.name)])));
         let named = stream::select_all(listings).and_then(|native| Self::observe(team, native));
         Lookup::Owner(owner).select(PROVIDER, named.boxed()).await

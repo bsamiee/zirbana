@@ -42,10 +42,10 @@ CREATE INDEX IF NOT EXISTS telemetry_batch_period
 CREATE TABLE IF NOT EXISTS telemetry_exception (
     id INTEGER PRIMARY KEY,
     identity TEXT NOT NULL UNIQUE,
-    kind TEXT GENERATED ALWAYS AS (identity ->> '$[3].kind'),
-    function TEXT GENERATED ALWAYS AS (identity ->> '$[3].function'),
-    file TEXT GENERATED ALWAYS AS (identity ->> '$[3].file'),
-    frame TEXT GENERATED ALWAYS AS (identity ->> '$[3].frame'),
+    kind TEXT GENERATED ALWAYS AS (identity ->> '$.exception.kind'),
+    function TEXT GENERATED ALWAYS AS (identity ->> '$.exception.function'),
+    file TEXT GENERATED ALWAYS AS (identity ->> '$.exception.file'),
+    frame TEXT GENERATED ALWAYS AS (identity ->> '$.exception.frame'),
     first INTEGER NOT NULL,
     deployment TEXT
 ) STRICT;
@@ -56,13 +56,11 @@ CREATE TABLE IF NOT EXISTS telemetry_delivery (
     signal TEXT NOT NULL,
     destination TEXT NOT NULL,
     bytes INTEGER NOT NULL,
-    replica INTEGER,
+    replica INTEGER NOT NULL DEFAULT FALSE,
     history INTEGER NOT NULL DEFAULT FALSE,
     outcome TEXT,
     UNIQUE (batch, destination, replica)
 ) STRICT;
-
-UPDATE telemetry_delivery SET replica = history OR destination IN (SELECT destination FROM telemetry_replica) WHERE replica IS NULL;
 
 CREATE INDEX IF NOT EXISTS telemetry_delivery_pending
     ON telemetry_delivery (destination, signal, sequence) WHERE outcome IS NULL;
@@ -83,12 +81,6 @@ CREATE TABLE IF NOT EXISTS telemetry_queue (
 
 CREATE INDEX IF NOT EXISTS telemetry_queue_bytes
     ON telemetry_queue (signal, bytes);
-
-INSERT INTO telemetry_queue (destination, signal, pending, bytes, dropped, refused)
-SELECT destination, signal, count(*) FILTER (WHERE outcome IS NULL), coalesce(sum(bytes) FILTER (WHERE outcome IS NULL), 0),
-       count(*) FILTER (WHERE outcome = 'dropped'), count(*) FILTER (WHERE outcome = 'refused')
-FROM (SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM telemetry_queue)) CROSS JOIN telemetry_delivery
-GROUP BY destination, signal;
 
 CREATE TRIGGER IF NOT EXISTS telemetry_superseded BEFORE INSERT ON telemetry_delivery WHEN NEW.replica AND NOT NEW.history
 BEGIN

@@ -8,7 +8,7 @@ use fs_err::os::unix::fs::symlink;
 use itertools::Itertools;
 use sha2::{Digest, Sha256};
 
-use crate::locks::{Access, Lock};
+use crate::locks::{Access, Condition, Lock};
 use crate::{blocking, existing, replace};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -47,7 +47,7 @@ impl Cache {
         blocking(move || {
             let _producer = producer;
             let _lock = lock_cache(&cache.folder, Access::Shared)?;
-            replace(&entry, 0o644, bytes.as_slice())?;
+            replace(&entry, Some(0o644), bytes.as_slice())?;
             cache.link(&entry, &purpose).map(|()| bytes)
         })
         .await
@@ -81,7 +81,7 @@ impl Cache {
         blocking(move || {
             let _lock = lock_cache(&folder, Access::Exclusive)?;
             remove_entries(&links(&folder), |link| existing(fs_err::metadata(link.with_extension(""))).map(|owner| owner.is_none().then_some(())))?;
-            remove_entries(&locks(&folder), |path| Lock::try_acquire(path, Access::Exclusive))?;
+            remove_entries(&locks(&folder), |path| Lock::acquire_if(path, Access::Exclusive, Condition::Free))?;
             remove_entries(&folder, |entry| fs_err::symlink_metadata(entry).map(|metadata| (metadata.is_file() && metadata.nlink() == 1).then_some(())))
         })
         .await

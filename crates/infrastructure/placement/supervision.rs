@@ -6,7 +6,8 @@ use zirbana::app::process::Lifecycle;
 use zirbana::container::Container;
 use zirbana::daemon::{Daemon, Readiness, Supervision};
 use zirbana::errors::{Refusal, Site};
-use zirbana_service_manager::supervision::{Attempts, Field, Limits, Manager, Restart, Scope, Signal, Start};
+use zirbana::reference::Kind;
+use zirbana_service_manager::supervision::{Attempts, Field, Limits, Manager, Restart, Scope, ServiceReload, Signal, Start};
 
 use crate::resources::Os;
 
@@ -25,11 +26,12 @@ pub(crate) fn resolve_daemon(stated: &Daemon, os: Os, default: Scope) -> Validat
     let settings: [(_, _, &[&str]); _] = [
         (Field::Attempts, matches!(keep.attempts, Attempts::Count(_)), &["keep", "attempts"]),
         (Field::Notify, keep.ready == Some(Readiness::Notify), &["keep", "ready"]),
+        (Field::NotifyReload, keep.reload == Some(ServiceReload::Notify), &["keep", "reload"]),
         (Field::StopSignal, keep.stop.signal.is_some_and(|signal| signal != Signal::Term), &["keep", "stop", "signal"]),
         (Field::Memory, memory.is_some(), &["limits", "memory"]),
         (Field::Cpus, cpus.is_some(), &["limits", "cpus"]),
         (Field::OpenFiles, files.is_some(), &["limits", "files"]),
-        (Field::After, !after.is_empty(), &["after"]),
+        (Field::After, after.iter().any(|earlier| earlier.kind() == Kind::Daemon), &["after"]),
         (Field::Logs, logs.is_some(), &["logs"]),
     ];
     let ready = keep.ready.and_then(|ready| match ready {

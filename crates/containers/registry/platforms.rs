@@ -1,6 +1,5 @@
 use core::{cmp::Ordering, fmt};
 
-use itertools::Itertools;
 use oci_spec::image::{Arch, Os, Platform};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -8,17 +7,20 @@ use oci_spec::image::{Arch, Os, Platform};
 #[must_use]
 pub fn new(os: Os, architecture: Arch, variant: Option<String>) -> Platform {
     let mut platform = Platform::default();
-    platform.set_os(os).set_architecture(architecture).set_variant(variant.filter(|stated| !stated.is_empty()));
+    platform.set_os(os).set_architecture(architecture).set_variant(variant.filter(|variant| !variant.is_empty()));
     platform
 }
 
 #[must_use]
 pub fn parse(text: &str) -> Option<Platform> {
-    let mut parts = text.split('/');
-    let (os, architecture, variant) = (Os::from(parts.next()?), Arch::from(parts.next()?), parts.next());
-    match (&os, &architecture, variant, parts.next()) {
-        (Os::Other(_), ..) | (_, Arch::Other(_), ..) | (_, _, Some(""), _) | (.., Some(_)) => None,
-        (_, _, variant, None) => Some(new(os, architecture, variant.map(str::to_owned))),
+    let (os, architecture, variant) = match *text.split('/').collect::<Vec<_>>() {
+        [os, architecture] => (os, architecture, None),
+        [os, architecture, variant] if !variant.is_empty() => (os, architecture, Some(variant.to_owned())),
+        _ => return None,
+    };
+    match (Os::from(os), Arch::from(architecture)) {
+        (Os::Other(_), _) | (_, Arch::Other(_)) => None,
+        (os, architecture) => Some(new(os, architecture, variant)),
     }
 }
 
@@ -26,31 +28,40 @@ pub fn parse(text: &str) -> Option<Platform> {
 pub fn display(platform: &Platform) -> impl fmt::Display {
     fmt::from_fn(|out| {
         write!(out, "{}/{}", platform.os(), platform.architecture())?;
-        platform.variant().iter().try_for_each(|variant| write!(out, "/{variant}"))
+        platform.variant().iter().filter(|variant| !variant.is_empty()).try_for_each(|variant| write!(out, "/{variant}"))
     })
 }
 
 #[must_use]
-pub fn compare(one: &Platform, other: &Platform) -> Option<Ordering> {
-    let is_one_system = (one.os(), one.architecture()) == (other.os(), other.architecture()) && one.os_version().as_ref().zip(other.os_version().as_ref()).is_none_or(|(one, other)| one == other);
-    match (is_one_system, one.variant() == other.variant()) {
-        (false, _) => None,
-        (true, true) => Some(Ordering::Equal),
-        (true, false) => Some(level(one)?.cmp(&level(other)?)),
-    }
-}
-
-fn level(platform: &Platform) -> Option<u8> {
-    match (platform.architecture(), platform.variant().as_deref().unwrap_or_default()) {
-        (Arch::Amd64, "") => Some(1),
-        (Arch::ARM, "") => Some(7),
-        (Arch::ARM64, "") => Some(8),
-        (_, stated) => stated.trim_start_matches('v').parse().ok(),
-    }
+pub fn normalized(mut platform: Platform) -> Platform {
+    let variant = Some(variant(&platform)).filter(|&variant| variant != base_variant(platform.architecture())).map(str::to_owned);
+    platform.set_variant(variant);
+    platform
 }
 
 #[must_use]
-pub fn linux_architectures(platforms: &[Platform]) -> Vec<Arch> {
-    let architectures = platforms.iter().filter(|platform| platform.os() == &Os::Linux).map(|platform| platform.architecture().clone());
-    architectures.sorted_by_cached_key(Arch::to_string).dedup().collect()
+pub fn runs(machine: &Platform, image: &Platform) -> bool { compare(machine, image).is_some_and(Ordering::is_ge) }
+
+pub(crate) fn compare(one: &Platform, other: &Platform) -> Option<Ordering> {
+    let is_one_system = (one.os(), one.architecture()) == (other.os(), other.architecture()) && one.os_version().as_ref().zip(other.os_version().as_ref()).is_none_or(|(one, other)| one == other);
+    let [one, other] = [one, other].map(variant);
+    let generation = |variant: &str| variant.trim_start_matches('v').parse::<u8>().ok();
+    match (is_one_system, one == other) {
+        (false, _) => None,
+        (true, true) => Some(Ordering::Equal),
+        (true, false) => Some(generation(one)?.cmp(&generation(other)?)),
+    }
+}
+
+pub(crate) fn is_known(platform: &Platform) -> bool { [platform.os().to_string(), platform.architecture().to_string()].iter().all(|name| !matches!(name.as_str(), "" | "unknown")) }
+
+fn variant(platform: &Platform) -> &str { platform.variant().as_deref().filter(|variant| !variant.is_empty()).unwrap_or_else(|| base_variant(platform.architecture())) }
+
+const fn base_variant(architecture: &Arch) -> &'static str {
+    match architecture {
+        Arch::Amd64 => "v1",
+        Arch::ARM => "v7",
+        Arch::ARM64 => "v8",
+        _ => "",
+    }
 }

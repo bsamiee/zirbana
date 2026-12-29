@@ -74,7 +74,7 @@ impl Kind<Subscription> for Zone {
 
     fn id(_: &Subscription, domain: &&str, _: Uuid) -> Result<Option<String>, ProviderError> { Ok(Some(bare_name(&apex(PROVIDER, domain)?))) }
 
-    async fn recover(account: &Subscription, domain: &&str, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { find_owned_zone(account, domain, owner).await }
+    async fn find_order(account: &Subscription, domain: &&str, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { find_owned_zone(account, domain, owner).await }
 
     async fn observe(account: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
         let (id, properties) = (native.path()?.to_ascii_lowercase(), native.decode::<ZoneProperties>()?);
@@ -98,7 +98,7 @@ impl Kind<Subscription> for Zone {
 
 #[async_trait]
 impl ZoneProvider for Subscription {
-    fn capabilities(&self) -> Capabilities { Capabilities { unsupported: &[RecordType::HTTPS, RecordType::SVCB], ..Capabilities::default() } }
+    fn record_capabilities(&self, _: &Zone) -> Capabilities { Capabilities { unsupported: &[RecordType::HTTPS, RecordType::SVCB], ..Capabilities::default() } }
 
     fn serving<'zones>(&'zones self, apex: &'zones Name) -> Discovery<'zones, Zone> {
         match self.group {

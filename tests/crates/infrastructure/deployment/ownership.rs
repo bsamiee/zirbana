@@ -1,6 +1,5 @@
 use core::error::Error;
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::path::Path;
 
 use jiff::Timestamp;
@@ -15,22 +14,22 @@ use zirbana::names::{Domain, Name};
 use zirbana::project::Project;
 use zirbana::reference::{Address, Segment};
 use zirbana_deployment::DeploymentError;
-use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::host::{Engine, Host, Run};
-use zirbana_deployment::inventory::Stays;
-use zirbana_deployment::ownership::checkout;
+use zirbana_deployment::host::ownership::checkout;
+use zirbana_deployment::host::paths::{EngineHome, Location};
+use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::plan::Proposal;
-use zirbana_deployment::record::{MountPoint, Replica, Retained};
-use zirbana_deployment::report::Plan;
+use zirbana_deployment::plan::inventory::Stays;
+use zirbana_deployment::plan::report::Plan;
 use zirbana_deployment::retirement::report::{Settlement, Target};
 use zirbana_deployment::retirement::{Applied, Selection, plan};
+use zirbana_deployment::state::record::{MountPoint, Replica, Retained};
 use zirbana_deployment::state::{ClaimStore, Snapshot};
-use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::Action;
-use zirbana_provisioning::record::{Record, Request};
-use zirbana_state::{Files, Holder, Scope};
+use zirbana_provisioning::outputs::Outputs;
+use zirbana_provisioning::record::{Outcome, Record, Request};
+use zirbana_state::{Files, Scope};
 
-use crate::environments::Checkout;
+use crate::environments::{Checkout, holder, host};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -53,12 +52,10 @@ struct Studio {
 
 impl Studio {
     async fn holding(change: impl FnOnce(&mut Snapshot) -> Result<(), Box<dyn Error>>) -> Result<Self, Box<dyn Error>> {
-        let (home, environment, started) = (tempfile::tempdir()?, literal!(Name, "production"), Timestamp::now());
-        let root = home.path().to_owned();
-        let host = Host { root: root.clone(), secret_root: None, sql: None, home: root, path: env::var_os("PATH").unwrap_or_default(), engine: Engine::read(env::current_exe()?)?, started };
-        let store = ClaimStore::new(Files::new(EngineHome::User(&host.home).path(Location::Directory(Directory::Store))), &literal!(Name, "tools"), None);
-        let holder = Holder { user: "ann".into(), host: "laptop".into(), program: "zirbana 0.1.0".into(), command: "apply production".into(), started };
-        let claim = store.open(&environment, Scope::everything(), &holder).await?;
+        let (home, environment) = (tempfile::tempdir()?, literal!(Name, "production"));
+        let host = host(home.path())?;
+        let store = ClaimStore::new(Files::new(EngineHome::User(&host.home).path(Location::Store)), &literal!(Name, "tools"), None);
+        let claim = store.open(&environment, Scope::everything(), &holder()).await?;
         claim.update(change).await?;
         claim.release().await?;
         Ok(Self { _home: home, host, environment, store })
@@ -95,9 +92,9 @@ fn on(machine: &str) -> Value { json!({ "machines": [{ "id": format!("machine:{m
 fn record(state: &mut Snapshot, address: &str, protected: bool, (work, outputs): (Value, &[(&str, Value)])) -> Result<(), Box<dyn Error>> {
     let (id, at) = (Uuid::new_v4(), Timestamp::now());
     let outputs = Outputs { values: outputs.iter().map(|(name, value)| ((*name).to_owned(), value.clone())).collect(), ..Outputs::default() };
-    let (inputs, dependencies, outcome) = (Outputs::default(), BTreeSet::new(), Some(Ok(outputs)));
-    let standing = Request { id, at, action: Action::Create, work, inputs, dependencies, protected, basis: None, outcome, ended: Some(at), .. };
-    state.records.insert(address.parse()?, Record { standing: Some(standing), latest: None, .. });
+    let outcome = Some(Outcome { at, result: Ok(outputs) });
+    let current = Request { id, at, action: Action::Create, work, inputs: Outputs::default(), protected, basis: None, outcome, .. };
+    state.records.insert(address.parse()?, Record { current: Some(current), .. });
     Ok(())
 }
 
@@ -120,6 +117,14 @@ fn data_on(state: &mut Snapshot, machine: &str, (address, protected): (&str, Opt
     state.hosts.insert(machine.parse()?, "ssh-ed25519 AAAA".to_owned());
     record(state, address, protected == Some(address), (json!({ "name": "shop" }), &[]))?;
     record(state, &format!("{SERVER}/runtime"), protected == Some(SERVER), (Value::Null, &[]))
+}
+
+fn pinned(service: &str, name: &str, owners: &[&str]) -> Value {
+    let archive = json!({
+        "subject": { "service": service, "name": name }, "id": Uuid::from_u128(7), "captured": "2026-12-24T14:05:00Z", "expiry": "scheduled",
+        "bytes": 1024, "sha256": "0".repeat(64), "hold": null, "description": {}
+    });
+    json!({ "archive": archive, "owners": owners })
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -273,6 +278,25 @@ async fn data_on_a_machine_that_is_gone_is_given_up_by_name_once_nothing_protect
     let target = Target::Resource(data.parse()?);
     assert!(applied.outcomes.iter().any(|outcome| outcome.target == target && outcome.settlement == Settlement::Forgotten), "{applied}");
     let state = studio.state().await?;
-    assert_eq!((state.volumes.0.len(), state.services.is_empty(), state.record(&data.parse()?).is_some_and(|held| held.standing.is_some())), (0, true, false), "{applied}");
+    assert_eq!((state.volumes.0.len(), state.services.is_empty(), state.record(&data.parse()?).is_some_and(|held| held.current.is_some())), (0, true, false), "{applied}");
+    Ok(())
+}
+
+#[rstest]
+#[case::a_database(DATABASE, json!({ "database": { "instance": "store", "name": "shop" } }), pinned("store", "shop", &[DATABASE]))]
+#[case::a_bucket(BUCKET, json!({ "bucket": { "owner": BUCKET, "instance": "store", "name": "shop", "writable": true } }), pinned(BUCKET, "bucket", &[BUCKET]))]
+#[tokio::test]
+async fn data_of_a_lost_machine_stays_recorded_until_it_is_restored(#[case] data: &str, #[case] held: Value, #[case] archive: Value) -> Result<(), Box<dyn Error>> {
+    let studio = Studio::holding(|state| {
+        data_on(state, "old", (data, None))?;
+        let lost = json!({ "previous": object("1", None), "store": null, "data": [[held, archive]] });
+        record(state, "backup/machine:old", false, (lost, &[]))
+    });
+    let (studio, project) = (studio.await?, declaring(&json!([]), on("new"))?);
+    let refused = studio.destroy(&project, &[data]).await;
+    let state = studio.state().await?;
+    let is_recorded = state.record(&data.parse()?).is_some_and(|held| held.current.is_some());
+    assert_eq!((state.volumes.0.len(), is_recorded), (1, true), "its archive waits to be restored: {refused:?}");
+    assert!(matches!(&refused, Err(DeploymentError::Destination { name, .. }) if name == data), "{refused:?}");
     Ok(())
 }

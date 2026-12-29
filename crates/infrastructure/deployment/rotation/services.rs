@@ -14,8 +14,8 @@ use zirbana::names::Name;
 use zirbana::project::{Document, Rename, Renames};
 use zirbana::reference::{Address, Kind, Origin, Segment};
 use zirbana::resource::connection::Property;
-use zirbana::values::{ProgramValue, app_name};
-use zirbana_accounts::Recorded;
+use zirbana::values::{Field, Supplier, View};
+use zirbana_accounts::ObjectReference;
 use zirbana_docker::{
     Docker,
     containers::{is_running, labels, names},
@@ -25,23 +25,25 @@ use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_placement::connection::{Binding, Bindings};
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::services::{Hosting, InstancePlacement, MessageBinding};
-use zirbana_provisioning::execution::Exposed;
+use zirbana_provisioning::outputs::Exposed;
+use zirbana_valkey::Changes;
 
 use super::administrators::Administrator;
 use super::{Change, Phase};
 use crate::DeploymentError;
+use crate::containers::volumes::records::RecordedVolume;
+use crate::definition::target::{Apps, placement};
+use crate::definition::values::{Program, Values};
+use crate::errors::refused;
 use crate::host::Run;
-use crate::hosted::Opened;
+use crate::host::ownership::service_engine;
 use crate::observation::collection;
 use crate::operator::Operator;
-use crate::ownership::{WorkloadLabel, labelled};
-use crate::plan::Apps;
-use crate::record::{BucketKey, Instance, InstanceRecord, Login, ShareCredentials, draw};
-use crate::rollback;
+use crate::releases::rollback;
+use crate::services::hosted::Opened;
 use crate::services::{ServiceTarget, access, object_storage, valkey};
+use crate::state::record::{BucketKey, Instance, InstanceRecord, Login, ShareCredentials, draw};
 use crate::state::{Claim, Snapshot};
-use crate::storage::refused;
-use crate::volumes::directories::Directory;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,7 +56,7 @@ pub(super) enum Destination {
         volume: Option<String>,
     },
     Hosted {
-        server: Box<Recorded>,
+        server: Box<ObjectReference>,
         collector: Option<Name>,
         #[serde_as(serialize_as = "Option<Exposed>")]
         password: Option<SecretString>,
@@ -104,18 +106,48 @@ impl Service {
 
     pub(super) fn relay_count(&self) -> usize { self.administrator.as_ref().and_then(Administrator::relays).map_or(0, BTreeMap::len) }
 
-    pub(super) fn publish(&self, held: &mut Instance, phase: Phase, generation: Uuid) {
+    pub(super) fn renew_generations(&self, held: &mut Instance) {
+        self.clients.iter().for_each(|Client { logical, generation, .. }| {
+            _ = match generation {
+                Some(generation) => held.credentials.generations.insert(logical.clone(), *generation),
+                None => held.credentials.generations.remove(logical),
+            };
+        });
+    }
+
+    pub(super) fn returning(self, held: &mut Instance) -> Option<Self> {
+        let destination = match self.destination {
+            Destination::Hosted { server, collector, .. } => Destination::Hosted { server, collector, password: None },
+            destination @ (Destination::Machine { .. } | Destination::Dormant) => destination,
+        };
+        let clients = self.clients.into_iter().map(Client::reversed).collect();
+        let reversed = Self { destination, administrator: self.administrator.map(Administrator::reversed), clients, ..self };
+        reversed.publish(held, Phase::Moving);
+        let (clients, unissued): (Vec<_>, Vec<_>) = reversed.clients.into_iter().partition(Client::has_issued);
+        unissued.iter().for_each(|client| client.forget(held));
+        let returned = Self { clients, ..reversed };
+        (returned.has_clients() || returned.administrator.is_some()).then_some(returned)
+    }
+
+    pub(super) fn holds(&self, login: &Generation) -> bool { login.instance == self.instance && self.clients.iter().any(|client| client.logical == login.role) }
+
+    pub(super) fn publish(&self, held: &mut Instance, phase: Phase) {
         match phase {
             Phase::Issuing => self.clients.iter().for_each(|client| client.overlap(held)),
             Phase::Moving => {
-                self.clients.iter().for_each(|client| client.activate(held, generation));
+                self.clients.iter().for_each(|client| client.activate(held));
+                self.renew_generations(held);
                 self.administrator.iter().for_each(|admin| admin.activate(held));
             }
-            Phase::Retiring => {
+            Phase::Retiring | Phase::Returning | Phase::Withdrawing => (),
+            Phase::Withdrawn => {
+                self.clients.iter().for_each(|client| client.forget(held));
+                self.administrator.iter().for_each(|admin| admin.forget(held));
+            }
+            Phase::Complete => {
                 self.clients.iter().for_each(|client| client.withdrawing(held));
                 self.administrator.iter().for_each(|admin| admin.withdrawing(held));
             }
-            Phase::Complete => (),
         }
     }
 
@@ -130,7 +162,7 @@ impl Service {
         let stored = self.current(&state, change)?;
         (state.service_volume(stored.name).map(|(_, retained)| retained.volume.as_str()) == volume).ok_or_else(|| refused(&self.address, "its recorded volume changed during rotation"))?;
         let target = ServiceTarget { docker, project: &operator.project, stored, bound: run.parallel };
-        let isolated = self.clients.iter().all(|client| client.dormant);
+        let isolated = change == Change::Withdraw || self.clients.iter().all(|client| client.dormant);
         claim.admit().await?;
         Box::pin(target.rotating(run, &state, isolated, async |server| {
             let administrator = OptionFuture::from(self.administrator.as_ref().map(|admin| admin.change(server, claim, change)));
@@ -146,20 +178,35 @@ impl Service {
                     administrator.await.transpose()?;
                     clients.await
                 }
-                Change::Retire => {
+                Change::Retire | Change::Withdraw => {
                     clients.await?;
                     administrator.await.transpose().map(drop)
                 }
             }
         }))
         .await?;
-        if let (Change::Retire, Some(volume)) = (change, volume) {
+        let settled = match change {
+            Change::Issue => None,
+            Change::Retire => Some(Phase::Complete),
+            Change::Withdraw => Some(Phase::Withdrawn),
+        };
+        if let Some((phase, volume)) = settled.zip(volume) {
+            let mut state = Snapshot::clone(&state);
+            state.services.instances.get_mut(&self.instance).into_iter().for_each(|held| self.publish(held, phase));
             run.bounded(async || access::keep(docker, &operator.project, &state, stored.name, volume).await).await?;
         }
         Ok(())
     }
 
-    pub(super) async fn hosted(&self, run: &Run, operator: &Operator<'_>, claim: &Claim, server: &Recorded, password: Option<&SecretString>, change: Change) -> Result<(), DeploymentError> {
+    pub(super) async fn hosted(
+        &self,
+        run: &Run,
+        (operator, named): (&Operator<'_>, &Environment),
+        claim: &Claim,
+        server: &ObjectReference,
+        password: Option<&SecretString>,
+        change: Change,
+    ) -> Result<(), DeploymentError> {
         let state = claim.state();
         let stored = self.current(&state, change)?;
         let address = &self.address;
@@ -171,13 +218,8 @@ impl Service {
         if update.is_none() && self.clients.is_empty() {
             return Ok(());
         }
-        let (accounts, opened) = run
-            .bounded(async || {
-                let accounts = operator.supplier_accounts().await?;
-                let opened = Opened::of(accounts, &state, address, Some(recorded)).await?.ok_or_else(|| refused(address, "the recorded PostgreSQL server is absent"))?;
-                Ok::<_, DeploymentError>((accounts, opened))
-            })
-            .await?;
+        let opening = async || Opened::of(operator.supplier_accounts().await?, &state, address, Some(recorded)).await?.ok_or_else(|| refused(address, "the recorded PostgreSQL server is absent"));
+        let opened = run.bounded(opening).await?;
         claim.admit().await?;
         if let Some(next) = update {
             Box::pin(opened.administer(address, &state, run.parallel, Some(run), async |postgres, access| {
@@ -197,20 +239,26 @@ impl Service {
             return Ok(());
         }
         let current = claim.state();
-        Box::pin(opened.administer(address, &current, run.parallel, Some(run), async |postgres, _| {
+        let candidates = (change != Change::Issue).then(|| placement(operator.document, named, &current.native())).transpose()?;
+        let instance = candidates.as_ref().and_then(|candidates| candidates.resources.instances.iter().find(|instance| *instance.name() == self.instance));
+        let sizes = Box::pin(opened.administer(address, &current, run.parallel, Some(run), async |postgres, _| {
             for client in &self.clients {
                 claim.admit().await?;
                 client.postgres(postgres, change).await?;
             }
-            Ok(())
+            match instance {
+                Some(instance) => opened.pool_sizes(&postgres, instance, &current).await,
+                None => Ok(BTreeMap::new()),
+            }
         }))
         .await?;
-        if change == Change::Retire {
-            let former = self.clients.iter().filter_map(|client| match &client.replacement {
-                Replacement::Postgres { prior, .. } => Some(&prior.user),
-                _ => None,
+        if change != Change::Issue {
+            let replaced = self.clients.iter().filter_map(|client| match &client.replacement {
+                Replacement::Postgres { prior, next, .. } => Some((client.logical.as_str(), prior.user.as_str(), next.user.as_str())),
+                Replacement::Valkey { .. } | Replacement::Bucket { .. } | Replacement::Migrator { .. } => None,
             });
-            run.bounded(async || opened.close_pools(accounts, former).await).await?;
+            let replaced = replaced.collect::<Vec<_>>();
+            run.bounded(async || opened.join_pools(&replaced, &sizes).await).await?;
         }
         Ok(())
     }
@@ -231,8 +279,7 @@ enum Replacement {
         next: Login,
     },
     Bucket {
-        #[serde_as(serialize_as = "Exposed")]
-        prior: SecretString,
+        prior: BucketKey,
         next: BucketKey,
     },
     Migrator {
@@ -251,31 +298,30 @@ struct Client {
     logical: String,
     dormant: bool,
     replacement: Replacement,
+    generation: Option<Uuid>,
+    former_generation: Option<Uuid>,
 }
 
 impl Client {
     // --- [CREDENTIALS]
 
-    fn activate(&self, held: &mut Instance, generation: Uuid) {
+    fn activate(&self, held: &mut Instance) {
         match &self.replacement {
             Replacement::Postgres { prior, next, .. } => {
                 held.credentials.overlapping_logins.extend((prior.user != self.logical).then(|| (self.logical.clone(), prior.clone())));
-                drop(held.credentials.logins.insert(self.logical.clone(), next.clone()));
+                held.credentials.sign_in_as(&self.logical, next);
             }
             Replacement::Valkey { prior, next } => {
                 drop(held.credentials.overlapping_logins.insert(self.logical.clone(), prior.clone()));
-                drop(held.credentials.logins.insert(self.logical.clone(), next.clone()));
+                held.credentials.sign_in_as(&self.logical, next);
                 drop(held.shares.insert(self.logical.clone(), ShareCredentials::Login { password: next.password.clone() }));
             }
             Replacement::Bucket { prior, next } => {
-                drop(held.credentials.overlapping_keys.insert(self.logical.clone(), prior.clone()));
+                drop(held.credentials.overlapping_keys.insert(self.logical.clone(), prior.id.clone()));
                 drop(held.shares.insert(self.logical.clone(), ShareCredentials::Key { id: next.id.clone(), secret: next.secret.clone() }));
             }
-            Replacement::Migrator { next, .. } => {
-                drop(held.shares.insert(self.logical.clone(), ShareCredentials::Login { password: next.clone() }));
-            }
+            Replacement::Migrator { .. } => (),
         }
-        _ = held.credentials.generations.insert(self.logical.clone(), generation);
     }
 
     fn overlap(&self, held: &mut Instance) {
@@ -284,10 +330,32 @@ impl Client {
         }
     }
 
-    fn withdrawing(&self, held: &mut Instance) {
+    fn reversed(self) -> Self {
+        let replacement = match self.replacement {
+            Replacement::Postgres { prior, next, standby } => Replacement::Postgres { prior: next, next: prior, standby },
+            Replacement::Valkey { prior, next } => Replacement::Valkey { prior: next, next: prior },
+            Replacement::Bucket { prior, next } => Replacement::Bucket { prior: next, next: prior },
+            Replacement::Migrator { prior, next } => Replacement::Migrator { prior: next, next: prior },
+        };
+        Self { replacement, generation: self.former_generation, former_generation: self.generation, ..self }
+    }
+
+    const fn has_issued(&self) -> bool {
+        match &self.replacement {
+            Replacement::Postgres { .. } | Replacement::Valkey { .. } => !self.dormant,
+            Replacement::Bucket { .. } => true,
+            Replacement::Migrator { .. } => false,
+        }
+    }
+
+    fn forget(&self, held: &mut Instance) {
         drop(held.credentials.overlapping_keys.remove(&self.logical));
         drop(held.credentials.overlapping_logins.remove(&self.logical));
-        if let Replacement::Postgres { standby: password, .. } = &self.replacement {
+    }
+
+    fn withdrawing(&self, held: &mut Instance) {
+        self.forget(held);
+        if let Replacement::Postgres { standby: password, .. } | Replacement::Migrator { next: password, .. } = &self.replacement {
             drop(held.shares.insert(self.logical.clone(), ShareCredentials::Login { password: password.clone() }));
         }
     }
@@ -298,9 +366,9 @@ impl Client {
                 let expected = change.recorded(prior, next);
                 stored.login(&self.logical).is_some_and(|(user, password)| user == expected.user && password.expose_secret() == expected.password.expose_secret())
             }
-            Replacement::Bucket { prior, next } => stored.share_secret(&self.logical, Generated::AccessKeyId).is_some_and(|id| id.expose_secret() == change.recorded(prior, &next.id).expose_secret()),
-            Replacement::Migrator { prior, next } =>
-                stored.share_secret(&self.logical, Generated::Password).is_some_and(|password| password.expose_secret() == change.recorded(prior, next).expose_secret()),
+            Replacement::Bucket { prior, next } =>
+                stored.share_secret(&self.logical, Generated::AccessKeyId).is_some_and(|id| id.expose_secret() == change.recorded(&prior.id, &next.id).expose_secret()),
+            Replacement::Migrator { prior, .. } => stored.share_secret(&self.logical, Generated::Password).is_some_and(|password| password.expose_secret() == prior.expose_secret()),
         }
     }
 
@@ -310,25 +378,26 @@ impl Client {
         match (&self.replacement, change) {
             (Replacement::Postgres { .. } | Replacement::Migrator { .. }, _) => self.postgres(target.postgres()?, change).await,
             (Replacement::Valkey { .. }, Change::Issue) if self.dormant => Ok(()),
-            (Replacement::Valkey { next, .. }, Change::Issue) => valkey::rotate(target, &next.user, &self.logical, Some(&next.password)).await,
-            (Replacement::Valkey { prior, next }, Change::Retire) => {
+            (Replacement::Valkey { next, .. }, Change::Issue) => valkey::issue(target, &self.logical, (&next.user, &next.password)).await,
+            (Replacement::Valkey { prior, next }, Change::Retire | Change::Withdraw) => {
                 if !self.dormant {
-                    valkey::login(target, &next.user, &next.password).await?;
+                    valkey::sign_in(target, (&next.user, &next.password)).await?;
                 }
-                valkey::rotate(target, &prior.user, &self.logical, None).await
+                valkey::change(target, &Changes { revoked_users: vec![prior.user.as_str()], .. }).await
             }
             (Replacement::Bucket { prior, next }, _) => {
                 let tenancy = Tenancy { user: &self.logical, bucket: &self.object };
-                object_storage::rotate(target, tenancy, next.access(), (change == Change::Retire).then(|| prior.expose_secret()), self.dormant).await
+                object_storage::rotate(target, tenancy, next.access(), (change != Change::Issue).then(|| prior.id.expose_secret()), self.dormant).await
             }
         }
     }
 
     async fn postgres(&self, server: zirbana_postgres::Server<'_>, change: Change) -> Result<(), DeploymentError> {
         match (&self.replacement, change, self.dormant) {
-            (Replacement::Postgres { next, .. }, Change::Issue, false) => Ok(server.issue_login(&self.object, &self.logical, &next.user, &next.password).await?),
+            (Replacement::Postgres { next, .. }, Change::Issue, false) => Ok(server.issue(&next.issued(&self.logical)).await?),
             (Replacement::Postgres { prior, standby, .. }, Change::Retire, dormant) => Ok(server.retire_login_pair(&self.logical, &prior.user, (!dormant).then_some(standby)).await?),
-            (Replacement::Migrator { next, .. }, Change::Issue, dormant) => Ok(server.retire_login(&self.logical, (!dormant).then_some(next)).await?),
+            (Replacement::Postgres { prior, .. }, Change::Withdraw, _) => Ok(server.remove_login(&prior.user).await?),
+            (Replacement::Migrator { next, .. }, Change::Retire, dormant) => Ok(server.retire_login(&self.logical, (!dormant).then_some(next)).await?),
             (..) => Ok(()),
         }
     }
@@ -353,7 +422,7 @@ impl Request<'_> {
             || matches!(address.segments(), [Segment::App(name)] if self.apps.iter().any(|app| app.name() == name))
     }
 
-    fn issue(self, state: &Snapshot, dormant: bool) -> Result<Client, DeploymentError> {
+    fn issue(self, state: &Snapshot, dormant: bool, rotation: Uuid) -> Result<Client, DeploymentError> {
         let Self { instance, address, engine, object, logical, owners, migrator, .. } = self;
         let held = state.services.stored(instance)?;
         let engine = engine.filter(|engine| held.ownership().is_ok_and(|own| own.engine == *engine)).ok_or_else(|| refused(&address, "its recorded engine and its running declaration differ"))?;
@@ -369,10 +438,14 @@ impl Request<'_> {
                     _ => Replacement::Valkey { prior, next },
                 }
             }
-            ServiceEngine::Seaweedfs | ServiceEngine::Rustfs => Replacement::Bucket { prior: held.credential(&logical, Generated::AccessKeyId)?.clone(), next: BucketKey::generate(&mut random) },
+            ServiceEngine::Seaweedfs | ServiceEngine::Rustfs => {
+                let prior = BucketKey { id: held.credential(&logical, Generated::AccessKeyId)?.clone(), secret: held.credential(&logical, Generated::SecretAccessKey)?.clone() };
+                Replacement::Bucket { prior, next: BucketKey::generate(&mut random) }
+            }
             ServiceEngine::Traefik | ServiceEngine::Cloudflared | ServiceEngine::Zitadel => return Err(refused(&address, "its engine has no managed rotation operation")),
         };
-        Ok(Client { owners, object, logical, dormant, replacement })
+        let former_generation = held.instance.credentials.generations.get(&logical).copied();
+        Ok(Client { owners, object, logical, dormant, replacement, generation: Some(rotation), former_generation })
     }
 }
 
@@ -422,9 +495,9 @@ pub(super) enum Usage {
 }
 
 impl Usage {
-    pub(super) fn of(credentials: &BTreeSet<Generation>, state: &Snapshot, rotation: Uuid) -> Self {
-        let mut selected = credentials.iter().filter(|login| state.services.instances.get(&login.instance).and_then(|held| held.credentials.generations.get(&login.role)) == Some(&rotation));
-        let current = |login: &Generation| login.rotation == Some(rotation);
+    pub(super) fn of(credentials: &BTreeSet<Generation>, state: &Snapshot, services: &[Service]) -> Self {
+        let mut selected = credentials.iter().filter(|login| services.iter().any(|service| service.holds(login)));
+        let current = |login: &Generation| *login == Generation::current(state, &login.instance, login.role.clone());
         match selected.next() {
             None => Self::Unrelated,
             Some(first) if current(first) && selected.all(current) => Self::Current,
@@ -442,23 +515,24 @@ fn clients(
     recorded: &Environment,
     state: &Snapshot,
     selected: &BTreeSet<Address>,
+    rotation: Uuid,
 ) -> Result<(BTreeMap<Name, Vec<Client>>, Apps, BTreeSet<Address>, BTreeMap<Address, String>), DeploymentError> {
     let running = (!state.is_stopped()).then_some(state);
     let apps = running.map_or_default(Snapshot::running);
     let restored = (!apps.is_empty()).then(|| rollback::declared(document, recorded.id.name(), state, &apps, None)).transpose()?;
     let document = restored.as_ref().map_or(document, |(document, _)| document);
-    let named = crate::plan::environment(document, recorded.id.name())?;
-    let placement = running.map(|snapshot| crate::plan::placement(document, named, &snapshot.native())).transpose()?;
-    let bindings = Bindings::new(placement.iter().flat_map(|intent| &intent.resources.instances));
+    let named = crate::definition::target::environment(document, recorded.id.name())?;
+    let placement = running.map(|snapshot| placement(document, named, &snapshot.native())).transpose()?;
+    let (view, bindings) = (View { document, environment: Some(named) }, Bindings::new(placement.iter().flat_map(|intent| &intent.resources.instances)));
     let mut requests = BTreeMap::new();
     for app in document.apps.iter().filter(|app| apps.contains_key(app.id.name())) {
-        for (key, connection, binding) in bindings.resolve(app) {
+        for (key, connection, binding) in bindings.resolve(view, app) {
             let Binding::Service(bound) = binding? else { continue };
             let owner = connection.request.address(&app.id, key);
             let instance = bound.instance.name();
             let supplied = match &bound.instance.placed.hosting {
                 Hosting::Machine { engine, .. } => Some(*engine),
-                Hosting::Provider(_) if crate::hosted::managed(bound.instance).is_some() => Some(ServiceEngine::Postgres),
+                Hosting::Provider(_) if crate::services::hosted::managed(bound.instance).is_some() => Some(ServiceEngine::Postgres),
                 Hosting::Provider(_) | Hosting::Unserved(_) => None,
             };
             let reads = connection.fields.iter().any(|field| field.property == Property::ReadUrl);
@@ -481,7 +555,7 @@ fn clients(
         let Some(ownership) = &held.ownership else { continue };
         let address = held.address(instance);
         for (logical, owner) in ownership.shares.iter().filter(|(name, _)| !held.credentials.revoked.contains(*name)) {
-            let work = state.record(owner).and_then(|record| record.standing.as_ref()).map(|standing| &standing.work).filter(|work| work.is_object());
+            let work = state.record(owner).and_then(|record| record.current.as_ref()).map(|standing| &standing.work).filter(|work| work.is_object());
             let share = work.map(serde_path_to_error::deserialize::<_, RecordedShare>).transpose()?.unwrap_or_default();
             let roles = share.roles(ownership.engine, logical, owner);
             for (role, migrator, principal, message) in roles.filter(|(role, ..)| held.shares.contains_key(role) && granted(held, logical, role)) {
@@ -498,14 +572,16 @@ fn clients(
             }
         }
     }
-    for (consumer, _, value) in placement.iter().flat_map(|_| crate::values::programs(document, Some(named))) {
+    let secrets = BTreeMap::new();
+    for program in placement.iter().flat_map(|_| Values { document, environment: Some(named), secrets: &secrets }.programs()) {
+        let consumer = program.owner();
         let root = Address::from(consumer.root().clone());
         let app = root.root().try_as_app_ref().and_then(|name| document.app(name)).filter(|app| apps.contains_key(app.id.name()));
-        let workload = matches!(root.kind(), Kind::Container | Kind::Daemon) && state.record(&root).is_some_and(|record| record.standing.is_some());
+        let workload = matches!(root.kind(), Kind::Container | Kind::Daemon) && state.record(&root).is_some_and(|record| record.current.is_some());
         if app.is_none() && !workload {
             continue;
         }
-        for credential in referenced(document, &bindings, &consumer, [value]) {
+        for credential in referenced(view, &bindings, program.fields()) {
             let Some(request) = requests.get_mut(&credential) else { continue };
             request.apps.extend(app.map(|app| app.id.clone()));
             request.workloads.extend(workload.then(|| root.clone()));
@@ -518,24 +594,20 @@ fn clients(
         let explicit = selected.iter().filter(move |address| request.selected_by(address));
         iter::chain(selected.is_empty().then_some(&request.address), explicit)
     });
-    let unsupported = unsupported.map(|address| (address.clone(), "this supplier has no managed rotation operation".to_owned())).collect::<BTreeMap<_, _>>();
+    let unsupported = unsupported.map(|address| (address.clone(), "this supplier has no managed rotation operation".to_owned()));
+    let foreign = view.apps().flat_map(|app| app.resources.keys().filter_map(move |key| Some((app.address(key)?, view.endpoint(app, key)?.1))));
+    let foreign = foreign
+        .filter(|(address, _)| selected.iter().any(|wanted| wanted.contains(address)))
+        .map(|(address, endpoint)| (address, format!("its login belongs to `{}`, who runs the server", endpoint.owner)));
+    let unsupported = unsupported.chain(foreign).collect::<BTreeMap<_, _>>();
     let affected_apps = ready.iter().flat_map(|request| request.apps.iter().cloned()).collect::<Apps>();
     let workloads = ready.iter().flat_map(|request| request.workloads.iter().cloned()).collect::<BTreeSet<_>>();
     let active = placement.iter().flat_map(|intent| &intent.resources.instances).flat_map(|instance| instance.shares.iter().map(move |share| (instance.name(), &share.owner))).collect::<BTreeSet<_>>();
     let mut instances = BTreeMap::<_, Vec<_>>::new();
     for request in ready {
         let dormant = request.apps.is_empty() && request.workloads.is_empty() && request.owners.iter().all(|owner| !active.contains(&(request.instance, owner)));
-        instances.entry(request.instance.clone()).or_default().push(request.issue(state, dormant)?);
+        instances.entry(request.instance.clone()).or_default().push(request.issue(state, dormant, rotation)?);
     }
-    let processes = placement.iter().flat_map(|intent| &intent.processes).filter(|process| affected_apps.contains(&process.process.app) && !process.trigger.is_task());
-    let processes = processes.filter(|process| process.published.is_some() || !process.mounts.is_empty()).map(|process| Address::from(&process.process));
-    let containers = named
-        .containers
-        .iter()
-        .filter(|container| container.run == zirbana::container::Run::Continuous && !container.mounts.is_empty())
-        .map(|container| Address::from(&container.id))
-        .filter(|address| workloads.contains(address));
-    DeploymentError::all(processes.chain(containers).map(|address| refused(&address, "its published port or writable volume prevents an overlapping release")))?;
     Ok((instances, affected_apps, workloads, unsupported))
 }
 
@@ -554,9 +626,10 @@ pub(super) async fn discover(
     recorded: &Environment,
     state: &Snapshot,
     selected: &BTreeSet<Address>,
+    rotation: Uuid,
 ) -> Result<(Vec<Service>, Apps, BTreeSet<Address>, BTreeMap<Address, String>), DeploymentError> {
     let consumers = selected.is_empty() || selected.iter().any(|address| !matches!(address.segments(), [Segment::Machine(_)] | [Segment::Instance(_), Segment::Runtime]));
-    let (mut by_instance, affected_apps, workloads, mut unsupported) = consumers.then(|| clients(document, recorded, state, selected)).transpose()?.unwrap_or_default();
+    let (mut by_instance, affected_apps, workloads, mut unsupported) = consumers.then(|| clients(document, recorded, state, selected, rotation)).transpose()?.unwrap_or_default();
     let instances = state
         .services
         .instances
@@ -575,20 +648,18 @@ pub(super) async fn discover(
         .map(|(stored, ..)| stored.name.clone())
         .collect::<BTreeSet<_>>();
     let found = OptionFuture::from((!unlocated.is_empty()).then(|| locations(run, operator, recorded, state, &unlocated))).await.transpose()?.unwrap_or_default();
-    let connections = operator.connections(recorded);
-    let preparing = stream::iter(instances).map(async |(stored, engine, address, requested, clients)| {
+    let preparing = instances.into_iter().map(|(stored, engine, address, requested, clients)| {
         let name = stored.name;
-        let managed = (engine == ServiceEngine::Postgres).then(|| crate::hosted::configuration(state, &address)).transpose()?.flatten();
+        let managed = (engine == ServiceEngine::Postgres).then(|| crate::services::hosted::configuration(state, &address)).transpose()?.flatten();
         let local = requested && !stored.instance.secrets.is_empty();
         let retained = state.service_volume(name);
         let location = retained.and_then(|(point, _)| point.replica.machine.as_ref()).or_else(|| found.get(name));
         let (destination, administrator, skipped) = match (managed, location) {
             (Some(configuration), _) => {
-                let (password, skipped) = match requested.then_some(&configuration) {
+                let (password, skipped) = match requested.then(|| stored.instance.secrets.get(&Generated::Password)) {
                     None => (None, None),
-                    Some(hosted) if !hosted.is_generated() => (None, Some(format!("{} supplies the administrator login. Rotate it with the provider", hosted.provider))),
-                    Some(_) if !stored.instance.secrets.contains_key(&Generated::Password) => (None, Some("the generated PostgreSQL administrator password is missing from state".to_owned())),
-                    Some(_) => (Some(draw(Generated::Password, &mut UnwrapErr(SysRng))), None),
+                    Some(None) => (None, Some(format!("state holds no administrator password for {}. Where the supplier issues that login, rotate it there", configuration.provider))),
+                    Some(Some(_)) => (Some(draw(Generated::Password, &mut UnwrapErr(SysRng))), None),
                 };
                 if clients.is_empty() && password.is_none() {
                     return Ok((None, skipped.map(|reason| (address, reason))));
@@ -600,21 +671,7 @@ pub(super) async fn discover(
             }
             (None, Some(machine)) => {
                 let volume = retained.map(|(_, held)| held.volume.clone());
-                let destination = Destination::Machine { name: machine.clone(), volume };
-                let bucket = local && matches!(engine, ServiceEngine::Seaweedfs | ServiceEngine::Rustfs);
-                let legacy = OptionFuture::from(bucket.then(async || {
-                    let configured = recorded.machines.iter().find(|configured| configured.id.name() == machine).ok_or_else(|| refused(&address, "has no machine in the recorded declaration"))?;
-                    let docker = connections.docker(configured, state).await?;
-                    let live = docker.container(&operator.project.container_name(name)).await?;
-                    Ok::<_, DeploymentError>(live.is_some_and(|container| {
-                        is_running(&container) && !ServiceTarget::is_isolated(&operator.project, name, labels(&container)) && !object_storage::has_administrator_file(&container)
-                    }))
-                }))
-                .await
-                .transpose()?
-                .unwrap_or_default();
-                let skipped = legacy.then(|| format!("{engine} still uses its startup login. Apply the service before rotating administrator credentials"));
-                (destination, (local && !legacy).then(|| Administrator::prepare(stored, engine)).transpose()?, skipped)
+                (Destination::Machine { name: machine.clone(), volume }, local.then(|| Administrator::prepare(stored, engine)).transpose()?, None)
             }
             (None, None) => {
                 let ephemeral = !stored.instance.keeps_data();
@@ -628,10 +685,20 @@ pub(super) async fn discover(
         let service = Service { instance: name.clone(), address, destination, administrator, engine, clients };
         Ok::<_, DeploymentError>((Some(service), skipped))
     });
-    let prepared = preparing.buffered(run.parallel.get()).try_collect::<Vec<_>>().await?;
+    let prepared = preparing.collect::<Result<Vec<_>, _>>()?;
     let (services, skipped): (Vec<_>, Vec<_>) = prepared.into_iter().unzip();
     unsupported.extend(skipped.into_iter().flatten());
-    let services = services.into_iter().flatten().filter(|service| service.owners().next().is_some()).collect();
+    let services = services.into_iter().flatten().filter(|service| service.owners().next().is_some()).collect::<Vec<_>>();
+    let connections = operator.connections(recorded);
+    let used = services.iter().filter(|service| service.clients.iter().any(|client| !client.dormant));
+    let used = used.filter_map(|service| if let Destination::Machine { name, .. } = &service.destination { Some((service, name)) } else { None });
+    let answering = stream::iter(used).map(async |(service, name)| {
+        let machine = recorded.machines.iter().find(|machine| machine.id.name() == name).ok_or_else(|| refused(&service.address, "has no machine in the recorded declaration"))?;
+        let docker = connections.docker(machine, state).await?;
+        let target = ServiceTarget { docker: &docker, project: &operator.project, stored: state.services.stored(&service.instance)?, bound: run.parallel };
+        target.running(state).await?.ok_or_else(|| refused(&service.address, "programs use it, and no running container serves it"))
+    });
+    answering.buffered(run.parallel.get()).try_collect::<Vec<()>>().await?;
     Ok((services, affected_apps, workloads, unsupported))
 }
 
@@ -639,10 +706,10 @@ fn users(logical: &str, reads: bool) -> impl Iterator<Item = String> + use<> { i
 
 // --- [CONSUMERS]
 
-pub(crate) fn generations<M>(app: &App, document: &Document, instances: &[zirbana_placement::services::Instance<InstancePlacement<M>>], state: &Snapshot) -> BTreeSet<Generation> {
+pub(crate) fn generations<M>(values: Values<'_>, app: &App, instances: &[zirbana_placement::services::Instance<InstancePlacement<M>>], state: &Snapshot) -> BTreeSet<Generation> {
     let bindings = Bindings::new(instances);
     let direct = bindings
-        .resolve(app)
+        .resolve(values.view(), app)
         .filter_map(|(_, need, bound)| {
             let Binding::Service(bound) = bound.ok()? else { return None };
             let reads = need.fields.iter().any(|field| field.property == Property::ReadUrl);
@@ -650,32 +717,21 @@ pub(crate) fn generations<M>(app: &App, document: &Document, instances: &[zirban
             Some(users(bound.credential_name(), reads).map(move |name| Generation::current(state, instance, name)))
         })
         .flatten();
-    let address = Address::from(&app.id);
-    let values = app.processes().flat_map(|(_, process)| app.environment(Some(process)).map(|(_, value)| value));
-    direct.chain(referenced(document, &bindings, &address, values).map(|(instance, logical)| Generation::current(state, instance, logical))).collect()
+    let programs = app.processes().map(|process| values.process(app, process)).collect::<Vec<_>>();
+    let selected = programs.iter().flat_map(|program| referenced(values.view(), &bindings, program.fields()));
+    direct.chain(selected.map(|(instance, logical)| Generation::current(state, instance, logical))).collect()
 }
 
-pub(crate) fn workload_generations<'value, M>(
-    document: &Document,
-    instances: &[zirbana_placement::services::Instance<InstancePlacement<M>>],
-    state: &Snapshot,
-    owner: &Address,
-    values: impl IntoIterator<Item = &'value ProgramValue>,
-) -> BTreeSet<Generation> {
-    referenced(document, &Bindings::new(instances), owner, values).map(|(instance, logical)| Generation::current(state, instance, logical)).collect()
+pub(crate) fn workload_generations<M>(view: View<'_>, program: &Program<'_>, instances: &[zirbana_placement::services::Instance<InstancePlacement<M>>], state: &Snapshot) -> BTreeSet<Generation> {
+    referenced(view, &Bindings::new(instances), program.fields()).map(|(instance, logical)| Generation::current(state, instance, logical)).collect()
 }
 
-fn referenced<'document, 'value, P>(
-    document: &'document Document,
-    bindings: &Bindings<'document, P>,
-    owner: &Address,
-    values: impl IntoIterator<Item = &'value ProgramValue>,
-) -> impl Iterator<Item = (&'document Name, String)> {
-    values.into_iter().flat_map(ProgramValue::connections).filter_map(move |(app, key, property)| {
-        let app = document.app(app_name(owner, app)?)?;
-        let Binding::Service(bound) = bindings.get(app, key).ok()?? else { return None };
+fn referenced<'document, P>(view: View<'document>, bindings: &Bindings<'document, P>, fields: impl Iterator<Item = Field<'document>>) -> impl Iterator<Item = (&'document Name, String)> {
+    fields.filter_map(move |Field { output, supplier, .. }| {
+        let Supplier::Connection { app, key, .. } = supplier else { return None };
+        let Binding::Service(bound) = bindings.get(view, app, key).ok()?? else { return None };
         let user = bound.credential_name();
-        let logical = match property {
+        let logical = match output.field {
             Property::ReadUrl => engine_role(user, EngineRole::Reader),
             Property::User | Property::Password | Property::Url | Property::PoolUrl | Property::AccessKeyId | Property::SecretAccessKey => user.to_owned(),
             _ => return None,
@@ -727,12 +783,12 @@ impl ServiceTarget<'_> {
     }
 
     async fn running(self, state: &Snapshot) -> Result<bool, DeploymentError> {
-        let (unit, name, engine) = (self.container(), self.stored.name, self.stored.ownership()?.engine.to_string());
+        let (unit, name, engine) = (self.container(), self.stored.name, self.stored.ownership()?.engine);
         let address = state.services.address(name);
         let container = self.docker.container(&unit).await?;
         if let Some(held) = &container {
             let owner = labels(held);
-            let ours = self.project.owns(owner) && labelled(owner, WorkloadLabel::ServiceEngine) == Some(engine.as_str());
+            let ours = self.project.owns(owner) && service_engine(owner) == Some(engine);
             ours.ok_or_else(|| refused(&address, format!("container {unit} belongs to another service")))?;
         }
         let running = container.as_ref().filter(|held| is_running(held));
@@ -740,11 +796,9 @@ impl ServiceTarget<'_> {
         let Some((point, retained)) = state.service_volume(name) else {
             return (!self.stored.instance.keeps_data()).then_some(live).ok_or_else(|| refused(&address, "the service has no recorded data volume"));
         };
-        let volume = self.docker.volume(&retained.volume).await?.ok_or_else(|| refused(&address, format!("volume {} is absent", retained.volume)))?;
-        retained.refusal(point, Some(&volume)).map_or(Ok(()), |reason| Err(refused(&address, reason)))?;
-        let directory = Directory::on_host(state, self.project, self.docker, &point.replica.owner, retained).await?;
-        let owned = retained.matches(point, self.project, &volume, directory.as_deref());
-        (owned && self.volume() == retained.volume).ok_or_else(|| refused(&address, format!("volume {} no longer belongs to this service", retained.volume)))?;
+        let volume = RecordedVolume::of(state, (point, retained))?.observe(self.project, self.docker).await?;
+        volume.ok_or_else(|| refused(&address, format!("volume {} is absent", retained.volume)))?;
+        (self.volume() == retained.volume).ok_or_else(|| refused(&address, format!("volume {} no longer belongs to this service", retained.volume)))?;
         let mounted = running.is_none_or(|held| held.mounts.iter().flatten().any(|mount| mount.name.as_ref() == Some(&retained.volume)));
         mounted.then_some(live).ok_or_else(|| refused(&address, format!("container {unit} no longer mounts volume {}", retained.volume)))
     }

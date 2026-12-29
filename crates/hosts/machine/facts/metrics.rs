@@ -48,7 +48,7 @@ impl Host {
         });
         let disks = read(&self.activity.disks).flatten().flat_map(|(device, disk)| {
             [("read", disk.read_bytes, disk.reads), ("write", disk.written_bytes, disk.writes)].into_iter().flat_map(move |(direction, bytes, count)| {
-                let numbered = disk.number.as_ref().map(|held| attribute(DEVICE_NUMBER, held));
+                let numbered = disk.number.as_ref().map(|number| attribute(DEVICE_NUMBER, number));
                 let attributes = [attribute(SYSTEM_DEVICE, device), attribute(DISK_IO_DIRECTION, direction)].into_iter().chain(numbered).collect::<Vec<_>>();
                 iter::once((SYSTEM_DISK_IO, "By", Counter, number(bytes), attributes.clone())).chain(count.map(|count| (SYSTEM_DISK_OPERATIONS, "{operation}", Counter, number(count), attributes)))
             })
@@ -59,20 +59,20 @@ impl Host {
                 [(SYSTEM_NETWORK_IO, "By", Counter, number(bytes), attributes.clone()), (SYSTEM_NETWORK_ERRORS, "{error}", Counter, number(errors), attributes)]
             })
         });
-        let filesystems = read(&self.activity.filesystems).flatten().flat_map(|held| {
+        let filesystems = read(&self.activity.filesystems).flatten().flat_map(|filesystem| {
             let shared = vec![
-                attribute(SYSTEM_DEVICE, &held.device),
-                attribute(SYSTEM_FILESYSTEM_MOUNTPOINT, held.mount.display()),
-                attribute(SYSTEM_FILESYSTEM_TYPE, &held.kind),
-                attribute(SYSTEM_FILESYSTEM_MODE, if held.read_only { "ro" } else { "rw" }),
+                attribute(SYSTEM_DEVICE, &filesystem.device),
+                attribute(SYSTEM_FILESYSTEM_MOUNTPOINT, filesystem.mount.display()),
+                attribute(SYSTEM_FILESYSTEM_TYPE, &filesystem.kind),
+                attribute(SYSTEM_FILESYSTEM_MODE, if filesystem.read_only { "ro" } else { "rw" }),
             ];
-            let (used, reserved) = (held.capacity_bytes.saturating_sub(held.free_bytes), held.free_bytes.saturating_sub(held.available_bytes));
-            let usage = [("used", used), ("free", held.available_bytes), ("reserved", reserved)].map(|(state, bytes)| {
+            let (used, reserved) = (filesystem.capacity_bytes.saturating_sub(filesystem.free_bytes), filesystem.free_bytes.saturating_sub(filesystem.available_bytes));
+            let usage = [("used", used), ("free", filesystem.available_bytes), ("reserved", reserved)].map(|(state, bytes)| {
                 let attributes = shared.iter().cloned().chain([attribute(SYSTEM_FILESYSTEM_STATE, state)]).collect();
                 (SYSTEM_FILESYSTEM_USAGE, "By", UpDownCounter, number(bytes), attributes)
             });
-            let utilization = (held.capacity_bytes > 0).then(|| (SYSTEM_FILESYSTEM_UTILIZATION, "1", Gauge, ratio(used, held.capacity_bytes), shared.clone()));
-            iter::once((SYSTEM_FILESYSTEM_LIMIT, "By", UpDownCounter, number(held.capacity_bytes), shared)).chain(usage).chain(utilization)
+            let utilization = (filesystem.capacity_bytes > 0).then(|| (SYSTEM_FILESYSTEM_UTILIZATION, "1", Gauge, ratio(used, filesystem.capacity_bytes), shared.clone()));
+            iter::once((SYSTEM_FILESYSTEM_LIMIT, "By", UpDownCounter, number(filesystem.capacity_bytes), shared)).chain(usage).chain(utilization)
         });
         let pressure = self.pressure.iter().flat_map(|(resource, pressure)| {
             let (some, full) = match resource {

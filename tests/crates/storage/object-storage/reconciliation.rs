@@ -15,8 +15,8 @@ use rstest::rstest;
 use serde_json::{Value, json};
 use zirbana_accounts::{Provider, ProviderError, Refusal, Scope, aws_sdk::AccessKey, cloudflare::Client};
 use zirbana_object_storage::buckets::access::{Access, merge_public_access_block, merge_public_read};
-use zirbana_object_storage::buckets::{Bucket, BucketChange, BucketSpec, ObjectLock, RetentionState};
-use zirbana_object_storage::tenants::{Grant, Tenancy, Tenant, TenantChange, UserChange, UserIdentity};
+use zirbana_object_storage::buckets::{Bucket, BucketChange, BucketSpec, Capabilities, ObjectLock, RetentionState, backblaze};
+use zirbana_object_storage::tenants::{CREATE_ONLY, Engine, Grant, Tenancy, Tenant, TenantChange, UserChange, UserIdentity};
 use zirbana_object_storage::{buckets::cloudflare::Buckets, buckets::cors::merge_browser_rule, buckets::lifecycle::merge_expiration_rule};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -43,6 +43,7 @@ struct Settings {
 
 #[derive(Debug, Clone)]
 struct SimulatedTenant {
+    engine: Engine,
     bucket: Option<Settings>,
     user: Option<UserIdentity>,
     is_confirmed: bool,
@@ -59,11 +60,14 @@ struct Reconciliation {
 
 impl Reconciliation {
     fn desired(&self) -> Option<Grant<'_>> {
-        self.stated.as_ref().map(|(spec, manage_bucket)| Grant { key: AccessKey { id: KEY, secret: "secret", session_token: None }, former: self.former, spec, manage_bucket: *manage_bucket })
+        self.stated.as_ref().map(|(spec, manage_bucket)| Grant { key: AccessKey { id: KEY, secret: "secret", session_token: None }, former: self.former, spec, manage_bucket: *manage_bucket, .. })
     }
 
     fn contradicts(&self) -> bool {
-        self.stated.as_ref().is_some_and(|(spec, manage_bucket)| *manage_bucket && self.first.bucket.as_ref().unwrap_or(&Settings::default()).contradicts(spec, Provider::S3Compatible))
+        self.stated.as_ref().is_some_and(|(spec, manage_bucket)| match &self.first.bucket {
+            None if !manage_bucket => true,
+            bucket => *manage_bucket && bucket.as_ref().unwrap_or(&Settings::default()).contradicts(spec, Provider::S3Compatible),
+        })
     }
 
     fn finished(&self) -> Result<SimulatedTenant, TestCaseError> {
@@ -165,19 +169,25 @@ impl Settings {
 
 impl SimulatedTenant {
     fn plan<'grant>(&self, desired: Option<Grant<'grant>>) -> Result<Vec<TenantChange<'grant>>, TestCaseError> {
-        let tenant = Tenant { bucket: self.bucket.as_ref().map(Settings::snapshot), user: self.user.clone() };
+        let tenant = Tenant { engine: self.engine, bucket: self.bucket.as_ref().map(Settings::snapshot), user: self.user.clone() };
         tenant.plan(TENANCY, desired).map_err(|refused| TestCaseError::fail(format!("{refused:?}")))
     }
 
     fn active(&self) -> Vec<&str> { self.user.iter().flat_map(|user| &user.keys).filter(|(_, status)| **status == StatusType::Active).map(|(key, _)| key.as_str()).collect() }
 
-    fn grants(&self, action: &str) -> bool {
+    fn grants(&self, action: &str, headers: &[(&str, &str)]) -> bool {
         let policy = self.user.as_ref().and_then(|user| user.policy.as_ref());
-        let is_listed = |field: &str, wanted: &str| policy.and_then(|policy| policy.get("Statement")?.get(0)?.get(field)?.as_array()).is_some_and(|held| held.iter().any(|item| item == wanted));
-        is_listed("Action", action) && is_listed("Resource", "arn:aws:s3:::files/*")
+        let statements = policy.and_then(|policy| policy.get("Statement")?.as_array()).into_iter().flatten();
+        let lists = |statement: &Value, field: &str, wanted: &str| statement.get(field).and_then(Value::as_array).is_some_and(|items| items.iter().any(|item| item == wanted));
+        let meets = |condition: &Value| {
+            let sent = headers.iter().map(|(name, value)| (format!("s3:{}", name.to_ascii_lowercase()), json!(value))).collect::<Value>();
+            condition == &json!({ "StringEquals": sent })
+        };
+        statements.into_iter().any(|statement| lists(statement, "Action", action) && lists(statement, "Resource", "arn:aws:s3:::files/*") && statement.get("Condition").is_none_or(meets))
     }
 
     fn accept(&mut self, change: TenantChange<'_>) -> Result<(), Refusal> {
+        self.is_confirmed &= !matches!(change, TenantChange::ChangeUser(UserChange::Create | UserChange::PutPolicy(_) | UserChange::CreateKey(_) | UserChange::ActivateKey(_)));
         let key = |user: &mut Option<UserIdentity>, id: &str| user.as_mut().and_then(|user| user.keys.insert(id.to_owned(), StatusType::Active));
         match change {
             TenantChange::CreateBucket => assert!(self.bucket.replace(Settings::default()).is_none(), "the bucket was there"),
@@ -187,7 +197,7 @@ impl SimulatedTenant {
             TenantChange::ChangeUser(UserChange::CreateKey(issued)) => assert_eq!(key(&mut self.user, issued.id), None, "the key was there"),
             TenantChange::ChangeUser(UserChange::ActivateKey(id)) => assert!(key(&mut self.user, id).is_some(), "the key was missing"),
             TenantChange::ConfirmAccess(login) => {
-                assert!(self.active().contains(&login.id) && self.grants("s3:ListBucket"), "the new key cannot list the bucket yet");
+                assert!(self.active().contains(&login.id) && self.grants("s3:ListBucket", &[]), "the new key cannot list the bucket yet");
                 self.is_confirmed = true;
             }
             TenantChange::ChangeUser(UserChange::DeleteKey(id)) => {
@@ -268,7 +278,8 @@ fn tenants() -> impl Strategy<Value = SimulatedTenant> {
     let status = select(vec![StatusType::Active, StatusType::Inactive]);
     let policy = select(vec![None, Some(json!({ "Statement": [{ "Action": ["s3:GetObject"], "Resource": ["arn:aws:s3:::other/*"] }] }))]);
     let user = (btree_map(select(vec![KEY, "old", "older"]).prop_map(str::to_owned), status, 0..=3), policy).prop_map(|(keys, policy)| UserIdentity { keys, policy });
-    (mostly(bucket_settings()), option::of(user)).prop_map(|(bucket, user)| SimulatedTenant { bucket, user, is_confirmed: false, is_cut_off: false })
+    let engine = select(vec![Engine::Seaweedfs, Engine::Rustfs]);
+    (engine, mostly(bucket_settings()), option::of(user)).prop_map(|(engine, bucket, user)| SimulatedTenant { engine, bucket, user, is_confirmed: false, is_cut_off: false })
 }
 
 fn specs() -> impl Strategy<Value = BucketSpec> {
@@ -304,7 +315,8 @@ fn a_plan_the_store_or_another_owner_rules_out_is_refused_as_a_whole(#[strategy 
 
 #[property_test]
 fn a_plan_stopped_after_any_change_is_finished_by_the_next_one(#[strategy = finishable(any::<bool>())] change: Reconciliation) {
-    prop_assert_eq!(change.finished()?.plan(change.desired())?, []);
+    let confirmed = change.desired().map(|grant| TenantChange::ConfirmAccess(grant.key));
+    prop_assert_eq!(change.finished()?.plan(change.desired())?, confirmed.into_iter().collect::<Vec<_>>());
 }
 
 // --- [LOGINS]
@@ -312,6 +324,11 @@ fn a_plan_stopped_after_any_change_is_finished_by_the_next_one(#[strategy = fini
 #[property_test]
 fn an_old_key_goes_only_after_the_new_one_was_seen_to_work(#[strategy = finishable(any::<bool>())] change: Reconciliation) {
     prop_assert!(change.stated.is_none() || !change.finished()?.is_cut_off);
+}
+
+#[property_test]
+fn every_run_ends_with_a_key_that_was_seen_to_work(#[strategy = finishable(any::<bool>())] change: Reconciliation) {
+    prop_assert_eq!(change.finished()?.is_confirmed, change.stated.is_some());
 }
 
 #[property_test]
@@ -324,9 +341,15 @@ fn a_login_holds_its_stated_keys_and_leaves_with_its_request(#[strategy = finish
 }
 
 #[property_test]
-fn a_login_writes_to_its_bucket_and_deletes_unless_the_bucket_is_locked(#[strategy = finishable(any::<bool>())] change: Reconciliation) {
+fn a_login_creates_objects_and_deletes_unless_the_bucket_is_locked(#[strategy = finishable(any::<bool>())] change: Reconciliation) {
     let (held, stated) = (change.finished()?, change.stated.map(|(spec, _)| (true, !spec.append_only)));
-    prop_assert_eq!((held.grants("s3:PutObject"), held.grants("s3:DeleteObject")), stated.unwrap_or_default());
+    prop_assert_eq!((held.grants("s3:PutObject", &[CREATE_ONLY]), held.grants("s3:DeleteObject", &[])), stated.unwrap_or_default());
+}
+
+#[property_test]
+fn only_rustfs_refuses_a_login_that_could_replace_an_object_of_a_locked_bucket(#[strategy = finishable(any::<bool>())] change: Reconciliation) {
+    let (held, stated) = (change.finished()?, change.stated.map(|(spec, _)| !spec.append_only || change.first.engine == Engine::Seaweedfs));
+    prop_assert_eq!(held.grants("s3:PutObject", &[]), stated.unwrap_or_default());
 }
 
 // --- [BUCKETS]
@@ -411,7 +434,7 @@ fn a_locked_bucket_holds_every_version_for_at_least_the_days_asked(#[strategy = 
 #[property_test]
 fn a_store_that_keeps_every_version_locks_for_as_long_as_it_can(#[strategy = bucket_settings()] held: Settings, #[strategy = specs()] spec: BucketSpec) {
     let mut bucket = Settings { versioning: Some(BucketVersioningStatus::Enabled), ..held };
-    let plan = |current: &Settings| current.snapshot().changes("files", Some(&spec), Provider::Backblaze);
+    let plan = |current: &Settings| current.snapshot().changes("files", Some(&spec), Provider::Backblaze, backblaze::Buckets::CAPABILITIES);
     let planned = plan(&bucket);
     prop_assert_eq!(planned.is_err(), bucket.contradicts(&spec, Provider::Backblaze), "{:?} is refused before anything is written", spec);
     let Ok(changes) = planned else { return Ok(()) };
@@ -463,7 +486,7 @@ fn a_setting_nobody_could_read_is_neither_guessed_nor_overwritten(
             spec.append_only
         }
     };
-    let changes = observed.changes("files", Some(&spec), Provider::S3Compatible);
+    let changes = observed.changes("files", Some(&spec), Provider::S3Compatible, Capabilities { .. });
     let is_refused = is_needed || readable.contradicts(&spec, Provider::S3Compatible);
     prop_assert_eq!(changes.is_err(), is_refused, "{:?} is refused for a setting it needs, and for readers it cannot tell", spec);
     let is_overwritten = changes.unwrap_or_default().iter().any(|change| match change {

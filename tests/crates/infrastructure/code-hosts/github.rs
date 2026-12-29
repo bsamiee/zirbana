@@ -9,7 +9,7 @@ use url::Url;
 use zirbana_accounts::{Provider, ProviderError, http::Client};
 use zirbana_accounts_tests::{Answers, Internet, Loss, Outcome, online};
 use zirbana_code_hosts::{Commit, CommitState, DeploymentState, GitHub, GitHubError, PublicationAttempt};
-use zirbana_code_hosts_tests::{CodeHosts, State, git};
+use zirbana_code_hosts_tests::{CodeHosts, State, comment, git};
 use zirbana_faults::{Fault, Line};
 
 use crate::{PULL_NUMBER, open, with_repository};
@@ -175,18 +175,18 @@ fn incomplete_pagination_leaves_comment_recovery_unresolved(#[case] links: &'sta
     with_publisher(async |internet, hosts, github, source| {
         let pull = NonZero::<u64>::MIN;
         let body = source.id.to_string();
-        let comment = github.comment(PublicationAttempt::Initial, pull, &body).await?;
+        let posted = github.comment(PublicationAttempt::Initial, pull, &body).await?;
         {
             let mut state = hosts.state();
-            let prior = (2..).take(older).map(|id| json!({ "id": id, "body": id.to_string() }));
+            let prior = (2..).take(older).map(|id| comment(id, &id.to_string()));
             state.comments.entry(pull.get()).or_default().extend(prior);
             state.stale_reads = 4;
             state.links = Some(links)
         };
         let retry = github.comment(PublicationAttempt::Recovery, pull, &body).await;
-        assert_matches!((retry, internet.written()), (Err(GitHubError::GitHub(ProviderError::Sdk { .. })), 1), "incomplete lookup for comment {comment} with {links}");
+        assert_matches!((retry, internet.written()), (Err(GitHubError::GitHub(ProviderError::Sdk { .. })), 1), "incomplete lookup for {posted:?} with {links}");
         hosts.state().stale_reads = 0;
-        assert_eq!((github.comment(PublicationAttempt::Recovery, pull, &body).await?, internet.written()), (comment, 0), "recovery after a complete lookup for comment {comment}");
+        assert_eq!((github.comment(PublicationAttempt::Recovery, pull, &body).await?, internet.written()), (posted, 0), "recovery after a complete lookup with {links}");
         Ok(())
     })
 }
@@ -217,11 +217,11 @@ fn a_full_page_requires_reading_the_next_page_before_posting(#[case] count: u64,
     with_publisher(async |internet, hosts, github, source| {
         let pull = NonZero::<u64>::MIN;
         let text = |id: u64| format!("{} {id}", source.id);
-        let history = (1..=count).map(|id| json!({ "id": id, "body": text(id) })).collect();
+        let history = (1..=count).map(|id| comment(id, &text(id))).collect();
         hosts.state().comments.insert(pull.get(), history);
         hosts.state().links = links;
-        let comment = github.comment(PublicationAttempt::Initial, pull, &text(101)).await?;
-        assert_eq!((comment.get(), internet.written()), (101, posts), "after {count} comments");
+        let published = github.comment(PublicationAttempt::Initial, pull, &text(101)).await?;
+        assert_eq!((published.id.get(), internet.written()), (101, posts), "after {count} comments");
         Ok(())
     })
 }

@@ -22,7 +22,7 @@ export default backend('orders', shop, mail);
 - Jobs live in the receiver's PostgreSQL database. A receiver without one gets a database for its queue
 - Apps with more than one PostgreSQL request select one for each send or receive, as in `receive(receipts, { database: 'db' })`
 - Senders without a database get a [producer login](postgresql.md#01-database_and_connections) on the receiver's database to send and signal
-- `message` declares a shared JSON Schema for generated TypeScript, Python and C# readers. SQL accepts JSON without enforcing that schema
+- `message` declares a shared JSON Schema for generated readers. `send` and workers [check each payload](#031-payloads) against it. SQL accepts any JSON
 
 ## [02]-[SENDING]
 
@@ -81,8 +81,18 @@ Commit app writes and any new sends with a [step or completion](#05-workflows) i
 - Timeout signals cancellation. The worker accepts an outcome during `grace` (eight seconds by default), then retries an unfinished attempt
 - Database outages can delay completion or renewal. After lease expiry another worker can take over, counting a new attempt
 - Draining stops new leases and schedules. A timeout during the drain cannot extend its deadline
+- SDK handlers get no notice of a drain. They have `grace` to finish, and the drain cancels them only after it
+- For a longer wait use `sleep` or `wait`, which suspend the job and let the draining worker go
 
 On SIGTERM let the worker drain. After `grace`, a confirmed release restores the attempt. An attempt that timed out by the drain deadline counts toward the retry limit even when the drain cuts its grace short. Allow another lease for settlement in [`keep.stop.within`](processes.md#03-handover). Default worker settings can need 38 seconds. The worker reports any deliveries still awaiting confirmation. They can run again.
+
+### [03.1]-[PAYLOADS]
+
+SDKs check a payload against the declared `message` in `send`, as it is written to JSON. One that does not match throws with its path and reason, such as `payload/lines/0: expected integer, found string`, and PostgreSQL never sees it.
+
+Workers check again before a handler sees the payload, as messages wait across deployments and SQL accepts any JSON. One that does not match counts as a failed attempt and is retried, as a newer worker may already know it. Reason and logs name the path and the broken rule and leave out the value. After the last attempt it becomes a dead letter with the cause `invalid`.
+
+Senders and receivers deploy at different times. Declare a new field as optional first and require it once every sender writes it. Messages sent before that fail on the new worker. Correct the declaration, deploy the receiver and replay them. Schedules send their due time as text, so workers with `schedules` refuse to start when `message` allows no text.
 
 ## [04]-[RETRIES_AND_DEAD_LETTERS]
 
@@ -101,7 +111,7 @@ Use `queue:receipts` for a named queue, `app:shop/queue:receipts` for a private 
 - `pause` stops new leases. Sends, schedules and running handlers continue. Use `pause --resume` to restart delivery
 - `cancel --job UUID` ends an unfinished job. It cannot stop an outstanding supplier request
 
-Exhausted attempts (`attempts`), permanent failure (`failed`) and incompatible workflow history (`diverged`) produce dead letters. Each retains payload, headers, attempt count, any failure reason and any stream group and position.
+Exhausted attempts (`attempts`), permanent failure (`failed`), incompatible workflow history (`diverged`) and payloads that never matched the declared schema (`invalid`) produce dead letters. Each retains payload, headers, attempt count, any failure reason and any stream group and position.
 
 Filter `dead` by `--key`, `--group` or `--cause`. Set `--limit` to change the page size from 100. Continue with `--after TIME/UUID` from the last row's RFC 3339 finish time and ID.
 
@@ -152,7 +162,7 @@ Call `sleep` and `wait` outside steps. Both wait for earlier steps to finish, th
 
 Keep call order stable for repeated names. A new step cannot take the name of an unread pending effect from an earlier attempt. Renaming a step can run a new effect before completion discovers unread records. Completing with unread top-level records produces `diverged`. Restore code that reads the old records before replay.
 
-Set `version` on every worker during a rollout. Workers prefer the newest live version for new work, ordered by each version's first lease request. Recording an operation binds the run to its worker version while that version remains present. Keep older workers for unfinished runs, including suspended jobs. After their last lease expires another version can take over.
+Set `version` on every worker during a rollout. Workers prefer the newest live version for new work, ordered by each version's first lease request. An older worker that pauses and returns keeps its place. After a rollback the older version takes new work once the newer one is gone. Recording an operation binds the run to its worker version while that version remains present. Keep older workers for unfinished runs, including suspended jobs. After their last lease expires another version can take over.
 
 `queue version` reserves the next lease of each started, unfinished job for a compatible worker version. Current leases and recorded results stay intact. If that version has no worker, jobs wait. For streams, include `--group` with its full name from `status`.
 
@@ -170,6 +180,8 @@ Workers enqueue scheduled jobs using database time. Replicas sharing a queue and
 - `missed: 'newest'` sends only the latest missed occurrence and is the default
 - `'all'` sends each occurrence since the last recorded one. A new name starts at its latest past occurrence
 - `'skip'` skips occurrences through worker startup. Stopping workers leaves already queued jobs in place
+
+After [`fork`](../../crates/messaging/jobs/README.md#042-copies) a copied database sends no scheduled jobs, so a nightly charge runs in the original alone. `run_schedules` turns them on in the copy, from their next time.
 
 Five cron fields use UTC unless a zone follows. A fixed hour and minute run once at a repeated time and at the first valid time after a gap. Lists, ranges, steps and wildcards in either field skip gaps and run on both passes. Append `no-wildcard` after the zone to treat lists and ranges as fixed, or `all` to treat every time as fixed.
 
@@ -189,7 +201,7 @@ Each group shares deliveries among its workers with the same retry, step and dea
 
 Stream storage orders each append batch by send time and ID. Concurrent transactions can commit in a different order. Serialize business updates before publishing when that order matters. Stream keys order deliveries within a group. They allow duplicates. Streams take neither `delay` nor `keyRetention`.
 
-Unfinished records block later records of the same key. A dead letter lets them pass, so replay can run an earlier effect after a later one. At `entriesPerPartition` positions beyond its oldest unfinished delivery, a group stalls for every key. The default is 200,000.
+Unfinished records block later records of the same key. A dead letter lets them pass, so replay can run an earlier effect after a later one. Records of one key never run at once, so a replayed one waits for the one that runs. At `entriesPerPartition` positions beyond its oldest unfinished delivery, a group stalls for every key. The default is 200,000.
 
 ### [07.1]-[READERS_BEHIND]
 

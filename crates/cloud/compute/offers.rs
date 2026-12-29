@@ -1,17 +1,21 @@
-use core::{fmt, num::NonZero};
+use core::fmt;
 use std::collections::BTreeSet;
-#[cfg(any(feature = "aws", feature = "digitalocean", feature = "google", feature = "hostinger", feature = "incus"))]
 use std::error::Report;
 
 use async_trait::async_trait;
 use bytesize::ByteSize;
+use futures::{StreamExt, future::join3};
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
 use zirbana_accounts::{Provider, ProviderError, Refusal};
-use zirbana_costs::prices::{Charge, Price};
+use zirbana_costs::prices::Estimate;
 
-use crate::{disks::DiskKind, hardware::Hardware, machines::Size, quotas::Allowance};
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+use crate::disks;
+use crate::hardware::Hardware;
+use crate::machines::{BootDisk, Size};
+use crate::quotas::{Allowance, Order, Quota, Reservation};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -35,20 +39,48 @@ pub trait Catalog: Allowance {
     async fn offers(&self, size: Option<&Size>, at: Timestamp) -> Result<Vec<Offer>, ProviderError>;
 
     async fn offer(&self, size: &Size, at: Timestamp) -> Result<Offer, ProviderError> {
-        let found = self.provider().unique(size, self.offers(Some(size), at).await?)?;
-        found.ok_or_else(|| self.provider().refuse(size, Refusal::Unsupported("the catalog lists no such size")))
+        let offer = self.provider().unique(size, self.offers(Some(size), at).await?)?;
+        offer.ok_or_else(|| self.provider().refuse(size, Refusal::Unsupported("the catalog lists no such size")))
     }
 
-    async fn storage_prices(&self, _: Option<&str>, _: NonZero<u64>, _: Timestamp) -> Result<Vec<Price>, ProviderError> { Ok(Vec::new()) }
-
-    async fn disk_price(&self, kind: Option<&DiskKind>, bytes: NonZero<u64>, at: Timestamp) -> Result<Option<Price>, ProviderError> {
-        match kind {
-            Some(kind) if kind.has_rates() => Ok(None),
-            _ => {
-                let prices = self.storage_prices(kind.map(|kind| kind.name.as_str()), bytes, at).await?;
-                Ok(prices.into_iter().filter(|price| price.charge == Charge::Usage).exactly_one().ok().and_then(|price| price.of_bytes(bytes)))
-            }
+    async fn estimate(&self, order: Order<'_>, at: Timestamp) -> Result<Estimate, ProviderError> {
+        match order {
+            Order::Machine(size) => self.offer(size, at).await.map(|offer| offer.estimate),
+            Order::Disk(_) | Order::Snapshot | Order::Image | Order::Address(_) => Ok(Estimate::default()),
         }
+    }
+
+    fn boot_disk<'order>(&self, _: BootDisk<'order>) -> Option<Result<Order<'order>, &'static str>> { None }
+
+    async fn offering(&self, size: &Size, at: Timestamp) -> Result<Offering, ProviderError> {
+        let order = Order::Machine(size);
+        let (offer, quotas, reservations) = join3(self.offer(size, at), self.quotas(order, at).collect::<Vec<_>>(), self.reservations(size, at)).await;
+        let (quotas, uncounted): (Vec<_>, Vec<_>) = quotas.into_iter().partition_result();
+        let (reservations, unreserved) = reservations.map_or_else(|error| (Vec::new(), Some(error)), |reservations| (reservations, None));
+        let unread = |(subject, error): (&str, ProviderError)| format!("{subject} could not be read: {}", Report::new(error));
+        let unread = uncounted.into_iter().map(|error| ("quotas", error)).chain(unreserved.map(|error| ("reservations", error))).map(unread);
+        let offer = offer?;
+        Ok(Offering { offer: Offer { notes: offer.notes.into_iter().chain(unread).collect(), ..offer }, quotas, reservations })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Offering {
+    #[serde(flatten)]
+    pub offer: Offer,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub quotas: Vec<Quota>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Reservation>")]
+    pub reservations: Vec<Reservation>,
+}
+
+impl fmt::Display for Offering {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.offer)?;
+        self.quotas.iter().try_for_each(|quota| write!(formatter, ", {quota}"))?;
+        self.reservations.iter().try_for_each(|reservation| write!(formatter, ", {reservation}"))
     }
 }
 
@@ -65,11 +97,10 @@ pub struct Offer {
     pub host_resources: Option<HostResources> = None,
     pub storage: Option<Storage>,
     pub locations: BTreeSet<Location>,
-    pub prices: Vec<Price> = Vec::new(),
+    #[serde(flatten)]
+    pub estimate: Estimate = Estimate { prices: Vec::new(), warnings: Vec::new() },
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String> = Vec::new(),
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub price_warnings: Vec<String> = Vec::new(),
 }
 
 impl Offer {
@@ -86,8 +117,7 @@ impl fmt::Display for Offer {
         let parts = parts.chain(self.storage.iter().map(ToString::to_string)).chain(unreported(self.storage.is_none(), "storage unreported"));
         let parts = parts.chain(self.locations.iter().map(|Location { kind, id, availability }| format!("{kind}{id} {availability}")));
         let parts = parts.chain(unreported(self.locations.is_empty(), "no locations reported"));
-        let parts = parts.chain(self.prices.iter().map(ToString::to_string)).chain(unreported(self.prices.is_empty(), "pricing unreported"));
-        write!(formatter, "{}", parts.chain(self.price_warnings.iter().map(|reason| format!("pricing: {reason}"))).format(", "))
+        write!(formatter, "{}", parts.chain([self.estimate.to_string()]).format(", "))
     }
 }
 
@@ -153,6 +183,15 @@ pub struct HostResources {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+fn boot_order(BootDisk { bytes, kind }: BootDisk<'_>) -> Result<Order<'_>, &'static str> {
+    let bytes = bytes.ok_or("the boot disk takes the size of its image and is billed beside the machine, so its price is known once the order states a size")?;
+    Ok(Order::Disk(disks::Request { bytes, kind, snapshot: None }))
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
+fn beside_capacity(is_billed: bool) -> Option<String> { is_billed.then(|| "provisioned IOPS and throughput are billed beside this capacity".to_owned()) }
 
 #[cfg(any(feature = "aws", feature = "digitalocean", feature = "google", feature = "hostinger", feature = "incus"))]
 fn notes<'error>(failures: impl IntoIterator<Item = Option<&'error ProviderError>>) -> Vec<String> { failures.into_iter().flatten().map(|error| Report::new(error).to_string()).collect() }

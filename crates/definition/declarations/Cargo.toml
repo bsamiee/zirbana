@@ -1,0 +1,21 @@
+[package]
+name = "zirbana-declarations"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Builders for backend definitions written in Rust"
+keywords = ["backend", "configuration", "infrastructure"]
+categories = ["config"]
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

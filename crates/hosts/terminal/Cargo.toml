@@ -4,8 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Cancellable standard streams, raw mode, pseudoterminals and process groups on Unix"
-keywords = ["terminal", "pty", "subprocess"]
+description = "Supervised programs, captured output, live status lines and remote shells on Unix"
+keywords = ["process", "progress", "subprocess", "terminal"]
 categories = ["command-line-interface", "os::unix-apis"]
 
 [lib]
@@ -17,18 +17,21 @@ bench = false
 [[test]]
 name = "terminal"
 path = "../../../tests/crates/hosts/terminal/main.rs"
+required-features = ["status-lines"]
 
 [features]
 schema = ["serde", "dep:schemars"]
 serde = ["dep:serde"]
 program = ["dep:clap", "dep:sysexits", "dep:tracing-subscriber", "tokio/rt-multi-thread"]
+status-lines = ["dep:bytesize", "dep:jiff", "dep:unicode-truncate", "dep:unicode-width", "dep:vte"]
 
 [dependencies]
+bytesize = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 derive_more = { workspace = true, features = ["debug", "display"] }
+jiff = { workspace = true, features = ["std"], optional = true }
 libc.workspace = true
-rlimit.workspace = true
-rustix = { workspace = true, features = ["event", "fs", "param", "pipe", "process", "pty", "termios"] }
+rustix = { workspace = true, features = ["event", "fs", "pipe", "process", "pty", "termios"] }
 schemars = { workspace = true, features = ["derive", "std"], optional = true }
 serde = { workspace = true, optional = true }
 shlex.workspace = true
@@ -39,12 +42,17 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "proce
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"], optional = true }
+unicode-truncate = { workspace = true, features = ["std"], optional = true }
+unicode-width = { workspace = true, optional = true }
+vte = { workspace = true, optional = true }
 
 [dev-dependencies]
 fs-err.workspace = true
 futures.workspace = true
 proptest.workspace = true
 rstest.workspace = true
+temp-env = { workspace = true, features = ["async_closure"] }
+vt100.workspace = true
 
 [lints]
 workspace = true

@@ -1,22 +1,24 @@
-use core::num::NonZero;
-use std::collections::BTreeMap;
+use core::{future::ready, num::NonZero};
 
 use async_trait::async_trait;
 use bytesize::TIB;
-use futures::stream::BoxStream;
 use itertools::Itertools;
 use jiff::Timestamp;
 use oci_spec::image::Arch;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::azure::{COMPUTE_API, DISK_API, Resource, ResourceType, Subscription, VIRTUAL_MACHINES};
-use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, ProviderError, Refusal, Submission, http::stated, is_same};
+use zirbana_accounts::azure::{COMPUTE_API, DISK_API, Resource, ResourceIndex, ResourceType, Subscription, VIRTUAL_MACHINES};
+use zirbana_accounts::{Discovery, Kind, Lookup, Observation, Operation, ProviderError, Refusal, Submission, http::omit_nulls, is_same, observed_with};
 
-use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, bytes};
+use super::{Attachment, Change, Disk, DiskKind, GuestDevice, Image, Request, Snapshot, bytes};
 use crate::machines::Machine;
-use crate::machines::azure::{PROVIDER, VirtualMachine, command, current, enrich_listing, read_resources};
+use crate::machines::azure::{PROVIDER, VirtualMachine, current};
 use crate::offers::azure::STANDARD_DISK;
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const DISKS: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "disks", version: DISK_API };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -34,7 +36,6 @@ struct ManagedDisk {
     creation_data: Option<CreationData>,
     snapshot_access_state: Option<SnapshotAccess>,
     copy_completion_error: Option<CopyFailure>,
-    attached: Option<Vec<Attachment>>,
 }
 
 #[derive(Deserialize)]
@@ -56,28 +57,27 @@ struct CopyFailure {
     error_message: String,
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 // --- [DISKS]
 
 #[async_trait]
 impl Kind<Subscription> for Disk {
     type Native = Resource<Value>;
 
-    const ENDPOINT: ResourceType = ResourceType { namespace: "Microsoft.Compute", name: "disks", version: DISK_API };
-
-    fn rows<'scope>(subscription: &'scope Subscription, lookup: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Resource<Value>, ProviderError>> {
-        let machines = read_resources::<VirtualMachine>(subscription, VIRTUAL_MACHINES, None, None);
-        let is_attached = |disk: &Resource<Value>| users(disk).next().is_some();
-        enrich_listing(subscription.rows(<Self as Kind<Subscription>>::ENDPOINT, lookup), is_attached, machines, |disk, machines| Ok(json!({ "attached": attachments(disk, machines) })))
-    }
+    const ENDPOINT: ResourceType = DISKS;
 
     async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
-        let managed = native.decode::<ManagedDisk>()?;
-        let attached = match managed.attached {
-            Some(attached) => attached,
-            None => attachments(&native, &read_resources(subscription, VIRTUAL_MACHINES, Some(users(&native).collect()), None).await?),
-        };
-        let kind = native.sku.as_ref().and_then(|sku| Some(DiskKind { name: sku.name.clone()?, iops: managed.iops, throughput: managed.throughput }));
-        native.observe(managed.unique_id, Self { bytes: bytes(managed.gibibytes), kind, attached })
+        let machines = subscription.related(VIRTUAL_MACHINES, users(&native).map(str::to_owned).collect()).await?;
+        observed(native, &machines)
+    }
+
+    fn discover<'scope>(subscription: &'scope Subscription, lookup: Option<Lookup<'_>>) -> Discovery<'scope, Self> {
+        observed_with(
+            Self::rows(subscription, lookup),
+            |disks| subscription.related::<VirtualMachine>(VIRTUAL_MACHINES, disks.iter().flatten().flat_map(users).map(str::to_owned).collect()),
+            |native, machines| ready(observed(native, &machines.unwrap_or_default())),
+        )
     }
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -116,18 +116,31 @@ impl Kind<Subscription> for Disk {
             (Change::Attach(_), None) => (),
             _ => return Err(PROVIDER.refuse(id, Refusal::State("the machine's disk attachment changed"))),
         }
-        command(subscription, &place.machine.identity.id, "attachDetachDataDisks", None, request, Some(&stated(body))).await
+        subscription.act::<Machine>(&place.machine.identity.id, "attachDetachDataDisks", &[], request, Some(&omit_nulls(body))).await
     }
+}
+
+fn observed(native: Resource<Value>, machines: &ResourceIndex<VirtualMachine>) -> Result<Observation<Disk>, ProviderError> {
+    let managed = native.decode::<ManagedDisk>()?;
+    let kind = native.sku.as_ref().and_then(|sku| Some(DiskKind { name: sku.name.clone()?, iops: managed.iops, throughput: managed.throughput }));
+    let attached = attachments(&native, machines);
+    native.observe(managed.unique_id, Disk { bytes: bytes(managed.gibibytes), kind, attached, .. })
 }
 
 fn users(disk: &Resource<Value>) -> impl Iterator<Item = &str> {
     disk.managed_by.iter().chain(disk.managed_by_extended.iter().flatten()).map(String::as_str).unique_by(|machine| machine.to_ascii_lowercase())
 }
 
-fn attachments(disk: &Resource<Value>, machines: &BTreeMap<String, Resource<VirtualMachine>>) -> Vec<Attachment> {
+fn attachments(disk: &Resource<Value>, machines: &ResourceIndex<VirtualMachine>) -> Vec<Attachment> {
     let is_this = |held: &str| disk.id.as_deref().is_some_and(|id| is_same(PROVIDER, held, id));
-    let slot = |user: &str| machines.get(&user.to_ascii_lowercase())?.properties.as_ref()?.disks().find(|held| held.id.as_deref().is_some_and(is_this))?.interface;
-    users(disk).map(|user| Attachment { machine: user.to_owned(), interface: slot(user) }).collect()
+    let slot = |user: &str| machines.properties(user)?.disks().find(|held| held.id.as_deref().is_some_and(is_this))?.interface;
+    let guest = |unit: &String| GuestDevice { links: ["/dev/disk/azure/data/by-lun/", "/dev/disk/azure/scsi1/lun"].map(|prefix| format!("{prefix}{unit}").into()).into(), .. };
+    let attachment = |user: &str| {
+        let interface = slot(user);
+        let device = interface.as_ref().map(guest);
+        Attachment { machine: user.to_owned(), interface, device }
+    };
+    users(disk).map(attachment).collect()
 }
 
 // --- [SNAPSHOTS]

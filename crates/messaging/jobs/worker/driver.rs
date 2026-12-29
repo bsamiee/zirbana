@@ -1,31 +1,17 @@
-use core::{future::ready, ops::ControlFlow, pin::pin, sync::atomic::AtomicU32};
+use core::{ops::ControlFlow, pin::pin};
 use std::sync::{Arc, nonpoison::Mutex};
 
 use futures::future::{BoxFuture, FutureExt, OptionFuture};
-use futures::stream::{self, FuturesUnordered, StreamExt};
+use futures::stream::{FuturesUnordered, StreamExt};
 use jiff::Timestamp;
 use tokio::sync::{self, mpsc, watch};
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::state_machine::{Command, DeliveryChange, Input, LeaseRequest, LeaseStatus, Leased, Recorded, ScheduleState, WorkerState};
-use super::{Draining, Worker, WorkerConfig};
-use crate::{errors::JobsError, job::Lease, workflow::StepRequest};
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-pub(crate) trait Store: Send + Sync + 'static {
-    fn lease(&self, request: &LeaseRequest, config: &WorkerConfig) -> impl Future<Output = Result<Leased, JobsError>> + Send;
-
-    fn update(&self, changes: &[(Lease, DeliveryChange)], config: &WorkerConfig) -> impl Future<Output = Result<Vec<LeaseStatus>, JobsError>> + Send;
-
-    fn enqueue_scheduled(&self, name: &str, due: Option<Timestamp>) -> impl Future<Output = Result<ScheduleState, JobsError>> + Send;
-
-    fn record_step(&self, step: &StepRequest) -> impl Future<Output = Recorded> + Send;
-
-    fn observe_draining(&self, _worker: Uuid, _states: watch::Receiver<Option<Draining>>, _config: &WorkerConfig) -> impl Future<Output = ()> + Send { ready(()) }
-}
+use super::state_machine::{Command, Input, WorkerState};
+use super::{Link, Worker, WorkerConfig};
+use crate::{errors::JobsError, store::Store};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -38,79 +24,66 @@ impl Worker {
         let shared = Arc::new(Mutex::new(WorkerState::new(Arc::clone(&config), Instant::now())));
         let state = Arc::downgrade(&shared);
         let (id, (reports, draining)) = (Uuid::now_v7(), watch::channel(None));
-        let statuses = draining.clone();
-        let (settings, stopped) = (Arc::clone(&config), stopping.clone());
+        let (statuses, stop) = (draining.clone(), stopping.clone());
+        #[cfg(feature = "postgres")]
+        let postgres = store.postgres().cloned();
         let task = tokio::spawn(async move {
-            let (store, settings) = (&store, &settings);
+            config.check_schedules()?;
+            let (store, config) = (&store, config.as_ref());
             let driving = async move {
-                let worker_config = settings.as_ref();
                 let mut requests = FuturesUnordered::<BoxFuture<'_, Input>>::new();
-                let mut sent = stream::poll_fn(move |context| received.poll_recv(context)).chain(stream::once(ready(Input::Abandoned)));
-                let mut stop_requested = pin!(stopped.cancelled().fuse());
+                let mut stop_requested = pin!(stop.cancelled().fuse());
                 let mut input = stop_requested.as_mut().now_or_never().map_or(Input::Tick, |()| Input::ShutdownRequested);
                 loop {
                     let (commands, next, report) = {
                         let mut worker = shared.lock();
-                        let now = Instant::now();
-                        let (commands, next) = worker.step(input, now, Timestamp::now(), *polls.borrow_and_update());
+                        let (commands, next) = worker.step(input, Instant::now(), Timestamp::now(), *polls.borrow_and_update());
                         (commands, next, worker.draining())
                     };
-                    if let Some(status) = report {
-                        let current = next.is_continue().then_some(status);
-                        reports.send_if_modified(|held| {
-                            let changed = *held != current;
-                            *held = current;
-                            changed
-                        });
-                    }
+                    let report = report.filter(|_| next.is_continue());
+                    reports.send_if_modified(|reported| (*reported != report).then(|| *reported = report).is_some());
                     for command in commands {
                         match command {
                             Command::Ready => _ = wake_poll.try_send(()),
                             Command::Answer(reply, answer) => drop(reply.send(answer)),
-                            Command::Lease(request) => requests.push(Box::pin(async move { Input::Leased(store.lease(&request, worker_config).await) })),
-                            Command::Update(changes) => requests.push(Box::pin(async move {
-                                let result = store.update(&changes, worker_config).await;
-                                Input::Updated { changes, result }
-                            })),
+                            Command::Completed(reply, answer) => drop(reply.send(answer)),
+                            Command::Record { request, step } =>
+                                requests.push(Box::pin(async move { Input::Recorded { delivery: step.lease.delivery, request, answer: store.record_step(&step).await } })),
+                            Command::Lease(request) => requests.push(Box::pin(async move { Input::Leased(store.lease(&request, config).await) })),
+                            Command::Update(changes) => requests.push(Box::pin(async move { Input::Updated { result: store.update(&changes, config).await, changes } })),
                             Command::EnqueueScheduled { schedule, name, due } =>
                                 requests.push(Box::pin(async move { Input::Scheduled { schedule, result: store.enqueue_scheduled(&name, due).await } })),
-                            Command::RecordStep(step, reply) => requests.push(Box::pin(async move {
-                                let recorded = store.record_step(&step).await;
-                                Input::StepRecorded { step, recorded, reply }
-                            })),
                         }
                     }
                     let wake = match next {
                         ControlFlow::Continue(wake) => wake,
-                        ControlFlow::Break(ended) => return ended,
+                        ControlFlow::Break(ended) => {
+                            received.close();
+                            return ended;
+                        }
                     };
                     input = tokio::select! {
                         biased;
                         () = &mut stop_requested => Input::ShutdownRequested,
                         Some(answered) = requests.next() => answered,
-                        Some(asked) = sent.next() => asked,
+                        Some(sent) = received.recv() => sent,
                         Ok(()) = polls.changed() => Input::Tick,
                         Ok(()) = notified.changed() => Input::Changed,
                         Some(()) = OptionFuture::from(wake.map(time::sleep_until)) => Input::Tick,
                     };
                 }
             };
-            let (ended, ()) = tokio::join!(driving, store.observe_draining(id, statuses, settings));
+            let (ended, ()) = tokio::join!(driving, store.observe_draining(id, statuses, config));
             ended
         });
-        Self {
-            id,
-            draining,
+        let stopped = task.map(|joined| joined.unwrap_or_else(|source| Err(JobsError::WorkerStopped { source: Some(Arc::new(source)) }))).boxed().shared();
+        let link = Link {
             inputs,
-            request_sequence: AtomicU32::new(1),
-            slots,
-            state,
-            readiness: sync::Mutex::new(readiness),
             stopping,
-            config,
-            stopped: task.map(|joined| joined.unwrap_or_else(|source| Err(JobsError::WorkerStopped { source: Some(Arc::new(source)) }))).boxed().shared(),
+            stopped,
             #[cfg(feature = "postgres")]
-            postgres: None,
-        }
+            postgres,
+        };
+        Self { id, link: Arc::new(link), draining, slots, state, readiness: sync::Mutex::new(readiness) }
     }
 }

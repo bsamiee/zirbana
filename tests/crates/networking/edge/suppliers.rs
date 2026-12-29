@@ -16,9 +16,9 @@ use serde_json::{Value, json};
 use url::Url;
 use uuid::Uuid;
 use zirbana_accounts::cloudflare::{Account, Client};
-use zirbana_accounts::{ProviderError, Recorded, Refusal, http::parse};
+use zirbana_accounts::{ObjectReference, ProviderError, Refusal, Supplier, http::parse};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, bought, connected, converges, keeps_the_contract, online, reply};
-use zirbana_edge::{CacheRules, Tunnel, Tunnels, check_certificate};
+use zirbana_edge::{CacheRules, Tunnel, Tunnels, check_certificate, serve};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -28,11 +28,14 @@ const OWNER: Uuid = Uuid::from_u128(7);
 #[derive(Debug, Clone, Copy)]
 enum Poll {
     Disconnected,
+    Reconnecting,
+    NoToken,
     Current,
     StaleReplica,
     ReadFailure,
     Deleted,
     Replaced,
+    Extended,
     ConcurrentWrite,
 }
 
@@ -48,8 +51,11 @@ impl Cloud for TunnelApi {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
         let tunnel_path = request.uri().path().strip_suffix("/connections").filter(|_| request.method() == Method::GET);
         let send = async |method: Method, path: &str, body: Value| self.shelf.answer(Request::builder().method(method).uri(path).body(Bytes::from(body.to_string())).unwrap_or_default()).await;
-        let competing_config = || json!({ "config": { "ingress": [{ "service": "http_status:404" }] } });
+        let competing_config = || json!({ "config": { "ingress": [{ "hostname": "api.example.com", "service": origin(8001) }, { "service": "http_status:404" }] } });
         let Some(tunnel) = tunnel_path else {
+            if request.uri().path().ends_with("/token") && matches!(self.polls, [Poll::NoToken]) {
+                return reply(StatusCode::FORBIDDEN, "");
+            }
             if request.method() == Method::PUT && matches!(self.polls, [Poll::ConcurrentWrite]) {
                 send(Method::PUT, request.uri().path(), competing_config()).await;
             }
@@ -60,9 +66,19 @@ impl Cloud for TunnelApi {
         let version = parse::<Value>(response.body()).ok().and_then(|body| body.pointer("/result/version")?.as_i64()).unwrap_or_default();
         let replica = |id: &str, revision: i64, connections: Value| json!({ "id": id, "config_version": revision, "conns": connections });
         let connectors = match self.polls.get(self.next_poll.fetch_add(1, Ordering::Relaxed)).or(self.polls.last()) {
-            Some(Poll::Current) => json!([replica("new", version, json!([{}])), replica("gone", version - 1, Value::Null)]),
+            Some(Poll::Current | Poll::ConcurrentWrite) => json!([replica("new", version, json!([{}])), replica("gone", version - 1, Value::Null)]),
+            Some(Poll::Reconnecting) => json!([replica("pending", version, json!([{"is_pending_reconnect": true}]))]),
             Some(Poll::StaleReplica) => json!([replica("new", version, json!([{}])), replica("old", version - 1, json!([{}]))]),
             Some(Poll::ReadFailure) => return reply(StatusCode::NOT_IMPLEMENTED, ""),
+            Some(Poll::Extended) => {
+                let routes = json!([
+                    { "hostname": "shop.example.com", "service": origin(8000) },
+                    { "hostname": "api.example.com", "service": origin(8001) },
+                    { "service": "http_status:404" }
+                ]);
+                send(Method::PUT, &configurations, json!({ "config": { "ingress": routes }})).await;
+                json!([replica("new", version + 1, json!([{}]))])
+            }
             Some(Poll::Replaced) => {
                 send(Method::PUT, &configurations, competing_config()).await;
                 json!([replica("new", version + 1, json!([{}]))])
@@ -71,7 +87,7 @@ impl Cloud for TunnelApi {
                 send(Method::DELETE, tunnel, Value::Null).await;
                 json!([])
             }
-            Some(Poll::Disconnected | Poll::ConcurrentWrite) | None => json!([]),
+            Some(Poll::Disconnected | Poll::NoToken) | None => json!([]),
         };
         reply(StatusCode::OK, json!({ "success": true, "result": connectors }).to_string())
     }
@@ -86,13 +102,18 @@ impl Cloud for TunnelApi {
 struct Certificates {
     status: StatusCode,
     hosts: &'static [&'static str],
+    uploaded: &'static [&'static str],
 }
 
 #[async_trait]
 impl Cloud for Certificates {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
-        let status = if request.uri().path().ends_with("/zones/shop/ssl/certificate_packs") { self.status } else { StatusCode::NOT_FOUND };
-        reply(status, json!({ "success": status.is_success(), "result": [{ "hosts": self.hosts }] }).to_string())
+        let (status, hosts) = match request.uri().path() {
+            path if path.ends_with("/zones/shop/ssl/certificate_packs") => (self.status, self.hosts),
+            path if path.ends_with("/zones/shop/custom_certificates") => (self.status, self.uploaded),
+            _ => return reply(StatusCode::NOT_FOUND, ""),
+        };
+        reply(status, json!({ "success": status.is_success(), "result": [{ "hosts": hosts, "status": "active" }] }).to_string())
     }
 }
 
@@ -103,8 +124,8 @@ async fn tunnel_client() -> Result<(Client, Tunnels), ProviderError> {
     Ok((client.clone(), Tunnels::open(Account { client, id: Some(ACCOUNT.to_owned()) }).await?))
 }
 
-async fn create_tunnel(tunnels: &Tunnels, owner: Uuid) -> Outcome<Recorded> {
-    Ok(Recorded { identity: bought::<Tunnel>(tunnels, (), owner).await?.identity, owner: Some(owner), account: None, scope: None })
+async fn create_tunnel(tunnels: &Tunnels, owner: Uuid) -> Outcome<ObjectReference> {
+    Ok(ObjectReference { identity: bought::<Tunnel>(tunnels, (), owner).await?.identity, owner: Some(owner), account: None, scope: None })
 }
 
 fn origin(port: u16) -> String { format!("http://10.0.0.7:{port}") }
@@ -130,18 +151,19 @@ fn first_route<'rules>(rules: impl IntoIterator<Item = &'rules Value>, visitor: 
 fn concurrent_tunnel_changes_preserve_both_routes() -> Outcome {
     online(tunnel_inventory(), async |internet| {
         let (_, tunnels) = tunnel_client().await?;
+        let supplier: &dyn Supplier<Tunnel> = &tunnels;
         keeps_the_contract::<Tunnel, _>(internet, &tunnels, async || Ok(()), |()| ()).await?;
         let (shop, old) = (route_changes([("shop.example.com", Some(8000))])?, route_changes([("old.example.com", Some(8001))])?);
         let next = route_changes([("api.example.com", Some(8002)), ("old.example.com", None)])?;
-        let read_routes = async |held: &Recorded| -> Outcome<Option<BTreeMap<String, String>>> { Ok(tunnels.require(held).await?.observed.routes) };
-        let routed = async || -> Outcome<Recorded> {
+        let read_routes = async |held: &ObjectReference| -> Outcome<Option<BTreeMap<String, String>>> { Ok(supplier.require(held).await?.observed.routes) };
+        let routed = async || -> Outcome<ObjectReference> {
             let held = create_tunnel(&tunnels, OWNER).await?;
-            let (first, second) = join(tunnels.change(&held, &shop, Uuid::from_u128(8)), tunnels.change(&held, &old, Uuid::from_u128(9))).await;
+            let (first, second) = join(supplier.change(&held, &shop, Uuid::from_u128(8)), supplier.change(&held, &old, Uuid::from_u128(9))).await;
             first.and(second)?;
             assert_eq!(read_routes(&held).await?.map(|routes| routes.len()), Some(2), "both changes stay");
             Ok(held)
         };
-        converges(internet, routed, async |held| Ok(tunnels.change(held, &next, Uuid::from_u128(10)).await.map(drop)?), read_routes).await
+        converges(internet, routed, async |held| Ok(supplier.change(held, &next, Uuid::from_u128(10)).await.map(drop)?), read_routes).await
     })
 }
 
@@ -153,6 +175,7 @@ fn route_changes_preserve_unrelated_rules_and_match_the_most_specific_hostname()
         let routed = async |held: Vec<(&str, &str, u16)>, change: BTreeMap<&'static str, Option<u16>>| -> Outcome {
             internet.reset().await?;
             let (client, tunnels) = tunnel_client().await?;
+            let supplier: &dyn Supplier<Tunnel> = &tunnels;
             let recorded = create_tunnel(&tunnels, OWNER).await?;
             let at = |method| client.request(method, ["accounts", ACCOUNT, "cfd_tunnel", &recorded.identity.id, "configurations"]);
             let stated = held.iter().map(|(host, path, port)| json!({ "hostname": host, "path": path, "service": origin(*port), "originRequest": { "connectTimeout": 10 } }));
@@ -162,10 +185,10 @@ fn route_changes_preserve_unrelated_rules_and_match_the_most_specific_hostname()
                 client.write::<Value>(at(Method::PUT)?.json(&json!({ "config": { "ingress": before, "warp-routing": { "enabled": true } } }))).await?;
             }
 
-            tunnels.change(&recorded, &route_changes(change.iter().map(|(&name, &port)| (name, port)))?, Uuid::from_u128(8)).await?;
+            supplier.change(&recorded, &route_changes(change.iter().map(|(&name, &port)| (name, port)))?, Uuid::from_u128(8)).await?;
             let written = client.read::<Value>(at(Method::GET)?).await?;
             let after = written.pointer("/config/ingress").and_then(Value::as_array).unwrap_or(&before);
-            let observed = tunnels.require(&recorded).await?.observed.routes.unwrap_or_default();
+            let observed = supplier.require(&recorded).await?.observed.routes.unwrap_or_default();
             for host in HOSTS {
                 let visitor = host.replace('*', "new");
                 let withdrawn = |rule: &&Value| matches_all_paths(rule) && rule["hostname"].as_str().and_then(|name| change.get(name)) == Some(&None);
@@ -187,10 +210,26 @@ fn route_changes_preserve_unrelated_rules_and_match_the_most_specific_hostname()
     })
 }
 
+#[test]
+fn credentials_are_obtained_before_routing_traffic() -> Outcome {
+    online(TunnelApi { shelf: tunnel_inventory(), next_poll: AtomicUsize::new(0), polls: &[Poll::NoToken] }, async |internet| {
+        let (_, tunnels) = tunnel_client().await?;
+        let reference = create_tunnel(&tunnels, Uuid::new_v4()).await?;
+        let routes = route_changes([("shop.example.com", Some(8000))])?;
+        internet.written();
+        let served = serve(&tunnels, &reference, &routes, Duration::from_mins(1), async |_| Ok::<_, ProviderError>(())).await;
+        assert_eq!(served.err().and_then(|error| error.status()), Some(StatusCode::FORBIDDEN));
+        assert_eq!(internet.written(), 0, "a connector with no credentials cannot serve the route");
+        Ok(())
+    })
+}
+
 #[rstest]
 #[case::every_connector_runs_it(&[Poll::Disconnected, Poll::StaleReplica, Poll::Current], None)]
 #[case::polling_recovers_after_a_read_failure(&[Poll::StaleReplica, Poll::ReadFailure, Poll::Current], None)]
-#[case::another_writer_replaced_it(&[Poll::Replaced, Poll::Current], None)]
+#[case::another_writer_kept_our_route(&[Poll::Extended, Poll::Current], None)]
+#[case::another_writer_replaced_it(&[Poll::Replaced, Poll::Current], Some(Refusal::State("")))]
+#[case::a_pending_reconnect_is_not_serving(&[Poll::Reconnecting, Poll::Deleted], Some(Refusal::Absent))]
 #[case::deleted_meanwhile(&[Poll::StaleReplica, Poll::Deleted, Poll::Current], Some(Refusal::Absent))]
 #[case::one_never_follows(&[Poll::StaleReplica], Some(Refusal::State("")))]
 #[case::another_process_wrote_in_between(&[Poll::ConcurrentWrite], Some(Refusal::State("")))]
@@ -199,10 +238,15 @@ fn serving_waits_for_every_connected_replica(#[case] polls: &'static [Poll], #[c
         let (_, tunnels) = tunnel_client().await?;
         let held = create_tunnel(&tunnels, Uuid::new_v4()).await?;
         let routes = route_changes([("shop.example.com", Some(8000))])?;
-        let served = tunnels.serve(&held, &routes, Duration::from_mins(1), async |_| Ok::<_, ProviderError>(())).await;
+        let served = serve(&tunnels, &held, &routes, Duration::from_mins(1), async |_| Ok::<_, ProviderError>(())).await;
         let refusal = match served {
             Ok(_) => {
-                assert_eq!(tunnels.require(&held).await?.observed.routes, Some(BTreeMap::from([("shop.example.com".to_owned(), origin(8000))])), "{polls:?}");
+                let supplier: &dyn Supplier<Tunnel> = &tunnels;
+                let actual = supplier.require(&held).await?.observed.routes.unwrap_or_default();
+                assert_eq!(actual.get("shop.example.com"), Some(&origin(8000)), "{polls:?}");
+                if matches!(polls, [Poll::Extended, ..]) {
+                    assert_eq!(actual.get("api.example.com"), Some(&origin(8001)), "the later route belongs to another writer");
+                }
                 None
             }
             Err(error) => Some(error.refusal().ok_or(error)?),
@@ -214,6 +258,13 @@ fn serving_waits_for_every_connected_replica(#[case] polls: &'static [Poll], #[c
 
 // --- [CERTIFICATES]
 
+#[test]
+fn an_uploaded_certificate_covers_a_deep_hostname() -> Outcome {
+    online(Certificates { status: StatusCode::OK, hosts: &["*.example.com"], uploaded: &["*.SHOP.EXAMPLE.COM"] }, async |_| {
+        Ok(check_certificate(&Client::connect("token")?, ("shop", "example.com"), "v1.shop.example.com").await?)
+    })
+}
+
 #[rstest]
 #[case::the_zone("example.com", StatusCode::FORBIDDEN, &[], None)]
 #[case::one_label_below("shop.example.com", StatusCode::FORBIDDEN, &[], None)]
@@ -221,25 +272,53 @@ fn serving_waits_for_every_connected_replica(#[case] polls: &'static [Poll], #[c
 #[case::deeper_under_its_own_name("v1.shop.example.com", StatusCode::OK, &["example.com", "v1.shop.example.com"], None)]
 #[case::deeper_under_a_wildcard("v1.shop.example.com", StatusCode::OK, &["example.com", "*.shop.example.com"], None)]
 #[case::every_deeper_name("*.shop.example.com", StatusCode::OK, &["*.shop.example.com"], None)]
-#[case::a_wildcard_covers_one_label("v2.v1.shop.example.com", StatusCode::OK, &["*.shop.example.com"], Some("v2.v1.shop.example.com beside certificates for *.shop.example.com"))]
-#[case::a_name_is_no_wildcard("*.shop.example.com", StatusCode::OK, &["*.example.com"], Some("*.shop.example.com beside certificates for *.example.com"))]
-#[case::a_name_that_ends_alike("v1.shopexample.com", StatusCode::OK, &["*.example.com", "example.com"], Some("v1.shopexample.com beside certificates for *.example.com, example.com"))]
-#[case::no_certificate("v1.shop.example.com", StatusCode::OK, &[], Some("v1.shop.example.com beside certificates for nothing"))]
-#[case::certificates_the_token_may_not_read("v1.shop.example.com", StatusCode::FORBIDDEN, &[], Some("the certificate of v1.shop.example.com, for which its token needs `SSL and Certificates Read`,"))]
-fn certificates_cover_exact_names_and_one_label_under_a_wildcard(#[case] host: &str, #[case] status: StatusCode, #[case] hosts: &'static [&'static str], #[case] subject: Option<&str>) -> Outcome {
-    online(Certificates { status, hosts }, async |_| {
+#[case::a_wildcard_covers_one_label("v2.v1.shop.example.com", StatusCode::OK, &["*.shop.example.com"], Some(StatusCode::OK))]
+#[case::a_name_is_no_wildcard("*.shop.example.com", StatusCode::OK, &["*.example.com"], Some(StatusCode::OK))]
+#[case::a_name_that_ends_alike("v1.shopexample.com", StatusCode::OK, &["*.example.com", "example.com"], Some(StatusCode::OK))]
+#[case::no_certificate("v1.shop.example.com", StatusCode::OK, &[], Some(StatusCode::OK))]
+#[case::certificates_the_token_may_not_read("v1.shop.example.com", StatusCode::FORBIDDEN, &[], Some(StatusCode::FORBIDDEN))]
+fn certificates_cover_exact_names_and_one_label_under_a_wildcard(
+    #[case] host: &str,
+    #[case] status: StatusCode,
+    #[case] hosts: &'static [&'static str],
+    #[case] expected: Option<StatusCode>,
+) -> Outcome {
+    online(Certificates { status, hosts, uploaded: &[] }, async |_| {
         let refused = match check_certificate(&Client::connect("token")?, ("shop", "example.com"), host).await {
             Ok(()) => None,
-            Err(ProviderError::Refused { resource, refusal: Refusal::Unsupported(_), .. }) => Some((StatusCode::OK, resource)),
-            Err(ProviderError::Unread { location, source }) => Some((source.status().ok_or("the failed read holds no status")?, location)),
+            Err(ProviderError::Refused { refusal: Refusal::Unsupported(_), .. }) => Some(StatusCode::OK),
+            Err(ProviderError::Unread { source, .. }) => Some(source.status().ok_or("the failed read holds no status")?),
             Err(error) => return Err(error.into()),
         };
-        assert_eq!(refused, subject.map(|subject| (status, subject.to_owned())), "{host} beside {hosts:?}, read with {status}");
+        assert_eq!(refused, expected, "{host} beside {hosts:?}, read with {status}");
         Ok(())
     })
 }
 
 // --- [CACHE_RULES]
+
+#[derive(Debug)]
+struct StandardZone(Shelf);
+
+#[async_trait]
+impl Cloud for StandardZone {
+    async fn answer(&self, request: Request<Bytes>) -> Reply {
+        let rule = parse::<Value>(request.body()).unwrap_or_default();
+        let parameters = rule.pointer("/rules/0/action_parameters").or_else(|| rule.get("action_parameters"));
+        match parameters.and_then(|parameters| parameters.get("origin_cache_control")) {
+            Some(_) => reply(StatusCode::FORBIDDEN, ""),
+            None => self.0.answer(request).await,
+        }
+    }
+}
+
+#[test]
+fn a_standard_zone_can_follow_origin_cache_headers() -> Outcome {
+    online(StandardZone(Shelf::cloudflare(|_| {})), async |_| {
+        let rules = CacheRules::new(Client::connect("token")?, "shop".to_owned());
+        Ok(rules.respect_origin("api.example.com", OWNER).await?)
+    })
+}
 
 #[test]
 fn restoring_a_cache_rule_preserves_its_description_and_other_rules() -> Outcome {

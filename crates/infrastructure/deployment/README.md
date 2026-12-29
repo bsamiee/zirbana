@@ -21,8 +21,11 @@ use std::error::Error;
 use jiff::Timestamp;
 use zirbana::names::Name;
 use zirbana_deployment::DeploymentError;
-use zirbana_deployment::host::{Engine, Host, Run};
-use zirbana_deployment::plan::{Apps, Proposal};
+use zirbana_deployment::definition::Source;
+use zirbana_deployment::definition::target::Apps;
+use zirbana_deployment::host::engine::Engine;
+use zirbana_deployment::host::{Host, Run};
+use zirbana_deployment::plan::Proposal;
 use zirbana_deployment::requests::releases::Apply;
 use zirbana_deployment::requests::{Operation, defined};
 
@@ -33,6 +36,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let name = Name::try_new(arguments.next().ok_or("missing environment")?.into_string().map_err(|_| "invalid environment name")?)?;
     let host = Host {
         root: env::current_dir()?,
+        definition: Source::Project,
         secret_root: None,
         sql: None,
         home: env::home_dir().ok_or("no home directory")?,
@@ -54,7 +58,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 ```
 
-`requests::defined` evaluates `backend.ts` or `backend.py` in `Host::root`. The closure receives a `Run` with the shortest time limit that the caller or the definition set.
+`requests::defined` evaluates the definition in `Host::root`, such as `backend.ts`. With `Source::Document` in `Host::definition` it reads that [compiled definition](../../../docs/design/definition.md#011-compiled_definitions) instead. The closure receives a `Run` with the shortest time limit that the caller or the definition set.
 
 - Use a fresh `Host::started` for each operation. Pass it to `Run::new` so the deadline includes time spent loading the definition
 - Include `node` or `python3` in `Host::path` and install the [matching SDK](../../../README.md#01-start) for the definition
@@ -67,46 +71,46 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 [Releases](../../../docs/design/releases.md) describes what these calls do to an environment, and [backups](../../../docs/design/backup-and-movement.md) what an archive covers.
 
-| [INDEX] | [CALL]                                                 | [EFFECT]                                                         |
-| :-----: | :----------------------------------------------------- | :--------------------------------------------------------------- |
-|  [01]   | `plan::inspect`                                        | Shows what would change                                          |
-|  [02]   | `plan::Proposal::prepare`, then `apply`                | Plans, then releases                                             |
-|  [03]   | `rollout::apply`                                       | Releases without showing a plan                                  |
-|  [04]   | `plan::Executable::apply`                              | Releases a plan you saved                                        |
-|  [05]   | `rollback::plan`, then `Rollback::restore`             | Returns to an earlier release                                    |
-|  [06]   | `retirement::plan`, then `Retirement::apply`           | Removes apps, data or an environment, and empties former servers |
-|  [07]   | `development::Session::start`, then `follow`           | Runs the backend on this computer and follows edits              |
-|  [08]   | `continuity::backup`                                   | Archives databases, key-value stores, buckets and named volumes  |
-|  [09]   | `continuity::removal::plan`, then `apply`              | Removes one archive                                              |
-|  [10]   | `requests::backups::BackupTest`                        | Rehearses a restore in a temporary server, bucket or volume      |
-|  [11]   | `inspection::repair`                                   | Resolves interrupted changes where evidence permits              |
-|  [12]   | `delivery::preview::list`, `delivery::preview::remove` | Lists and removes preview environments                           |
-|  [13]   | `rollback::resume`                                     | Lets delivery promote again after a rollback                     |
-|  [14]   | `metrics::collect`                                     | Samples the hosts, services, routes and declared endpoints       |
-|  [15]   | `drift::observe`                                       | Compares declarations, saved values and live observations        |
-|  [16]   | `drift::inventory`                                     | Lists visible objects in the environment's accounts              |
+| [INDEX] | [CALL]                                               | [EFFECT]                                                         |
+| :-----: | :--------------------------------------------------- | :--------------------------------------------------------------- |
+|  [01]   | `plan::inspect`                                      | Shows what would change                                          |
+|  [02]   | `plan::Proposal::prepare`, then `apply`              | Plans, then releases                                             |
+|  [03]   | `releases::apply`                                    | Releases without showing a plan                                  |
+|  [04]   | `plan::Executable::apply`                            | Releases a plan you saved                                        |
+|  [05]   | `releases::rollback::plan`, then `Rollback::restore` | Returns to an earlier release                                    |
+|  [06]   | `retirement::plan`, then `Retirement::apply`         | Removes apps, data or an environment, and empties former servers |
+|  [07]   | `requests::development::Up`, then `answer`           | Runs the backend on this computer and follows edits              |
+|  [08]   | `continuity::backup`                                 | Archives databases, key-value stores, buckets and named volumes  |
+|  [09]   | `continuity::removal::plan`, then `apply`            | Removes one archive                                              |
+|  [10]   | `requests::backups::BackupTest`                      | Rehearses a restore in a temporary server, bucket or volume      |
+|  [11]   | `inspection::repair`                                 | Resolves interrupted changes where evidence permits              |
+|  [12]   | `releases::delivery::preview::list` and `remove`     | Lists and removes preview environments                           |
+|  [13]   | `releases::rollback::resume`                         | Lets delivery promote again after a rollback                     |
+|  [14]   | `observation::metrics::collect`                      | Samples the hosts, services, routes and declared endpoints       |
+|  [15]   | `plan::drift::observe`                               | Compares declarations, saved values and live observations        |
+|  [16]   | `plan::drift::inventory`                             | Lists visible objects in the environment's accounts              |
 
 Read `Report::unread` alongside `Report::differences`. A missing observation leaves the value unknown. A supplier that confirms removal reports the value absent. `Field::is_drifted` compares the recorded and observed values when both are known. The report identifies the last whole release. An individual resource can have a later record from a partial deployment.
 
-In `drift::Inventory`, an object with no `address` has no confirmed declaration. A separate `related` address can identify a route sharing its hostname or a machine sharing a mesh peer's name. DNS records include their parent zone identity and the provider's native representation. A provider-specific routing policy can remain visible even when the engine cannot change it.
+In `plan::drift::Inventory`, an object with no `address` has no confirmed declaration. A separate `related` address can identify a route sharing its hostname or a machine sharing a mesh peer's name. DNS records include their parent zone identity and the provider's native representation. A provider-specific routing policy can remain visible even when the engine cannot change it.
 
-Call `metrics::Collection::has_failures` to detect a partial sample. Display or serialize the collection to read the results. Pass it to `observation::publish` to store the readings and optionally [export them over OTLP](../../../docs/design/observability.md).
+Call `Collection::has_failures` to detect a partial sample. Display or serialize the collection to read the results. Pass it to `observation::publish` to store the readings and optionally [export them over OTLP](../../../docs/design/observability.md).
 
 `requests::backups::BackupRestore` returns self-hosted data to an archive or a hosted database to a backup or time at its supplier. PostgreSQL and key-value restores compare the live and archived data, pause writers and relays during the exchange, and keep the former data until `BackupForget` removes it. Select a self-hosted bucket or named volume with `resource`. The restore saves its former contents in an archive before changing the live data. A retry resumes the recorded work. If a bucket changed in the meantime, review the remaining edits before applying them. [Recovery](../../../docs/design/backup-and-movement.md#05-recovery) describes selecting an archive and replacing a lost machine.
 
-On a verified supplier disk already mounted on its machine, `record::MountedDisk::open_volume` creates or reopens a [named volume](../../../docs/design/machines.md#051-volumes) and returns a `Retained` record whose `backing` includes the original archive address when the volume has archive coverage.
+`containers::volumes::Declaration::open` creates or reopens a [named volume](../../../docs/design/machines.md#051-volumes). Pass the mount of the supplier disk when the volume declares one. It returns a `Retained` record, whose `storage` holds the `archive` address the volume was first saved under.
 
 Read the `outcome` of `Applied` to see which changes ran and what remains.
 
 - `released` and `removed` name the apps that changed or are gone
 - `failures` includes errors by address and any interruption of the run itself
-- `withheld` maps skipped changes to unmet dependencies. An empty set means the run stopped first
+- `withheld` maps each skipped change to the producers it lacks, with the reason for each. An empty map means the run stopped first
 
 Read removal errors with `retirement::Applied::unresolved`. After an interruption, repeat the operation from its saved plan while the review still matches. A release with an empty app selection remains a valid rollback target.
 
-`delivery::preview::list` takes the production environment name. It returns the preview names, revisions, expiry times and URLs. Pass a preview name to `delivery::preview::remove` to retire its resources and mark its recorded GitHub deployments inactive. A preview stays listed until both operations finish. A subsequent pull request update can create it again with fresh data and the template's current state key.
+`preview::list` takes the production environment name. It returns the preview names, revisions, expiry times and URLs. Pass a preview name to `preview::remove` to retire its resources and mark its recorded GitHub deployments inactive. A preview stays listed until both operations finish. A subsequent pull request update can create it again with fresh data and the template's current state key.
 
-`plan::Apps` selects apps and their dependencies. An empty set covers the environment. Only a complete deployment of the whole environment removes undeclared apps. Protected apps stay in place.
+`definition::target::Apps` selects apps and their dependencies. An empty set covers the environment. Only a complete deployment of the whole environment removes undeclared apps. Protected apps stay in place.
 
 ### [01.1]-[SAVED_PLANS]
 
@@ -114,7 +118,7 @@ To exchange deployment plans with a [release build](../../../.github/workflows/r
 
 For a file that `apply --plan` can read, set `out` on `requests::releases::Plan` for a named environment. The request can stage app sources in a registry. It seals the file when the environment has state readers. The serialized report omits the executable plan.
 
-To store a plan yourself, pass `true` as the last argument of `plan::inspect`. Match `report.executable` on `Some(disclosure::Kept(executable))` to get a `Box<plan::Executable>`. Partial reports, local plans and plans awaiting operator access have no executable.
+To store a plan yourself, pass `true` as the last argument of `plan::inspect`. Match `report.executable` on `Some(definition::disclosure::Kept(executable))` to get a `Box<plan::Executable>`. Partial reports, local plans and plans awaiting operator access have no executable.
 
 Protect the executable plan as you would the state. On the first deployment it can contain the key used to hide secrets in future plans. Call `Executable::apply` with the current definition. A change that invalidates the review returns `DeploymentError::Stale`.
 
@@ -126,7 +130,7 @@ For a direct library call, stop the work through its `Run` with a signal after `
 
 While `apply` follows its worker, cancelling the token supplied to `Run::with_cancellation` requests worker cancellation. A signal or deadline can end the wait while the worker continues. Stopping a separate follower leaves the worker running.
 
-Pass the target and run ID to `runs::operate`. Choose a `requests::runs::Action`.
+Pass the target and run ID to `releases::runs::operate`. Choose a `requests::runs::Action`.
 
 - `Follow` waits for a terminal status. Read `RunReport::status` even when the call succeeds
 - `Cancel` requests cancellation and returns the observed status. Work can finish before the worker sees the request
@@ -168,21 +172,18 @@ Use `requests::workloads::StartWorkload` to start a deployed manual container or
 
 ## [02]-[LOCAL_APPLY]
 
-`Session::start` runs services and apps on this computer, and `rollout::apply` with `Target::Local` runs services, containers and daemons without the apps. [Development](../../../docs/design/development.md) says what stays afterwards.
+`requests::development::Up` runs services and apps on this computer and [follows edits](../../../docs/design/development.md#011-edits). `releases::apply` with `Target::Local` runs services, containers and daemons without the apps. [Development](../../../docs/design/development.md#02-what_stays) says what stays afterwards.
 
-- Keep the `Session` while using its containers. `follow` holds it for the run. Cleanup starts after the last lease ends and its grace period expires
-- For a separate lease, pass the home directory, engine and Docker client to `development::sessions::Broker::connect`
-- Keep the lease from `Broker::hold` and label the objects with `Broker::owner`
-- `follow` calls `Reply::send` with a `development::Followed` that borrows the session at startup and after each edit
-- Read `Session::outcome`. A session can start with some failures while a continuous process serves
-- Call `development::edits::Edits::open` before loading the definition to include startup edits. Pass `None` to `follow` to ignore edits
+- `Up::answer` runs until its `Run` is cancelled or receives a signal. It returns the failures when nothing serves after the first attempt
+- Time limits of the `Run` cover the first attempt alone
+- `Reply::send` receives an `Update` with the [session](../../../docs/design/development.md#012-reports) for each change
+- `Update::lines` holds the lines a terminal prints
+- To run a definition your program compiled, set `Host::definition` to `Source::Document`. `up` then follows the sources of its apps
+- Cleanup starts after the last lease of the checkout ends and its grace period expires
+- For a separate lease, pass the home directory, engine and Docker client to `development::sessions::SessionProcess::connect`
+- Keep the client from `SessionProcess::hold` and label the objects with `SessionProcess::owner`
 - On Linux, Docker is installed if there is none, and your user joins the group `docker`. A plan names both and does neither
 - When `DeploymentError::needs_group` is true, start your program again with `zirbana_machine::docker::with_group`
-
-Sessions run a `release` task again when it failed, was cut off, or one of these differs from its last successful run:
-- Image of the app, or declaration of the task
-- Settings and secrets of the app
-- Identity of a database, bucket or key-value store the app requests, which changes when it is deleted and created again
 
 ## [03]-[ERRORS]
 
@@ -200,7 +201,7 @@ Sessions run a `release` task again when it failed, was cut off, or one of these
 
 ## [04]-[OWN_INTERFACE]
 
-Use `requests::each` with a `Visitor` to discover each operation's arguments, output type and effect, as the command line and the [MCP server](../mcp/README.md) do. Override `Visitor::run` to receive the handler for each retained run operation. Call `handler(request, &run, &host).await` to take ownership of its `RunReport`. Call `operation.project().resolve(directory).await` on the parsed operation to find the root for `Host`.
+Use `requests::each` with a `Visitor` to discover each operation's arguments, output type and effect, as the command line and the [MCP server](../mcp/README.md) do. Override `Visitor::run` to receive the handler for each retained run operation. Call `handler(request, &run, &host).await` to take ownership of its `RunReport`. Call `operation.project().resolve(directory, &definition).await` on the parsed operation, with the `Source` that `Host::definition` gets, to find the root for `Host`.
 
 ### [04.1]-[REPORTS_AND_PROGRESS]
 
@@ -208,11 +209,11 @@ Implement `Reply<R>` to receive typed reports from `Request::answer` as they arr
 
 For JSON, `requests::invoke` collects all reports for `Answers::Each` and keeps the latest for `Once` and `Held`. On failure, it returns the error and any partial result. After a successful `run follow` request, read `RunReport.status` to learn whether the deployment succeeded.
 
-Register a callback with `Run::with_progress` to receive changes and [run events](#012-stopping_a_run). For `Held` requests, `requests::invoke` sends each local update as `Progress::Session`. Warnings before a bucket restore or Slack retry reach the callback as `Progress::BucketRestore` or `Progress::SlackRetry`. Following a run replays only numbered events.
+Register a callback with `Run::with_progress` to receive changes and [run events](#012-stopping_a_run). Fold the events of `up` with `Session::apply` for its state and a line to print. `progress::Steps` turns what Docker and BuildKit report on a component into the step to show, with its bytes. Warnings before a bucket restore or Slack retry reach the callback as `Progress::BucketRestore` or `Progress::Resend`. Following a run replays only numbered events.
 
 Use `Failure::from_error` to keep the source positions and run identity if sending the reply also failed. When `failure.next` supplies a `SuggestedCall`, match the variant for the recovery arguments and optional project directory. Stale removals suggest a new review with the original selection.
 
-For a type that implements `disclosure::Disclose`, `disclosure::Withheld::from(value)` stores the redacted value returned by `value.disclosed()`. It cannot wrap an arbitrary secret.
+For a type that implements `definition::disclosure::Disclose`, `Withheld::from(value)` stores the redacted value returned by `value.disclosed()`. It cannot wrap an arbitrary secret.
 
 ### [04.2]-[COMMANDS]
 

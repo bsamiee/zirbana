@@ -13,9 +13,10 @@ use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::reference::{Address, Segment};
 use zirbana::{decoding::read, literal, names::Name};
+use zirbana_deployment::DeploymentError;
+use zirbana_deployment::definition::Definition;
 use zirbana_deployment::host::{Host, Run};
-use zirbana_deployment::rollback::{self, RestoreError};
-use zirbana_deployment::{Definition, DeploymentError};
+use zirbana_deployment::releases::rollback::{self, RestoreError};
 use zirbana_faults::{Fault, Line};
 use zirbana_provisioning::record::Record;
 
@@ -70,7 +71,7 @@ async fn an_app_returns_to_a_release_unless_one_of_its_own_tasks_ran_since() -> 
         });
         Value::Array(web.into_iter().chain([app("api", &json!({}), &json!({ "serve": with(unrouted(api), &storage) }))]).collect())
     };
-    let machine = Machine::start("return-tasks").await?;
+    let machine = Machine::with_engine("return-tasks").await?;
     let (mut releases, mut effects) = (BTreeMap::new(), Vec::new());
     let migration = "app:web/process:migrate".parse::<Address>()?;
     let reader = machine.project.container_name("app.api.serve.1");
@@ -94,7 +95,7 @@ async fn an_app_returns_to_a_release_unless_one_of_its_own_tasks_ran_since() -> 
                 Some((name, _)) => {
                     let task = format!("app:web/process:{name}");
                     assert!(!report.failures.is_empty(), "{report:?}");
-                    assert_eq!(report.withheld.get("app:web/process:serve"), Some(&BTreeSet::from([task])), "{report:?}");
+                    assert!(report.withheld.get("app:web/process:serve").is_some_and(|needs| needs.keys().eq([&task])), "{report:?}");
                 }
                 None => report.whole()?,
             }
@@ -132,7 +133,7 @@ async fn an_app_returns_to_a_release_unless_one_of_its_own_tasks_ran_since() -> 
 async fn a_rollback_runs_no_task_again_that_its_release_finished(#[case] case: &str, #[case] beside: Value, #[case] started: usize) -> Result<(), Box<dyn Error>> {
     let version = |word: &str, tasks: Value| json!([app("web", &json!({}), &with(tasks, &json!({ "serve": unrouted(word) })))]);
     let first = version("one", json!({ "migrate": { "entry": ["sh", "-c", "echo first"], "run": "release" } }));
-    let (machine, line) = (Machine::start(case).await?, Arc::new(Line::intact()));
+    let (machine, line) = (Machine::with_engine(case).await?, Arc::new(Line::intact()));
     machine.through(&line, creates_migration)?;
     let run = async |arguments: &[&str]| -> Result<usize, Box<dyn Error>> {
         let before = line.met();
@@ -152,7 +153,7 @@ async fn a_rollback_never_changes_a_schema() -> Result<(), Box<dyn Error>> {
     const FIRST: &str = "create table note (id int primary key);";
     const SECOND: &str = "create table note (id int primary key, body text);";
     const UNAPPLIED: &str = "create table note (id int primary key, body text, unapplied text);";
-    let machine = Machine::start("return-schema").await?;
+    let machine = Machine::with_engine("return-schema").await?;
     let resources = json!({ "db": { "postgres": { "structure": { "folder": "sql", "allow": ["drop-column"] } } } });
     let (environment, folder) = ("production", machine.author.path().join("sql"));
     fs_err::create_dir(&folder)?;

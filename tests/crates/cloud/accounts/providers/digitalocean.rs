@@ -23,7 +23,11 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
         _ if team != "token" => missing(),
         ("POST", ["tags"]) => json_reply(StatusCode::CREATED, &json!({ "tag": call.body })),
         ("POST", ["tags", tag, "resources"]) => {
-            array(&call.body, "/resources").iter().for_each(|named| tag_resource(objects, named, tag));
+            array(&call.body, "/resources").iter().for_each(|named| tags_of(objects, named).into_iter().for_each(|tags| tags.push((*tag).into())));
+            reply(StatusCode::NO_CONTENT, "")
+        }
+        ("DELETE", ["tags", tag, "resources"]) => {
+            array(&call.body, "/resources").iter().for_each(|named| tags_of(objects, named).into_iter().for_each(|tags| tags.retain(|held| held.as_str() != Some(tag))));
             reply(StatusCode::NO_CONTENT, "")
         }
         ("DELETE", ["tags", tag]) => {
@@ -33,6 +37,10 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
         ("POST", ["droplets", id, "actions"]) if text(&call.body, "/type") == "snapshot" => {
             drop(create(objects, "snapshots", &json!({ "name": at(&call.body, "/name"), "resource_id": id, "resource_type": "droplet" })));
             json_reply(StatusCode::CREATED, &json!({ "action": complete_action(objects) }))
+        }
+        ("POST", ["volumes", id, "actions"]) if text(&call.body, "/type") == "resize" => {
+            let is_grown = objects.edit(&format!("volumes/{id}"), &json!({ "size_gigabytes": at(&call.body, "/size_gigabytes") })).is_some();
+            is_grown.then(|| complete_action(objects)).map_or_else(missing, |action| json_reply(StatusCode::CREATED, &json!({ "action": action })))
         }
         ("POST", ["volumes", id, "snapshots"]) => {
             let taken = merged(json!({ "resource_id": id, "resource_type": "volume" }), &call.body);
@@ -44,6 +52,10 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             held.into_iter().for_each(|rules| if method == "POST" { rules.extend(changed.iter().cloned()) } else { remove_sources(rules, changed) });
             reply(StatusCode::NO_CONTENT, "")
         }
+        ("GET", ["databases", id, "ca"]) => {
+            let authority = objects.resources.get(&format!("databases/{id}")).and_then(|_| objects.template("ca"));
+            authority.map_or_else(missing, |authority| json_reply(StatusCode::OK, &json!({ "ca": authority })))
+        }
         ("PUT", ["databases", id, "resize" | "firewall"]) => objects.edit(&format!("databases/{id}"), &call.body).map_or_else(missing, |_| reply(StatusCode::NO_CONTENT, "")),
         ("POST", ["databases"]) if call.body.get("backup_restore").is_some_and(|copy| objects.values("databases").all(|held| held["name"] != copy["database_name"])) => missing(),
         ("POST", [.., collection]) => {
@@ -51,7 +63,8 @@ pub(super) fn answer(objects: &mut Objects, call: &Call) -> Reply {
             if UNIQUE.iter().any(is_taken) {
                 return failed(StatusCode::UNPROCESSABLE_ENTITY, "it is already in use");
             }
-            let made = create(objects, &place, &normalize_dns_target(path, &call.body));
+            let copied = objects.resources.get(&format!("snapshots/{}", text(&call.body, "/snapshot_id"))).map(|snapshot| json!({ "size_gigabytes": snapshot["min_disk_size"] }));
+            let made = create(objects, &place, &merged(normalize_dns_target(path, &call.body), &copied.unwrap_or_else(|| json!({}))));
             let started = (*collection == "droplets").then(|| complete_action(objects));
             json_reply(StatusCode::CREATED, &json!({ (singular(collection)): made, "links": { "actions": started.as_slice() } }))
         }
@@ -136,11 +149,10 @@ fn create(objects: &mut Objects, collection: &str, stated: &Value) -> Value {
     object
 }
 
-fn tag_resource(objects: &mut Objects, named: &Value, tag: &str) {
+fn tags_of<'held>(objects: &'held mut Objects, named: &Value) -> Option<&'held mut Vec<Value>> {
     let collection = match text(named, "/resource_type") {
         "image" | "volume_snapshot" => "snapshots".to_owned(),
         kind => format!("{kind}s"),
     };
-    let held = objects.resources.get_mut(&format!("{collection}/{}", text(named, "/resource_id")));
-    held.and_then(|held| held["tags"].as_array_mut()).into_iter().for_each(|tags| tags.push(tag.into()));
+    objects.resources.get_mut(&format!("{collection}/{}", text(named, "/resource_id")))?["tags"].as_array_mut()
 }

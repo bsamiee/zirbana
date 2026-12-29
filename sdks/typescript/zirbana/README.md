@@ -1,6 +1,6 @@
 # [ZIRBANA]
 
-`zirbana` lets teams declare apps, PostgreSQL databases, caches, buckets, queues and Linux machines in TypeScript. Apps use the SDK to send and handle jobs. Tests can lease a PostgreSQL database.
+`zirbana` lets teams declare apps, PostgreSQL databases, caches, buckets, queues and Linux machines in TypeScript. Apps use the SDK to send and handle jobs. Tests lease the real services of an app, or the app itself.
 
 `zirbana up` runs apps and their dependencies locally. `zirbana apply` keeps local services, containers and daemons running after the command ends. `zirbana apply production` deploys the example backend over SSH.
 
@@ -25,20 +25,25 @@ Keep the tarballs with the lockfile. Each installation picks the engine for its 
 Write `backend.ts` in the folder of your project. Its default export is the backend, here with one app and its database.
 
 ```ts
-import { app, backend, connectionField, environment, machine, node, postgres, ssh } from 'zirbana';
+import { app, backend, environment, machine, node, postgres, ssh } from 'zirbana';
 
+const db = postgres();
 const shop = app('shop', node('./shop'), {
-    resources: { db: postgres() },
-    env: { DATABASE_URL: connectionField('db', 'poolUrl') },
+    resources: { db },
+    env: { DATABASE_URL: db.poolUrl },
     processes: { web: { entry: ['node', 'server.ts'], port: 8080 } },
 });
 
 export default backend('studio', shop, environment('production', machine('web', ssh({ host: '203.0.113.7' }))));
 ```
 
-Database clients can read `DATABASE_URL` from the environment. In a container or daemon, select the supplying app with `connectionField('db', 'poolUrl', { app: shop })`.
+Database clients can read `DATABASE_URL` from the environment. Builders return handles, and a handle has a member for each [value](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#041-program_values) its object supplies, such as `db.host` or `shop.processes.web.url`. Give the handle to other builders where they take the object itself.
 
-TypeScript infers the keys and fields of [program values](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#041-program_values) from the declaration. For a union of keys or resources, every possible choice must expose the selected field. For example, `join([connectionField('service', 'host'), ':', connectionField('service', 'port')])` works for either PostgreSQL or a cache. Narrow the resource to PostgreSQL before selecting `poolUrl`. When the source can be static files, only public connection fields are available.
+- Join values with a template literal under `join`, as in `` join`${db.host}:${db.port}` ``
+- Give a setting a handle with `setting('Guestbook')` to use its value elsewhere
+- When several apps hold one handle, select it from one of them outside these apps, as in `shop.resource(db).poolUrl` or `shop.setting(title)`
+- Read a secret with `secret('STRIPE_KEY')`. In the settings of an app, `secret()` reads the entry named after the app and the key
+- TypeScript knows which values are private, and refuses text for a secret setting in `override`
 
 `zirbana up` writes `zirbana/resources.ts` into the app, and so does `zirbana generate`. `shop/server.ts` reads its connection from this file:
 
@@ -54,18 +59,17 @@ createServer((_request, response) => {
 }).listen(Number(process.env.PORT), '0.0.0.0');
 ```
 
-`shop` is a Node package with `postgres` installed and a lockfile. If a `package.json` states a `type`, it has to be `module`. Start everything, and ask the app from a second terminal:
+`shop` is a Node package with `postgres` installed and a lockfile. If a `package.json` states a `type`, it has to be `module`. Start everything:
 
 ```sh
 zirbana up
-curl http://127.0.0.1:8080/
 ```
 
-It answers `shop_db`. To [deploy](https://github.com/bsamiee/zirbana/blob/main/README.md#04-deploy), replace `203.0.113.7` with your Linux host and set `ZIRBANA_MACHINE_WEB_KEY` to the SSH private key. Run `zirbana plan production` to preview changes. `zirbana apply production` plans again and deploys.
+It prints the URL of each app in this checkout, as in `app:shop/process:web ready at http://web.shop.studio-1ea034288973.localhost:21877`. Open it in a browser or with `curl`, and it answers `shop_db`. To [deploy](https://github.com/bsamiee/zirbana/blob/main/README.md#04-deploy), replace `203.0.113.7` with your Linux host and set `ZIRBANA_MACHINE_WEB_KEY` to the SSH private key. Run `zirbana plan production` to preview changes. `zirbana apply production` plans again and deploys.
 
 Databases start empty under a new name unless you state the old one in [`aliases`](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#021-aliases). By default, deployment records stay in `~/.zirbana/store` on this computer. To share an existing deployment, finish [`zirbana state move`](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#047-teammate_needs_access) before changing `state`. An empty store can cause duplicate orders for managed machines.
 
-Ordinary database readers work without `zirbana`. Install it in the app for jobs, fixtures or engine calls. [Shape](https://github.com/bsamiee/zirbana/blob/main/docs/SHAPE.md) explains the whole definition and lists [unsupported choices](https://github.com/bsamiee/zirbana/blob/main/docs/SHAPE.md#02-unsupported_choices).
+Database readers work without `zirbana`. Install it in the app for jobs, fixtures, engine calls or a library that takes connections. Once the app has it under `dependencies`, its readers return the types of `zirbana/connections`, so the library imports `RelationalDatabase` or `Sender` from there and needs no other package. [Shape](https://github.com/bsamiee/zirbana/blob/main/docs/SHAPE.md) explains the whole definition and lists [unsupported choices](https://github.com/bsamiee/zirbana/blob/main/docs/SHAPE.md#02-unsupported_choices).
 
 ## [02]-[JOBS]
 
@@ -105,7 +109,7 @@ export const placeOrder = (id: string) => sql.begin(async transaction => {
 
 Queues reserve `key` while a job is unfinished. Set `keyRetention` to preserve the reservation after success, failure or cancellation, even past payload expiry. Duplicate sends return the original job ID in the receiving database. Forwarded sends return the outbox ID before the receiver checks for duplicates. Streams use keys for ordering and reject `keyRetention`.
 
-Set `message` on a queue or stream to a JSON Schema that defines the payload type for `send` and `job.payload`. Without a schema both accept any JSON value. Previously stored messages can differ from the current schema.
+Set `message` on a queue or stream to a JSON Schema that defines the payload type for `send` and `job.payload`. A payload that the schema refuses throws a `TypeError` with its path and reason in `send`, before PostgreSQL sees it. One that was stored under another schema fails before your handler runs and is retried. Without a schema both accept any JSON value.
 
 `work` runs a handler for each job of a queue the app receives. Here `deliver` is a function of the app.
 
@@ -125,13 +129,16 @@ Jobs run at least once, and attempts of one job can overlap. Pass `job.id` to a 
 - After 5 failed attempts, which can take only 15 seconds, a job is a dead letter. Set `retry` to survive longer outages
 - When you catch the error of a failed `job.step`, return `failed` or `retry`, as the attempt can no longer complete
 - Set `timeout` to limit each attempt. Pass the handler's `AbortSignal` to each operation that supports cancellation
+- What a handler records and returns within `grace` after its timeout still counts
+- `slots` counts handlers. Requests that one handler makes at once share its slot, so limit them yourself
+- `job.enqueued` is the time the job arrived, also on a later attempt. Compare it with an age limit to skip stale jobs
 - Seeking a stream back replaces delivery history and can repeat effects
 
 ### [02.1]-[SHUTDOWN]
 
 On the first SIGTERM or SIGINT, the SDK drains workers that use its signal listeners and removes those listeners. To control one worker yourself, pass `{ signal: controller.signal }` to `work` or `subscribe` and call `controller.abort()` to drain it.
 
-Draining stops new leases and gives active handlers `grace` to finish (eight seconds by default). The engine can release a delivery and signal cancellation while the handler still runs. Both worker calls wait for active handlers to return. A handler that ignores cancellation can delay shutdown indefinitely and overlap a retry. An unexpected engine exit rejects the call after cleanup.
+Draining stops new leases and gives active handlers `grace` to finish (eight seconds by default). The drain itself aborts their signal only after that. For a longer wait use `sleep` or `wait`, which suspend the job and let the worker go. The engine can release a delivery and signal cancellation while the handler still runs. Both worker calls wait for active handlers to return. A handler that ignores cancellation can delay shutdown indefinitely and overlap a retry. An unexpected engine exit rejects the call after cleanup.
 
 ### [02.2]-[WORKFLOWS]
 
@@ -153,12 +160,15 @@ await work(getReceipts(), async (job) => {
 - Retries restart the handler and read recorded results. Ordinary steps can repeat if the worker dies before recording them
 - Calls of the same kind and name count within their enclosing step. Replaying a recorded parent skips its children
 - Unfinished parents must read their recorded children again before finishing
+- Handlers that branch on the time or another reading can take another branch on a retry. Record the reading in a step
 - `sleep` and `wait` suspend the job once the steps before them are recorded. Inside an effect they are refused
+- When they suspend the job, they throw `signal.reason`, so `finally` and `using` release what the handler holds
+- Around `sleep` and `wait`, a `catch` runs at every suspension too. Let it rethrow the error when `signal.aborted` is true
 - When a step fails, completed steps stay recorded and the attempt blocks later steps, sleeps and waits
 
 `stepInTransaction` records a result with the app's writes. Make `completeInTransaction` the last operation to commit final writes with job completion. Both require the database that holds the job.
 
-Pass a factory that opens a top-level transaction, awaits the callback once and commits on success or rolls back on error. Use the supplied transaction for every write. Let the worker retry the job if the transaction fails.
+Pass a factory that opens a top-level transaction, awaits the callback once and commits on success or rolls back on error. Use the supplied transaction for every write. Let the worker retry the job if the transaction fails. Factories that call the callback again are refused, as a rollback cannot undo a request that reached a supplier.
 
 ```ts
 import postgres from 'postgres';
@@ -202,32 +212,80 @@ After a lost commit reply, the SDK reads back the recorded step or completion. I
 
 ## [03]-[TEST]
 
-`fixture` creates a PostgreSQL database for one scope and deletes it at the end of the scope.
+`fixture` leases the services of an app for one scope. Each lease has data and logins of its own, which go when the scope ends. This test sends a job in the transaction of its order:
 
 ```ts
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import client from 'postgres';
-import { postgres } from 'zirbana';
+import postgres from 'postgres';
+import { send } from 'zirbana/jobs';
 import { fixture } from 'zirbana/testing';
+import { fixtures } from './zirbana/resources.ts';
 
-await test('finds a similar word', async () => {
-    await using db = await fixture(postgres({ extensions: ['pg_trgm'] }));
-    await using sql = client(db.poolUrl);
-    const [row] = await sql`SELECT similarity('guest', 'guests') > 0.5 AS found`;
-    assert.equal(row?.found, true);
+await test('stores an order with the job for its receipt', async ({ signal }) => {
+    await using shop = await fixture({ db: fixtures.db, receipts: fixtures.receipts }, { signal });
+    await using sql = postgres(shop.db.poolUrl);
+    await sql.begin(async (transaction) => {
+        await transaction`INSERT INTO orders (id) VALUES ('a')`;
+        await send(transaction, shop.receipts, { order: 'a' });
+    });
+    assert.deepEqual([...await sql`SELECT id FROM orders`], [{ id: 'a' }]);
 });
 ```
 
-For the tables, extensions and settings of an app, pass `fixtures.db` from its `zirbana/resources.ts` in place of `postgres(...)`. [Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) lists what a fixture contains and what it cannot test.
+| [INDEX] | [SOURCE]                      | [FIXTURE]                                                        |
+| :-----: | :---------------------------- | :--------------------------------------------------------------- |
+|  [01]   | `fixtures.db`                 | Connection as the app reads it, with the app's tables            |
+|  [02]   | Record of resources           | Record with a connection for each                                |
+|  [03]   | `fixtures.app.resources`      | Everything the app uses                                          |
+|  [04]   | `fixtures.app`                | App that runs, with `resources` and the addresses in `processes` |
+|  [05]   | `postgres(…)`, `bucket(…)`, … | Connection to what a builder describes, for tests of a library   |
 
-- Fixtures hold no rows and no queue. Test jobs and other services under `zirbana exec app:shop -- <command>`
-- `{ instance: 'own' }` starts a server for one fixture, to count connections or change logins
+Tests run at once, in one process, in worker threads and in many processes. They share servers and see their own data alone. Pass the `signal` of a test, as its timeout then ends the wait too. Open clients after the fixture, so they close before their services go.
+
+On a new computer, the first fixture starts Docker and downloads the images of its servers. Give it minutes, where Vitest allows 5 seconds.
+
+With Vitest 4.1 or later, make it a fixture of the runner. Its tests then take `shop` with its types:
+
+```ts
+import { test as base } from 'vitest';
+import { fixture } from 'zirbana/testing';
+import { fixtures } from './zirbana/resources.ts';
+
+export const test = base.extend('shop', async ({ signal }, { onCleanup }) => {
+    const shop = await fixture({ db: fixtures.db, receipts: fixtures.receipts }, { signal });
+    onCleanup(() => shop[Symbol.asyncDispose]());
+    return shop;
+});
+```
+
+`variables` returns the environment variables that the app reads those resources from, for code that calls `getDb()` itself or for a program you start:
+
+```ts
+import { fixture, variables } from 'zirbana/testing';
+
+await using shop = await fixture(fixtures.app.resources);
+Object.assign(process.env, variables(shop));
+```
+
+`process.env` holds one fixture at a time. `getDb(variables(shop))` reads the same values without it, so tests of one process can each have their own.
+
+Servers of your own can go away and come back. `stop`, `crash` and `start` keep their address, logins and data. Processes of an app always have these operations.
+
+```ts
+await using db = await fixture(fixtures.db, { instance: 'own' });
+await db.crash();
+await db.start();
+```
+
+- `FixtureError` names what the engine refused, with the path of an invalid field in `data`
 - Tests that start outside the project pass `{ engine: new Engine({ directory: '/srv/studio' }) }`
+- `new Engine({ environment: { STRIPE_KEY: 'sk_test' } })` sets a variable for a leased app, which otherwise has those of your first fixture
+- [Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) says what a fixture contains and what it cannot test
 
 ## [04]-[COMMANDS]
 
-`Engine.invoke` infers the input and result from the operation name. To pass a request between functions, use `Invocation` from `zirbana/engine` and call `engine.invoke(...request)`. Import report types from `zirbana/operations`. Project commands search upward from `directory` for the nearest definition.
+`Engine.invoke` infers the input and result from the operation name. To pass a request between functions, use `Invocation` from `zirbana/engine` and call `engine.invoke(...request)`. Import report types from `zirbana/operations`. Project commands search upward from `directory` for the nearest definition. To use a [compiled definition](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#011-compiled_definitions) in its place, pass `{ definition }` with the result of `config`.
 
 ### [04.1]-[RUNS]
 
@@ -264,7 +322,7 @@ To read the remaining events of a finished run, pass `cursor` as `after` while `
 
 Live progress can extend beyond the report page. Return a promise from `onProgress` for asynchronous work. The SDK awaits each callback before advancing `after` to the `runEvent` sequence. Save that sequence with `id` and `environment` when processing the event. Keep large sequences as `bigint`.
 
-Gaps in the run sequence or malformed progress stop further callbacks. The SDK still returns a complete final reply, even if an abort raced with it. Without a readable reply, an aborted call rejects with the signal's reason. If a callback throws, the call rejects with that error. Reconnect from the position you saved.
+Events the SDK does not know arrive as the engine sent them. If an event is unreadable, later ones still arrive, and `OperationError.follow` stays before it. The SDK still returns a complete final reply, even if an abort raced with it. Without a readable reply, an aborted call rejects with the signal's reason. If a callback throws, the call rejects with that error. Reconnect from the position you saved.
 
 When `run follow`, `run cancel` or `run resume` loses its reply, `OperationError.follow` keeps the original position or the last processed one. Pass it to `run follow`. On `apply`, `onProgress` lets the SDK capture the run ID and environment from a `run` event. If the receipt is lost, use `OperationError.follow` when available. Resubmitting can start another run.
 
@@ -283,7 +341,8 @@ Read the replay outcome in the database entry's `result`. A `queued` job starts 
 ### [04.3]-[PROCESSES]
 
 - For `exec`, `connect` and `logs`, inspect `result.exitCode`, `result.signal` and `result.interruption` even on a completed call
-- While `up` follows local edits, a `session` event reports the current processes and ports in `event.value`
+- While `up` follows local edits, a `current` event reports each process with its ports in `event.current`
+- `settled` events say that all processes run from your latest edit, or failed on it
 - `run` returns the exit status and text of a [command](https://github.com/bsamiee/zirbana/blob/main/cli/README.md)
 - `start` returns the child process with pipes by default. Pass `{ stdio: 'inherit' }` to share the terminal
 

@@ -1,25 +1,25 @@
 use core::{iter, net::IpAddr};
-use std::collections::BTreeMap;
+use std::{collections::BTreeSet, sync::Arc};
 
 use async_trait::async_trait;
-use azure_core::http::{Method, Url};
-use azure_core::{base64, http::poller::PollerStatus};
-use futures::future::{OptionFuture, join, join_all, join3};
-use futures::{StreamExt, TryStreamExt, stream, stream::BoxStream};
+use azure_core::{base64, http::Url, http::poller::PollerStatus};
+use futures::TryStreamExt;
+use futures::future::{OptionFuture, join, join3};
 use itertools::Itertools;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana_accounts::azure::{
-    COMPUTE_API, DeleteOption, InterfaceAddress, InterfaceSettings, NETWORK_INTERFACES, NetworkInterface, NetworkProfile, PUBLIC_ADDRESSES, Reference, Resource, ResourceId, ResourceType,
-    Subscription, VIRTUAL_MACHINES,
+    COMPUTE_API, DeleteOption, InterfaceAddress, InterfaceSettings, NETWORK_INTERFACES, NetworkInterface, NetworkProfile, PUBLIC_ADDRESSES, Reference, Resource, ResourceId, ResourceIndex,
+    ResourceType, Subscription, VIRTUAL_MACHINES,
 };
-use zirbana_accounts::{Kind, Lookup, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission, is_same};
+use zirbana_accounts::{Discovery, Kind, Lookup, MutationBatch, Observation, Operation, Owner, Provider, ProviderError, Refusal, STEP_LIMIT, Scope, Submission, is_same, observed_with};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkAttachment, Power, PowerState, Removal, Request};
 use crate::addresses::azure::PublicIp;
-use crate::disks::{Disk, DiskKind, check_exclusive, owned_disks};
+use crate::disks::azure::DISKS;
+use crate::disks::{DiskKind, check_exclusive, owned_disks};
 use crate::hardware::Hardware;
 use crate::offers::azure::{ResourceSku, location_name, sku};
 
@@ -93,7 +93,6 @@ pub(crate) struct VirtualMachine {
     network_profile: NetworkProfile,
     storage_profile: StorageProfile,
     pub(crate) instance_view: Option<InstanceView>,
-    addresses: Option<(Vec<IpAddr>, Vec<IpAddr>)>,
 }
 
 impl VirtualMachine {
@@ -144,7 +143,7 @@ struct AttachedDisk {
     rest: Map<String, Value>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct InstanceView {
     pub hyper_v_generation: Option<String>,
@@ -167,11 +166,57 @@ struct InstanceStatus {
     message: Option<String>,
 }
 
-struct MarkedNetworkResource {
-    card: String,
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Status {
+    instance_view: Option<InstanceView>,
+}
+
+pub(crate) struct Interfaces {
+    cards: ResourceIndex<NetworkInterface>,
+    addresses: ResourceIndex<PublicIp>,
+}
+
+struct MarkedResource<'index> {
+    card: &'index str,
     kind: ResourceType,
-    id: String,
+    id: &'index str,
     mark: Owner,
+}
+
+impl Interfaces {
+    pub(crate) async fn read(subscription: &Subscription, ids: BTreeSet<String>) -> Result<Self, ProviderError> {
+        let cards = subscription.related::<NetworkInterface>(NETWORK_INTERFACES, ids).await?;
+        let public = cards.values().flat_map(configurations).filter_map(|configuration| configuration.public_ip_address.as_ref()?.id.clone()).collect();
+        Ok(Self { cards, addresses: subscription.related(PUBLIC_ADDRESSES, public).await? })
+    }
+
+    async fn of(subscription: &Subscription, machine: &Observation<Machine>) -> Result<Self, ProviderError> {
+        Self::read(subscription, machine.observed.interfaces.iter().map(|interface| interface.id.clone()).collect()).await
+    }
+
+    pub(crate) fn card(&self, id: &str) -> Option<&NetworkInterface> { self.cards.properties(id) }
+
+    pub(crate) fn tag(&self, id: &str, tag: &str) -> Option<&str> { self.cards.get(id)?.tag(tag) }
+
+    pub(crate) fn public_address(&self, configuration: &InterfaceAddress) -> Option<&Resource<PublicIp>> { self.addresses.get(configuration.public_ip_address.as_ref()?.id.as_deref()?) }
+
+    fn addresses(&self, attached: &[super::NetworkInterface]) -> Result<(Vec<IpAddr>, Vec<IpAddr>), ProviderError> {
+        let cards = attached.iter().sorted_by_key(|interface| !interface.primary).filter_map(|interface| self.cards.get(&interface.id));
+        let configurations = cards.flat_map(configurations).sorted_by_key(|configuration| configuration.primary != Some(true)).collect::<Vec<_>>();
+        let public = configurations.iter().filter_map(|configuration| self.public_address(configuration)?.properties.as_ref()?.ip_address).collect();
+        let private = configurations.iter().filter_map(|configuration| configuration.private_ip_address.as_deref()).filter(|address| !address.contains('/')).unique().map(str::parse::<IpAddr>);
+        Ok((public, private.collect::<Result<_, _>>().map_err(ProviderError::sdk(PROVIDER, "read an assigned IP address"))?))
+    }
+
+    fn marked(&self) -> impl Iterator<Item = MarkedResource<'_>> {
+        self.cards.values().flat_map(move |card| {
+            let public = configurations(card).filter_map(move |configuration| self.public_address(configuration));
+            let deleted = public.filter(|address| address.properties.as_ref().is_some_and(PublicIp::is_deleted));
+            let parts = iter::once((NETWORK_INTERFACES, card.id.as_deref(), card.owner())).chain(deleted.map(|address| (PUBLIC_ADDRESSES, address.id.as_deref(), address.owner())));
+            parts.filter_map(move |(kind, id, mark)| Some(MarkedResource { card: card.id.as_deref()?, kind, id: id?, mark: mark? }))
+        })
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -182,62 +227,23 @@ impl Kind<Subscription> for Machine {
 
     const ENDPOINT: ResourceType = VIRTUAL_MACHINES;
 
-    fn rows<'scope>(subscription: &'scope Subscription, lookup: Option<Lookup<'_>>) -> BoxStream<'scope, Result<Resource<Value>, ProviderError>> {
-        let parts = async move {
-            let views = read_resources::<Value>(subscription, VIRTUAL_MACHINES, None, Some(("statusOnly", "true")));
-            let interfaces = read_resources::<NetworkInterface>(subscription, NETWORK_INTERFACES, None, None);
-            let (views, cards, public) = join3(views, interfaces, read_resources::<Value>(subscription, PUBLIC_ADDRESSES, None, None)).await;
-            Ok::<_, ProviderError>((views?, cards?, public?))
-        };
-        enrich_listing(
-            subscription.rows(VIRTUAL_MACHINES, lookup),
-            |_| true,
-            parts,
-            |native, (views, cards, public)| {
-                let view = native.id.as_ref().and_then(|id| views.get(&id.to_ascii_lowercase())?.properties.as_ref()?.get("instanceView"));
-                Ok(json!({ "instanceView": view, "addresses": addresses(&native.decode::<VirtualMachine>()?.interfaces(), cards, public)? }))
-            },
-        )
-    }
-
     async fn fetch(subscription: &Subscription, id: &str) -> Result<Option<Resource<Value>>, ProviderError> {
         let url = queried(subscription.url(VIRTUAL_MACHINES, id)?, [("$expand", "instanceView")]);
         Ok(subscription.client.resource(&url).await?.map(|found| Resource { id: Some(url.path().to_owned()), ..found }))
     }
 
     async fn observe(subscription: &Subscription, native: Resource<Value>) -> Result<Observation<Self>, ProviderError> {
-        let machine = native.decode::<VirtualMachine>()?;
-        let (disks, interfaces) = (machine.disks().collect(), machine.interfaces());
-        let removal = if machine.storage_profile.os_disk.diff_disk_settings.is_some() { Removal::Running } else { Removal::Stopped };
-        let VirtualMachine { vm_id, hardware_profile, instance_view, addresses: listed, .. } = machine;
-        let (size, view) = (hardware_profile.size.ok_or_else(|| native.incomplete())?, instance_view.unwrap_or_default());
-        let reached = async {
-            match listed {
-                Some(listed) => Ok(listed),
-                None => addresses(&interfaces, &read_network_interfaces(subscription, interfaces.iter().map(|held| held.id.as_str()).collect()).await?, &BTreeMap::new()),
-            }
-        };
-        let (reached, sku) = join(reached, sku(subscription, native.location.as_deref().unwrap_or_default(), &size)).await;
-        let (public, private) = reached?;
-        let power = match (native.provisioning(), view.power()) {
-            (Some(PollerStatus::UnknownValue(step)), _) if step.eq_ignore_ascii_case("deleting") => PowerState::Deleting,
-            (_, "creating" | "starting") => PowerState::Starting,
-            (_, "running") => PowerState::Running,
-            (_, "stopping" | "deallocating") => PowerState::Stopping,
-            (_, "stopped") => PowerState::Halted,
-            (_, "deallocated") => PowerState::Stopped,
-            (_, "hibernated") => PowerState::Suspended,
-            _ => PowerState::Unknown,
-        };
-        let hardware = sku.as_ref().map_or_else(Hardware::unknown, ResourceSku::hardware);
-        let vcpus = hardware_profile.details.get("vCPUsAvailable").and_then(|count| u32::try_from(count.as_u64()?).ok()).filter(|&count| count > 0).or(hardware.vcpus);
-        let label = native.tag("Name").filter(|name| !name.is_empty()).map(str::to_owned);
-        let ephemeral_data = removal == Removal::Running || !matches!(sku.as_ref().ok().and_then(ResourceSku::storage), Some(crate::offers::Storage::Local(0)));
-        let observed = Self { state: view.power().to_owned(), power, size, hardware: Hardware { vcpus, ..hardware }, disks, ephemeral_data, interfaces, public, private, removal };
-        let found = native.observe(vm_id, observed)?;
-        let mut reasons = view.statuses.into_iter().filter(|status| status.code.starts_with("ProvisioningState/failed")).filter_map(|status| status.message);
-        let failure = found.failure.map(|ended| reasons.find(|reason| !reason.is_empty()).unwrap_or(ended));
-        Ok(Observation { name: label.or(found.name), ready: found.ready && power.is_settled(), failure, ..found })
+        let status = native.decode::<Status>()?;
+        let interfaces = Interfaces::read(subscription, interface_ids(&native)).await?;
+        observed(subscription, native, status.instance_view.as_ref(), &interfaces).await
+    }
+
+    fn discover<'scope>(subscription: &'scope Subscription, lookup: Option<Lookup<'_>>) -> Discovery<'scope, Self> {
+        observed_with(
+            Self::rows(subscription, lookup),
+            |machines| related(subscription, machines.iter().flatten().flat_map(interface_ids).collect()),
+            |native, related| listed(subscription, native, related),
+        )
     }
 
     async fn create(subscription: &Subscription, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
@@ -290,32 +296,24 @@ impl Kind<Subscription> for Machine {
     }
 
     async fn mark(subscription: &Subscription, found: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let (disks, connected) = join(owned_disks(subscription, found), marked_network_resources(subscription, found)).await;
-        let connected = connected?.into_iter().filter(|part| found.owner.as_ref() == Some(&part.mark)).map(|part| (part.kind, part.id));
-        let parts = disks?.into_iter().map(|disk| (<Disk as Kind<Subscription>>::ENDPOINT, disk.identity.id)).chain(connected);
-        for (place, (kind, id)) in parts.chain([(<Self as Kind<Subscription>>::ENDPOINT, found.identity.id.clone())]).enumerate() {
-            let marked = subscription.client.tag(&subscription.url(kind, &id)?, "Merge", &json!({ (Owner::KEY): owner }), owner).await;
-            marked.map_err(|error| if place == 0 { error } else { error.unconfirmed() })?;
-        }
-        Ok(None)
+        let (disks, interfaces) = join(owned_disks(subscription, found), Interfaces::of(subscription, found)).await;
+        let disks = disks?;
+        let interfaces = interfaces?;
+        let connected = interfaces.marked().filter(|part| found.owner.as_ref() == Some(&part.mark)).map(|part| (part.kind, part.id));
+        let parts = disks.iter().map(|disk| (DISKS, disk.identity.id.as_str())).chain(connected).chain([(VIRTUAL_MACHINES, found.identity.id.as_str())]);
+        let marks = parts.map(|(kind, id)| mark(subscription, kind, id, owner)).collect::<Vec<_>>();
+        MutationBatch::default().then_each(marks).await.map(|sent| sent.operation)
     }
 
     async fn apply(subscription: &Subscription, found: &Observation<Self>, change: &Change<'_>, request: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
         match change {
-            Change::Power(power) => {
-                let is_possible = *power == Power::On || found.observed.removal == Removal::Stopped;
-                is_possible.ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("Azure stops no machine with an ephemeral boot disk")))?;
-                let (step, is_cut) = match (power, found.observed.power) {
-                    (Power::On, _) => ("start", false),
-                    (_, PowerState::Halted | PowerState::Suspended) => ("deallocate", false),
-                    (stop, _) => ("powerOff", *stop == Power::Cut),
-                };
-                match command(subscription, id, step, is_cut.then_some(("skipShutdown", "true")), request, None).await {
-                    Err(error) if is_cut && error.status() == Some(StatusCode::CONFLICT) =>
-                        Err(PROVIDER.refuse(id, Refusal::Unsupported("Azure cuts no machine while another operation runs on it. Wait for that one to end"))),
-                    sent => sent,
-                }
+            Change::Power(Power::On) => subscription.act::<Self>(id, "start", &[], request, None).await,
+            Change::Power(stop) => {
+                (found.observed.removal == Removal::Stopped).ok_or_else(|| PROVIDER.refuse(id, Refusal::Unsupported("Azure stops no machine with an ephemeral boot disk")))?;
+                let is_running = !matches!(found.observed.power, PowerState::Halted | PowerState::Suspended);
+                let halted = MutationBatch::default().then(is_running.then(|| halt(subscription, id, *stop, request))).await?;
+                halted.then([subscription.act::<Self>(id, "deallocate", &[], request, None)]).await.map(|sent| sent.operation)
             }
             Change::Resize(size) => subscription.patch(found, request, json!({ "properties": { "hardwareProfile": { "vmSize": size.name(PROVIDER)? } } })).await,
             Change::Retain(disposition) => {
@@ -331,18 +329,66 @@ impl Kind<Subscription> for Machine {
     }
 
     async fn check_removal(subscription: &Subscription, found: &Observation<Self>) -> Result<(), ProviderError> {
-        let machine = with_disks(subscription, found);
-        let (exclusive, connected, machine) = join3(check_exclusive(subscription, found, None), marked_network_resources(subscription, found), machine).await;
-        let connected = exclusive.and(connected)?;
+        let (exclusive, interfaces, machine) = join3(check_exclusive(subscription, found, None), Interfaces::of(subscription, found), with_disks(subscription, found)).await;
+        exclusive?;
+        let interfaces = interfaces?;
         let NetworkProfile { network_interfaces } = machine?.network_profile;
-        let is_deleted = |held: &Resource<InterfaceSettings>| held.properties.as_ref().is_some_and(|settings| settings.delete_option == Some(DeleteOption::Delete));
-        let deleted = network_interfaces.iter().filter(|held| is_deleted(held)).filter_map(|held| held.id.as_deref()).collect::<Vec<_>>();
-        let lost = connected.into_iter().find(|part| found.owner.as_ref() != Some(&part.mark) && deleted.iter().any(|id| is_same(PROVIDER, id, &part.card)));
-        lost.map_or(Ok(()), |part| Err(PROVIDER.refuse(part.id, Refusal::Foreign)))
+        let is_deleted = |card: &Resource<InterfaceSettings>| card.properties.as_ref().is_some_and(|settings| settings.delete_option == Some(DeleteOption::Delete));
+        let deleted = network_interfaces.iter().filter(|card| is_deleted(card)).filter_map(|card| card.id.as_deref()).collect::<Vec<_>>();
+        let foreign = interfaces.marked().find(|part| found.owner.as_ref() != Some(&part.mark) && deleted.iter().any(|id| is_same(PROVIDER, id, part.card)));
+        foreign.map_or(Ok(()), |part| Err(PROVIDER.refuse(part.id, Refusal::Foreign)))
     }
 }
 
-// --- [REQUESTS]
+// --- [READS]
+
+fn interface_ids(native: &Resource<Value>) -> BTreeSet<String> { native.decode::<VirtualMachine>().map_or_default(|machine| machine.interfaces().into_iter().map(|interface| interface.id).collect()) }
+
+async fn related(subscription: &Subscription, interfaces: BTreeSet<String>) -> Result<(ResourceIndex<Status>, Interfaces), ProviderError> {
+    let url = queried(subscription.resource_url(["providers", VIRTUAL_MACHINES.namespace, VIRTUAL_MACHINES.name], VIRTUAL_MACHINES.version)?, [("statusOnly", "true")]);
+    let statuses = subscription.client.list::<Resource<Status>>(url).try_collect::<ResourceIndex<_>>();
+    let (statuses, interfaces) = join(statuses, Interfaces::read(subscription, interfaces)).await;
+    Ok((statuses?, interfaces?))
+}
+
+async fn listed(subscription: &Subscription, native: Resource<Value>, related: Option<Arc<(ResourceIndex<Status>, Interfaces)>>) -> Result<Observation<Machine>, ProviderError> {
+    let (statuses, interfaces) = related.as_deref().ok_or_else(|| native.incomplete())?;
+    let view = statuses.properties(native.path()?).and_then(|status| status.instance_view.as_ref());
+    observed(subscription, native, view, interfaces).await
+}
+
+async fn observed(subscription: &Subscription, native: Resource<Value>, view: Option<&InstanceView>, interfaces: &Interfaces) -> Result<Observation<Machine>, ProviderError> {
+    let machine = native.decode::<VirtualMachine>()?;
+    let disks = machine.disks().collect();
+    let attached = machine.interfaces();
+    let removal = if machine.storage_profile.os_disk.diff_disk_settings.is_some() { Removal::Running } else { Removal::Stopped };
+    let HardwareProfile { size, details } = machine.hardware_profile;
+    let size = size.ok_or_else(|| native.incomplete())?;
+    let sku = sku(subscription, native.location.as_deref().unwrap_or_default(), &size).await;
+    let (public, private) = interfaces.addresses(&attached)?;
+    let state = view.map_or("", InstanceView::power);
+    let power = match (native.provisioning(), state) {
+        (Some(PollerStatus::UnknownValue(step)), _) if step.eq_ignore_ascii_case("deleting") => PowerState::Deleting,
+        (_, "creating" | "starting") => PowerState::Starting,
+        (_, "running") => PowerState::Running,
+        (_, "stopping" | "deallocating") => PowerState::Stopping,
+        (_, "stopped") => PowerState::Halted,
+        (_, "deallocated") => PowerState::Stopped,
+        (_, "hibernated") => PowerState::Suspended,
+        _ => PowerState::Unknown,
+    };
+    let hardware = sku.as_ref().map_or_else(Hardware::unknown, ResourceSku::hardware);
+    let vcpus = details.get("vCPUsAvailable").and_then(|count| u32::try_from(count.as_u64()?).ok()).filter(|&count| count > 0).or(hardware.vcpus);
+    let label = native.tag("Name").filter(|name| !name.is_empty()).map(str::to_owned);
+    let ephemeral_data = removal == Removal::Running || sku.as_ref().ok().and_then(ResourceSku::nvme_disks) != Some(0);
+    let temporary_disk = sku.as_ref().ok().and_then(ResourceSku::temporary_disk).is_some_and(|bytes| bytes > 0);
+    let observed =
+        Machine { state: state.to_owned(), power, size: Some(size), hardware: Hardware { vcpus, ..hardware }, disks, ephemeral_data, temporary_disk, interfaces: attached, public, private, removal };
+    let found = native.observe(machine.vm_id, observed)?;
+    let mut reasons = view.into_iter().flat_map(|view| &view.statuses).filter(|status| status.code.starts_with("ProvisioningState/failed")).filter_map(|status| status.message.as_ref());
+    let failure = found.failure.map(|ended| reasons.find(|reason| !reason.is_empty()).cloned().unwrap_or(ended));
+    Ok(Observation { name: label.or(found.name), ready: found.ready && power.is_settled(), failure, ..found })
+}
 
 async fn with_disks(subscription: &Subscription, machine: &Observation<Machine>) -> Result<VirtualMachine, ProviderError> {
     let live = current(subscription, machine).await?;
@@ -351,18 +397,12 @@ async fn with_disks(subscription: &Subscription, machine: &Observation<Machine>)
 }
 
 pub(crate) async fn current(subscription: &Subscription, machine: &Observation<Machine>) -> Result<VirtualMachine, ProviderError> {
-    let id = &machine.identity.id;
-    let native = <Machine as Kind<Subscription>>::fetch(subscription, id).await?.ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))?;
-    let live = native.decode::<VirtualMachine>()?;
-    live.vm_id.as_deref().is_some_and(|held| is_same(PROVIDER, held, &machine.identity.immutable)).ok_or_else(|| PROVIDER.refuse(id, Refusal::Replaced))?;
-    (native.owner().filter(|mark| !mark.is_nobody()) == machine.owner).ok_or_else(|| PROVIDER.refuse(id, Refusal::Foreign))?;
-    Ok(live)
-}
-
-pub(crate) async fn command(subscription: &Subscription, machine: &str, step: &str, query: Option<(&str, &str)>, request: Uuid, body: Option<&Value>) -> Result<Option<Operation>, ProviderError> {
-    let mut url = queried(subscription.url(VIRTUAL_MACHINES, machine)?, query);
-    url.path_segments_mut().map_err(|()| ProviderError::incomplete(PROVIDER, machine))?.push(step);
-    subscription.client.change(Method::Post, &url, None, request, body).await
+    let native = <Machine as Kind<Subscription>>::fetch(subscription, &machine.identity.id).await?;
+    let current = native.map(|native| {
+        let live = native.decode::<VirtualMachine>()?;
+        native.observe(live.vm_id.clone(), live)
+    });
+    machine.confirm(PROVIDER, current.transpose()?).map(|current| current.observed)
 }
 
 fn queried<'text>(mut url: Url, query: impl IntoIterator<Item = (&'text str, &'text str)>) -> Url {
@@ -375,79 +415,24 @@ async fn find<P: DeserializeOwned>(subscription: &Subscription, kind: ResourceTy
     found.and_then(|native| native.properties).ok_or_else(|| PROVIDER.refuse(id, Refusal::Absent))
 }
 
-pub(crate) async fn read_resources<P>(subscription: &Subscription, kind: ResourceType, ids: Option<Vec<&str>>, query: Option<(&str, &str)>) -> Result<BTreeMap<String, Resource<P>>, ProviderError>
-where P: DeserializeOwned + Send + 'static {
-    let found = match ids {
-        Some(ids) => {
-            let own = ids.into_iter().filter(|id| ResourceId::parse(id).is_some_and(|held| held.parent("providers", kind.name).is_some()));
-            let read = join_all(own.map(async |id| subscription.client.find::<Resource<P>>(&queried(subscription.url(kind, id)?, query)).await)).await;
-            read.into_iter().flatten_ok().collect::<Result<Vec<_>, _>>()?
-        }
-        None => subscription.client.list::<Resource<P>>(queried(subscription.resource_url(["providers", kind.namespace, kind.name], kind.version)?, query)).try_collect().await?,
-    };
-    Ok(found.into_iter().filter_map(|held| Some((held.id.as_deref()?.to_ascii_lowercase(), held))).collect())
-}
-
-pub(crate) fn enrich_listing<'scope, Parts: Send + 'scope>(
-    found: BoxStream<'scope, Result<Resource<Value>, ProviderError>>,
-    needs: fn(&Resource<Value>) -> bool,
-    parts: impl Future<Output = Result<Parts, ProviderError>> + Send + 'scope,
-    fields: impl Fn(&Resource<Value>, &Parts) -> Result<Value, ProviderError> + Send + 'scope,
-) -> BoxStream<'scope, Result<Resource<Value>, ProviderError>> {
-    let read = async move {
-        let found = found.collect::<Vec<_>>().await;
-        let parts = OptionFuture::from(found.iter().any(|row| row.as_ref().is_ok_and(needs)).then_some(parts)).await.transpose();
-        let (parts, failure) = match parts {
-            Ok(parts) => (parts, None),
-            Err(error) => (None, Some(Err(error))),
-        };
-        let whole = move |mut native: Resource<Value>| {
-            let extra = parts.as_ref().filter(|_| needs(&native)).map(|parts| fields(&native, parts)).transpose()?;
-            if let (Some(Value::Object(properties)), Some(Value::Object(extra))) = (&mut native.properties, extra) {
-                properties.extend(extra);
-            }
-            Ok(native)
-        };
-        stream::iter(found.into_iter().map(move |row| row.and_then(&whole)).chain(failure))
-    };
-    stream::once(read).flatten().boxed()
-}
-
-// --- [NETWORKS]
-
-pub(crate) async fn read_network_interfaces(subscription: &Subscription, ids: Vec<&str>) -> Result<BTreeMap<String, Resource<NetworkInterface>>, ProviderError> {
-    read_resources(subscription, NETWORK_INTERFACES, Some(ids), Some(("$expand", "ipConfigurations/publicIPAddress"))).await
-}
-
-async fn marked_network_resources(subscription: &Subscription, machine: &Observation<Machine>) -> Result<Vec<MarkedNetworkResource>, ProviderError> {
-    let cards = read_network_interfaces(subscription, machine.observed.interfaces.iter().map(|held| held.id.as_str()).collect()).await?;
-    let parts = cards.iter().flat_map(|(id, card)| {
-        let deleted = configurations(card).filter_map(|part| PublicIp::from_configuration(part).transpose()).filter_ok(|address| address.properties.as_ref().is_some_and(PublicIp::is_deleted));
-        let addresses = deleted.map(|address| address.and_then(|address| Ok((PUBLIC_ADDRESSES, address.path()?.to_owned(), address.owner()))));
-        let marked = iter::once(Ok((NETWORK_INTERFACES, id.clone(), card.owner()))).chain(addresses);
-        marked.filter_map_ok(|(kind, part, mark)| Some(MarkedNetworkResource { card: id.clone(), kind, id: part, mark: mark? }))
-    });
-    parts.collect()
-}
-
 fn configurations(card: &Resource<NetworkInterface>) -> impl Iterator<Item = &InterfaceAddress> {
     card.properties.iter().flat_map(|settings| &settings.ip_configurations).filter_map(|held| held.properties.as_ref())
 }
 
-fn addresses(
-    attached: &[super::NetworkInterface],
-    cards: &BTreeMap<String, Resource<NetworkInterface>>,
-    listed: &BTreeMap<String, Resource<Value>>,
-) -> Result<(Vec<IpAddr>, Vec<IpAddr>), ProviderError> {
-    let reached = attached.iter().sorted_by_key(|held| !held.primary).filter_map(|held| cards.get(&held.id.to_ascii_lowercase()));
-    let configurations = reached.flat_map(configurations).sorted_by_key(|held| held.primary != Some(true)).collect::<Vec<_>>();
-    let assigned = configurations.iter().filter_map(|held| {
-        let listed = held.public_ip_address.as_ref().and_then(|address| listed.get(&address.id.as_ref()?.to_ascii_lowercase()));
-        listed.map_or_else(|| PublicIp::from_configuration(held), |found| PROVIDER.decode(json!(found)).map(Some)).transpose()
-    });
-    let assigned = assigned.filter_map_ok(|address| address.properties?.ip_address).collect::<Result<_, _>>()?;
-    let private = configurations.iter().filter_map(|held| held.private_ip_address.as_deref()).filter(|address| !address.contains('/')).unique().map(str::parse::<IpAddr>);
-    Ok((assigned, private.collect::<Result<_, _>>().map_err(ProviderError::sdk(PROVIDER, "read an assigned IP address"))?))
+// --- [REQUESTS]
+
+async fn halt(subscription: &Subscription, id: &str, stop: Power, request: Uuid) -> Result<Option<Operation>, ProviderError> {
+    let is_cut = stop == Power::Cut;
+    let sent = subscription.act::<Machine>(id, "powerOff", &[("skipShutdown", &is_cut.to_string())], request, None).await;
+    let sent = sent.map_err(|error| match error.status() {
+        Some(StatusCode::CONFLICT) if is_cut => PROVIDER.refuse(id, Refusal::Unsupported("Azure cuts no machine while another operation runs on it. Wait for that one to end")),
+        _ => error,
+    })?;
+    subscription.finish(sent.as_ref(), "stop the machine", STEP_LIMIT).await.map(|()| None)
+}
+
+async fn mark(subscription: &Subscription, kind: ResourceType, id: &str, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+    subscription.client.tag(&subscription.url(kind, id)?, "Merge", &json!({ (Owner::KEY): owner }), owner).await.map(|()| None)
 }
 
 async fn network(subscription: &Subscription, launch: &Launch, request: &Request<'_>, owner: Uuid) -> Result<Value, ProviderError> {

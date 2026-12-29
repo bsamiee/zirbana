@@ -11,6 +11,7 @@ use jiff::Timestamp;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::net::UnixListener;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::{Uuid, uuid};
 use zirbana::project::{Document, DocumentError, Project};
@@ -23,7 +24,7 @@ use zirbana_deployment::retirement::report::{Effect, Settlement, Target};
 use zirbana_deployment::retirement::{Selection, plan};
 use zirbana_deployment::state::Snapshot;
 use zirbana_deployment::{DeploymentError, host::Run, plan::Proposal};
-use zirbana_provisioning::{execution::Outputs, graph::Action, record::Record};
+use zirbana_provisioning::{graph::Action, outputs::Outputs, record::Record};
 
 use crate::environments::Checkout;
 
@@ -72,6 +73,7 @@ struct Incus {
     loss: Option<(bool, Answer)>,
     is_full: bool,
     removed: Vec<String>,
+    cancels: Option<CancellationToken>,
 }
 
 impl Incus {
@@ -87,6 +89,7 @@ impl Incus {
                 Some((StatusCode::BAD_REQUEST, json!({"type": "error", "error_code": 400, "error": "No space left on device"}).to_string()).into_response()),
             (&Method::DELETE, _) => {
                 self.removed.push(path.to_owned());
+                self.cancels.take().into_iter().for_each(|run| run.cancel());
                 let (has_receipt, then) = self.loss?;
                 self.answers.insert(path.to_owned(), then);
                 let accepted = json!({"metadata": {"id": ORIGINAL, "status_code": 103, "err": ""}}).to_string();
@@ -180,11 +183,11 @@ impl Account {
         let capacity = json!({"incus.machine": {"endpoint": {"unix": self.checkout.host.home.join("incus.sock")}, "project": project}});
         let retired = read::<Retirement>(json!({"machine": format!("machine:{machine}"), "capacity": capacity, "providerId": server, "storage": "delete"}).to_string().as_bytes())?;
         let object = json!({"identity": {"id": server, "immutable": ORIGINAL}, "owner": ELSEWHERE});
-        let made = Outputs::default().with("object", &object)?.with("scope", &retired.capacity.provider_scope())?;
+        let made = Outputs::default().with("object", &object)?;
         let recording = self.checkout.update(|state| {
             let address = Address::from(&retired.machine);
             let record = state.records.entry(address.clone()).or_default();
-            record.intend(&address, Action::Create, Value::Null, Value::Null, None)?;
+            record.intend(&address, Action::Create, json!({"capacity": capacity}), Value::Null, None)?;
             record.complete(made);
             state.hosts.insert(retired.machine.name().clone(), format!("host key of {}", retired.machine));
             Ok::<_, DeploymentError>(())
@@ -290,7 +293,7 @@ async fn a_removal_deletes_what_was_named_and_nothing_else(#[case] ledger: Ledge
         let reported = account.destroy(&document, &named, [&plain, &plain]).await?.unwrap_or_default();
         removed.extend(gone.iter().map(|address| native(&owned, address)).collect::<Outcome<Vec<_>>>()?);
         kept.retain(|address, _| !gone.contains(address));
-        let held = account.checkout.state().await?.records.into_iter().filter_map(|(address, record)| Some((address.to_string(), record.standing?.protected)));
+        let held = account.checkout.state().await?.records.into_iter().filter_map(|(address, record)| Some((address.to_string(), record.current?.protected)));
         let sent = account.peer().removed.iter().cloned().sorted().collect::<Vec<_>>();
         assert_eq!((reported, sent, held.collect()), (gone, removed.iter().cloned().sorted().collect(), kept.clone()), "after {named:?} was named");
     }
@@ -305,7 +308,7 @@ async fn a_removal_deletes_the_disk_that_a_failed_order_left() -> Outcome {
     account.apply(&account.document(&[address], "", ledger)?, Some(address)).await?;
     let named = BTreeSet::from([address.to_owned()]);
     let gone = account.destroy(&emptied(Vec::new())?, &named, [&plain, &plain]).await?;
-    let is_recorded = account.checkout.state().await?.record(&address.parse()?).is_some_and(|record| record.standing.is_some());
+    let is_recorded = account.checkout.state().await?.record(&address.parse()?).is_some_and(|record| record.current.is_some());
     assert_eq!((gone, account.peer().removed.len(), is_recorded), (Some(named), 1, false));
     Ok(())
 }
@@ -332,6 +335,43 @@ async fn a_disk_whose_adoption_failed_stays_until_it_is_named() -> Outcome {
 }
 
 #[tokio::test]
+async fn a_disk_left_by_a_failed_replacement_has_its_own_removal() -> Outcome {
+    let ledger = Ledger { owner: None, origin: "existing" };
+    let account = Account::open(ledger).await?;
+    let (disk, replacement) = ("disk:data", "disk:restored");
+    account.apply(&account.document(&[disk, replacement], "", ledger)?, None).await?;
+    let (owner, other) = (disk.parse::<Address>()?, replacement.parse::<Address>()?);
+    let state = account.checkout.state().await?;
+    let current = state.held(&owner)?.ok_or("no current disk")?;
+    let failed = state.held(&other)?.ok_or("no replacement disk")?;
+    let order = failed.owner.ok_or("no order for the replacement")?;
+    let name = owner.child(zirbana::reference::Segment::Order(order)).to_string();
+    account
+        .checkout
+        .update(|state| {
+            let mut request = state.records.remove(&other).and_then(|record| record.current).ok_or("no request for the replacement")?;
+            request.receipt = Some(json!({ "call": 1, "sent": request.at, "object": failed }));
+            request.outcome = Some(zirbana_provisioning::record::Outcome { at: request.at, result: Err("the replacement failed after creation".to_owned()) });
+            state.records.entry(owner.clone()).or_default().abandoned.push(request);
+            Ok::<_, &'static str>(())
+        })
+        .await??;
+
+    let mut growing = account.document(&[disk], "", ledger)?;
+    let size = "30GiB".parse::<Size>()?;
+    growing.environments.iter_mut().flat_map(|environment| &mut environment.disks).for_each(|disk| disk.size = Some(size));
+    let refusal = account.apply(&growing, Some(disk)).await?;
+    assert!(refusal.contains(&name), "{refusal}");
+    let named = BTreeSet::from([name]);
+    let plain = BTreeMap::new();
+    let removed = account.destroy(&growing, &named, [&plain, &plain]).await?;
+    let after = account.checkout.state().await?;
+    assert_eq!((removed, after.held(&owner)?, account.peer().removed.clone()), (Some(named), Some(current), vec![native(&state, replacement)?]));
+    account.apply(&growing, None).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_disk_whose_copy_failed_is_never_used_before_somebody_adopts_it() -> Outcome {
     let (ledger, address) = (Ledger { owner: None, origin: "existing" }, "disk:restored");
     let account = Account::open(ledger).await?;
@@ -350,6 +390,25 @@ async fn a_disk_whose_copy_failed_is_never_used_before_somebody_adopts_it() -> O
         (disk.origin, disk.snapshot) = (Origin::Adopt(Adoption { id: volume.clone(), .. }), None);
     }
     account.apply(&adopting, None).await?;
+    let adopted = account.checkout.state().await?;
+    let owner = address.parse()?;
+    let adoption = adopted.record(&owner).and_then(Record::basis).ok_or("the adoption is not recorded")?;
+    assert_eq!(adopted.held(&owner)?.and_then(|object| object.owner), Some(adoption));
+    assert_ne!(adoption, order);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_removal_cancelled_during_its_last_step_ends_as_done() -> Outcome {
+    let ledger = Ledger { owner: None, origin: "existing" };
+    let account = Account::open(ledger).await?;
+    account.apply(&account.document(&["disk:data", "disk:restored"], "", ledger)?, None).await?;
+    let (Checkout { environment, host, .. }, document, cancellation) = (&account.checkout, emptied(Vec::new())?, CancellationToken::new());
+    let run = Run::new("destroy", Timestamp::now()).with_cancellation(cancellation.clone());
+    let planned = Box::pin(plan(&run, &document, environment, host, Selection::Obsolete { data: BTreeSet::from(["disk:restored".to_owned()]) })).await?;
+    account.peer().cancels = Some(cancellation);
+    let applied = Box::pin(planned.apply(&run, &document, host)).await?;
+    assert_eq!((applied.is_partial(), account.peer().removed.len()), (false, 1), "{:?}", applied.failures);
     Ok(())
 }
 
@@ -378,8 +437,8 @@ async fn an_unconfirmed_deletion_stays_one_request_until_its_object_is_known_to_
     for reviewed in [&hidden, &plain] {
         let repeated = account.destroy(&document, &data, [reviewed, &hidden]).await?;
         assert_eq!(
-            (repeated.unwrap_or_default(), account.checkout.state().await?.basis()?),
-            (BTreeSet::new(), pending.basis()?),
+            (repeated.unwrap_or_default(), account.checkout.state().await?.fingerprint()?),
+            (BTreeSet::new(), pending.fingerprint()?),
             "{address} stays open when reviewed with {reviewed:?} and removed with {unknown:?}"
         );
     }
@@ -387,8 +446,8 @@ async fn an_unconfirmed_deletion_stays_one_request_until_its_object_is_known_to_
     let confirmed = account.destroy(&document, &data, [&plain, &plain]).await?;
     let after = account.checkout.state().await?;
     let removal = after.record(&address.parse()?).ok_or("the deletion left no record")?;
-    let settled = removal.latest.as_ref().map(|latest| (latest.id, latest.action, matches!(latest.outcome, Some(Ok(_)))));
-    assert_eq!((confirmed, removal.standing.is_none(), settled), (Some(BTreeSet::from([address.to_owned()])), true, Some((request, Action::Remove, true))), "the original request gains its removal");
+    let settled = removal.latest.as_ref().map(|latest| (latest.id, latest.action, latest.outputs().is_some()));
+    assert_eq!((confirmed, removal.current.is_none(), settled), (Some(BTreeSet::from([address.to_owned()])), true, Some((request, Action::Remove, true))), "the original request gains its removal");
     let hosts = owned.hosts.into_iter().filter(|(name, _)| *address != format!("machine:{name}")).collect::<BTreeMap<_, _>>();
     assert_eq!(after.hosts, hosts, "only a machine that left loses its host key");
 

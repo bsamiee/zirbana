@@ -17,7 +17,7 @@ use crate::support::succeeded;
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn release(machine: &Machine, word: &str) -> io::Result<()> {
-    let serving = format!("mkdir /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www");
+    let serving = format!("mkdir -p /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www");
     let serve = json!({ "entry": ["sh", "-c", serving], "port": 8080, "keep": { "ready": { "http": "/" }, "stop": { "signal": "KILL" } } });
     machine.define(&json!([app("web", &json!({}), &json!({ "serve": serve, "migrate": { "entry": ["true"], "run": "release" } }))]), &machine.routed("app:web/process:serve"))
 }
@@ -35,7 +35,7 @@ fn creates_a_candidate(_: &Method, uri: &Uri) -> bool {
 #[case::while_it_creates_a_candidate(creates_a_candidate)]
 #[tokio::test]
 async fn a_run_that_lost_its_environment_touches_only_what_it_made(#[case] is_held: fn(&Method, &Uri) -> bool) -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("takeover").await?;
+    let machine = Machine::with_engine("takeover").await?;
     release(&machine, "first")?;
     machine.converge().await?;
 

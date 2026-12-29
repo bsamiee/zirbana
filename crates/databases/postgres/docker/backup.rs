@@ -17,18 +17,20 @@ use tokio::time::sleep;
 use zirbana_docker::{Docker, DockerError, containers::exec::Limits, projects::Namespace};
 
 use super::programs::{Session, TemporaryServer, WORKING_DIRECTORY};
-use super::{Container, Identity, containers::upload};
+use super::{Container, Identity, containers::Storage, containers::upload, free_bytes};
 use crate::backup::{Inventory, Snapshot, VerifiedRestore};
-use crate::configuration;
-use crate::connection::{Server, execute, execute_formatted, identifier, literal};
-use crate::{errors::PostgresError, installation::MAX_IDENTIFIER_LENGTH};
+use crate::databases::Claim;
+use crate::server::{Server, execute, execute_formatted, identifier, literal, poll};
+use crate::{configuration, errors::PostgresError, installation::MAX_IDENTIFIER_LENGTH, ownership::OwnershipComment};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const DIRECTORY: &str = "/tmp/postgres-snapshot";
+pub(super) const DIRECTORY: &str = "/tmp/postgres-snapshot";
 const MANIFEST: &str = "/tmp/postgres-snapshot/manifest.json";
 
 const CRON_DATABASE: &str = "contrib_regression";
+
+pub(super) const JOBS: usize = 4;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,6 +56,15 @@ pub struct ArchivedDatabase {
     pub bytes: u64,
     replica: Replica,
     pub inventory: Inventory,
+}
+
+#[derive(Debug)]
+#[must_use]
+pub struct Dump<'session> {
+    pub snapshot: Snapshot,
+    pub(super) session: Session<'session>,
+    pub(super) exported: Option<String>,
+    pub(super) jobs: usize,
 }
 
 #[derive(Debug)]
@@ -97,6 +108,24 @@ impl Replica {
     }
 
     pub(super) fn preparation(&self) -> String { self.prepare.iter().chain(&self.access).join(";\n") }
+
+    pub(super) async fn load(&self, session: Session<'_>, jobs: usize) -> Result<(), PostgresError> {
+        session.psql(self.preparation().as_bytes(), &[]).await?;
+        let listed = String::from_utf8_lossy_owned(session.run("pg_restore", &["--list", DIRECTORY], None).await?);
+        let is_missing = |entry: &&str| !self.schemas.iter().any(|oid| entry.contains(&format!("; 2615 {oid} SCHEMA ")));
+        let is_view = |entry: &&str| entry.splitn(4, ' ').nth(3).is_some_and(|object| object.starts_with("MATERIALIZED VIEW DATA "));
+        let (views, objects) = listed.lines().filter(is_missing).partition::<Vec<_>, _>(is_view);
+        let parallel = format!("--jobs={jobs}");
+        let load = async |entries: Vec<&str>, on_error: &[&str]| {
+            let arguments = [&["--dbname=", "--use-list=/dev/stdin", &parallel, "--no-subscriptions", "--no-tablespaces", "--statistics", DIRECTORY], on_error].concat();
+            session.run("pg_restore", &arguments, Some(entries.join("\n").as_bytes())).await
+        };
+        load(objects, &["--exit-on-error"]).await?;
+        match load(views, &[]).await {
+            Err(PostgresError::Docker(failure)) if matches!(*failure, DockerError::Exited { .. }) => Ok(()),
+            refreshed => refreshed.map(drop),
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -104,46 +133,64 @@ impl Replica {
 // --- [CAPTURE]
 
 impl Server<'_> {
-    pub async fn dump(&self, database: &str, archive: &mut (impl AsyncWrite + Unpin)) -> Result<Snapshot, PostgresError> {
+    pub async fn dump(&self, database: &str, archive: &mut (impl AsyncWrite + Unpin)) -> Result<Snapshot, PostgresError> { self.snapshot(database, async |dump| dump.write(archive).await).await }
+
+    pub async fn snapshot<T>(&self, database: &str, work: impl AsyncFnOnce(Dump<'_>) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
         #[derive(Deserialize)]
-        struct Held {
+        struct Exported {
             identity: String,
             captured: Timestamp,
             system: u64,
-            major: u16,
-            bytes: u64,
         }
         let container = self.container()?;
-        let (docker, image) = (container.docker, container.docker.image_of(&container.primary_name()).await?.portable());
-        let options = self.endpoints.options(database)?.options([("event_triggers", "off"), ("idle_in_transaction_session_timeout", "0"), ("search_path", "")]);
-        let capturing = self.with_client(async |administrator| {
-            let session = Session { database, ..administrator };
-            let captured = self.endpoints.opened(options, async |connection| {
+        let image = container.docker.image_of(&container.primary_name()).await?.portable();
+        let options = self.options(database)?.options([("event_triggers", "off"), ("idle_in_transaction_session_timeout", "0"), ("search_path", "")]);
+        let exporting = self.with_client(async |administrator| {
+            let holding = self.with_options(options, async |connection| {
                 let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
-                let held = sqlx::query_scalar::<_, Json<Held>>(
-                    "SELECT jsonb_build_object('identity', pg_export_snapshot(), 'captured', transaction_timestamp(),
-                        'system', (pg_control_system()).system_identifier, 'major', current_setting('server_version_num')::int / 10000, 'bytes', pg_database_size(current_database()))",
-                );
-                let Json(Held { identity, captured, system, major, bytes }) = held.fetch_one(&mut *transaction).await?;
+                let export = "SELECT jsonb_build_object('identity', pg_export_snapshot(), 'captured', transaction_timestamp(), 'system', (pg_control_system()).system_identifier)";
+                let Json(Exported { identity, captured, system }) = sqlx::query_scalar::<_, Json<Exported>>(export).fetch_one(&mut *transaction).await?;
                 self.system.filter(|&expected| expected != system).map_or(Ok(()), |expected| Err(PostgresError::ClusterMismatch { expected, found: system }))?;
                 let settings = configuration::configured_settings(&mut transaction).await?;
-                let replica = Replica::read(&mut transaction, false).await?;
-                let Json(inventory) = sqlx::query_scalar::<_, Json<Inventory>>(include_str!("backup/inventory.sql")).fetch_one(&mut *transaction).await?;
-                let (jobs, shared) = (format!("--jobs={}", self.concurrency), format!("SET TRANSACTION SNAPSHOT {}", literal(&identity)));
-                let arguments = ["--format=directory", &jobs, "--compress=zstd", "--no-sync", "--statistics", "--snapshot", &identity, "--file", DIRECTORY];
-                let (relations, dumped) = tokio::join!(session.count_rows(1, &shared), session.run("pg_dump", &arguments, None));
-                dumped?;
                 let snapshot = Snapshot { database: database.to_owned(), captured, system, image, settings };
-                let (relations, contents) = relations?;
-                Ok((snapshot, ArchivedDatabase { reader: ArchiveReader::PgRestoreDirectoryZstdStatistics { major }, bytes, replica, inventory: Inventory { relations, contents, ..inventory } }))
+                work(Dump { snapshot, session: Session { database, ..administrator }, exported: Some(identity), jobs: self.concurrency.get() }).await
             });
-            let (snapshot, manifest) = captured.await?;
-            let content = serde_json::to_vec(&manifest).map_err(std::io::Error::from)?;
-            docker.upload(session.container, &[upload(MANIFEST, content)]).await?;
-            docker.download_archive(session.container, DIRECTORY, archive).await?;
-            Ok(snapshot)
+            holding.await
         });
-        capturing.await
+        exporting.await
+    }
+}
+
+impl Dump<'_> {
+    pub async fn write(self, archive: &mut (impl AsyncWrite + Unpin)) -> Result<Snapshot, PostgresError> {
+        #[derive(Deserialize)]
+        struct Description {
+            major: u16,
+            bytes: u64,
+            inventory: Inventory,
+            replica: Replica,
+        }
+        const DESCRIPTION: &str = concat!(
+            "SELECT jsonb_build_object('major', current_setting('server_version_num')::int / 10000, 'bytes', pg_database_size(current_database()), 'inventory', (",
+            include_str!("backup/inventory.sql"),
+            "), 'replica', (",
+            include_str!("backup/replica.sql"),
+            ")) \\bind false \\g\n"
+        );
+        let Self { snapshot, session, exported, jobs } = self;
+        let shared = exported.as_deref().map_or_default(|identity| format!("SET TRANSACTION SNAPSHOT {}", literal(identity)));
+        let describing = format!("SET search_path = '';\nBEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;\n{shared};\n{DESCRIPTION}");
+        let parallel = format!("--jobs={jobs}");
+        let arguments = ["--format=directory", &parallel, "--compress=zstd", "--no-sync", "--statistics", "--file", DIRECTORY];
+        let arguments = arguments.into_iter().chain(exported.iter().flat_map(|identity| ["--snapshot", identity.as_str()])).collect_vec();
+        let (description, relations, dumped) = tokio::join!(session.read::<Description>(describing.as_bytes()), session.count_rows(1, &shared), session.run("pg_dump", &arguments, None));
+        dumped?;
+        let (Description { major, bytes, inventory, replica }, (relations, contents)) = (description?, relations?);
+        let reader = ArchiveReader::PgRestoreDirectoryZstdStatistics { major };
+        let manifest = ArchivedDatabase { reader, bytes, replica, inventory: Inventory { relations, contents, ..inventory } };
+        session.docker.upload(session.container, &[upload(MANIFEST, serde_json::to_vec(&manifest).map_err(std::io::Error::from)?)]).await?;
+        session.docker.download_archive(session.container, DIRECTORY, archive).await?;
+        Ok(snapshot)
     }
 }
 
@@ -151,7 +198,7 @@ impl Session<'_> {
     async fn count_rows(self, sessions: usize, snapshot: &str) -> Result<(BTreeMap<String, u64>, BTreeMap<String, String>), PostgresError> {
         let counting = (0..sessions).map(async |session| {
             let variables = format!("\\set sessions {sessions}\n\\set session {session}\n\\set snapshot {}\n", literal(snapshot));
-            self.read_lines::<Vec<(String, u64, String, String)>>(&[variables.as_bytes(), include_bytes!("backup/relations.sql")].concat()).await
+            self.read_lines::<Vec<(String, u64, String, String)>>(&[variables.as_bytes(), include_bytes!("backup/relations.sql")].concat(), &[]).await
         });
         let counted = join_all(counting).await.into_iter().collect::<Result<Vec<_>, _>>()?;
         let (rows, contents) = counted.into_iter().flatten().flatten().map(|(root, count, table, hash)| ((root, count), (table, hash))).unzip::<_, _, Vec<_>, _>();
@@ -172,49 +219,51 @@ pub fn archived_database(archive: impl Read) -> Result<ArchivedDatabase, Postgre
 impl Server<'_> {
     pub async fn inventory(&self, database: &str) -> Result<Inventory, PostgresError> {
         self.with_client(async |administrator| {
-            let options = self.endpoints.options(database)?.options([("event_triggers", "off"), ("idle_in_transaction_session_timeout", "0"), ("search_path", "")]);
-            self.endpoints
-                .opened(options, async |connection| {
-                    let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
-                    self.cluster(&mut transaction, None).await?;
-                    let snapshot = sqlx::query_scalar::<_, String>("SELECT pg_export_snapshot()").fetch_one(&mut *transaction).await?;
-                    let Json(inventory) = sqlx::query_scalar::<_, Json<Inventory>>(include_str!("backup/inventory.sql")).fetch_one(&mut *transaction).await?;
-                    let shared = format!("SET TRANSACTION SNAPSHOT {}", literal(&snapshot));
-                    let (relations, contents) = Session { database, ..administrator }.count_rows(self.concurrency.get(), &shared).await?;
-                    Ok(Inventory { relations, contents, ..inventory })
-                })
-                .await
+            let options = self.options(database)?.options([("event_triggers", "off"), ("idle_in_transaction_session_timeout", "0"), ("search_path", "")]);
+            self.with_options(options, async |connection| {
+                let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
+                self.cluster(&mut transaction, None).await?;
+                let snapshot = sqlx::query_scalar::<_, String>("SELECT pg_export_snapshot()").fetch_one(&mut *transaction).await?;
+                let Json(inventory) = sqlx::query_scalar::<_, Json<Inventory>>(include_str!("backup/inventory.sql")).fetch_one(&mut *transaction).await?;
+                let shared = format!("SET TRANSACTION SNAPSHOT {}", literal(&snapshot));
+                let (relations, contents) = Session { database, ..administrator }.count_rows(self.concurrency.get(), &shared).await?;
+                Ok(Inventory { relations, contents, ..inventory })
+            })
+            .await
         })
         .await
     }
 
     pub async fn database_copies(&self, databases: &[&str]) -> Result<BTreeMap<String, DatabaseCopy>, PostgresError> {
-        self.endpoints
-            .with_session(self.endpoints.database, async |connection| {
-                let system = self.cluster(connection, None).await?;
-                let rows =
-                    sqlx::query_as::<_, (String, Oid, Option<String>, i32)>("SELECT datname::text, oid, shobj_description(oid, 'pg_database'), datconnlimit FROM pg_database WHERE datname = ANY($1)");
-                Ok(rows
-                    .bind(databases)
-                    .fetch_all(connection)
-                    .await?
-                    .into_iter()
-                    .map(|(name, Oid(oid), comment, limit)| (name, DatabaseCopy { identity: Identity { system, oid }, comment, limit }))
-                    .collect())
-            })
-            .await
+        self.with_session(self.administrator.database, async |connection| {
+            let system = self.cluster(connection, None).await?;
+            let rows =
+                sqlx::query_as::<_, (String, Oid, Option<String>, i32)>("SELECT datname::text, oid, shobj_description(oid, 'pg_database'), datconnlimit FROM pg_database WHERE datname = ANY($1)");
+            Ok(rows
+                .bind(databases)
+                .fetch_all(connection)
+                .await?
+                .into_iter()
+                .map(|(name, Oid(oid), comment, limit)| (name, DatabaseCopy { identity: Identity { system, oid }, comment, limit }))
+                .collect())
+        })
+        .await
     }
 
     pub async fn restore_connections(&self, database: &str, identity: Identity, limit: i32) -> Result<(), PostgresError> {
-        self.with_cluster(self.endpoints.database, Some(identity.system), async |connection| {
+        self.with_cluster(self.administrator.database, Some(identity.system), async |connection| {
             let mut change = connection.begin().await?;
             execute(&mut change, format!("ALTER DATABASE {} CONNECTION LIMIT {limit}", identifier(database))).await?;
             identified(&mut change, database, identity).await?;
             change.commit().await?;
             if limit == 0 {
-                let sessions = sqlx::query_scalar::<_, bool>("SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datid = $1 AND backend_type = 'client backend'");
-                let stopped = sessions.bind(Oid(identity.oid)).fetch_all(connection).await?;
-                PostgresError::unless(database, stopped.contains(&false).then(|| "has a session still writing".to_owned()))?;
+                const END_SESSIONS: &str = "WITH sessions AS (SELECT pid, pg_terminate_backend(pid) FROM pg_stat_activity WHERE datid = $1 AND backend_type = 'client backend')
+                    SELECT string_agg(pid::text, ', ') FROM sessions";
+                let ending = poll(self.drain, async || {
+                    let sessions = sqlx::query_scalar::<_, Option<String>>(END_SESSIONS).bind(Oid(identity.oid)).fetch_one(&mut *connection).await?;
+                    Ok(sessions.map_or(Ok(()), Err))
+                });
+                ending.await?.map_err(|sessions| PostgresError::refused(database, format_args!("has sessions still writing: {}", sessions.unwrap_or_default())))?;
             }
             Ok(())
         })
@@ -222,7 +271,7 @@ impl Server<'_> {
     }
 
     pub async fn discard_recovery(&self, database: &str, identity: Identity) -> Result<(), PostgresError> {
-        self.with_cluster(self.endpoints.database, Some(identity.system), async |connection| {
+        self.with_cluster(self.administrator.database, Some(identity.system), async |connection| {
             let find = sqlx::query_scalar::<_, String>("SELECT datname::text FROM pg_database WHERE datname = $1 OR oid = $2");
             match find.bind(database).bind(Oid(identity.oid)).fetch_optional(&mut *connection).await? {
                 Some(_) => {
@@ -235,10 +284,10 @@ impl Server<'_> {
         .await
     }
 
-    pub async fn recover(&self, archive: impl AsyncRead + Unpin + Send + 'static, target: &str) -> Result<VerifiedRestore, PostgresError> { self.copy(archive, target, None).await }
+    pub async fn recover(&self, archive: impl AsyncRead + Unpin + Send + 'static, target: &str) -> Result<VerifiedRestore, PostgresError> { self.load_archive(archive, target, None).await }
 
     pub async fn recovery_identity(&self, system: u64) -> Result<Identity, PostgresError> {
-        self.with_cluster(self.endpoints.database, Some(system), async |connection| {
+        self.with_cluster(self.administrator.database, Some(system), async |connection| {
             let occupied = sqlx::query_scalar::<_, Oid>("SELECT oid FROM pg_database").fetch_all(connection).await?.into_iter().map(|Oid(oid)| oid).collect::<BTreeSet<_>>();
             let mut random = UnwrapErr(SysRng);
             let oid = core::iter::repeat_with(|| random.random_range((u32::MAX / 2 + 1)..=u32::MAX)).find(|oid| !occupied.contains(oid));
@@ -248,11 +297,11 @@ impl Server<'_> {
     }
 
     pub async fn stage_recovery(&self, archive: impl AsyncRead + Unpin + Send + 'static, target: &str, marker: &str, identity: Identity) -> Result<VerifiedRestore, PostgresError> {
-        self.copy(archive, target, Some((marker, identity))).await
+        self.load_archive(archive, target, Some((marker, identity))).await
     }
 
     pub async fn discard_staged_recovery(&self, target: &str, marker: &str, identity: Identity) -> Result<(), PostgresError> {
-        self.with_cluster(self.endpoints.database, Some(identity.system), async |connection| {
+        self.with_cluster(self.administrator.database, Some(identity.system), async |connection| {
             let provisional = format!("recovering {target}");
             let (locked, ..) = reserve_recovery(connection, &provisional, target).await?;
             locked.ok_or_else(|| PostgresError::refused(target, "is being recovered by another session"))?;
@@ -261,7 +310,7 @@ impl Server<'_> {
         .await
     }
 
-    async fn copy(&self, archive: impl AsyncRead + Unpin + Send + 'static, target: &str, stage: Option<(&str, Identity)>) -> Result<VerifiedRestore, PostgresError> {
+    async fn load_archive(&self, archive: impl AsyncRead + Unpin + Send + 'static, target: &str, stage: Option<(&str, Identity)>) -> Result<VerifiedRestore, PostgresError> {
         let container = self.container()?;
         let provisional = format!("recovering {target}");
         let recovering = async |connection: &mut PgConnection| {
@@ -277,7 +326,7 @@ impl Server<'_> {
             let restoring = async |administrator: Session<'_>| {
                 let manifest = administrator.receive(&container.project.namespace, archive).await?;
                 discard(&mut *connection, &provisional, oid, staged).await?;
-                let (held, _) = manifest.admit(&mut *connection, target, container).await?;
+                let (held, _) = manifest.admit(&mut *connection, target, (container, self.owner)).await?;
                 execute(&mut *connection, manifest.replica.create_roles(&held)).await?;
                 let filled = self.fill(&mut *connection, administrator, &manifest, target, &provisional, (oid, stage.map(|(marker, _)| marker))).await;
                 let discarding = async {
@@ -292,7 +341,7 @@ impl Server<'_> {
             };
             self.with_client(restoring).await
         };
-        self.with_cluster(self.endpoints.database, stage.map(|(_, identity)| identity.system), recovering).await
+        self.with_cluster(self.administrator.database, stage.map(|(_, identity)| identity.system), recovering).await
     }
 
     async fn fill(
@@ -325,7 +374,7 @@ impl Server<'_> {
     }
 
     pub async fn admit_exchange(&self, recovered: &str, serving: &str, retained: &str) -> Result<(), PostgresError> {
-        self.with_cluster(self.endpoints.database, None, async |connection| admit_exchange(connection, recovered, serving, retained).await).await
+        self.with_cluster(self.administrator.database, None, async |connection| admit_exchange(connection, recovered, serving, retained).await).await
     }
 
     async fn exchange(&self, recovered: &str, serving: &str, retained: &str, replacement: Option<(Identity, u32, String)>) -> Result<(), PostgresError> {
@@ -347,7 +396,7 @@ impl Server<'_> {
             }
             Ok(transaction.commit().await?)
         };
-        self.with_cluster(self.endpoints.database, system, exchanging).await
+        self.with_cluster(self.administrator.database, system, exchanging).await
     }
 
     async fn rename(&self, connection: &mut PgConnection, databases: &[&str], statement: String) -> Result<(), PostgresError> {
@@ -373,7 +422,7 @@ impl Server<'_> {
                 stopped = vacating => renamed.await.map_err(|refused| PostgresError::independent(nev![refused.into(), stopped])),
             }
         };
-        self.with_cluster(self.endpoints.database, Some(system.cast_unsigned()), renaming).await
+        self.with_cluster(self.administrator.database, Some(system.cast_unsigned()), renaming).await
     }
 }
 
@@ -408,11 +457,11 @@ async fn reserve_recovery(connection: &mut PgConnection, provisional: &str, targ
     let reserving = "WITH candidates AS (
             SELECT n, (((seed + n) & 2147483647) | 2147483648)::oid AS candidate
             FROM (SELECT hashtextextended($1, (pg_control_system()).system_identifier) & 2147483647 AS seed) s,
-                 generate_series(0, (SELECT count(*) FROM pg_database)) n
+                 generate_series(0, (SELECT count(*) FROM pg_database) + (SELECT count(*) FROM pg_ls_dir('base'))) n
         )
         SELECT pg_try_advisory_lock(hashtextextended($1, 0)), EXISTS (SELECT FROM pg_database WHERE datname = $2),
             (SELECT candidate FROM candidates LEFT JOIN pg_database ON oid = candidate
-             WHERE oid IS NULL OR datname = $1 OR (datname = $3 AND shobj_description(oid, 'pg_database') = $1)
+             WHERE (oid IS NULL AND candidate::text NOT IN (SELECT pg_ls_dir('base'))) OR datname = $1 OR (datname = $3 AND shobj_description(oid, 'pg_database') = $1)
              ORDER BY n LIMIT 1)";
     sqlx::query_as(reserving).bind(provisional).bind(target).bind(CRON_DATABASE).fetch_one(connection).await
 }
@@ -429,19 +478,29 @@ async fn discard(connection: &mut PgConnection, provisional: &str, oid: Oid, sta
 }
 
 pub async fn rehearse(docker: &Docker, namespace: &Namespace, image: &str, snapshot: &Snapshot, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<VerifiedRestore, PostgresError> {
-    const JOBS: usize = 4;
     let rehearsing = async |administrator: Session<'_>| {
-        let manifest = administrator.receive(namespace, archive).await?;
-        manifest.reader.require(administrator.read(b"SELECT current_setting('server_version_num')::int / 10000").await?)?;
-        let restored = manifest.restore(manifest.replica.create(administrator, &snapshot.database, &BTreeSet::new()).await?, JOBS).await?;
+        let (_, restored) = administrator.restore(namespace, &snapshot.database, archive).await?;
         let (database, jobs) = (identifier(&snapshot.database), format!("--jobs={JOBS}"));
         administrator.run("pg_amcheck", &["--database", &database, &jobs, "--install-missing", "--heapallindexed", "--checkunique"], None).await?;
         Ok(restored)
     };
-    TemporaryServer { image, settings: &snapshot.settings, in_memory: false }.with_server(docker, namespace, rehearsing).await
+    TemporaryServer { image, settings: &snapshot.settings, storage: Storage::Unsynced }.with_server(docker, namespace, rehearsing).await
 }
 
-impl Session<'_> {
+impl<'run> Session<'run> {
+    pub(super) async fn restore(self, namespace: &Namespace, database: &'run str, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<(Self, VerifiedRestore), PostgresError> {
+        let manifest = self.receive(namespace, archive).await?;
+        manifest.reader.require(self.read(b"SELECT current_setting('server_version_num')::int / 10000").await?)?;
+        self.require_space(manifest.bytes).await?;
+        let session = manifest.replica.create(self, database, &BTreeSet::new()).await?;
+        manifest.restore(session, JOBS).await.map(|restored| (session, restored))
+    }
+
+    pub(super) async fn require_space(self, needed: u64) -> Result<(), PostgresError> {
+        let missing = free_bytes(self.docker, self.container).await?.filter(|&free| free < needed);
+        PostgresError::unless("server", missing.map(|free| format!("needs {} free for a copy of the database, and its host has {}", ByteSize(needed), ByteSize(free))))
+    }
+
     async fn receive(self, namespace: &Namespace, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<ArchivedDatabase, PostgresError> {
         self.docker.upload_archive(self.container, WORKING_DIRECTORY, archive).await?;
         let manifest = self.docker.read_file(namespace, self.container, MANIFEST, Limits { bytes: usize::MAX, .. }).await?.ok_or_else(|| PostgresError::refused("archive", "holds no manifest"))?;
@@ -455,12 +514,12 @@ impl ArchivedDatabase {
 
     pub async fn required_bytes(&self, server: &Server<'_>, target: &str) -> Result<u64, PostgresError> {
         let container = server.container()?;
-        server.with_cluster(server.endpoints.database, None, async |connection| self.admit(connection, target, container).await.map(|(_, bytes)| bytes)).await
+        server.with_cluster(server.administrator.database, None, async |connection| self.admit(connection, target, (container, server.owner)).await.map(|(_, bytes)| bytes)).await
     }
 
     fn required_name(&self) -> Option<&'static str> { self.inventory.extensions.contains_key("pg_cron").then_some(CRON_DATABASE) }
 
-    async fn admit(&self, connection: &mut PgConnection, target: &str, container: Container<'_>) -> Result<(BTreeSet<String>, u64), PostgresError> {
+    async fn admit(&self, connection: &mut PgConnection, target: &str, (container, owner): (Container<'_>, &str)) -> Result<(BTreeSet<String>, u64), PostgresError> {
         let held = sqlx::query_as::<_, (Option<String>, Json<BTreeMap<String, Option<String>>>, i64, i32)>(
             "SELECT (SELECT coalesce('`' || shobj_description(oid, 'pg_database') || '`', 'another owner') FROM pg_database WHERE datname = $1),
                 (SELECT coalesce(jsonb_object_agg(rolname, shobj_description(oid, 'pg_authid')), '{}') FROM pg_roles WHERE rolname = ANY($2)),
@@ -470,7 +529,8 @@ impl ArchivedDatabase {
         let (held, free) = join(held.bind(self.required_name()).bind(recorded.keys().collect_vec()).fetch_one(connection), container.free_bytes()).await;
         let ((holder, Json(roles), wal, major), free) = (held?, free?);
         self.reader.require(major)?;
-        let foreign = roles.iter().filter(|(name, comment)| recorded.get(*name).is_some_and(|role| role.comment != **comment)).map(|(name, _)| name).join(", ");
+        let unlike = roles.iter().filter(|(name, comment)| recorded.get(*name).is_some_and(|role| role.comment != **comment));
+        let foreign = unlike.filter(|(_, comment)| OwnershipComment::decode(comment.as_deref(), owner).0 != Claim::Own).map(|(name, _)| name).join(", ");
         let needed = self.bytes.saturating_add(wal.cast_unsigned());
         let refusals = [
             holder.map(|holder| format!("needs the name `{CRON_DATABASE}` while it is restored, which {holder} holds")),
@@ -482,21 +542,7 @@ impl ArchivedDatabase {
     }
 
     async fn restore(&self, session: Session<'_>, jobs: usize) -> Result<VerifiedRestore, PostgresError> {
-        session.psql(self.replica.preparation().as_bytes(), &[]).await?;
-        let listed = String::from_utf8_lossy_owned(session.run("pg_restore", &["--list", DIRECTORY], None).await?);
-        let is_missing = |entry: &&str| !self.replica.schemas.iter().any(|oid| entry.contains(&format!("; 2615 {oid} SCHEMA ")));
-        let is_view = |entry: &&str| entry.splitn(4, ' ').nth(3).is_some_and(|object| object.starts_with("MATERIALIZED VIEW DATA "));
-        let (views, objects) = listed.lines().filter(is_missing).partition::<Vec<_>, _>(is_view);
-        let parallel = format!("--jobs={jobs}");
-        let load = async |entries: Vec<&str>, on_error: &[&str]| {
-            let arguments = [&["--dbname=", "--use-list=/dev/stdin", &parallel, "--no-subscriptions", "--no-tablespaces", "--statistics", DIRECTORY], on_error].concat();
-            session.run("pg_restore", &arguments, Some(entries.join("\n").as_bytes())).await
-        };
-        load(objects, &["--exit-on-error"]).await?;
-        match load(views, &[]).await {
-            Err(PostgresError::Docker(failure)) if matches!(*failure, DockerError::Exited { .. }) => {}
-            refreshed => drop(refreshed?),
-        }
+        self.replica.load(session, jobs).await?;
         let query = concat!("SET search_path = '';\n", include_str!("backup/inventory.sql"));
         let (catalog, relations) = join(session.read::<Inventory>(query.as_bytes()), session.count_rows(jobs, "")).await;
         let (relations, contents) = relations?;

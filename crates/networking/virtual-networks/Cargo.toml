@@ -15,20 +15,9 @@ doctest = false
 bench = false
 
 [[test]]
-name = "contents"
-path = "../../../tests/crates/networking/virtual-networks/contents.rs"
-required-features = ["azure", "digitalocean", "google"]
-
-[[test]]
-name = "host"
-path = "../../../tests/crates/networking/virtual-networks/host/main.rs"
-test = false
-required-features = ["aws"]
-
-[[test]]
-name = "suppliers"
-path = "../../../tests/crates/networking/virtual-networks/suppliers.rs"
-required-features = ["azure", "digitalocean", "google"]
+name = "virtual-networks"
+path = "../../../tests/crates/networking/virtual-networks/main.rs"
+required-features = ["aws", "azure", "digitalocean", "google"]
 
 [features]
 aws = ["dep:aws-sdk-ec2", "zirbana-accounts/aws-compute"]

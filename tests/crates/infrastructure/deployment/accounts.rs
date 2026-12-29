@@ -13,32 +13,41 @@ use zirbana::decoding::read;
 use zirbana::errors::{Site, Subject};
 use zirbana::names::Name;
 use zirbana::project::{Document, Project, Version};
+use zirbana::provider::Store;
 use zirbana::reference::{Address, Segment};
 use zirbana_accounts::digitalocean::{Client, owner_tag};
-use zirbana_accounts::{Owner, Provider, ProviderError, hostinger};
+use zirbana_accounts::{Location, Lookup, Owner, Provider, ProviderError, Supplier, azure, hostinger};
 use zirbana_accounts_tests::{Objects, Outcome, Shelf, connected};
+use zirbana_compute::addresses;
 use zirbana_compute::machines::Removal;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::accounts::credentials::{ROOT_KEY, Secret};
 use zirbana_deployment::accounts::{AccountError, requirements};
-use zirbana_deployment::drift::inventory;
+use zirbana_deployment::definition::target::Apps;
 use zirbana_deployment::host::Run;
-use zirbana_deployment::plan::{Apps, Proposal};
+use zirbana_deployment::plan::Proposal;
+use zirbana_deployment::plan::drift::inventory;
 use zirbana_deployment::retirement::report::{Allocation, Effect, ProviderImpact, Reason, Settlement, Target};
 use zirbana_deployment::retirement::{Retirement, Selection, plan};
-use zirbana_deployment::rotation::{Phase, rotate};
+use zirbana_deployment::rotation::{Phase, Requested, rotate};
 use zirbana_deployment::state::Snapshot;
 use zirbana_placement::services::ServicePlacement;
 use zirbana_placement_tests::{observed, solved};
-use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::Action;
-use zirbana_provisioning::record::{Record, Request};
+use zirbana_provisioning::outputs::Outputs;
+use zirbana_provisioning::record::{self, Record, Request};
 
 use crate::environments::Checkout;
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod costs;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const ORDER: Uuid = uuid!("0f3c9a52-7d18-4c6e-b2a4-91e85d07f6c3");
+
+const HOST_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEFrGTZGIBXlo14kHzAQ8/8DxTdT92uxYu+4pHZ7LpVu";
 
 const SERVER: &str = "9cc10173-e9ea-4176-9dbc-a4cee4c4ff30";
 
@@ -50,7 +59,7 @@ fn project(declared: &Value) -> Outcome<Document> { Ok(Project::from_json(&serde
 
 fn portfolio() -> Value {
     json!({
-        "id": "app:portfolio", "source": { "node": { "path": "./portfolio", "secrets": ["NPM_TOKEN"] } },
+        "id": "app:portfolio", "source": { "node": { "path": "./portfolio", "secrets": { "NPM_TOKEN": { "secret": {} }, "DATABASE_URL": { "secret": { "name": "STAGING_DB" } } } } },
         "settings": { "stripeKey": { "secret": {} } }, "processes": { "web": {} }
     })
 }
@@ -104,7 +113,7 @@ impl Checkout {
         Ok((planned, applied.outcomes.into_iter().map(|outcome| outcome.settlement).collect()))
     }
 
-    async fn holds(&self, address: &Address) -> Outcome<bool> { Ok(self.state().await?.record(address).is_some_and(|record| record.standing.is_some())) }
+    async fn holds(&self, address: &Address) -> Outcome<bool> { Ok(self.state().await?.record(address).is_some_and(|record| record.current.is_some())) }
 }
 
 async fn apply(proposal: Proposal<'_>) -> Result<(), DeploymentError> {
@@ -119,8 +128,8 @@ fn document(mut named: Value) -> Outcome<Document> {
 
 fn standing(at: Timestamp, work: Value, outputs: &[(&str, Value)]) -> Outcome<Record<Address>> {
     let outputs = outputs.iter().try_fold(Outputs::default(), |outputs, (name, value)| outputs.with(*name, value))?;
-    let request = Request { id: ORDER, at, action: Action::Create, work, inputs: Outputs::default(), basis: None, outcome: Some(Ok(outputs)), .. };
-    Ok(Record { standing: Some(request), latest: None, .. })
+    let request = Request { id: ORDER, at, action: Action::Create, work, inputs: Outputs::default(), basis: None, outcome: Some(record::Outcome { at, result: Ok(outputs) }), .. };
+    Ok(Record { current: Some(request), .. })
 }
 
 fn object(id: &str, owner: Option<Uuid>) -> Value { json!({ "identity": { "id": id, "immutable": id }, "owner": owner, "account": "token" }) }
@@ -131,9 +140,8 @@ fn stock_droplet(objects: &mut Objects) { objects.stock("droplets", "droplets/7"
 
 fn retired(capacity: &Value) -> Value { json!([{ "machine": "machine:web", "capacity": capacity, "providerId": "7", "storage": "delete" }]) }
 
-fn record_machine(state: &mut Snapshot, at: Timestamp, object: Value, location: &Value) -> Outcome {
-    let scope = json!({ "credential": null, "location": location });
-    state.records.insert("machine:web".parse()?, standing(at, Value::Null, &[("object", object), ("scope", scope)])?);
+fn record_machine(state: &mut Snapshot, at: Timestamp, object: Value, capacity: &Value) -> Outcome {
+    state.records.insert("machine:web".parse()?, standing(at, json!({ "capacity": capacity }), &[("object", object)])?);
     Ok(())
 }
 
@@ -176,7 +184,7 @@ async fn join(supplier: &Client, held: &BTreeMap<IpNet, [String; 2]>, range: IpN
 #[case::ssh_key_without_agent(shared_access(), requirements::Scope::Access, &["R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", ROOT_KEY], &["machine:web-1"])]
 #[case::application_and_build(shared_access(), requirements::Scope::Deploy(Vec::new()), &[
     "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_ENDPOINT", ROOT_KEY,
-    "TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET", "ZIRBANA_MACHINE_WEB_1_KEY",
+    "TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET", "ZIRBANA_MACHINE_WEB_1_KEY", "NPM_TOKEN", "DATABASE_URL",
 ], &["app:portfolio", "app:portfolio/setting:stripeKey"])]
 #[case::access_before_backup(hosted_storage(), requirements::Scope::Access, &[], &["machine:web", "zone:example.com"])]
 #[case::archive_writer(hosted_storage(), requirements::Scope::Backup, &["CLOUDFLARE_API_TOKEN", "DIGITALOCEAN_ACCESS_TOKEN"], &["environment:production"])]
@@ -195,12 +203,14 @@ fn an_empty_environment_needs_only_shared_state_and_the_mesh_on_deploy() -> Outc
     let document = project(&shared_access())?;
     let staging = document.environment(&"staging".parse()?).ok_or("no staging environment")?;
     let state = Secret::from(document.state.as_ref().ok_or("no state store")?);
-    let mesh = Secret::from(document.network.as_ref().ok_or("no mesh")?);
     let root = Secret::Named(ROOT_KEY.parse()?);
     let required = |scope| requirements::required(&document, staging, scope);
     let access = BTreeSet::from([(state, Subject::Backend), (root, Subject::Backend)]);
     assert_eq!(required(requirements::Scope::Access), access);
-    assert_eq!(required(requirements::Scope::Deploy(Vec::new())), access.into_iter().chain([(mesh, Subject::Backend)]).collect::<BTreeSet<_>>());
+    let deployed = required(requirements::Scope::Deploy(Vec::new()));
+    let added = deployed.difference(&access).flat_map(|(secret, _)| secret.variables()).collect::<BTreeSet<_>>();
+    assert_eq!(added, BTreeSet::from(["TAILSCALE_API_KEY", "TAILSCALE_OAUTH_CLIENT_ID", "TAILSCALE_OAUTH_CLIENT_SECRET"].map(Into::into)));
+    assert!(deployed.is_superset(&access), "{deployed:?}");
     Ok(())
 }
 
@@ -242,6 +252,24 @@ fn only_direct_exporters_need_the_collectors_header(#[case] collection: Value, #
     Ok(())
 }
 
+#[rstest]
+#[case::nothing_set(json!({ "aws.s3": { "bucket": "state" } }), &[], true)]
+#[case::nothing_set_under_a_prefix(json!({ "aws.s3": { "bucket": "state", "credential": "TEAM" } }), &[], false)]
+#[case::half_a_key(json!({ "aws.s3": { "bucket": "state" } }), &["AWS_ACCESS_KEY_ID"], false)]
+#[case::client_id_alone(json!({ "azure.blob": { "account": "shop", "container": "state" } }), &["AZURE_CLIENT_ID"], true)]
+#[case::client_id_beside_half_a_github_login(json!({ "azure.blob": { "account": "shop", "container": "state" } }), &["AZURE_CLIENT_ID", "AZURE_GITHUB_TENANT_ID"], false)]
+#[case::workload_identity_with_a_tenant_of_no_prefix(
+    json!({ "azure.blob": { "account": "shop", "container": "state", "credential": "TEAM" } }),
+    &["TEAM_AZURE_CLIENT_ID", "TEAM_AZURE_FEDERATED_TOKEN_FILE", "AZURE_TENANT_ID"],
+    false
+)]
+fn an_incomplete_login_never_falls_back_to_that_of_the_computer(#[case] store: Value, #[case] supplied: &[&str], #[case] signs_in: bool) -> Outcome {
+    let store: Store = serde_path_to_error::deserialize(store)?;
+    let opened = requirements::unheld([(Secret::from(&store), Subject::Backend)], |name| supplied.contains(&name), true);
+    assert_eq!(opened.is_ok(), signs_in, "{opened:?}");
+    Ok(())
+}
+
 // --- [CONNECTIONS]
 
 #[test]
@@ -278,7 +306,7 @@ fn planning_a_worker_leaves_another_apps_adopted_zone_unread() -> Outcome {
 #[tokio::test]
 async fn a_daemon_cannot_use_the_fixed_port_of_an_implicitly_routed_process() -> Outcome {
     let daemon = "daemon:sync".parse::<Address>()?;
-    let url = json!({ "connectionField": { "app": "app:client", "key": "api", "field": "url" } });
+    let url = json!({ "output": { "from": "app:web/process:web", "field": "url" } });
     let document = json!({
         "schema": Version::VERSION, "backend": "tools",
         "apps": [
@@ -296,7 +324,7 @@ async fn a_daemon_cannot_use_the_fixed_port_of_an_implicitly_routed_process() ->
     let trial = Checkout::of(project(&document)?)?;
     let proposal = trial.plan().await?;
     let failures = &proposal.report().inventory().ok_or("no inventory for production")?.failures;
-    let site = Site::from(daemon.clone()).keys(&["env", "URL"]);
+    let site = Site::from(daemon.clone()).keys(&["env", "URL", "join", "parts"]).index(0);
     let refusal = failures.iter().find_map(|failure| {
         let DeploymentError::Refused { refusals, .. } = failure else { return None };
         refusals.iter().find(|refusal| refusal.at == site)
@@ -305,6 +333,33 @@ async fn a_daemon_cannot_use_the_fixed_port_of_an_implicitly_routed_process() ->
     let drift = proposal.report().drift.as_ref().ok_or("no drift report for production")?;
     let addresses = drift.unread.iter().filter(|entry| entry.reason == refusal.reason.as_ref()).map(|entry| entry.address.as_ref());
     assert_eq!(addresses.collect::<Vec<_>>(), [Some(&daemon)], "{site}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_plan_refuses_the_public_url_of_a_program_without_a_public_route_in_a_build() -> Outcome {
+    let url = |process: &str| json!({ "output": { "from": format!("app:api/process:{process}"), "field": "publicUrl" } });
+    let document = json!({
+        "schema": Version::VERSION, "backend": "tools",
+        "apps": [
+            { "id": "app:api", "source": { "node": { "path": "api" } }, "processes": { "web": { "port": 8080 }, "admin": { "port": 8081 } } },
+            { "id": "app:site", "source": { "node": { "path": "site", "env": { "PUBLIC_API": url("web"), "ADMIN": url("admin") }, "secrets": { "NPM_TOKEN": { "secret": {} } } } } }
+        ],
+        "environments": [{
+            "id": "environment:production",
+            "machines": [{ "id": "machine:web", "capacity": { "ssh": { "host": "127.0.0.1", "port": 1 } } }],
+            "zone": { "externalZone": { "id": "zone:example.com" } },
+            "ingress": { "machine": "machine:web" },
+            "routes": [{ "target": "app:api/process:web" }, { "target": "app:api/process:admin", "subdomain": "admin", "visibility": "private" }]
+        }]
+    });
+    let trial = Checkout::of(project(&document)?)?;
+    let proposal = trial.plan().await?;
+    let failures = &proposal.report().inventory().ok_or("no inventory for production")?.failures;
+    let refusals = failures.iter().filter_map(|failure| if let DeploymentError::Refused { refusals, .. } = failure { Some(refusals.iter()) } else { None }).flatten();
+    let site = "app:site".parse::<Address>()?;
+    let sites = refusals.map(|refusal| &refusal.at).filter(|at| at.subject == Subject::Declared(site.clone()) && !at.field.0.is_empty()).unique().collect::<Vec<_>>();
+    assert_eq!(sites, [&Site::from(site.clone()).keys(&["source", "node", "env", "ADMIN"])], "{failures:?}");
     Ok(())
 }
 
@@ -339,7 +394,7 @@ fn inventory_follows_a_changed_reference_to_a_borrowed_machine() -> Outcome {
 fn a_machine_of_another_account_is_never_taken_for_a_removed_one() -> Outcome {
     connected(Shelf::digitalocean(stock_droplet), |_, runtime| {
         let machine = "machine:web".parse::<Address>()?;
-        let recorded = |state: &mut Snapshot, at| record_machine(state, at, object("7", Some(ORDER)), &json!({ "digitalocean": { "region": "fra1" } }));
+        let recorded = |state: &mut Snapshot, at| record_machine(state, at, object("7", Some(ORDER)), &droplet());
         let trial = runtime.block_on(Checkout::recorded(json!({ "retireMachines": retired(&droplet()) }), recorded))?;
         let left = temp_env::with_var("DIGITALOCEAN_TOKEN", Some("another"), || runtime.block_on(trial.destroy(&[])))?;
         let stands = runtime.block_on(trial.holds(&machine))?;
@@ -351,19 +406,21 @@ fn a_machine_of_another_account_is_never_taken_for_a_removed_one() -> Outcome {
 }
 
 #[rstest]
-#[case::machine("droplets", "machine:web", json!({ "capacity": droplet() }), json!({ "retireMachines": retired(&droplet()) }), &[])]
-#[case::database("databases", "instance:main/runtime", ordered(), json!({}), &["instance:main/runtime"])]
-fn a_removal_deletes_what_a_failed_order_left(#[case] kind: &str, #[case] address: &str, #[case] work: Value, #[case] environment: Value, #[case] named: &[&str]) -> Outcome {
+#[case::machine(("droplets", "7"), "machine:web", json!({ "capacity": droplet() }), json!({ "retireMachines": retired(&droplet()) }), &[])]
+#[case::database(("databases", "7"), "instance:main/runtime", ordered(), json!({}), &["instance:main/runtime"])]
+#[case::zone(("domains", "example.com"), "zone:example.com", json!({ "digitalocean.zone": { "id": "zone:example.com" } }), json!({}), &[])]
+fn a_removal_deletes_what_a_failed_order_left(#[case] (kind, id): (&str, &str), #[case] address: &str, #[case] work: Value, #[case] environment: Value, #[case] named: &[&str]) -> Outcome {
     let shelf = Shelf::digitalocean(|objects| {
         stock_droplet(objects);
         objects.stock("databases", "databases/7", &json!({ "id": "7", "engine": "pg", "version": "18", "status": "online", "region": "fra1", "tags": [owner_tag(ORDER)] }));
+        objects.stock("domains", "domains/example.com", &json!({ "name": "example.com" }));
     });
     connected(shelf, |_, runtime| {
         let target = address.parse::<Address>()?;
         let recorded = |state: &mut Snapshot, at| {
-            let receipt = json!({ "call": 1, "sent": at, "account": "token", "submission": null, "object": object("7", Some(ORDER)) });
-            let failed = |order| Request { outcome: Some(Err("no capacity".to_owned())), receipt: Some(receipt), ..order };
-            state.records.insert(target.clone(), Record { standing: standing(at, work, &[])?.standing.map(failed), latest: None, .. });
+            let receipt = json!({ "call": 1, "sent": at, "account": "token", "submission": null, "object": object(id, Some(ORDER)) });
+            let failed = |order| Request { outcome: Some(record::Outcome { at, result: Err("no capacity".to_owned()) }), receipt: Some(receipt.clone()), ..order };
+            state.records.insert(target.clone(), standing(at, work, &[])?.map(failed));
             Ok(())
         };
         let trial = runtime.block_on(Checkout::recorded(environment, recorded))?;
@@ -384,7 +441,7 @@ fn a_retired_prepaid_server_loses_its_renewal_and_runs_on() -> Outcome {
         let vps = json!({ "hostinger.vps": { "plan": "KVM 2", "dataCenter": 521 } });
         let machine = "machine:web".parse::<Address>()?;
         let unnamed = json!({ "identity": { "id": "7", "immutable": "7" }, "owner": ORDER, "account": null });
-        let recorded = |state: &mut Snapshot, at| record_machine(state, at, unnamed, &json!({ "hostinger": { "dataCenter": 521 } }));
+        let recorded = |state: &mut Snapshot, at| record_machine(state, at, unnamed, &vps);
         let trial = runtime.block_on(Checkout::recorded(json!({ "retireMachines": retired(&vps) }), recorded))?;
         let (plan, settled) = temp_env::with_var("HOSTINGER_API_TOKEN", Some("token"), || runtime.block_on(trial.reviewed(&[])))?;
         assert_matches!(
@@ -398,6 +455,104 @@ fn a_retired_prepaid_server_loses_its_renewal_and_runs_on() -> Outcome {
         assert_eq!((renewals, servers.len(), runtime.block_on(trial.holds(&machine))?), (vec![Some(false)], 1, false));
         Ok(())
     })
+}
+
+#[test]
+fn an_address_moves_to_another_interface_of_a_server_before_its_first_login() -> Outcome {
+    const GROUP: &str = "/subscriptions/prod/resourceGroups/shop/providers";
+    const MACHINE: &str = "Microsoft.Compute/virtualMachines/web";
+    const CARD: &str = "Microsoft.Network/networkInterfaces/web";
+    const FRONT: &str = "Microsoft.Network/publicIPAddresses/front";
+    let shelf = Shelf::azure(|objects| {
+        let configuration = |name: &str, held: Value| {
+            let properties = json!({ "primary": name == "main", "privateIPAddressVersion": "IPv4", "publicIPAddress": held });
+            json!({ "id": format!("{GROUP}/{CARD}/ipConfigurations/{name}"), "properties": properties })
+        };
+        let configurations = [configuration("main", json!({ "id": format!("{GROUP}/{FRONT}") })), configuration("second", Value::Null)];
+        for (kind, part, properties) in [
+            ("virtualMachines", MACHINE, json!({ "vmId": "web", "networkProfile": { "networkInterfaces": [{ "id": format!("{GROUP}/{CARD}") }] } })),
+            ("networkInterfaces", CARD, json!({ "virtualMachine": { "id": format!("{GROUP}/{MACHINE}") }, "ipConfigurations": configurations })),
+            ("publicIPAddresses", FRONT, json!({ "resourceGuid": "front", "ipAddress": "203.0.113.7" })),
+        ] {
+            let id = format!("{GROUP}/{part}");
+            let resource = json!({ "id": id, "name": part, "location": "westus", "etag": "1", "tags": { "owning-request": ORDER }, "properties": properties });
+            objects.stock(kind, &id.trim_start_matches('/').to_ascii_lowercase(), &resource);
+        }
+    });
+    connected(shelf, |_, runtime| {
+        let object = |part: &str, immutable: &str| json!({ "identity": { "id": format!("{GROUP}/{part}"), "immutable": immutable }, "owner": ORDER });
+        let [main, second] = ["main", "second"].map(|name| format!("{GROUP}/{CARD}/ipConfigurations/{name}"));
+        let server = object(MACHINE, "web");
+        let launch = json!({ "image": { "id": "debian-13" }, "networkInterface": format!("{GROUP}/{CARD}") });
+        let size = json!({ "azure.virtualMachine": { "subscription": "prod", "region": "westus", "size": "Standard_DS3_v2", "resourceGroup": "shop", "launch": launch } });
+        let web = json!({ "id": "machine:web", "capacity": size, "connection": { "user": "deploy", "identity": { "sshAgent": {} } } });
+        let declared = json!({ "machines": [web], "addresses": [{ "id": "address:front", "on": "machine:web", "interface": second }] });
+        let recorded = |state: &mut Snapshot, at| {
+            let attachment = json!({ "machine": "machine:web", "object": server, "interface": main });
+            state.records.insert("machine:web".parse()?, standing(at, Value::Null, &[("object", server.clone())])?);
+            state.records.insert("address:front".parse()?, standing(at, Value::Null, &[("object", object(FRONT, "front"))])?);
+            state.records.insert("address:front/attachment".parse()?, standing(at, json!("machine:web"), &[("attachment", attachment)])?);
+            Ok(())
+        };
+        let trial = runtime.block_on(Checkout::recorded(declared, recorded))?;
+        let applying = async { apply(trial.plan().await?).await };
+        let login = [("AZURE_ACCESS_TOKEN", Some("token")), ("AZURE_AUTHORITY_HOST", Some("login.microsoftonline.com")), ("SSH_AUTH_SOCK", None)];
+        let applied = temp_env::with_vars(login, || runtime.block_on(applying));
+        let client = azure::Client::connect(azure::Credential::AccessToken("token"), Some("login.microsoftonline.com"))?;
+        let subscription = azure::Subscription { client, id: "prod".to_owned(), group: Some("shop".to_owned()), location: Location { region: Some("westus".to_owned()), zone: None } };
+        let supplier: &dyn Supplier<addresses::Address> = &subscription;
+        let front = runtime.block_on(supplier.read(Lookup::Id("front")))?.ok_or("the address is gone")?;
+        let interfaces = front.observed.assigned.into_iter().filter_map(|held| held.interface).collect::<Vec<_>>();
+        assert_eq!(interfaces, [second], "no login has reached the server yet, and its address waits for none: {applied:?}");
+        Ok(())
+    })
+}
+
+#[rstest]
+#[case::at_the_same_address(json!({ "ssh": { "host": "::ffff:203.0.113.7" } }), json!({}), true)]
+#[case::with_the_same_host_key(json!({ "ssh": { "host": "web.example.com" } }), json!({ "host": { "hostKey": HOST_KEY } }), true)]
+#[case::under_another_user(json!({ "ssh": { "host": "203.0.113.7", "user": "deploy" } }), json!({}), false)]
+#[case::behind_another_port(json!({ "ssh": { "host": "203.0.113.7", "port": 2222 } }), json!({}), false)]
+#[tokio::test]
+async fn a_login_that_another_environment_uses_is_never_rotated(#[case] capacity: Value, #[case] connection: Value, #[case] is_shared: bool) -> Outcome {
+    let (web, name) = ("machine:web".parse::<Address>()?, "web".parse()?);
+    let trial = Checkout::of(project(&json!({
+        "schema": Version::VERSION, "backend": "tools",
+        "environments": [
+            { "id": "environment:production", "machines": [{ "id": web, "capacity": { "ssh": { "host": "203.0.113.7" } } }] },
+            { "id": "environment:staging", "machines": [{ "id": "machine:api", "capacity": capacity, "connection": connection }] }
+        ]
+    }))?)?;
+    trial.update(|state| state.hosts.insert(name, HOST_KEY.to_owned())).await?;
+    let rotated =
+        Box::pin(rotate(&Run::new("rotate", trial.host.started), &trial.document, &trial.host, &trial.environment, Requested { addresses: BTreeSet::from([web.clone()]), ..Requested::default() }))
+            .await;
+    let unsupported = rotated.map(|(receipt, _)| receipt.unsupported.into_keys().collect::<BTreeSet<_>>());
+    assert_eq!(unsupported.ok(), is_shared.then(|| BTreeSet::from([web])), "without a key, a login of its own fails at the first connection");
+    Ok(())
+}
+
+#[rstest]
+#[case::selected_by_its_address("app:web/database:db")]
+#[case::selected_by_its_app("app:web")]
+#[tokio::test]
+async fn a_login_of_a_server_that_another_team_runs_is_left_to_that_team(#[case] selected: Address) -> Outcome {
+    let endpoint = json!({ "fields": { "url": "postgresql://web:indigo@billing.invalid:5432/web" }, "owner": "billing" });
+    let trial = Checkout::of(project(&json!({
+        "schema": Version::VERSION, "backend": "tools",
+        "apps": [{ "id": "app:web", "source": { "node": { "path": "web" } }, "processes": { "web": {} }, "resources": { "db": { "postgres": {} } } }],
+        "environments": [{
+            "id": "environment:production",
+            "machines": [{ "id": "machine:web", "capacity": { "ssh": { "host": "203.0.113.7" } } }],
+            "overrides": [{ "app": "app:web", "resources": { "db": { "endpoint": endpoint } } }]
+        }]
+    }))?)?;
+    let run = Run::new("rotate", trial.host.started);
+    let (receipt, failure) = Box::pin(rotate(&run, &trial.document, &trial.host, &trial.environment, Requested { addresses: BTreeSet::from([selected]), ..Requested::default() })).await?;
+    failure.map_or(Ok(()), Err)?;
+    let unsupported = receipt.unsupported.into_keys().collect::<BTreeSet<_>>();
+    assert_eq!((receipt.phase, receipt.addresses, unsupported), (Phase::Complete, BTreeSet::new(), BTreeSet::from(["app:web/database:db".parse()?])));
+    Ok(())
 }
 
 // --- [NETWORKS]
@@ -450,7 +605,7 @@ fn a_subnet_outlasts_a_removal_while_somebody_else_is_in_it(
 
             let networks = (!beside.is_empty()).then(|| office(beside)).into_iter().collect::<Vec<_>>();
             trial.document = document(json!({ "networks": networks, "retireMachines": retired(&droplet()) }))?;
-            trial.update(|state| record_machine(state, trial.host.started, object("7", Some(ORDER)), &json!({ "digitalocean": { "region": "fra1" } }))).await??;
+            trial.update(|state| record_machine(state, trial.host.started, object("7", Some(ORDER)), &droplet())).await??;
             let settled = trial.destroy(&[]).await?;
             let unnamed = settled.iter().any(|settlement| matches!(settlement, Settlement::Kept(Reason::Unnamed(_))));
             assert_eq!((subnets(&supplier).await?.contains_key(&leaving), unnamed), (occupied, occupied), "{settled:?}");
@@ -505,6 +660,117 @@ fn a_new_subnet_takes_the_range_of_a_former_one_and_no_other_former_one_leaves(#
     })
 }
 
+#[tokio::test]
+async fn the_plan_names_the_public_subnet_before_an_aws_login() -> Outcome {
+    let network = json!({
+        "id": "network:office", "blocks": ["10.30.0.0/16"], "provider": { "aws.vpc": { "region": "eu-west-1", "credential": "UNSET" } },
+        "subnets": [
+            { "cidr": "10.30.1.0/24", "location": "eu-west-1a" },
+            { "cidr": "10.30.2.0/24", "location": "eu-west-1a", "nat": { "uplink": "10.30.1.0/24" } }
+        ]
+    });
+    let trial = Checkout::of(document(json!({ "networks": [network] }))?)?;
+    let proposal = trial.plan().await?;
+    let printed = proposal.report().to_string();
+    assert!(printed.contains("internet gateway") && printed.contains("10.30.1.0/24 routes 0.0.0.0/0 through"), "{printed}");
+    assert!(printed.contains("new machines in 10.30.1.0/24 get public IPv4 addresses"), "{printed}");
+    assert!(!printed.contains("new machines in 10.30.2.0/24 get public IPv4 addresses"), "{printed}");
+    Ok(())
+}
+
+#[test]
+fn digitalocean_peering_does_not_order_routes_between_populated_subnets() -> Outcome {
+    connected(
+        Shelf::digitalocean(|objects| {
+            for id in [7, 8] {
+                objects.stock("droplets", &format!("droplets/{id}"), &json!({ "id": id, "region": { "slug": "fra1" } }));
+            }
+        }),
+        |_, runtime| {
+            let machine = |name, id| json!({ "id": name, "existing": id, "capacity": droplet(), "connection": { "identity": { "sshAgent": {} } } });
+            let network = |id: &str, block: &str, subnet: &str, host: &str, peers: &[&str]| {
+                json!({
+                    "id": id, "blocks": [block], "provider": { "digitalocean.vpc": { "region": "fra1" } },
+                    "operators": ["198.51.100.0/24"], "subnets": [{ "cidr": subnet, "machines": [host] }], "peers": peers
+                })
+            };
+            let local = network("network:office", "10.30.0.0/16", "10.30.1.0/24", "machine:web", &["network:depot"]);
+            let remote = network("network:depot", "10.40.0.0/16", "10.40.1.0/24", "machine:data", &[]);
+            let trial = Checkout::of(document(json!({ "networks": [local, remote], "machines": [machine("machine:web","7"), machine("machine:data","8")] }))?)?;
+            let proposal = temp_env::with_var("DIGITALOCEAN_TOKEN", Some("token"), || runtime.block_on(trial.plan()))?;
+            let changes = proposal.report().changes.as_ref().ok_or("the plan holds no changes")?;
+            let table = "network:office".parse::<Address>()?.child(Segment::Subnet("10.30.1.0/24".parse()?)).child(Segment::RouteTable);
+            let destinations = changes.iter().find(|change| change.address == table).map(|change| &change.work);
+            assert_eq!(destinations, Some(&json!([])), "DigitalOcean supplies the routes to the peer");
+            Ok(())
+        },
+    )
+}
+
+fn warns_about_connections(proposal: &Proposal<'_>, address: &Address) -> Outcome {
+    let plan = proposal.report();
+    let changes = plan.changes.as_ref().ok_or_else(|| format!("the plan holds no changes: {plan}"))?;
+    let change = changes.iter().find(|change| change.address == *address).ok_or_else(|| format!("the plan omitted {address}: {plan}"))?;
+    assert_eq!(change.interruption, zirbana_provisioning::graph::Interruption::Connections, "{plan}");
+    let printed = change.to_string();
+    assert!(printed.contains("interruption: connections") && plan.to_string().contains(&printed), "{plan}");
+    Ok(())
+}
+
+#[test]
+fn a_gateway_resize_warns_that_connections_can_break() -> Outcome {
+    let shelf = Shelf::digitalocean(|objects| {
+        ["vpcs", "subnets", "vpc_nat_gateways"].into_iter().for_each(|kind| objects.publish(kind, &json!({ "region": "fra1" })));
+    });
+    connected(shelf, |_, runtime| {
+        let work = async {
+            let sized = |size: u64| {
+                let network = json!({
+                    "id": "network:office", "blocks": ["10.30.0.0/16"], "provider": { "digitalocean.vpc": { "region": "fra1" } },
+                    "subnets": [{ "cidr": "10.30.1.0/24", "nat": { "size": size } }]
+                });
+                document(json!({ "networks": [network] }))
+            };
+            let mut trial = Checkout::of(sized(1)?)?;
+            apply(trial.plan().await?).await?;
+            trial.document = sized(2)?;
+            let proposal = trial.plan().await?;
+            let gateway = "network:office".parse::<Address>()?.child(Segment::Subnet("10.30.1.0/24".parse()?)).child(Segment::Gateway);
+            warns_about_connections(&proposal, &gateway)
+        };
+        temp_env::with_var("DIGITALOCEAN_TOKEN", Some("token"), || runtime.block_on(Box::pin(work)))
+    })
+}
+
+#[test]
+fn changing_the_firewall_of_an_occupied_subnet_warns_that_connections_can_break() -> Outcome {
+    let shelf = Shelf::digitalocean(|objects| {
+        objects.publish("subnets", &json!({ "region": "fra1" }));
+        objects.stock("droplets", "droplets/7", &json!({ "id": 7, "status": "active", "region": { "slug": "fra1" } }));
+    });
+    connected(shelf, |_, runtime| {
+        let work = async {
+            let cidr = "10.30.1.0/24";
+            let mut trial = Checkout::of(document(json!({ "networks": [office(&[cidr])] }))?)?;
+            apply(trial.plan().await?).await?;
+            let supplier = Client::connect("token")?;
+            join(&supplier, &subnets(&supplier).await?, cidr.parse()?, &["droplet:7"]).await?;
+            let machine = json!({
+                "id": "machine:web", "connection": { "user": "deploy", "identity": { "sshAgent": {} } },
+                "capacity": { "digitalocean.droplet": { "size": "s-1vcpu-1gb", "region": "fra1", "launch": { "image": "ubuntu-24-04-x64" } } }
+            });
+            let network = json!({
+                "id": "network:office", "blocks": ["10.30.0.0/16"], "provider": { "digitalocean.vpc": { "region": "fra1" } },
+                "operators": ["198.51.100.0/24"], "subnets": [{ "cidr": cidr, "machines": ["machine:web"] }]
+            });
+            trial.document = document(json!({ "networks": [network], "machines": [machine] }))?;
+            let firewall = "network:office".parse::<Address>()?.child(Segment::Ingress);
+            warns_about_connections(&trial.plan().await?, &firewall)
+        };
+        temp_env::with_var("DIGITALOCEAN_TOKEN", Some("token"), || runtime.block_on(Box::pin(work)))
+    })
+}
+
 #[rstest]
 #[case::to_a_subnet_that_left("10.30.2.0/24", true)]
 #[case::to_a_subnet_that_routes_otherwise_now("10.30.1.0/24", false)]
@@ -518,7 +784,7 @@ fn a_machine_forwards_while_a_recorded_route_table_outside_the_definition_leads_
         let table = "network:office".parse::<Address>()?.child(Segment::Subnet(routed.parse()?)).child(Segment::RouteTable);
         let recorded = |state: &mut Snapshot, at| {
             let leading = |request| Request { dependencies: BTreeSet::from([forwarding.clone()]), ..request };
-            state.records.insert(table, Record { standing: standing(at, json!(["0.0.0.0/0"]), &[])?.standing.map(leading), latest: None, .. });
+            state.records.insert(table, standing(at, json!(["0.0.0.0/0"]), &[])?.map(leading));
             state.records.insert(forwarding.clone(), standing(at, Value::Null, &[])?);
             Ok(())
         };
@@ -544,11 +810,40 @@ async fn provider_administrator_requires_issuer_rotation() -> Outcome {
     })
     .await?;
     let run = Run::new("rotate", trial.host.started);
-    let (receipt, failure) = Box::pin(rotate(&run, &trial.document, &trial.host, &trial.environment, BTreeSet::from([administrator.clone()]), None)).await?;
+    let (receipt, failure) = Box::pin(rotate(&run, &trial.document, &trial.host, &trial.environment, Requested { addresses: BTreeSet::from([administrator.clone()]), ..Requested::default() })).await?;
     failure.map_or(Ok(()), Err)?;
     let unsupported = receipt.unsupported.into_keys().collect::<BTreeSet<_>>();
     assert_eq!((receipt.phase, receipt.addresses, unsupported), (Phase::Complete, BTreeSet::new(), BTreeSet::from([administrator])));
     Ok(())
+}
+
+#[test]
+fn a_server_stays_while_a_restore_from_it_is_unfinished() -> Outcome {
+    let shelf = Shelf::digitalocean(|objects| {
+        let server = json!({ "id": SERVER, "engine": "pg", "version": "18", "status": "online", "region": "fra1", "tags": [owner_tag(ORDER)] });
+        objects.stock("databases", &format!("databases/{SERVER}"), &server);
+    });
+    connected(shelf, |_, runtime| {
+        let (server, restore) = ("instance:main/runtime".parse::<Address>()?, "instance:main/backup".parse::<Address>()?);
+        let recorded = |state: &mut Snapshot, at| {
+            let source = object(SERVER, Some(ORDER));
+            let capacity = json!({ "size": "db-s-1vcpu-1gb", "nodes": 1, "storageBytes": null });
+            let order = json!({
+                "offering": ordered().get("provider"), "source": source, "point": { "time": "2026-12-24T14:05:00Z" }, "region": "fra1",
+                "capacity": capacity, "network": null, "sources": null
+            });
+            state.records.insert(server.clone(), standing(at, ordered(), &[("object", source)])?);
+            state.records.entry(restore.clone()).or_default().intend(&restore, Action::Create, order, Value::Null, None)?;
+            Ok(())
+        };
+        let trial = runtime.block_on(Checkout::recorded(json!({}), recorded))?;
+        let refused = temp_env::with_var("DIGITALOCEAN_TOKEN", Some("token"), || runtime.block_on(trial.destroy(&["instance:main/runtime"])));
+        let left = runtime.block_on(Client::connect("token")?.list::<Value>(["databases"], []))?;
+        assert_eq!((left.len(), runtime.block_on(trial.holds(&server))?), (1, true));
+        let refusal = refused.err().and_then(|error| error.downcast::<DeploymentError>().ok());
+        assert_matches!(refusal.as_deref(), Some(DeploymentError::Destination { name, .. }) if name == "instance:main/runtime");
+        Ok(())
+    })
 }
 
 #[rstest]

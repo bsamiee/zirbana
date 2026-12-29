@@ -2,7 +2,10 @@
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-#[cfg(feature = "transfers")]
 mod archives;
+mod emptying;
+mod holders;
+mod host;
+mod keys;
 mod multipart_uploads;
 mod reconciliation;

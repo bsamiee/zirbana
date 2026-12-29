@@ -1,8 +1,8 @@
-use core::{net::SocketAddr, num::NonZero};
+use core::{net::SocketAddr, num::NonZero, time::Duration};
 use std::io::{self, ErrorKind};
 use std::{path::PathBuf, sync::Arc};
 
-use russh::{ChannelOpenFailure, Disconnect, client::RemoteDisconnectInfo, keys::ssh_key::Fingerprint};
+use russh::{ChannelOpenFailure, client::RemoteDisconnectInfo, keys::ssh_key::Fingerprint};
 use zirbana_terminal::TerminalError;
 use zirbana_terminal::process::{CommandError, is_closed};
 
@@ -25,30 +25,30 @@ pub enum NoExitStatus {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SshError {
-    #[error("`{host}` presented host key {presented}, which its host key policy does not accept")]
-    HostKey { host: String, presented: Box<Fingerprint>, source: Option<Box<russh::keys::ssh_key::Error>> },
+    #[error("could not open an SSH connection to `{host}` port {port}")]
+    Unreached { host: String, port: NonZero<u16>, source: io::Error },
+    #[error("the SSH handshake with `{host}` failed")]
+    Handshake { host: String, source: Box<russh::Error> },
+    #[error("`{host}` presented host key {presented}, which is not trusted{}", revoked.as_ref().map_or_else(String::new, |key| format!(" ({key} is revoked)")))]
+    HostKey { host: String, presented: Box<Fingerprint>, revoked: Option<Box<Fingerprint>>, source: Option<Box<russh::keys::ssh_key::Error>> },
     #[error("`{host}` refused login as `{user}`")]
-    Login {
-        host: String,
-        user: String,
-        partial: bool,
-        #[source]
-        source: Option<Arc<Self>>,
-    },
+    Login { host: String, user: String, partial: bool },
+    #[error("no attempt to sign in was answered within {limit:?}")]
+    LoginTimeout { limit: Duration },
     #[error("the SSH agent could not sign in to `{host}` as `{user}`")]
     Agent { host: String, user: String, source: Box<russh::AgentAuthError> },
-    #[error("could not reach SSH on `{host}` port {port}")]
-    Unreached { host: String, port: NonZero<u16>, source: io::Error },
-    #[error("could not decode the private SSH key")]
-    PrivateKey { source: Box<russh::keys::Error> },
     #[error("SSH on `{host}` uses a caller-provided transport and needs a new stream")]
     CallerStream { host: String },
-    #[error("`{host}` refused the SSH forward at {address}")]
-    Forward { host: String, address: Target },
-    #[error("`{host}` opened no SSH channel to {address}: {}", reason.description())]
-    ChannelOpen { host: String, address: Target, reason: ChannelOpenFailure },
-    #[error("could not listen locally at {address} for SSH on `{host}`")]
-    Listen { host: String, address: SocketAddr, source: io::Error },
+    #[error("the SSH connection to `{host}` ended")]
+    Disconnected { host: String, source: Arc<Self> },
+    #[error("the SSH peer disconnected ({:?}): {}", .0.reason_code, .0.message)]
+    PeerDisconnect(RemoteDisconnectInfo),
+    #[error(transparent)]
+    Ssh(Box<russh::Error>),
+    #[error("SSH cannot send `{}`", found.escape_debug())]
+    Argument { found: String },
+    #[error("`{host}` opened no SSH session: {}", reason.description())]
+    Session { host: String, reason: ChannelOpenFailure },
     #[error("a command on `{host}` failed")]
     Command { host: String, source: CommandError },
     #[error("`{command}` on `{host}` {reason}{}{stderr}", if stderr.is_empty() { "" } else { ": " })]
@@ -58,32 +58,40 @@ pub enum SshError {
         reason: NoExitStatus,
         stderr: String,
         #[source]
-        source: Option<Arc<Self>>,
+        source: Option<Box<Self>>,
     },
-    #[error("SSH cannot send `{}`", found.escape_debug())]
-    Argument { found: String },
+    #[error("terminal I/O with SSH on `{host}` failed")]
+    ShellIo { host: String, source: TerminalError },
+    #[error("`{host}` opened no SSH channel to {address}: {}", reason.description())]
+    ChannelOpen { host: String, address: Target, reason: ChannelOpenFailure },
+    #[error("could not listen locally at {address} for SSH on `{host}`")]
+    Listen { host: String, address: SocketAddr, source: io::Error },
+    #[error("`{host}` refused the SSH forward at {address}")]
+    Forward { host: String, address: Target },
+    #[error("no SSH algorithm of its kind is named `{name}`")]
+    Algorithm { name: String },
+    #[error("the SSH agent did not list its identities")]
+    AgentIdentities { source: Box<russh::keys::Error> },
+    #[error("the SSH agent holds {matching} identities that match, where a login takes one")]
+    AgentIdentity { matching: usize },
+    #[error("could not decode the private SSH key")]
+    PrivateKey { source: Box<russh::keys::Error> },
+    #[error("`{text}` is no SSH public key")]
+    PublicKey { text: String, source: Box<russh::keys::ssh_key::Error> },
+    #[error("could not decode the SSH certificate")]
+    Certificate { source: Box<russh::keys::ssh_key::Error> },
     #[error("could not read known hosts from `{}`", path.display())]
     KnownHosts { path: PathBuf, source: io::Error },
     #[error("line {line} of `{}` can speak of this host and cannot be read. Correct or remove it", path.display())]
     KnownHostsLine { path: PathBuf, line: usize, source: Box<russh::keys::ssh_key::Error> },
-    #[error("terminal I/O with SSH on `{host}` failed")]
-    ShellIo { host: String, source: TerminalError },
-    #[error("SSH on `{host}` could not {operation}")]
-    Transport { host: String, operation: &'static str, source: Box<russh::Error> },
-    #[error("SSH on `{host}` ended while trying to {operation}")]
-    Disconnected { host: String, operation: &'static str, source: Arc<Self> },
-    #[error("the SSH peer disconnected ({:?}): {}", .0.reason_code, .0.message)]
-    PeerDisconnect(RemoteDisconnectInfo),
-    #[error(transparent)]
-    Ssh(Box<russh::Error>),
 }
 
 impl From<russh::Error> for SshError {
-    fn from(value: russh::Error) -> Self { Self::Ssh(Box::new(value)) }
+    fn from(error: russh::Error) -> Self { Self::Ssh(Box::new(error)) }
 }
 
 impl From<io::Error> for SshError {
-    fn from(value: io::Error) -> Self { russh::Error::from(value).into() }
+    fn from(error: io::Error) -> Self { error.downcast().unwrap_or_else(|error| russh::Error::from(error).into()) }
 }
 
 impl SshError {
@@ -91,36 +99,28 @@ impl SshError {
     pub fn is_transport_loss(&self) -> bool {
         match self {
             Self::Disconnected { .. } | Self::NoExitStatus { source: Some(_), .. } => true,
-            Self::PeerDisconnect(info) => matches!(info.reason_code, Disconnect::ConnectionLost | Disconnect::ByApplication | Disconnect::TooManyConnections),
-            Self::Transport { source, .. } | Self::Ssh(source) => transport_loss(source),
+            Self::Handshake { source, .. } | Self::Ssh(source) => is_broken(source),
             _ => false,
         }
     }
 
     #[must_use]
     pub fn is_retryable(&self) -> bool {
-        self.is_transport_loss()
-            || self.is_resource_shortage()
-            || matches!(self, Self::Unreached { .. } | Self::ChannelOpen { reason: ChannelOpenFailure::ConnectFailed, .. } | Self::NoExitStatus { reason: NoExitStatus::Missing, .. })
-    }
-
-    #[must_use]
-    pub fn is_resource_shortage(&self) -> bool {
         match self {
-            Self::ChannelOpen { reason, .. } => matches!(reason, ChannelOpenFailure::ResourceShortage),
-            Self::Transport { source, .. } => matches!(source.as_ref(), russh::Error::ChannelOpenFailure(ChannelOpenFailure::ResourceShortage | ChannelOpenFailure::ConnectFailed)),
-            _ => false,
+            Self::LoginTimeout { .. } | Self::Unreached { .. } | Self::NoExitStatus { reason: NoExitStatus::Missing, .. } => true,
+            Self::Session { reason, .. } | Self::ChannelOpen { reason, .. } => matches!(reason, ChannelOpenFailure::ConnectFailed | ChannelOpenFailure::ResourceShortage),
+            error => error.is_transport_loss(),
         }
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn transport_loss(source: &russh::Error) -> bool {
-    match source {
-        russh::Error::Disconnect | russh::Error::SendError | russh::Error::KeepaliveTimeout | russh::Error::Elapsed(_) => true,
-        russh::Error::IO(source) =>
-            is_closed(source) || matches!(source.kind(), ErrorKind::HostUnreachable | ErrorKind::NetworkDown | ErrorKind::NetworkUnreachable | ErrorKind::TimedOut | ErrorKind::UnexpectedEof),
+fn is_broken(error: &russh::Error) -> bool {
+    match error {
+        russh::Error::Disconnect => true,
+        russh::Error::IO(error) =>
+            is_closed(error) || matches!(error.kind(), ErrorKind::HostUnreachable | ErrorKind::NetworkDown | ErrorKind::NetworkUnreachable | ErrorKind::TimedOut | ErrorKind::UnexpectedEof),
         _ => false,
     }
 }

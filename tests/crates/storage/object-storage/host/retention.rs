@@ -1,4 +1,5 @@
 use core::{num::NonZero, time::Duration};
+use std::io;
 use std::sync::Arc;
 
 use aws_sdk_s3::config::interceptors::{BeforeDeserializationInterceptorContextMut, BeforeTransmitInterceptorContextMut};
@@ -11,12 +12,12 @@ use aws_smithy_runtime_api::client::orchestrator::Metadata;
 use rstest::rstest;
 use uuid::Uuid;
 use zirbana_accounts::{ProviderError, Refusal, Scope, Supplier};
-use zirbana_docker_tests::{Store, store};
+use zirbana_docker_tests::Service;
 use zirbana_faults::Line;
 use zirbana_object_storage::ObjectStorage;
 use zirbana_object_storage::buckets::{BucketChange, BucketSpec};
 
-use crate::{Failure, config, every_fault, intact, s3};
+use super::{Failure, config, every_fault, intact, s3};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -79,12 +80,12 @@ async fn read_retention(s3: &aws_sdk_s3::Client, name: &str, (id, begun): &(Stri
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::seaweedfs(Store::Seaweedfs)]
-#[case::rustfs(Store::Rustfs)]
+#[case::seaweedfs(Service::seaweedfs)]
+#[case::rustfs(Service::rustfs)]
 #[tokio::test]
-async fn a_lock_cut_at_any_request_holds_every_version_for_the_stated_days_and_shortens_no_hold(#[case] kind: Store) -> Result<(), Failure> {
+async fn a_lock_cut_at_any_request_holds_every_version_for_the_stated_days_and_shortens_no_hold(#[case] start: fn(&str, &str) -> io::Result<Service>) -> Result<(), Failure> {
     let [login, secret] = LOGIN;
-    let endpoint = store(kind, login, secret)?;
+    let endpoint = start(login, secret)?.url();
     let whole = storage(&endpoint, &intact());
     let s3 = whole.s3();
     let before = [None, Some((Governance, 10)), Some((Governance, 50)), Some((Compliance, 5)), Some((Compliance, 90))];
@@ -124,12 +125,12 @@ async fn a_lock_cut_at_any_request_holds_every_version_for_the_stated_days_and_s
 }
 
 #[rstest]
-#[case::seaweedfs(Store::Seaweedfs)]
-#[case::rustfs(Store::Rustfs)]
+#[case::seaweedfs(Service::seaweedfs)]
+#[case::rustfs(Service::rustfs)]
 #[tokio::test]
-async fn an_emptied_bucket_loses_held_versions_markers_and_uploads_and_can_go(#[case] kind: Store) -> Result<(), Failure> {
+async fn an_emptied_bucket_loses_held_versions_markers_and_uploads_and_can_go(#[case] start: fn(&str, &str) -> io::Result<Service>) -> Result<(), Failure> {
     let [login, secret] = LOGIN;
-    let whole = storage(&store(kind, login, secret)?, &intact());
+    let whole = storage(&start(login, secret)?.url(), &intact());
     let (s3, name) = (whole.s3(), create_lockable_bucket(whole.s3()).await?);
     for _ in 0..3 {
         put_version(s3, &name).await?;

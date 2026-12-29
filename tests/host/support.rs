@@ -1,7 +1,9 @@
 use core::error::Error;
 use core::pin::pin;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::Path;
 use std::process::{ExitStatus, Output, Stdio};
@@ -16,12 +18,13 @@ use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde::Deserialize;
+use serde_json::Value;
 use sysexits::ExitCode;
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
 use tokio::time;
+use zirbana_deployment::host::ownership::{NAMESPACE, home_identity};
 use zirbana_deployment::host::paths::EngineHome;
-use zirbana_deployment::ownership::{NAMESPACE, home_identity};
 #[cfg(target_os = "linux")]
 use zirbana_deployment::state::DeploymentIdentity;
 use zirbana_docker::{Docker, Host, Label, Project};
@@ -32,16 +35,14 @@ use zirbana_leases::server::wait_ready;
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub(crate) mod checkout;
-pub(crate) mod container;
 pub(crate) mod endpoint;
+pub(crate) mod fixtures;
 #[cfg(target_os = "linux")]
 pub(crate) mod machine;
 #[cfg(target_os = "linux")]
 pub(crate) mod names;
-#[cfg(target_os = "linux")]
-pub(crate) mod registry;
 pub(crate) mod services;
-pub(crate) mod shared;
+pub(crate) mod stores;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -61,7 +62,7 @@ pub(crate) struct Report {
     #[serde(default)]
     pub(crate) released: BTreeSet<String>,
     #[serde(default)]
-    pub(crate) withheld: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) withheld: BTreeMap<String, BTreeMap<String, Value>>,
     pub(crate) failures: Vec<String>,
 }
 
@@ -82,6 +83,12 @@ impl Report {
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(crate) fn home() -> io::Result<TempDir> { TempDir::new_in("/tmp") }
+
+pub(crate) fn link_sdk(parent: &Path) -> io::Result<()> {
+    let packages = parent.join("node_modules");
+    fs_err::create_dir(&packages)?;
+    fs_err::os::unix::fs::symlink(concat!(env!("CARGO_MANIFEST_DIR"), "/../sdks/typescript/zirbana"), packages.join("zirbana"))
+}
 
 pub(crate) fn signal_worker(follower: &Child, signal: Signal) -> io::Result<()> { signal_child(follower.id(), signal) }
 

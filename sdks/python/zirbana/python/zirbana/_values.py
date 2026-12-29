@@ -1,8 +1,10 @@
 """Declarations and source locations from generated builders."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from copy import copy
+from string.templatelib import convert, Template
 import sys
-from typing import Any, NamedTuple
+from typing import Any, ClassVar, NamedTuple, Never, overload, override, Self
 lazy import re
 
 # --- [TYPES] ----------------------------------------------------------------------------
@@ -11,10 +13,12 @@ lazy import re
 class Declaration:
     """What a builder returns, for the builders that take it."""
 
-    __slots__ = ("_call", "_children", "_record", "_reference", "_tag")
+    __slots__ = ("_address", "_call", "_children", "_record", "_reference", "_tag")
+    _segment: ClassVar[str]
 
     def __init__(self, record: Any, reference: str | None = None, tag: str | None = None, call: Any = None, children: Mapping[str, Any] = frozendict(), /) -> None:
-        """Store the record, its address, tag, builder call and addressable children."""
+        """Store the record, its address, tag, builder call and addressable children. A tagged record has its outputs under the app that holds it."""
+        self._address = reference if tag is None else None
         self._record = record
         self._reference = reference
         self._tag = tag
@@ -26,10 +30,72 @@ class Declaration:
         return self._reference or f"{self._call[2].co_name}(...)"
 
 
+class ServiceRequest[Connection](Declaration):
+    """Service an app asks for under a key. Tests lease it and get the connection the app would have."""
+
+    __slots__ = ()
+
+    @overload
+    def __get__(self, instance: None, owner: type, /) -> Self: ...
+    @overload
+    def __get__(self, instance: object, owner: type, /) -> Connection: ...
+    def __get__(self, instance: object, owner: type, /) -> object:
+        """Type the member of a class as the request, and that of an instance as the connection a fixture puts there."""
+        return self
+
+
 class Owned(Declaration):
     """Rows declared where they stand. Everywhere else a declaration is written as a reference."""
 
     __slots__ = ()
+
+
+class Unresolved:
+    """Value that a program receives and a definition cannot read."""
+
+    __slots__ = ()
+
+    @override
+    def __format__(self, specification: str, /) -> Never:
+        """Refuse a place in text that is written now."""
+        return self._refuse_text()
+
+    @override
+    def __str__(self) -> Never:
+        """Refuse conversion to text."""
+        return self._refuse_text()
+
+    def _refuse_text(self) -> Never:
+        raise TypeError(f'{self!r} has no text yet. Write t"" in place of f"" around it')
+
+
+class Field[Encoding](Unresolved):
+    """Field of a declared object, read where a value is expected."""
+
+    __slots__ = ("_name", "_producer")
+
+    def __init__(self, producer: Declaration, name: str, /) -> None:
+        """Store the declaration that has the field."""
+        self._producer = producer
+        self._name = name
+
+    @override
+    def __repr__(self) -> str:
+        """Expression that selects the field."""
+        return f"{self._producer!r}.{_snake_case(self._name)}"
+
+
+class Setting[Encoding](Unresolved, Declaration):
+    """Value an app reads under a key, and what `setting()` returns for other values to use."""
+
+    __slots__ = ()
+    _segment = "setting"
+
+
+class Data(NamedTuple):
+    """Plain data whose maps and lists a document tags."""
+
+    content: object
 
 
 class Children(NamedTuple):
@@ -44,6 +110,61 @@ class Children(NamedTuple):
 # --- [OPERATIONS] -----------------------------------------------------------------------
 
 
+def keys(holder: object, value: object, /) -> tuple[str, ...]:
+    """Return the keys under which a declaration holds a value."""
+    match holder:
+        case Declaration(_record={**fields}):
+            return tuple(str(key) for rows in fields.values() if isinstance(rows, Owned) and isinstance(rows._record, Mapping) for key, row in rows._record.items() if row is value)
+        case _:
+            return ()
+
+
+def under(names: Sequence[str], advice: str, /) -> str:
+    """Return how a declaration holds a value, with advice for more than one key."""
+    return f"as {' and '.join(names)}. {advice}" if names else "under no key"
+
+
+def holders(value: object, above: Sequence[object], /) -> tuple[object, ...]:
+    """Return the nearest declaration above a reader that holds the value, or else every one of the definition that does."""
+    nearest = next((holder for holder in reversed(above) if keys(holder, value)), None)
+    match above:
+        case [Declaration(_record={**fields}), *_] if nearest is None:
+            return tuple(item for rows in fields.values() if isinstance(rows, Owned) for item in rows._record if keys(item, value))
+        case _:
+            return () if nearest is None else (nearest,)
+
+
+def addresses(producer: Declaration, candidates: Iterable[object], /) -> tuple[str, ...]:
+    """Return the address of a declaration, or the one it has under each declaration that holds it."""
+    return (producer._address,) if producer._address is not None else tuple(f"{holder!r}/{producer._segment}:{key}" for holder in candidates for key in keys(holder, producer))
+
+
+def select[Held: Declaration](holder: Declaration, value: Held, /) -> Held:
+    """Return a declaration as the one that its holder has under a key.
+
+    Raises:
+        TypeError: If the holder has it under no key, or under several.
+    """
+    names = keys(holder, value)
+    if len(names) != 1:
+        raise TypeError(f"{holder!r} declares {value!r} {under(names, 'Declare one for each key')}")
+    selected = copy(value)
+    (selected._address,) = addresses(value, (holder,))
+    selected._reference = value._reference or selected._address
+    return selected
+
+
+def parts(text: Template, /) -> tuple[object, ...]:
+    """Return the text and values of a template in order, with a value as text once its braces state a format."""
+    return tuple(part if isinstance(part, str) else part.value if part.conversion is None and not part.format_spec else format(convert(part.value, part.conversion), part.format_spec) for part in text)
+
+
+def setting[Value](value: Value, /) -> Setting[Value]:
+    """Return a setting that other values can use."""
+    caller = sys._getframe(1)
+    return Setting(value, None, None, (caller.f_code, caller.f_lasti, sys._getframe().f_code, ("value",)))
+
+
 def sole(value: object, /) -> object:
     """Return the only process of an app, or the value itself."""
     match value:
@@ -53,6 +174,11 @@ def sole(value: object, /) -> object:
             return next(iter(children.values()))
         case _:
             return value
+
+
+def owned(rows: Mapping[str, object] | None, /) -> object:
+    """Return rows that stand where they are declared."""
+    return None if rows is None else Owned(rows)
 
 
 def linked(rows: Mapping[str, object] | None, tag: str, part: type[Declaration], /) -> object:
@@ -65,8 +191,12 @@ def copied(value: object, dropped: Sequence[str], /) -> object:
     return {field: held for field, held in value._record.items() if field not in dropped} if isinstance(value, Declaration) else value
 
 
+def _snake_case(name: str, /) -> str:
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", name).lower()
+
+
 def _builder(made: type[Declaration], /) -> str:
-    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", made.__name__).lower()
+    return _snake_case(made.__name__)
 
 
 def _composed(builder: str, declarations: Sequence[Declaration], one: Mapping[type[Declaration], str], many: Mapping[type[Declaration], str], /) -> dict[str, Declaration]:

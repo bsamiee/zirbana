@@ -4,7 +4,7 @@
     "apps": [
         { "related": { "id": "app:docs", "source": { "files": { "folder": "./public" } } } },
         { "refused": { "id": "app:docs", "source": { "files": { "folder": "./manual" } } } },
-        { "id": "app:site", "source": { "node": { "path": "./site" } }, "resources": { "docs": { "process": "app:docs/process:web" } } },
+        { "id": "app:site", "source": { "node": { "path": "./site" } }, "resources": { "docs": { "process": "app:docs/process:web" } }, "processes": { "web": { "port": 3000, "after": ["daemon:net"] } } },
         { "id": { "refused": "app:pg" }, "source": { "node": { "path": "./pg" } }, "resources": { "log": { "stream": {} } } }
     ],
     "local": {
@@ -12,7 +12,7 @@
         "daemons": [{ "id": "daemon:net", "command": ["net"] }]
     },
     "state": { "related": { "aws.s3": { "bucket": "studio", "credential": "STATE" } } },
-    "delivery": { "github.delivery": { "production": "environment:production", "preview": { "environment": { "refused": "environment:lost" }, "lifetime": "1d" } } },
+    "delivery": { "github.delivery": { "production": "environment:production", "preview": { "environment": { "refused": "environment:lost" }, "lifetime": "1d", "data": { "refused": "environment:lost" } } } },
     "environments": [
         {
             "id": "environment:production",

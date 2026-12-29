@@ -1,11 +1,9 @@
 use core::fmt::Display;
 use core::num::NonZero;
-use std::error::Report;
 
 use tokio::sync::OnceCell;
 use zirbana::environment::Environment;
 use zirbana::literal;
-use zirbana::machine::{Machine, Reach};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::LOCAL;
@@ -14,18 +12,15 @@ use zirbana_placement::PlanError;
 use zirbana_registry::Client;
 use zirbana_registry::credentials::InvalidHost;
 use zirbana_ssh::ConnectionGroup;
+use zirbana_state::Scope;
 
-use crate::DeploymentError;
 use crate::accounts::{Accounts, Secrets};
-use crate::development::guest;
+use crate::development::docker::LocalEngine;
+use crate::host::ownership::checkout;
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run};
-use crate::machines::connections::Connections;
-use crate::machines::servers;
-use crate::network::Topology;
-use crate::ownership::checkout;
-use crate::state::{Claim, ClaimStore, Snapshot};
-use crate::suppliers::Suppliers;
+use crate::state::{Claim, ClaimStore, Review, Snapshot};
+use crate::{DeploymentError, continuity, rotation};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,16 +32,16 @@ pub(crate) struct Operator<'project> {
     pub held: Secrets,
     pub accounts: Accounts,
     pub parallel: NonZero<usize>,
+    pub group: ConnectionGroup,
     store: OnceCell<ClaimStore>,
     deferred_accounts: Option<OnceCell<Accounts>>,
-    group: ConnectionGroup,
 }
 
 impl<'project> Operator<'project> {
     pub(crate) fn connecting(run: &Run, document: &'project Document, environment: Option<&'project Environment>, host: &'project Host) -> Self {
         let project = match environment {
             None => checkout(&document.backend, &host.root),
-            Some(named) if named.preview => crate::ownership::preview_project(&document.backend, named.id.name()),
+            Some(named) if named.preview => crate::host::ownership::preview_project(&document.backend, named.id.name()),
             Some(named) => crate::observation::collection::project(document, named),
         };
         Self {
@@ -57,9 +52,9 @@ impl<'project> Operator<'project> {
             held: Secrets::default(),
             accounts: Accounts::default(),
             parallel: run.parallel,
+            group: run.connections.clone(),
             store: OnceCell::new(),
             deferred_accounts: Some(OnceCell::new()),
-            group: run.connections.clone(),
         }
     }
 
@@ -87,7 +82,12 @@ impl<'project> Operator<'project> {
         Ok(Self { accounts, deferred_accounts: None, ..self })
     }
 
-    pub(crate) fn registry(&self) -> Result<Client, InvalidHost> { self.accounts.credentials.registry(self.document, self.host) }
+    pub(crate) fn registry(&self) -> Result<Client, InvalidHost> {
+        match self.deferred_accounts.as_ref().map_or(Some(&self.accounts), OnceCell::get) {
+            Some(accounts) => accounts.credentials.registry(self.document, self.host),
+            None => Secrets::supplier_registry(self.document, self.environment, self.host),
+        }
+    }
 
     // --- [STATE]
 
@@ -101,45 +101,29 @@ impl<'project> Operator<'project> {
 
     pub(crate) async fn state(&self) -> Result<Snapshot, DeploymentError> { Ok(self.store().await?.read(&self.name()).await?) }
 
-    pub(crate) async fn known_state(&self) -> Result<Snapshot, DeploymentError> {
-        match (self.environment, self.state().await) {
-            (None, Err(error)) => {
-                tracing::warn!(error = %Report::new(error), "could not read the records of local services, so they answer without their credentials");
-                Ok(Snapshot::default())
-            }
-            (_, state) => state,
-        }
-    }
-
-    pub(crate) async fn claimed<T>(&self, run: &Run, scope: zirbana_state::Scope, command: impl Display, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+    pub(crate) async fn claimed<T>(&self, run: &Run, scope: Scope, command: impl Display, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         run.bounded(async || self.store().await).await?.claimed(run, &self.name(), scope, &self.host.claimant(command), work).await
     }
 
-    pub(crate) async fn reviewed<T>(
-        &self,
-        run: &Run,
-        scope: zirbana_state::Scope,
-        command: impl Display,
-        work: impl AsyncFnOnce(crate::state::Review<'_>) -> Result<T, DeploymentError>,
-    ) -> Result<T, DeploymentError> {
+    pub(crate) async fn reviewed<T>(&self, run: &Run, scope: Scope, command: impl Display, work: impl AsyncFnOnce(Review<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
+        let reviewing = self.overlapping(run, scope, command, async |review| {
+            let state = review.state();
+            rotation::ensure_idle(&state, &self.name())?;
+            continuity::ensure_idle(&state)?;
+            work(review).await
+        });
+        reviewing.await
+    }
+
+    pub(crate) async fn overlapping<T>(&self, run: &Run, scope: Scope, command: impl Display, work: impl AsyncFnOnce(Review<'_>) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
         run.bounded(async || self.store().await).await?.reviewed(run, &self.name(), scope, &self.host.claimant(command), work).await
     }
 
     // --- [MACHINES]
 
-    pub(crate) fn connections<'opened>(&'opened self, named: &'opened Environment) -> Connections<'opened> { Connections::new(self, named, self.group.clone()) }
-
-    pub(crate) const fn suppliers<'opened>(&'opened self, connections: &'opened Connections<'opened>, claim: &'opened Claim, state: &'opened Snapshot) -> Suppliers<'opened> {
-        Suppliers { backend: &self.document.backend, connections, claim, state, .. }
-    }
-
-    pub(crate) const fn topology<'opened>(&'opened self, named: &'opened Environment) -> Topology<'opened> {
-        Topology { backend: &self.document.backend, environment: named, accounts: &self.accounts, .. }
-    }
-
     pub(crate) async fn docker(&self, machine: Option<&Name>, state: &Snapshot) -> Result<Docker, DeploymentError> {
         match self.environment.zip(machine) {
-            None => guest::reached(EngineHome::User(&self.host.home)).await?.map_err(|(refused, _)| refused.into()),
+            None => LocalEngine::find(EngineHome::User(&self.host.home))?.connect().await,
             Some((named, name)) => {
                 let declared = named.machines.iter().find(|declared| declared.id.name() == name);
                 let declared = declared.ok_or_else(|| DeploymentError::Unsupported { target: name.clone(), reason: format!("{} declares no machine with this name", named.id) })?;
@@ -151,15 +135,4 @@ impl<'project> Operator<'project> {
     pub(crate) fn machine_of<'state>(&self, instance: &Name, state: &'state Snapshot) -> Result<Option<&'state Name>, DeploymentError> {
         self.environment.map(|_| state.home(instance).ok_or_else(|| PlanError::unrecorded(instance).into())).transpose()
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Connections<'_> {
-    pub(crate) async fn client(&self, machine: &Machine, state: &Snapshot) -> Result<zirbana_ssh::Client, DeploymentError> {
-        (machine.reach() != Reach::Priced).ok_or_else(|| servers::unsupported(machine, format!("{} has no SSH transport", machine.capacity)))?;
-        self.open(machine, state.into()).await
-    }
-
-    pub(crate) async fn docker(&self, machine: &Machine, state: &Snapshot) -> Result<Docker, DeploymentError> { Ok(Docker::connect(zirbana_docker::Host::from(&self.client(machine, state).await?))?) }
 }

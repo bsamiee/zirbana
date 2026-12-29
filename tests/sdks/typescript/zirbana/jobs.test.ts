@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
+import type { MessageSchema, Payload } from 'zirbana/connections';
 import { Engine } from 'zirbana/engine';
 import { CommitUnknownError, type EffectOutcome, EffectUnknownError, send, signal, subscribe, work, type Job, type Outcome } from 'zirbana/jobs';
 import { protocol } from '../../../../sdks/typescript/zirbana/protocol.ts';
 import contract from '../../jobs.json' with { type: 'json' };
-import { asked, delivery, outcomes, parseReply, queue, replied, runWorker, scriptEngine, SHUTDOWN, workflow, type Exchange } from './exchange.ts';
+import messages from '../../messages.json' with { type: 'json' };
+import { answered, called, delivery, ended, opened, outcomes, parseReply, queue, runWorker, scriptEngine, SHUTDOWN, workflow, type Exchange } from './exchange.ts';
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -18,21 +20,32 @@ interface Scenario extends Exchange {
     readonly fails?: boolean | undefined;
 }
 
+interface Table {
+    readonly name: string;
+    readonly schema: MessageSchema;
+    readonly admitted: readonly unknown[];
+    readonly refused: readonly { readonly payload: unknown; readonly path: string; readonly reason: string }[];
+}
+
 type Instruction =
     | 'stop' | 'fail' | 'hold' | 'absorb'
     | { readonly step: string; readonly returns?: unknown; readonly fails?: boolean; readonly asks?: readonly Instruction[] }
+    | { readonly effect: string; readonly asks?: readonly Instruction[]; readonly lookup?: EffectOutcome<unknown> | 'absent'; readonly dispatch?: EffectOutcome<unknown> }
     | { readonly sleep: string }
     | { readonly wait: string; readonly timeout: string }
     | { readonly answers: 'postponed' | 'rejected' | 'explained' };
 
 const TIMEOUT = { timeout: 10_000 };
-const RETRY = [{ complete: { id: 'a', delivery: 'a1', outcome: outcomes.cancelled } }];
+const COMPLETED = { complete: { delivery: 'a1', outcome: 'completed' } };
+const RETRY = [{ complete: { delivery: 'a1', outcome: outcomes.cancelled } }];
 const SCENARIOS: readonly Scenario[] = [...contract.served, ...contract.faulted, ...contract.asked];
+const TABLES: readonly Table[] = messages;
 const fail = (): never => { throw new RangeError(contract.failure); };
+const open = (name: string, request = 1, within?: number) => called({ open: { ...(within === undefined ? {} : { within }), operation: { step: { name } } } }, request);
 
 const expectedReply = (answer: unknown) => {
-    const { outcome, failed, ...lease } = { ...answer as { readonly outcome?: keyof typeof outcomes; readonly failed?: { readonly reason: 'failed' | 'refused' } } };
-    if (failed !== undefined) return { failed: { ...failed, reason: outcomes[failed.reason].retry.reason } };
+    const { outcome, end, ...lease } = { ...answer as { readonly outcome?: keyof typeof outcomes; readonly end?: { readonly failure?: { readonly reason: 'failed' | 'refused' | 'uncertain' } } } };
+    if (end?.failure !== undefined) return { end: { ...end, failure: { reason: outcomes[end.failure.reason].retry.reason } } };
     return outcome === undefined ? answer : { complete: { ...lease, outcome: outcomes[outcome] } };
 };
 
@@ -57,7 +70,19 @@ await Promise.all(SCENARIOS.map(({ name, reasons = [], effects = [], results = [
                     await Array.fromAsync(instruction.asks ?? [], follow);
                     return instruction.fails === true ? fail() : instruction.returns;
                 }));
-            } else if ('sleep' in instruction) await job.sleep(instruction.sleep);
+            } else if ('effect' in instruction) {
+                const supply = <Reply>(call: string, reply: Reply | undefined) => async (...reserved: readonly (string | undefined)[]): Promise<Reply> => {
+                    observed.effects.push([call, ...reserved].filter((part) => part !== undefined).join(' '));
+                    await Array.fromAsync(instruction.asks ?? [], follow);
+                    return reply ?? fail();
+                };
+                observed.results.push(await job.stepExternal(instruction.effect, supply('lookup', instruction.lookup), supply('dispatch', instruction.dispatch)));
+            } else if ('sleep' in instruction) {
+                await job.sleep(instruction.sleep).catch((error: unknown) => {
+                    if (over.aborted) observed.reasons.push(over.reason);
+                    throw error;
+                });
+            }
             else if ('wait' in instruction) observed.results.push(await job.wait(instruction.wait, { timeout: instruction.timeout }));
             else return outcomes[instruction.answers];
             return undefined;
@@ -87,9 +112,10 @@ await test('a transaction factory retry cannot reserve a second charge after a r
     const begin = (update: (tx: typeof transaction) => Promise<void>) => update(transaction).catch(() => update(transaction));
     const { failure, answers } = await runWorker(context, workflow(
         { engine: [], worker: [null] },
-        { engine: [replied('recorded', { step: 'reserve' })], worker: [null] },
-        { engine: [replied('recorded', { request: 2, step: first, effect: { key: first, unknown: false } })], worker: [null] },
-        { engine: [replied('recorded', { request: 2, result: null })], worker: [null, null, null] },
+        { engine: [opened('reserve')], worker: [null] },
+        { engine: [opened(first, 2)], worker: [null] },
+        { engine: [opened(first, 2)], worker: [null] },
+        { engine: [answered({ recorded: null }, 2)], worker: [null, null, null] },
     ), async (job) => {
         await job.stepInTransaction('reserve', begin, async () => {
             await job.stepExternal('charge', fail, (key) => {
@@ -105,7 +131,7 @@ await test('a transaction factory retry cannot reserve a second charge after a r
     const [error] = failures;
     assert.ok(error instanceof TypeError);
     assert.equal(error.cause, rollback);
-    assert.partialDeepStrictEqual(answers.at(-1), [replied('decoded', { request: 2 }), replied('failed', {}), ...RETRY]);
+    assert.partialDeepStrictEqual(answers.at(-1), [ended(2), ended(1, {}), ...RETRY]);
 });
 
 await Promise.all([
@@ -119,7 +145,7 @@ await Promise.all([
     const writes: string[] = [];
     const { failure, answers } = await runWorker(context, workflow(
         { engine: [], worker: [null] },
-        { engine: [replied('recorded', {})], worker: [null] },
+        { engine: [opened('completion')], worker: [null, null] },
     ), async (job) => {
         await job.completeInTransaction((write) => {
             const pending = started ? write(transaction) : undefined;
@@ -132,7 +158,7 @@ await Promise.all([
     connection.resolve({ rows: [{ applied: true }] });
     await assert.rejects(late(), (error: unknown) => error === opening);
     assert.deepEqual(writes, []);
-    assert.deepEqual(answers.at(-1), RETRY);
+    assert.deepEqual(answers.at(-1), [ended(1, { reason: opening.message }), COMPLETED]);
 })));
 
 await Promise.all((['step', 'completion'] as const).map((name) => test(`a lost commit reply recovers the ${name} without repeating app writes`, TIMEOUT, async (context) => {
@@ -164,23 +190,48 @@ await Promise.all((['step', 'completion'] as const).map((name) => test(`a lost c
     assert.deepEqual(statements.map((sql) => sql.split('(')[0]), ['SELECT jobs.open_operation', 'UPDATE orders', name === 'step' ? 'SELECT jobs.finish_step' : 'SELECT jobs.complete']);
 })));
 
-await test('catching a failed completion transaction leaves the job for retry', TIMEOUT, async (context) => {
-    const exchange = workflow({ engine: [], worker: [null] }, { engine: [replied('recorded', {})], worker: [null] });
+await test('a transaction that finds unread steps reports the state of its statement', TIMEOUT, async (context) => {
+    const exchange = contract.transactions.divergence;
+    const refusal = Object.assign(new Error('unread steps'), { code: 'JB004' });
+    const query = (sql: string) => sql.includes('jobs.complete') ? Promise.reject(refusal) : Promise.resolve({ rows: [] });
     const { answers } = await runWorker(context, exchange, async (job) => {
-        await job.completeInTransaction((update) => update({ query: () => Promise.resolve({ rows: [] }) }), fail).catch(() => null);
+        await job.completeInTransaction((update) => update({ query }).catch((cause: unknown) => { throw new Error('', { cause }); }), () => null).catch(() => null);
     });
-    assert.deepEqual(answers.at(-1), RETRY);
+    const [refused, completed] = answers.at(-1) ?? [];
+    assert.partialDeepStrictEqual(refused, { end: { failure: { code: 'JB004' } } });
+    assert.deepEqual(completed, exchange.turns[1]?.worker.at(-1));
 });
 
-await test('a committed transaction settles the job without a second lookup or a later handler verdict', TIMEOUT, async (context) => {
-    const exchange = workflow({ engine: [], worker: [null] }, { engine: [replied('recorded', {})], worker: [null] });
+await Promise.all([
+    { cause: 'a refusal of PostgreSQL', code: '23505', lookups: [] },
+    { cause: 'a shutdown of PostgreSQL', code: '57P01', lookups: [called('read')] },
+    { cause: 'a broken pipe', code: 'EPIPE', lookups: [called('read')] },
+].map(({ cause, code, lookups }) => test(`a commit that fails with ${cause} is ${lookups.length === 0 ? 'its own error at once' : 'looked up'}`, TIMEOUT, async (context) => {
+    const refusal = Object.assign(new Error('commit failed'), { code });
+    const transaction = { query: () => Promise.resolve({ rows: [{ applied: true }] }) };
+    const observed: unknown[] = [];
+    const { answers } = await runWorker(context, workflow(
+        { engine: [], worker: [null] },
+        ...lookups.length === 0 ? [] : [{ engine: [opened('completion')], worker: lookups }],
+        { engine: [opened('completion')], worker: [null, null] },
+    ), async (job) => {
+        await job.completeInTransaction(async (write) => {
+            await write(transaction);
+            throw refusal;
+        }, () => null).catch((error: unknown) => observed.push(error));
+    });
+    assert.deepEqual(observed, [refusal]);
+    assert.partialDeepStrictEqual(answers.slice(2), [...lookups.map((lookup) => [lookup]), [ended(1, { reason: 'commit failed' }), COMPLETED]]);
+})));
+
+await test('a committed transaction ends its call without a second lookup', TIMEOUT, async (context) => {
+    const exchange = workflow({ engine: [], worker: [null] }, { engine: [opened('completion')], worker: [null, null] });
     const transaction = { query: () => Promise.resolve({ rows: [{ applied: true }] }) };
     const { failure, answers } = await runWorker(context, exchange, async (job) => {
         await job.completeInTransaction((write) => write(transaction), () => transaction.query());
-        return 'failed' as const;
     });
     assert.ifError(failure);
-    assert.deepEqual(answers.slice(1), [[{ check: { delivery: 'a1', request: 1 } }], [{ complete: { id: 'a', delivery: 'a1', outcome: 'completed' } }]]);
+    assert.deepEqual(answers.slice(1), [[called({ open: { operation: 'completion' } })], [ended(), COMPLETED]]);
 });
 
 await test('a lost commit and a failed lookup leave the outcome unknown', TIMEOUT, async (context) => {
@@ -190,8 +241,8 @@ await test('a lost commit and a failed lookup leave the outcome unknown', TIMEOU
     const observed: unknown[] = [];
     const { failure, answers } = await runWorker(context, workflow(
         { engine: [], worker: [null] },
-        { engine: [replied('recorded', {})], worker: [null] },
-        { engine: [{ refused: { delivery: 'a1', request: 2, reason: 'Unavailable' } }], worker: [null] },
+        { engine: [opened('completion')], worker: [null] },
+        { engine: [{ refused: { delivery: 'a1', request: 1, reason: 'Unavailable' } }], worker: [null, null] },
     ), async (job) => {
         await job.completeInTransaction(async (write) => {
             await write(transaction);
@@ -202,106 +253,19 @@ await test('a lost commit and a failed lookup leave the outcome unknown', TIMEOU
     const [error] = observed;
     assert.ok(error instanceof CommitUnknownError && error.cause instanceof AggregateError);
     assert.deepEqual([error.job, error.delivery, error.cause.errors[0], update.mock.callCount()], ['a', 'a1', commit, 1]);
-    assert.deepEqual(answers.at(-1), RETRY);
+    assert.partialDeepStrictEqual(answers.at(-1), [ended(1, {}), COMPLETED]);
 });
 
 // --- [EXTERNAL_EFFECTS]
 
-await test(contract.external.recovered.name, TIMEOUT, async (context) => {
-    const exchange = contract.external.recovered;
-    const seen: unknown[] = [];
-    const { failure, answers } = await runWorker(context, exchange, async (job) => {
-        const payment = await job.stepExternal('charge', (key, receipt) => {
-            seen.push([key, receipt].join(' '));
-            return { result: { amount: 7 }, receipt };
-        }, fail);
-        seen.push(payment);
-    });
-    assert.ifError(failure);
-    assert.deepEqual(answers.slice(1), exchange.turns.map(({ worker }) => worker).filter((turn) => turn.length > 0));
-    assert.deepEqual(seen, [...exchange.effects, ...exchange.results]);
-});
-
-await test('an ambiguous reservation requires lookup and a receipt alone leaves the charge pending', TIMEOUT, async (context) => {
-    const key = crypto.randomUUID();
-    const receipt = crypto.randomUUID();
-    const supplier = () => parseReply(JSON.stringify({ receipt })) as EffectOutcome<null>;
-    const charge = context.mock.fn(supplier);
-    const errors: unknown[] = [];
-    const { failure, answers } = await runWorker(context, workflow(
-        { engine: [], worker: [null] },
-        { engine: [replied('recorded', { step: key, effect: { key } })], worker: [null] },
-        { engine: [replied('recorded', { step: key, effect: { key, unknown: true, receipt } })], worker: [null, null] },
-    ), async (job) => {
-        await job.stepExternal('charge', supplier, charge).catch((error: unknown) => errors.push(error));
-        return { retry: {} };
-    });
-    assert.ifError(failure);
-    assert.equal(charge.mock.callCount(), 0);
-    assert.deepEqual(answers[2], [asked('step', 'charge', { external: true, receipt })]);
-    const [error] = errors;
-    assert.ok(error instanceof EffectUnknownError);
-    assert.deepEqual([error.key, error.receipt], [key, receipt]);
-    assert.partialDeepStrictEqual(answers.at(-1), [replied('failed', {}), ...RETRY]);
-});
-
-await test('a malformed dispatch receipt leaves the previous receipt available for recovery', TIMEOUT, async (context) => {
-    const key = crypto.randomUUID();
-    const receipt = crypto.randomUUID();
-    const lookups: [string, string | undefined][] = [];
-    const supplier: object = { receipt: 71n };
-    const charges: string[] = [];
-    const errors: unknown[] = [];
-    const { failure, answers } = await runWorker(context, workflow(
-        { engine: [], worker: [null] },
-        { engine: [replied('recorded', { step: key, effect: { key, unknown: false, receipt } })], worker: [null, null] },
-    ), async (job) => {
-        await job.stepExternal('charge', (reserved, saved) => {
-            lookups.push([reserved, saved]);
-            return 'absent' as const;
-        }, (reserved) => {
-            charges.push(reserved);
-            return { result: null, ...supplier };
-        }).catch((error: unknown) => errors.push(error));
-        return { retry: {} };
-    });
-    assert.ifError(failure);
-    assert.deepEqual({ lookups, charges }, { lookups: [[key, receipt]], charges: [key] });
-    const [error] = errors;
-    assert.ok(error instanceof EffectUnknownError);
-    assert.deepEqual([error.key, error.receipt], [key, receipt]);
-    assert.partialDeepStrictEqual(answers.at(-1), [replied('failed', {}), ...RETRY]);
-});
-
-await test('a drain during lookup prevents dispatch even when the supplier confirms absence', TIMEOUT, async (context) => {
-    const charge = context.mock.fn(() => ({ result: null }));
-    const shutdown = new Error('Worker draining');
-    const observed: unknown[] = [];
-    const { failure, answers } = await runWorker(context, workflow(
-        { engine: [], worker: [null] },
-        { engine: [replied('recorded', { step: 'charge', effect: { key: 'charge', unknown: true } })], worker: ['shutdown', null, null] },
-    ), async (job, _over, { stop }) => {
-        await job.stepExternal('charge', () => {
-            stop.abort(shutdown);
-            return 'absent' as const;
-        }, charge).catch((error: unknown) => observed.push(error));
-        return { retry: {} };
-    });
-    assert.ifError(failure);
-    assert.equal(charge.mock.callCount(), 0);
-    const [error] = observed;
-    assert.ok(error instanceof EffectUnknownError);
-    assert.equal(error.cause, shutdown);
-    assert.partialDeepStrictEqual(answers.at(-1), ['shutdown', replied('failed', {}), ...RETRY]);
-});
-
 await test('a charge that finishes after lease loss retains its key and receipt for reconciliation', TIMEOUT, async (context) => {
     const charged = new Map<string, string>();
     const observed: unknown[] = [];
-    const { failure, answers } = await runWorker(context, workflow(
+    const { failure } = await runWorker(context, workflow(
         { engine: [], worker: [null] },
-        { engine: [replied('recorded', { step: 'order', effect: { key: 'order', unknown: false } })], worker: ['shutdown'] },
-        { engine: [{ cancel: { delivery: 'a1', reason: 'lost' } }], worker: [null] },
+        { engine: [opened('order')], worker: [null] },
+        { engine: [opened('order')], worker: ['shutdown'] },
+        { engine: [{ revoke: { delivery: 'a1', reason: 'lost' } }], worker: [] },
     ), async (job, over, { stop }) => {
         await job.stepExternal('charge', fail, async (key) => {
             stop.abort();
@@ -315,7 +279,6 @@ await test('a charge that finishes after lease loss retains its key and receipt 
     const [error] = observed;
     assert.ok(error instanceof EffectUnknownError);
     assert.deepEqual([[error.key, error.receipt]], [...charged]);
-    assert.deepEqual(answers.at(-1), RETRY);
 });
 
 // --- [SHUTDOWN]
@@ -347,22 +310,22 @@ await test('each call is asked for as the handler makes it, and the end of the j
     const paid = new Date(0);
     const { answers } = await runWorker(context, workflow(
         { engine: [], worker: [null, null, null] },
-        { engine: [replied('recorded', { step: 'order' })], worker: [null, null] },
-        { engine: [replied('recorded', { request: 5, step: 'charge' })], worker: [null] },
-        { engine: [replied('recorded', { request: 4, step: 'mail' }), replied('recorded', { request: 2, step: 'audit' })], worker: [null, null] },
-        { engine: [5, 4, 2].map((request) => replied('recorded', { request, result: null })), worker: [null, null, null, null] },
-        { engine: [replied('recorded', { result: null }), replied('recorded', { request: 3, result: true })], worker: [null, null, null] },
+        { engine: [opened('order')], worker: [null, null] },
+        { engine: [opened('charge', 5)], worker: [null] },
+        { engine: [opened('mail', 4), opened('audit', 2)], worker: [null, null] },
+        { engine: [5, 4, 2].map((request) => answered({ recorded: null }, request)), worker: [null, null, null, null] },
+        { engine: [answered({ recorded: null }), answered({ recorded: true }, 3)], worker: [null, null, null] },
     ), ({ step, sleep }) => {
         const order = () => Promise.all([step('mail', () => null), step('charge', () => ({ id: 9_007_199_254_740_993n, paid }))]);
         void Promise.all([step('order', order), step('audit', () => setImmediate()), sleep('1h')]);
     });
     assert.deepEqual(answers.slice(1).map((turn) => new Set(turn)), [
-        [asked('step', 'order'), asked('step', 'audit', { request: 2 }), asked('sleep', 'sleep', { request: 3, delay: '1h' })],
-        [asked('step', 'mail', { request: 4, within: 1 }), asked('step', 'charge', { request: 5, within: 1 })],
-        [asked('step', 'charge', { request: 5, within: 1, result: { id: 9_007_199_254_740_993n, paid: paid.toISOString() } })],
-        [asked('step', 'mail', { request: 4, within: 1, result: null }), asked('step', 'audit', { request: 2, result: null })],
-        [...[5, 4, 2].map((request) => replied('decoded', { request })), asked('step', 'order', { result: [null, null] })],
-        [replied('decoded', {}), replied('decoded', { request: 3 }), { complete: { id: 'a', delivery: 'a1', outcome: 'completed' } }],
+        [open('order'), open('audit', 2), called({ open: { operation: { sleep: { duration: '1h' } } } }, 3)],
+        [open('mail', 4, 1), open('charge', 5, 1)],
+        [called({ record: { result: { id: 9_007_199_254_740_993n, paid: paid.toISOString() } } }, 5)],
+        [called({ record: { result: null } }, 4), called({ record: { result: null } }, 2)],
+        [...[5, 4, 2].map((request) => ended(request)), called({ record: { result: [null, null] } })],
+        [ended(), ended(3), COMPLETED],
     ].map((turn) => new Set<unknown>(turn)));
 });
 
@@ -370,73 +333,43 @@ await test('a step that fails leaves the one beside it time to be recorded', TIM
     context.mock.method(console, 'error', () => null);
     const { answers } = await runWorker(context, workflow(
         { engine: [], worker: [null, null] },
-        { engine: [replied('recorded', { step: 'charge' }), replied('recorded', { request: 2, step: 'mail' })], worker: [null, null] },
-        { engine: [replied('recorded', { request: 2, result: null })], worker: [null, null] },
+        { engine: [opened('charge'), opened('mail', 2)], worker: [null, null] },
+        { engine: [answered({ recorded: null }, 2)], worker: [null, null] },
     ), async ({ step }) => {
         await Promise.all([step('charge', fail), step('mail', () => setImmediate())]);
     });
     assert.deepEqual(answers.slice(2), [
-        [replied('failed', { reason: contract.failure }), asked('step', 'mail', { request: 2, result: null })],
-        [replied('decoded', { request: 2 }), { complete: { id: 'a', delivery: 'a1', outcome: outcomes.failed } }],
+        [ended(1, { reason: contract.failure }), called({ record: { result: null } }, 2)],
+        [ended(2), { complete: { delivery: 'a1', outcome: outcomes.failed } }],
     ]);
 });
 
 await test('a caught step failure reaches the engine before the handler completes', TIMEOUT, async (context) => {
-    const { answers } = await runWorker(context, workflow({ engine: [], worker: [null] }, { engine: [replied('recorded', { step: 'charge' })], worker: [null, null] }), async ({ step }) => {
+    const { answers } = await runWorker(context, workflow({ engine: [], worker: [null] }, { engine: [opened('charge')], worker: [null, null] }), async ({ step }) => {
         await step('charge', fail).catch(() => null);
     });
-    assert.deepEqual(answers.at(-1), [replied('failed', { reason: contract.failure }), { complete: { id: 'a', delivery: 'a1', outcome: 'completed' } }]);
+    assert.deepEqual(answers.at(-1), [ended(1, { reason: contract.failure }), COMPLETED]);
 });
 
-await test('a second opening fails the step instead of returning an unrecorded result', TIMEOUT, async (context) => {
-    const opened = replied('recorded', { step: 'order' });
-    const errors: unknown[] = [];
-    const { answers, failure } = await runWorker(context, workflow(
-        { engine: [], worker: [null] },
-        { engine: [opened], worker: [null] },
-        { engine: [opened], worker: [null, null] },
-    ), async (job) => {
-        await job.step('order', () => job.id).catch((error: unknown) => errors.push(error));
-        return { retry: {} };
-    });
-    assert.ifError(failure);
-    assert.ok(errors[0] instanceof TypeError);
-    assert.partialDeepStrictEqual(answers.at(-1), [replied('failed', {}), ...RETRY]);
-});
-
-await Promise.all([
-    { name: 'an unreadable wait result', reply: replied('recorded', { request: 2, result: false }) },
-    { name: 'a refusal containing a timeout but no reason', reply: { refused: { delivery: 'a1', request: 2, result: 'timeout' } } },
-].map(({ name, reply }) => test(`${name} fails the original request without acknowledging it`, TIMEOUT, async (context) => {
-    const errors: unknown[] = [];
-    const { answers, failure } = await runWorker(context, workflow(
-        { engine: [], worker: [null] },
-        { engine: [replied('recorded', { result: true })], worker: [null, null] },
-        { engine: [reply], worker: [null, null] },
-    ), async (job) => {
-        await job.sleep('1h');
-        await job.wait('approved', { timeout: '1h' }).catch((error: unknown) => errors.push(error));
-        return { retry: {} };
-    });
-    assert.ifError(failure);
-    const [error] = errors;
-    assert.ok(error instanceof TypeError);
-    assert.partialDeepStrictEqual(answers.at(-1), [replied('failed', { request: 2 }), ...RETRY]);
-})));
-
-await test('a suspended handler reaches no catch, and its signal tells it to let go', TIMEOUT, async (context) => {
+await test('a suspended handler lets go of what it holds, and a step in its catch runs no effect', TIMEOUT, async (context) => {
     const reached: unknown[] = [];
-    await runWorker(context, workflow({ engine: [], worker: [null] }, { engine: [{ cancel: { id: 'a', delivery: 'a1', attempt: 1, reason: 'suspended' } }], worker: [] }), async (job, over) => {
-        over.addEventListener('abort', () => { reached.push(over.reason); });
-        reached.push(await job.sleep('1h').catch(() => 'caught'));
+    await runWorker(context, workflow({ engine: [], worker: [null] }, { engine: [{ revoke: { delivery: 'a1', reason: 'suspended' } }], worker: [] }), async (job) => {
+        try {
+            await job.sleep('1h');
+        } catch (error) {
+            reached.push(error);
+            await job.step('refund', () => reached.push('refunded'));
+        } finally {
+            reached.push('released');
+        }
     });
-    assert.deepEqual(reached, ['suspended']);
+    assert.deepEqual(reached, ['suspended', 'released']);
 });
 
 // --- [STREAMS]
 
 await test('a new group resumes at the exact delivered position and the job log omits headers and payload', TIMEOUT, async (context) => {
-    const stream = { name: queue.name, url: queue.url, poolUrl: queue.poolUrl, app: 'media' };
+    const { role: _role, ...stream } = { ...queue, app: 'media' };
     const large = 9_007_199_254_740_993n;
     await context.test('a rounded offset fails before an engine starts', async (row) => {
         const engine = new Engine();
@@ -466,13 +399,13 @@ await test('a new group resumes at the exact delivered position and the job log 
 
 await test('a send and a signal reach every shape of a transaction as one statement', TIMEOUT, async () => {
     const statements: unknown[][] = [];
-    const answered = (...statement: unknown[]) => {
+    const reply = (...statement: unknown[]) => {
         statements.push(statement);
         return String(statement[0]).includes('jobs.signal') ? 2 : 'a1';
     };
     const transactions = [
-        { unsafe: (...statement: unknown[]) => Promise.resolve([{ Id: answered(...statement) }]) },
-        { query: (...statement: unknown[]) => Promise.resolve({ rows: [{ id: answered(...statement) }] }) },
+        { unsafe: (...statement: unknown[]) => Promise.resolve([{ Id: reply(...statement) }]) },
+        { query: (...statement: unknown[]) => Promise.resolve({ rows: [{ id: reply(...statement) }] }) },
     ];
     await Promise.all(transactions.map(async (transaction) => {
         const sent = await send(transaction, { ...queue, role: 'sender' }, { order: 9_007_199_254_740_993n }, { key: 'order', delay: '0s', headers: { tenant: 'acme' }, keyRetention: '7d' });
@@ -483,6 +416,28 @@ await test('a send and a signal reach every shape of a transaction as one statem
 });
 
 // --- [PAYLOADS]
+
+await Promise.all(TABLES.map(({ name, schema, admitted, refused }) => test(`a send holds a payload to ${name}`, TIMEOUT, async (context) => {
+    const query = context.mock.fn(() => Promise.resolve({ rows: [{ id: 'a1' }] }));
+    const sent = (payload: unknown) =>
+        send({ query }, { ...queue, role: 'sender', message: schema }, payload as Payload).then(() => null, (error: unknown) => (error instanceof TypeError ? error.message : error));
+    assert.deepEqual(await Promise.all(refused.map(({ payload }) => sent(payload))), refused.map(({ path, reason }) => `Cannot send to ${queue.name}: payload${path}: ${reason}`));
+    assert.equal(query.mock.callCount(), 0);
+    assert.deepEqual(await Promise.all(admitted.map((payload) => sent(payload))), admitted.map(() => null));
+})));
+
+await test('a payload is compared as it is written, and a worker states the schema of its queue', TIMEOUT, async (context) => {
+    const message = { type: 'object', properties: { at: { type: 'string' }, id: { enum: [9_007_199_254_740_993n] } }, required: ['at'] };
+    const query = context.mock.fn(() => Promise.resolve({ rows: [{ id: 'a1' }] }));
+    const sender = { ...queue, role: 'sender', message } as const;
+    await send({ query }, sender, { at: new Date(0), id: 9_007_199_254_740_993n });
+    await assert.rejects(send({ query }, sender, { at: undefined }), TypeError);
+    await assert.rejects(send({ query }, sender, { at: '', id: 9_007_199_254_740_992n }), TypeError);
+    assert.equal(query.mock.callCount(), 1);
+    const { failure, answers } = await runWorker(context, { turns: [SHUTDOWN] }, () => {}, message);
+    assert.ifError(failure);
+    assert.deepEqual(answers, [[{ protocol, ...contract.opening, worker: { ...contract.opening.worker, message } }]]);
+});
 
 await test('a number reaches the handler exactly, and one that cannot be sent exactly is refused before the transaction', TIMEOUT, async (context) => {
     const huge = 10n ** 310n;

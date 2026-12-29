@@ -5,6 +5,7 @@
     <PackageTags>infrastructure;deployment;postgresql;queue;testing</PackageTags>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Zirbana/ScalarQuery.cs" />
     <ProjectReference Include="../Zirbana/Zirbana.csproj" />
   </ItemGroup>
   <ItemGroup>

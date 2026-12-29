@@ -1,18 +1,18 @@
 use core::{assert_matches, slice};
 use std::io::{self, ErrorKind};
-use std::path::Path;
+use std::{path::Path, thread};
 
 use flate2::{Compression, write::GzEncoder};
 use rstest::rstest;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::task::spawn_blocking;
 use tokio::time::{Duration, sleep};
 use tokio::{net::TcpListener, runtime::Builder};
 use zirbana_faults::abandoned;
-use zirbana_filesystem::downloads::Artifact;
 use zirbana_filesystem::replacement::{Content, Placement, place};
-use zirbana_filesystem::{Download, DownloadError};
+use zirbana_filesystem::{Artifact, Download, DownloadError};
 
 use crate::replacement::{entries, opened};
 
@@ -27,15 +27,20 @@ fn archive(content: Content) -> io::Result<Vec<u8>> {
     builder.into_inner()?.finish()
 }
 
-fn file(text: &str, mode: u32) -> Content { Content::File { bytes: text.into(), mode } }
-
 fn response(status: u16, body: &[u8]) -> Vec<u8> { [format!("HTTP/1.0 {status}\r\ncontent-length: {}\r\n\r\n", body.len()).as_bytes(), body].concat() }
+
+async fn pacing() -> ! {
+    loop {
+        drop(spawn_blocking(|| thread::sleep(Duration::from_millis(2))).await);
+        sleep(Duration::from_secs(1)).await;
+    }
+}
 
 async fn install(folder: &Path, program: &str, body: &[u8], responses: &[Vec<u8>]) -> Result<(), DownloadError> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let url = format!("http://{}/release", listener.local_addr()?);
     let root = folder.join("tool");
-    let artifact = if program == "tool" { Artifact::Executable(&root) } else { Artifact::Archive { root: &root, executable: Path::new("bin/tool") } };
+    let artifact = if program == "tool" { Artifact::Executable(root) } else { Artifact::Archive { root, executable: "bin/tool".into() } };
     let download = Download { url: &url, sha256: Sha256::digest(body).into() };
     let serving = async {
         for (turn, bytes) in responses.iter().cycle().enumerate() {
@@ -61,12 +66,13 @@ async fn install(folder: &Path, program: &str, body: &[u8], responses: &[Vec<u8>
 fn installation_preserves_complete_executables_across_failures_and_cancellation(#[values("tool", "tool/bin/tool")] program: &str) -> Result<(), DownloadError> {
     let folder = TempDir::new()?;
     let root = folder.path();
-    let release = |text: &str| if program == "tool" { Ok(text.as_bytes().to_vec()) } else { archive(file(text, 0o755)) };
+    let release = |text: &str| if program == "tool" { Ok(text.as_bytes().to_vec()) } else { archive(Content::file(text, 0o755)) };
     let [old, new] = [release("old")?, release("new")?];
     let [original, update] = [&old, &new].map(|body| response(200, body));
     let restore = || install(root, program, &old, slice::from_ref(&original));
     let upgrade = || install(root, program, &new, slice::from_ref(&update));
     let runtime = Builder::new_current_thread().enable_all().start_paused(true).max_blocking_threads(1).build()?;
+    drop(runtime.spawn(pacing()));
     runtime.block_on(restore())?;
     let before = entries(root)?;
     let installing = async || {
@@ -102,7 +108,7 @@ fn installation_preserves_complete_executables_across_failures_and_cancellation(
             install(root, program, &old, &[response(404, b"already staged")]).await?;
             assert_eq!(entries(root)?, before, "recovering staged release");
         }
-        for damaged in [Content::Absent, file("old", 0o644), Content::Link("/bin/sh".into())] {
+        for damaged in [Content::Absent, Content::file("old", 0o644), Content::Link("/bin/sh".into())] {
             place([Placement { path: root.join(program), content: damaged.clone() }])?;
             restore().await?;
             assert_eq!(entries(root)?, before, "after {damaged:?}");

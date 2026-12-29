@@ -42,6 +42,8 @@ const fn health(port: NonZero<u16>) -> Probe<NonZero<u16>> { Probe::Http(Http { 
     &["`daemon:sync` keep.attempts", "`daemon:sync` keep.ready", "`daemon:sync` keep.stop.signal", "`daemon:sync` limits.memory", "`daemon:sync` limits.cpus", "`daemon:sync` limits.files"],
     &[]
 )]
+#[case::a_reload_by_notification(r#","scope":"system","keep":{"ready":"notify","reload":"notify"}"#, &["`daemon:sync` keep.ready", "`daemon:sync` keep.reload"], &[])]
+#[case::a_reload_by_signal(r#","files":{"~/.sync":{"content":"x","change":"reload"}},"keep":{"reload":{"signal":"USR1"}}"#, &[], &[])]
 #[case::log_files(r#","logs":{"maxFiles":1}"#, &[], &["`daemon:sync` logs"])]
 #[case::order_within_a_scope(r#","after":["daemon:net"]"#, &["`daemon:sync` after"], &[])]
 fn supervisors_report_unsupported_daemon_settings(#[case] fields: &str, #[case] launchd: &[&str], #[case] systemd: &[&str]) -> Result<(), Failure> {
@@ -86,16 +88,6 @@ fn process_port_controls_publication_and_readiness(
 ) -> Result<(), Failure> {
     let runs = realized(&production(&[program("shop", source, processes)], ""))?.processes;
     assert_eq!(runs.into_iter().map(|run| (run.published, run.keep)).collect::<Vec<_>>(), [(published, lifecycle(want))], "{source} {processes}");
-    Ok(())
-}
-
-#[rstest]
-#[case::within_an_app("{}", r#"{"api":{"port":3000},"web":{"port":3000}}"#, &["`app:shop/process:web` port <- `app:shop/process:api` port"])]
-#[case::across_apps(r#"{"web":{"port":3000}}"#, r#"{"web":{"port":3000}}"#, &["`app:shop/process:web` port <- `app:desk/process:web` port"])]
-#[case::stated_by_none("{}", "{}", &[])]
-fn local_processes_cannot_share_ports(#[case] desk: &str, #[case] shop: &str, #[case] want: &[&str]) -> Result<(), Failure> {
-    let apps = [program("desk", r#"{"files":{"folder":"desk"}}"#, desk), program("shop", FILES, shop)].join(",");
-    assert_refused(local_resources(&format!(r#""apps":[{apps}]"#), Os::Linux)?, want, &apps);
     Ok(())
 }
 

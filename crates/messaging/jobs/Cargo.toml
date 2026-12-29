@@ -16,12 +16,14 @@ bench = false
 
 [features]
 default = ["runtime"]
-bindings = ["postgres", "schema", "tokio/io-util"]
+bindings = ["postgres", "schema", "dep:zirbana-resources", "tokio/io-util"]
+opentelemetry = ["postgres", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 postgres = ["runtime", "dep:backon", "dep:jiff-sqlx", "dep:sqlx", "dep:sqlx-core", "dep:sqlx-postgres", "dep:zirbana-postgres"]
 resources = ["postgres", "dep:zirbana-resources"]
 runtime = [
     "dep:futures",
     "dep:itertools",
+    "dep:jsonschema",
     "dep:md-5",
     "dep:opentelemetry",
     "dep:serde_json",
@@ -45,8 +47,11 @@ futures = { workspace = true, features = ["std"], optional = true }
 itertools = { workspace = true, features = ["use_std"], optional = true }
 jiff = { workspace = true, features = ["serde", "std", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 jiff-sqlx = { workspace = true, optional = true }
+jsonschema = { workspace = true, features = ["json-text"], optional = true }
 md-5 = { workspace = true, optional = true }
 opentelemetry = { workspace = true, features = ["trace"], optional = true }
+opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "metrics"], optional = true }
+opentelemetry-semantic-conventions = { workspace = true, features = ["semconv_experimental"], optional = true }
 schemars = { workspace = true, optional = true, features = ["derive", "std"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"], optional = true }
@@ -63,6 +68,7 @@ tracing-opentelemetry = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["serde", "std", "v5", "v7"], optional = true }
 zirbana-postgres = { workspace = true, features = ["client"], optional = true }
 zirbana-resources = { workspace = true, optional = true }
+zirbana-telemetry = { workspace = true, features = ["signals"], optional = true }
 
 [lints]
 workspace = true

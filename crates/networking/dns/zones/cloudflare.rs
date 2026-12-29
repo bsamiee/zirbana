@@ -8,7 +8,7 @@ use reqwest::Method;
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
-use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Replay, Submission, Supplier, cloudflare::Account, http::stated};
+use zirbana_accounts::{Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Replay, Submission, Supplier, cloudflare::Account, http::omit_nulls};
 
 use super::record_requests::{batch_by_name, individual_record_changes, record_names, submit_changes};
 use super::{Visibility, Zone, ZoneProvider, apex, bare_name, unused};
@@ -28,6 +28,7 @@ struct Native {
     id: String,
     name: String,
     account: AccountAnswer,
+    plan: Option<Plan>,
     #[serde(rename = "type")]
     setup: Option<String>,
     status: Option<String>,
@@ -40,8 +41,19 @@ impl Native {
         let visibility = if matches!(self.setup.as_deref(), Some("partial" | "internal")) { Visibility::Private } else { Visibility::Public };
         let is_served = self.status.as_deref() != Some("initializing");
         let zone = Zone::new(&bare_name(&apex(PROVIDER, &self.name)?), Some(PROVIDER), [self.name_servers, self.vanity_name_servers].into_iter().flatten().flatten());
-        Ok(Observation::new(&self.id, &self.id, None, is_served, Zone { account: Some(self.account.id), status: self.status, visibility: Some(visibility), ..zone }))
+        Ok(Observation::new(&self.id, &self.id, None, is_served, Zone {
+            account: Some(self.account.id),
+            status: self.status,
+            plan: self.plan.and_then(|plan| plan.legacy_id),
+            visibility: Some(visibility),
+            ..zone
+        }))
     }
+}
+
+#[derive(Deserialize)]
+struct Plan {
+    legacy_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -118,7 +130,13 @@ fn observed<'zones>(zones: impl Future<Output = Result<Vec<Native>, ProviderErro
 
 #[async_trait]
 impl ZoneProvider for Account {
-    fn capabilities(&self) -> Capabilities { Capabilities { proxies: true, marks_records: true, minimum_ttl: 30, ..Capabilities::default() } }
+    fn record_capabilities(&self, zone: &Zone) -> Capabilities {
+        let minimum_ttl = match zone.plan.as_deref() {
+            Some("enterprise") => 30,
+            _ => 60,
+        };
+        Capabilities { proxies: true, flattens_cnames: true, marks_records: true, minimum_ttl, maximum_ttl: Some(86_400), ..Capabilities::default() }
+    }
 
     fn serving<'zones>(&'zones self, apex: &'zones Name) -> Discovery<'zones, Zone> {
         observed(async move {
@@ -129,10 +147,8 @@ impl ZoneProvider for Account {
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let apex = zone.observed.apex()?;
-        let names = keys.map(record_names).filter(|names| names.len() <= 50).unwrap_or_default();
-        let any = (!names.is_empty()).then(|| ("match", "any".to_owned()));
-        let filter = names.into_iter().map(|name| ("name", bare_name(name))).chain(any).collect_vec();
-        let request = || Ok(self.client.request(Method::GET, ["zones", &zone.identity.id, "dns_records"])?.query(&[("per_page", "5000")]).query(&filter));
+        let name = keys.and_then(|keys| record_names(keys).into_iter().exactly_one().ok()).map(bare_name);
+        let request = || Ok(self.client.request(Method::GET, ["zones", &zone.identity.id, "dns_records"])?.query(&[("per_page", Some("5000")), ("name.exact", name.as_deref())]));
         let observe = |row: NativeRecord| {
             let key = RecordKey::from_provider(&apex, &format!("{}.", row.name), &row.kind, PresentationFormat::ZONE)?;
             let value = row.decode(&key);
@@ -155,7 +171,11 @@ impl ZoneProvider for Account {
             };
             Ok((name, written))
         });
-        let requests = batch_by_name(rows.collect::<Result<Vec<_>, DnsError>>()?, |batch, group| batch.len() + group.len() <= 200).map(async |batch| {
+        let limit = match zone.observed.plan.as_deref() {
+            Some("pro" | "business" | "enterprise") => 3_500,
+            _ => 200,
+        };
+        let requests = batch_by_name(rows.collect::<Result<Vec<_>, DnsError>>()?, |batch, group| batch.len() + group.len() <= limit)?.map(async |batch| {
             let request = self.client.request(Method::POST, ["zones", &zone.identity.id, "dns_records", "batch"])?.json(&batch.into_iter().into_group_map());
             self.client.write::<IgnoredAny>(request).await.map(|_| None)
         });
@@ -181,7 +201,7 @@ fn body(row: Option<&Observation<Record>>, (set, value): (&RecordSet, &RData), o
     });
     let fields = fields.collect::<Map<_, _>>();
     let is_plain = fields.contains_key("content");
-    Ok(stated(json!({
+    Ok(omit_nulls(json!({
         "id": row.map(|row| &row.identity.id),
         "name": bare_name(name),
         "type": kind,

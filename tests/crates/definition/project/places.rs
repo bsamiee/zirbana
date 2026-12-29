@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use serde_path_to_error::Error;
 use zirbana::decoding;
-use zirbana::diagnostics::{SourceMap, SourcePosition};
+use zirbana::diagnostics::{Position, SourceMap};
 use zirbana::errors::{Pointer, Segment};
 use zirbana::project::Version;
 
@@ -31,11 +31,11 @@ impl Places {
 
     pub fn map(&self) -> Result<SourceMap, Error<serde_json::Error>> {
         let rows = self.paths.iter().zip(1_u32..).map(|(path, line)| json!([path, "backend.ts", line])).collect::<Value>();
-        SourceMap::read(rows.to_string().as_bytes())
+        decoding::read(rows.to_string().as_bytes())
     }
 
     #[must_use]
-    pub fn found(&self, position: Option<&SourcePosition>) -> Option<&Pointer> { self.paths.get(usize::try_from(position?.1.get() - 1).ok()?) }
+    pub fn found(&self, position: Option<&Position>) -> Option<&Pointer> { self.paths.get(usize::try_from(position?.line.get() - 1).ok()?) }
 
     fn visit(&mut self, value: &Value, path: Pointer) -> Value {
         match value {

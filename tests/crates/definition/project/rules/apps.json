@@ -2,12 +2,19 @@
     "schema": "<version>",
     "backend": "studio",
     "apps": [
+        { "id": "app:pages", "source": { "files": { "folder": "./pages" } }, "files": { "/public/key": { "refused": "x" } }, "processes": { "web": { "files": { "/public/own": { "refused": "x" } } } } },
+        {
+            "id": "app:keys",
+            "source": { "node": { "path": "./keys" } },
+            "files": { "/etc/keys": { "refused": "x" }, "/etc/keys/tls.pem": { "related": { "content": "x", "owner": "keys:tls" } }, "/etc/own": { "secret": {} } },
+            "processes": { "web": { "files": { "/etc/own": { "secret": { "name": "KEY" } }, "/etc/unnamed": { "refused": { "secret": {} } } } } }
+        },
         {
             "id": "app:docs",
             "source": { "related": { "files": { "folder": "./shop" } } },
             "resources": { "events": { "stream": {} }, "api": { "refused": { "process": "app:shop/process:web" } } },
             "processes": { "web": { "entry": { "refused": ["serve"] } }, "fill": { "run": { "refused": "release" } } },
-            "settings": { "title": "Docs", "toJSON": { "refused": "x" }, "token": { "refused": { "secret": {} } } }
+            "settings": { "title": "Docs", "toJSON": { "refused": "x" }, "token": { "refused": { "secret": {} } }, "tokens": { "refused": { "join": { "parts": ["a", { "output": { "from": "app:docs/setting:token", "field": "value" } }] } } } }
         },
         {
             "id": "app:shop",
@@ -32,15 +39,38 @@
             "settings": { "db": { "refused": "main" }, "eventsApp": { "refused": "3d" }, "Ca_che": { "refused": "on" }, "dbPool": 9007199254740991, "limit": { "refused": -9007199254740992 } },
             "processes": {
                 "web": { "port": 3000 },
-                "fill": { "run": { "seed": "db" }, "timeout": "10m" },
+                "fill": { "run": { "seed": "db" }, "timeout": "10m", "inputs": { "refused": ["./shop/seeds"] }, "develop": { "refused": ["pnpm", "dev"] } },
                 "import": { "run": { "seed": { "refused": "cache" } }, "port": { "refused": 4000 }, "keep": { "ready": { "refused": { "tcp": 4000 } } } }
             }
         },
         {
             "id": "app:tiler",
-            "source": { "rust": { "path": "./tiler", "env": { "SOURCE": "main", "SOURCE_DATE_EPOCH": { "refused": "0" }, "TARGETARCH": { "refused": "arm64" } }, "cache": ["tiler/cache", { "refused": "tiler" }], "secrets": ["CARGO_REGISTRIES_STUDIO_TOKEN", { "refused": "SOURCE" }, { "refused": "TARGETPLATFORM" }] } },
+            "source": {
+                "rust": {
+                    "path": "./tiler",
+                    "cache": ["tiler/cache", { "refused": "tiler" }],
+                    "env": {
+                        "SOURCE": "main",
+                        "API": { "output": { "from": "app:shop/process:web", "field": "publicUrl" } },
+                        "PEER": { "refused": { "output": { "from": "app:shop/process:web", "field": "url" } } },
+                        "STORE": { "refused": { "output": { "from": "app:tiler/database:db", "field": "host" } } },
+                        "TOKEN": { "refused": { "secret": {} } },
+                        "ORIGIN": { "refused": { "join": { "parts": ["postgres://tiler:", { "output": { "from": "app:tiler/database:db", "field": "password" } }, "@staging"] } } },
+                        "SOURCE_DATE_EPOCH": { "refused": "0" },
+                        "TARGETARCH": { "refused": "arm64" }
+                    },
+                    "secrets": {
+                        "CARGO_REGISTRIES_STUDIO_TOKEN": { "secret": {} },
+                        "DATABASE_URL": { "join": { "parts": ["postgres://tiler:", { "secret": { "name": "STAGING_PASSWORD" } }, "@staging"] } },
+                        "READER": { "refused": { "output": { "from": "app:tiler/database:db", "field": "readUrl" } } },
+                        "CACHE_URL": { "refused": { "output": { "from": "app:tiler/cache:tiles", "field": "url" } } },
+                        "SOURCE": { "refused": { "secret": {} } },
+                        "TARGETPLATFORM": { "refused": { "secret": {} } }
+                    }
+                }
+            },
             "resources": {
-                "db": { "postgres": { "queries": { "refused": "./queries" } } },
+                "db": { "postgres": { "queries": "./queries" } },
                 "images": { "refused": { "bucket": { "name": "images" } } },
                 "invoices": { "bucket": { "name": "invoices", "lock": true } },
                 "inbox": { "refused": { "receive": { "queue": { "name": "uploads" } } } },
@@ -65,7 +95,7 @@
             "id": "app:desk",
             "source": { "dotnet": { "path": "./desk/Desk.csproj" } },
             "resources": { "load": { "refused": { "cache": {} } } },
-            "settings": { "toString": { "refused": "x" }, "queueSenderConnection": { "refused": "x" }, "loader": "x", "limit": 9223372036854775807, "toJSON": "x" }
+            "settings": { "toString": { "refused": "x" }, "queueSenderConnection": { "refused": "x" }, "loader": "x", "limit": 9223372036854775807, "toJSON": "x", "first": { "refused": { "output": { "from": "app:desk/setting:second", "field": "value" } } }, "second": { "join": { "parts": ["a", { "refused": { "output": { "from": "app:desk/setting:first", "field": "value" } } }] } }, "third": { "output": { "from": "app:desk/setting:loader", "field": "value" } }, "port": { "refused": { "localValue": { "value": 1, "local": "1" } } }, "key": { "localValue": { "value": { "secret": {} }, "local": "test" } } }
         },
         { "id": { "refused": "app:pg" }, "source": { "node": { "path": "./pg" } }, "resources": { "db": { "postgres": {} } } },
         { "id": "app:press", "source": { "dotnet": { "path": { "refused": "./services/press" } } } },
@@ -80,7 +110,8 @@
             "id": "app:left",
             "source": { "node": { "path": "./left" } },
             "resources": { "right": { "refused": { "refused": { "process": "app:right/process:web" } } } },
-            "processes": { "web": { "port": 3001 }, "jobs": { "port": 3010 } }
+            "env": { "TOKEN": { "refused": { "output": { "from": "app:left/setting:token", "field": "value" } } } },
+            "processes": { "web": { "port": 3001, "env": { "TOKEN": "web" } }, "jobs": { "port": 3010, "env": { "TOKEN": "jobs" } } }
         },
         {
             "id": "app:right",
@@ -101,14 +132,30 @@
                 "api": { "port": 3003, "keep": { "ready": { "http": "/health" } } },
                 "web": { "port": 3004, "keep": { "ready": { "tcp": 3004 } } },
                 "work": { "keep": { "ready": { "refused": { "http": "/health" } } } },
-                "watch": { "timeout": { "refused": "5m" }, "keep": { "ready": { "http": ":9100/health" } } }
+                "watch": { "timeout": { "refused": "5m" }, "develop": ["pnpm", "dev"], "keep": { "ready": { "http": ":9100/health" } } }
             }
         },
         {
             "id": "app:release",
             "source": { "node": { "path": "./release" } },
             "resources": { "api": { "refused": { "process": "app:release/process:api" } } },
-            "processes": { "api": { "port": 3005 }, "publish": { "run": "release" } }
+            "processes": { "api": { "port": 3005 }, "publish": { "run": "release", "inputs": ["./release/migrations"] } }
+        },
+        {
+            "id": "app:legacy",
+            "source": {
+                "dockerfile": {
+                    "path": "./legacy/Dockerfile",
+                    "develop": { "target": "tools", "sync": { "legacy/src": "/app/src", "legacy": "/app", "shared/src": { "refused": "/app/shared" } } }
+                }
+            },
+            "processes": { "web": { "develop": ["npm", "run", "dev"] } }
+        },
+        {
+            "id": "app:packed",
+            "source": { "dockerfile": { "path": "./packed/Dockerfile" } },
+            "resources": { "db": { "postgres": { "queries": { "refused": "./queries" } } } },
+            "processes": { "web": { "develop": { "refused": ["npm", "run", "dev"] } } }
         },
         {
             "id": "app:directory",
@@ -120,9 +167,34 @@
             }
         },
         {
+            "id": "app:relay",
+            "source": { "node": { "path": "./relay" } },
+            "settings": { "port": 3025 },
+            "env": {
+                "KEYSTORE": { "refused": { "base64": { "value": "not base64" } } },
+                "SEARCH": { "refused": { "output": { "from": "container:ghost", "field": "url" } } },
+                "HOST": { "refused": { "output": { "from": "machine:ghost", "field": "host" } } },
+                "ORIGIN": { "refused": { "output": { "from": "route:ghost.example.com", "field": "url" } } },
+                "LIST": { "toml": { "value": { "refused": { "array": [] } } } },
+                "PORT": { "refused": { "base64": { "value": { "output": { "from": "app:relay/setting:port", "field": "value" } } } } },
+                "RULES": {
+                    "toml": {
+                        "value": {
+                            "object": {
+                                "limits": { "array": [1, { "refused": 9223372036854775808 }, 0.5] },
+                                "output": { "object": { "login": { "refused": { "output": { "from": "app:relay/setting:login", "field": "value" } } } } },
+                                "proxy": { "refused": null }
+                            }
+                        }
+                    }
+                },
+                "STATE": { "json": { "value": { "object": { "proxy": null, "size": 9223372036854775808, "token": { "refused": { "secret": {} } } } } } }
+            }
+        },
+        {
             "id": "app:store",
             "source": { "node": { "path": "./store" } },
-            "env": { "WORKER_URL": { "connectionField": { "app": "app:directory", "key": "worker", "field": "url" } } },
+            "env": { "WORKER_URL": { "refused": { "output": { "from": "app:store/process:worker", "field": "url" } } }, "HOST": { "output": { "from": "app:store/process:api", "field": "host" } } },
             "processes": {
                 "api": { "port": 3006 },
                 "web": { "port": 3007 },
@@ -133,8 +205,8 @@
                         "ENDPOINTS": {
                             "join": {
                                 "parts": [
-                                    { "refused": { "connectionField": { "app": "app:directory", "key": "api", "field": "url" } } },
-                                    { "join": { "parts": [",", { "refused": { "connectionField": { "app": "app:directory", "key": "web", "field": "url" } } }] } }
+                                    { "output": { "from": "app:store/process:api", "field": "publicUrl" } },
+                                    { "join": { "parts": [",", { "refused": { "output": { "from": "app:store/process:web", "field": "password" } } }] } }
                                 ]
                             }
                         }

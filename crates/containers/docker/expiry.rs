@@ -200,7 +200,7 @@ async fn recorded_container_ids(deadlines: &Path) -> Result<Vec<String>, DockerE
     Ok(joined(listing.await)??.into_iter().filter_map(|name| name.into_string().ok()).collect())
 }
 
-async fn write(file: PathBuf, bytes: Vec<u8>) -> Result<(), DockerError> { Ok(joined(task::spawn_blocking(move || zirbana_filesystem::replace(&file, 0o600, bytes.as_slice())).await)??) }
+async fn write(file: PathBuf, bytes: Vec<u8>) -> Result<(), DockerError> { Ok(joined(task::spawn_blocking(move || zirbana_filesystem::replace(&file, Some(0o600), bytes.as_slice())).await)??) }
 
 async fn discard(file: &Path) -> Result<(), DockerError> { Ok(existing(fs_err::tokio::remove_file(file).await).map(drop)?) }
 

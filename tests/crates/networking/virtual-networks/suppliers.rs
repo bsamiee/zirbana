@@ -1,6 +1,3 @@
-#![feature(error_reporter)]
-#![cfg(target_os = "linux")]
-
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use core::{error::Error, mem::discriminant, net::Ipv4Addr, num::NonZero};
@@ -19,9 +16,8 @@ use zirbana_accounts::compute_engine::{self, Native, Path};
 use zirbana_accounts::{Location, Observation, Provider, ProviderError, Scope, Supplier, azure, digitalocean, google, http};
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Loss, Outcome, Reply, Request, Shelf, bought, converges, google_key, keeps_the_contract, online, reply, swept};
 use zirbana_faults::{Fault, Line};
-use zirbana_virtual_networks::networks::Reach;
 use zirbana_virtual_networks::resources::{
-    Firewall, FirewallRequest, IngressRule, NatGateway, NatGatewayRequest, Network, Peering, PeeringRequest, Ports, Protocol, Subnet, SubnetRequest, TimeoutSeconds,
+    Firewall, FirewallRequest, IngressRule, NatGateway, NatGatewayRequest, Network, NetworkRanges, Peering, PeeringRequest, Ports, Protocol, Reach, Subnet, SubnetRequest, TimeoutSeconds,
 };
 use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
@@ -127,7 +123,7 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
         settle(&bare, None).await?;
         let cut = internet.losing_writes(line, Loss::Closed, settle(&declared, Some(&bare))).await;
         let owned = networks.discover().try_collect::<Vec<_>>().await?.into_iter().filter(|found| found.owner.is_some()).filter_map(|found| found.observed.try_as_firewall());
-        let closed = owned.filter(|firewall| firewall.subnets.as_ref().is_none_or(|behind| !behind.is_empty()) && !firewall.admits(&ssh)).collect::<Vec<_>>();
+        let closed = owned.filter(|firewall| !firewall.exposes_machines && firewall.subnets.as_ref().is_none_or(|behind| !behind.is_empty()) && !firewall.admits(&ssh)).collect::<Vec<_>>();
         assert_eq!(closed, [], "{line}: a firewall stands in front of machines before it admits their operators, after {:?}", cut.err());
         Ok(())
     };
@@ -139,7 +135,7 @@ async fn converge(internet: &Internet, networks: Arc<dyn Networks>) -> Outcome {
     let inside = ["10.20.0.0/16", "10.30.0.0/16"].map(|range| range.parse().map(|source| IngressRule { protocol: Protocol::Any, source }));
     let firewall = firewall(&observed)?;
     for (traffic, reach) in inside.into_iter().zip([Reach::Network, Reach::Peers]) {
-        assert!(networks.capabilities().admits >= reach || firewall.admits(&traffic?), "machines of a network and of its peers reach each other: {firewall:?}");
+        assert!(Supplier::<Network>::capabilities(&*networks).admits >= reach || firewall.admits(&traffic?), "machines of a network and of its peers reach each other: {firewall:?}");
     }
     let wide = NetworkSpec { ingress: Some(BTreeSet::from([rule(443, "0.0.0.0/0")?, rule(22, "203.0.113.0/24")?])), ..specs[0].1.clone() };
     let wide = Topology::new([("shop".to_owned(), Arc::clone(&networks), wide), ("warehouse".to_owned(), Arc::clone(&networks), specs[1].1.clone())], BTreeMap::new())?;
@@ -202,7 +198,7 @@ async fn moves_a_range(internet: &Internet, networks: Arc<dyn Networks>) -> Outc
 
 async fn tells_a_denial(internet: &Internet, networks: Arc<dyn Networks>, deny: impl AsyncFn(&str) -> Outcome) -> Outcome {
     let (ssh, web) = (rule(22, "203.0.113.7/32")?, rule(443, "0.0.0.0/0")?);
-    let [range, longer] = [8100, 8101].map(|last| IngressRule { protocol: Protocol::Tcp(Ports { first: 8000, last }), ..web });
+    let [range, longer] = [Ports::new(8000, 8100)?, Ports::new(8000, 8101)?].map(|ports| IngressRule { protocol: Protocol::Tcp(ports), ..web });
     let declared = shop(networks, &["10.20.0.0/20"])?;
     let (both, narrowed) = (declared(Some(&[ssh, web, range, longer]))?, declared(Some(&[web, longer]))?);
     let settled = both.reconcile(None, RECONCILE_TIMEOUT).await?;
@@ -286,8 +282,8 @@ impl Cloud for Busy {
 fn an_empty_address_space_still_needs_the_declared_blocks_where_networks_hold_them() -> Outcome {
     let wanted = spec("10.20.0.0/16")?;
     let observed = Network::default();
-    let covered = [Provider::Aws, Provider::Azure, Provider::Digitalocean, Provider::Google].map(|provider| observed.covers(&wanted.prefixes, wanted.ipv6, provider));
-    assert_eq!(covered, [false, false, false, true]);
+    let covered = [NetworkRanges::Declared, NetworkRanges::Single, NetworkRanges::OfSubnets].map(|ranges| observed.covers(&wanted.prefixes, wanted.ipv6, ranges));
+    assert_eq!(covered, [false, false, true]);
     Ok(())
 }
 
@@ -302,6 +298,31 @@ fn digitalocean_keeps_the_contract() -> Outcome {
         keep_the_contract(internet, team).await?;
         converge(internet, Arc::new(team.clone())).await?;
         gateways_keep_the_contract(internet, team, NonZero::new(1), &BTreeSet::new()).await
+    })
+}
+
+#[test]
+fn a_missing_machine_leaves_the_nat_route_in_place() -> Outcome {
+    let shelf = Shelf::digitalocean(|objects| {
+        ["vpcs", "subnets", "vpc_nat_gateways"].into_iter().for_each(|kind| objects.publish(kind, &json!({ "region": "fra1" })));
+        objects.publish("routes", &json!({ "modifiable": true }));
+    });
+    online(shelf, async |_| {
+        let account: Arc<dyn Networks> = Arc::new(team()?);
+        let subnet = SubnetSpec {
+            nat: Some(nat_spec(&*account)),
+            machines: BTreeSet::from(["router".to_owned()]),
+            routes: BTreeMap::from([("192.168.0.0/16".parse()?, Some("router".to_owned()))]),
+            ..SubnetSpec::default()
+        };
+        let declared = subnet_topology(account, subnet)?("10.20.2.0/24")?;
+        let observed = declared.reconcile(None, RECONCILE_TIMEOUT).await?;
+        let gateway = observed.values().find(|found| found.observed.try_as_nat_gateway_ref().is_some()).ok_or("missing NAT gateway")?;
+        let tables = observed.values().filter_map(|found| found.observed.try_as_route_table_ref());
+        let routes = tables.flat_map(|table| &table.routes).map(|route| (route.destination, route.next_hop.clone())).collect_vec();
+        let target = zirbana_virtual_networks::resources::NextHop::NatGateway(gateway.identity.id.clone());
+        assert_eq!(routes, [("0.0.0.0/0".parse()?, Some(target))]);
+        Ok(())
     })
 }
 
@@ -455,7 +476,14 @@ fn azure_leaves_shared_access_with_its_owner_when_opening_another_port() -> Outc
         .await?;
         deny_at_azure(101, &[("443", &["0.0.0.0/0"])]).await?;
         let (ssh, web) = (rule(22, "203.0.113.7/32")?, rule(443, "0.0.0.0/0")?);
-        let wanted = FirewallRequest { network: &before.identity.id, subnets: BTreeMap::new(), private: BTreeSet::new(), ingress: BTreeSet::from([ssh]), closes: false };
+        let wanted = FirewallRequest {
+            owner: before.owning_request().ok_or("missing firewall owner")?,
+            network: &before.identity.id,
+            subnets: BTreeMap::new(),
+            private: BTreeSet::new(),
+            ingress: BTreeSet::from([ssh]),
+            closes: false,
+        };
         internet.written();
         let pending = account.apply(&before, &wanted, Uuid::new_v4()).await?;
         assert_eq!((pending, internet.written()), (None, 0), "the office rule appeared after discovery and already covers SSH");

@@ -1,9 +1,9 @@
 use core::{error, time::Duration};
-use std::{env, path::Path, sync::Arc};
+use std::{collections::BTreeMap, env, path::Path, sync::Arc};
 
 use async_trait::async_trait;
 use azure_core::credentials::{AccessToken, Secret, TokenCredential, TokenRequestOptions};
-use azure_core::error::{Error, ErrorKind};
+use azure_core::error::{Error, ErrorKind, ErrorResponse};
 use azure_core::http::poller::PollerStatus;
 use azure_core::http::{ClientMethodOptions, ClientOptions, Method, Url};
 use azure_core::time::OffsetDateTime;
@@ -12,7 +12,6 @@ use azure_identity::{
     ClientAssertion, ClientAssertionCredential, ClientAssertionCredentialOptions, ClientSecretCredential, ClientSecretCredentialOptions, DeveloperToolsCredential, ManagedIdentityCredential,
     ManagedIdentityCredentialOptions, UserAssignedId, WorkloadIdentityCredential, WorkloadIdentityCredentialOptions,
 };
-use backon::{ExponentialBuilder, Retryable};
 use futures::Stream;
 use reqwest::header::{ETAG, IF_MATCH, IF_NONE_MATCH};
 use resources::Page;
@@ -20,11 +19,13 @@ use resources::Page;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::errors::{Answer, ProviderError, present};
 use crate::github::Identity;
 use crate::http::{self, Grant, Issuer, Response, parse};
+use crate::polling::uncontended;
 use crate::provider::{Operation, Provider};
 use crate::supplier::Cache;
 
@@ -64,6 +65,48 @@ pub enum Credential<'credential> {
     Environment,
 }
 
+impl Credential<'_> {
+    fn connect(self, client_options: ClientOptions) -> Result<Arc<dyn TokenCredential>, ProviderError> {
+        Ok(match self {
+            Self::AccessToken(token) => Arc::new(IssuedToken(Secret::new(token.to_owned()))),
+            Self::ClientSecret { tenant, client, secret } => {
+                let options = ClientSecretCredentialOptions { client_options };
+                ClientSecretCredential::new(tenant, client.to_owned(), Secret::new(secret.to_owned()), Some(options)).map_err(ProviderError::sdk(PROVIDER, "build client credential"))?
+            }
+            Self::WorkloadIdentity { tenant, client, token_file } => {
+                let ([tenant_id, client_id], token_file_path) = ([tenant, client].map(|id| Some(id.to_owned())), Some(token_file.to_path_buf()));
+                let credential_options = ClientAssertionCredentialOptions { client_options };
+                let options = WorkloadIdentityCredentialOptions { credential_options, tenant_id, client_id, token_file_path, ..Default::default() };
+                WorkloadIdentityCredential::new(Some(options)).map_err(ProviderError::sdk(PROVIDER, "use workload identity"))?
+            }
+            Self::GitHub { tenant, client, audience, identity } => {
+                let assertion = GitHubAssertion { identity: identity.clone(), audience: audience.filter(|value| !value.trim().is_empty()).unwrap_or("api://AzureADTokenExchange").to_owned() };
+                let options = ClientAssertionCredentialOptions { client_options };
+                ClientAssertionCredential::new(tenant.to_owned(), client.to_owned(), assertion, Some(options)).map_err(ProviderError::sdk(PROVIDER, "use GitHub workload identity"))?
+            }
+            Self::ManagedIdentity { client } => {
+                let options = ManagedIdentityCredentialOptions { user_assigned_id: client.map(|client| UserAssignedId::ClientId(client.to_owned())), client_options };
+                ManagedIdentityCredential::new(Some(options)).map_err(ProviderError::sdk(PROVIDER, "use managed identity"))?
+            }
+            Self::Environment => {
+                let selected = stated("AZURE_TOKEN_CREDENTIALS").unwrap_or_default();
+                let is_tried = |name: &str| selected.is_empty() || selected.eq_ignore_ascii_case("prod") || selected.eq_ignore_ascii_case(name);
+                let variables = ["AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_FEDERATED_TOKEN_FILE"].map(stated);
+                match variables.each_ref().map(Option::as_deref) {
+                    [Some(tenant), Some(client), Some(secret), _] if is_tried("environmentcredential") => Credential::ClientSecret { tenant, client, secret }.connect(client_options)?,
+                    [tenant, client, _, Some(token_file)] if is_tried("workloadidentitycredential") => {
+                        let (tenant, client) = tenant.zip(client).ok_or_else(|| PROVIDER.refuse(token_file, "a workload identity needs AZURE_TENANT_ID and AZURE_CLIENT_ID beside its token file"))?;
+                        Credential::WorkloadIdentity { tenant, client, token_file: Path::new(token_file) }.connect(client_options)?
+                    }
+                    [_, client, ..] if is_tried("managedidentitycredential") && (!selected.is_empty() || stated("IDENTITY_ENDPOINT").is_some()) =>
+                        Credential::ManagedIdentity { client }.connect(client_options)?,
+                    _ => Arc::new(DeveloperTools(DeveloperToolsCredential::new(None).map_err(ProviderError::sdk(PROVIDER, "use Azure developer credentials"))?)),
+                }
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Client {
     api: http::Client,
@@ -75,23 +118,52 @@ pub struct Client {
 struct Login {
     credential: Arc<dyn TokenCredential>,
     scope: String,
+    issued: Mutex<BTreeMap<Vec<String>, AccessToken>>,
 }
 
-impl Login {
-    async fn token(&self, scope: &str) -> Result<AccessToken, ProviderError> { self.credential.get_token(&[scope], None).await.map_err(ProviderError::sdk(PROVIDER, "issue an access token")) }
+#[async_trait]
+impl TokenCredential for Login {
+    async fn get_token(&self, scopes: &[&str], options: Option<TokenRequestOptions<'_>>) -> azure_core::Result<AccessToken> {
+        const MARGIN: Duration = Duration::from_mins(5);
+        let requested = scopes.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let mut issued = self.issued.lock().await;
+        match issued.get(&requested).filter(|token| token.expires_on > OffsetDateTime::now_utc() + MARGIN).cloned() {
+            Some(token) => Ok(token),
+            None => {
+                let token = self.credential.get_token(scopes, options).await?;
+                issued.insert(requested, token.clone());
+                Ok(token)
+            }
+        }
+    }
 }
 
 #[async_trait]
 impl Issuer for Login {
     async fn issue(&self) -> Result<Grant, ProviderError> {
-        let issued = self.token(&self.scope).await?;
-        Grant::new(PROVIDER, "Bearer", issued.token.secret(), Some((issued.expires_on - OffsetDateTime::now_utc()).try_into().unwrap_or_default()))
+        let mut issued = self.issued.lock().await;
+        let renewed = self.credential.get_token(&[&self.scope], None).await.map_err(ProviderError::sdk(PROVIDER, "issue an access token"))?;
+        let grant = Grant::new(PROVIDER, "Bearer", renewed.token.secret(), Some((renewed.expires_on - OffsetDateTime::now_utc()).try_into().unwrap_or_default()))?;
+        *issued = BTreeMap::from([(vec![self.scope.clone()], renewed)]);
+        Ok(grant)
+    }
+}
+
+#[derive(Debug)]
+struct DeveloperTools(Arc<DeveloperToolsCredential>);
+
+#[async_trait]
+impl TokenCredential for DeveloperTools {
+    async fn get_token(&self, scopes: &[&str], options: Option<TokenRequestOptions<'_>>) -> azure_core::Result<AccessToken> {
+        self.0.get_token(scopes, options).await.map_err(|failure| {
+            let signed_out = ProviderError::SignedOut { provider: PROVIDER, remedy: "Run `az login`", source: Arc::new(failure) };
+            Error::new(ErrorKind::Credential, signed_out)
+        })
     }
 }
 
 impl Client {
     pub fn connect(credential: Credential<'_>, authority_host: Option<&str>) -> Result<Self, ProviderError> {
-        let stated = |name: &str| env::var(name).ok().filter(|value| !value.trim().is_empty());
         let authority_host = authority_host.filter(|host| !host.trim().is_empty());
         let ambient = match (credential, authority_host) {
             (Credential::Environment, None) => stated("AZURE_AUTHORITY_HOST"),
@@ -100,57 +172,18 @@ impl Client {
         let cloud = authority_host.or(ambient.as_deref()).map_or(Ok(CloudConfiguration::AzurePublic), cloud)?;
         let endpoint = Url::parse(cloud.endpoint().unwrap_or_default()).map_err(ProviderError::sdk(PROVIDER, "address Azure Resource Manager"))?;
         let scope = cloud.default_scope().map_err(ProviderError::sdk(PROVIDER, "select the token scope"))?.into_owned();
-        let client_options = ClientOptions { cloud: Some(Arc::new(cloud)), ..ClientOptions::default() };
-        let variables;
-        let credential = match credential {
-            Credential::Environment => {
-                let selected = stated("AZURE_TOKEN_CREDENTIALS").unwrap_or_default();
-                let is_tried = |name: &str| selected.is_empty() || selected.eq_ignore_ascii_case("prod") || selected.eq_ignore_ascii_case(name);
-                variables = ["AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_FEDERATED_TOKEN_FILE"].map(stated);
-                match variables.each_ref().map(Option::as_deref) {
-                    [Some(tenant), Some(client), Some(secret), _] if is_tried("environmentcredential") => Credential::ClientSecret { tenant, client, secret },
-                    [tenant, client, _, Some(token_file)] if is_tried("workloadidentitycredential") => {
-                        let (tenant, client) = tenant.zip(client).ok_or_else(|| PROVIDER.refuse(token_file, "a workload identity needs AZURE_TENANT_ID and AZURE_CLIENT_ID beside its token file"))?;
-                        Credential::WorkloadIdentity { tenant, client, token_file: Path::new(token_file) }
-                    }
-                    [_, client, ..] if is_tried("managedidentitycredential") && (!selected.is_empty() || stated("IDENTITY_ENDPOINT").is_some()) => Credential::ManagedIdentity { client },
-                    _ => Credential::Environment,
-                }
-            }
-            explicit => explicit,
-        };
-        let credential: Arc<dyn TokenCredential> = match credential {
-            Credential::AccessToken(token) => Arc::new(IssuedToken(Secret::new(token.to_owned()))),
-            Credential::ClientSecret { tenant, client, secret } => {
-                let options = ClientSecretCredentialOptions { client_options };
-                ClientSecretCredential::new(tenant, client.to_owned(), Secret::new(secret.to_owned()), Some(options)).map_err(ProviderError::sdk(PROVIDER, "build client credential"))?
-            }
-            Credential::WorkloadIdentity { tenant, client, token_file } => {
-                let ([tenant_id, client_id], token_file_path) = ([tenant, client].map(|id| Some(id.to_owned())), Some(token_file.to_path_buf()));
-                let credential_options = ClientAssertionCredentialOptions { client_options };
-                let options = WorkloadIdentityCredentialOptions { credential_options, tenant_id, client_id, token_file_path, ..Default::default() };
-                WorkloadIdentityCredential::new(Some(options)).map_err(ProviderError::sdk(PROVIDER, "use workload identity"))?
-            }
-            Credential::GitHub { tenant, client, audience, identity } => {
-                let assertion = GitHubAssertion { identity: identity.clone(), audience: audience.filter(|value| !value.trim().is_empty()).unwrap_or("api://AzureADTokenExchange").to_owned() };
-                let options = ClientAssertionCredentialOptions { client_options };
-                ClientAssertionCredential::new(tenant.to_owned(), client.to_owned(), assertion, Some(options)).map_err(ProviderError::sdk(PROVIDER, "use GitHub workload identity"))?
-            }
-            Credential::ManagedIdentity { client } => {
-                let options = ManagedIdentityCredentialOptions { user_assigned_id: client.map(|client| UserAssignedId::ClientId(client.to_owned())), client_options };
-                ManagedIdentityCredential::new(Some(options)).map_err(ProviderError::sdk(PROVIDER, "use managed identity"))?
-            }
-            Credential::Environment => DeveloperToolsCredential::new(None).map_err(ProviderError::sdk(PROVIDER, "use Azure developer credentials"))?,
-        };
-        let login = Arc::new(Login { credential, scope });
+        let credential = credential.connect(ClientOptions { cloud: Some(Arc::new(cloud)), ..ClientOptions::default() })?;
+        let login = Arc::new(Login { credential, scope, issued: Mutex::default() });
         let api = http::Client::new(PROVIDER, http::client()?, endpoint)?.issued(login.clone());
         Ok(Self { api, login, cache: Cache::default() })
     }
 
-    pub async fn token(&self, scope: &str) -> Result<String, ProviderError> { self.login.token(scope).await.map(|issued| issued.token.secret().to_owned()) }
+    pub async fn token(&self, scope: &str) -> Result<String, ProviderError> {
+        self.login.get_token(&[scope], None).await.map(|issued| issued.token.secret().to_owned()).map_err(ProviderError::sdk(PROVIDER, "issue an access token"))
+    }
 
     #[must_use]
-    pub fn credential(&self) -> Arc<dyn TokenCredential> { Arc::clone(&self.login.credential) }
+    pub fn credential(&self) -> Arc<dyn TokenCredential> { self.login.clone() }
 
     #[cfg(feature = "azure-key-vault")]
     pub async fn secret(&self, vault: &Url, name: &str, version: Option<&str>) -> Result<Option<crate::SecretVersion<SecretString>>, ProviderError> {
@@ -200,7 +233,7 @@ impl Client {
 
     // --- [CHANGES]
 
-    pub async fn change(&self, method: Method, url: &Url, revision: Option<Revision<'_>>, attempt: Uuid, body: Option<&impl Serialize>) -> Result<Option<Operation>, ProviderError> {
+    pub async fn change(&self, method: Method, url: &Url, revision: Option<Revision<'_>>, attempt: Uuid, body: Option<&(impl Serialize + Sync)>) -> Result<Option<Operation>, ProviderError> {
         let native = method.as_str().parse::<reqwest::Method>().map_err(ProviderError::sdk(PROVIDER, "name the request's method"))?;
         let send = async || {
             let request = self.api.to(native.clone(), url.as_str())?.header("x-ms-client-request-id", attempt.to_string());
@@ -211,16 +244,12 @@ impl Client {
             };
             self.api.send(body.into_iter().fold(request, reqwest::RequestBuilder::json)).await.and_then(Response::accepted)
         };
-        let waits = ExponentialBuilder::default().with_jitter().without_max_times().with_max_delay(Duration::from_secs(10)).with_total_delay(Some(Duration::from_mins(2)));
-        let answer = send
-            .retry(waits)
-            .when(|error| matches!(error, ProviderError::Answered { body: answer, .. } if ["AnotherOperationInProgress", "ServerIsBusy"].iter().any(|code| answer.contains(code))))
-            .await;
+        let answer = uncontended(is_busy, send).await;
         let answer = if method == Method::Delete { visible(answer) } else { answer.map(Some) };
         answer.map_err(ProviderError::mutation)?.map_or(Ok(None), |response| started(method, &response).map_err(ProviderError::unconfirmed))
     }
 
-    pub async fn tag(&self, resource: &Url, operation: &'static str, tags: &impl Serialize, attempt: Uuid) -> Result<(), ProviderError> {
+    pub async fn tag(&self, resource: &Url, operation: &'static str, tags: &(impl Serialize + Sync), attempt: Uuid) -> Result<(), ProviderError> {
         let mut url = resource.clone();
         url.path_segments_mut().map_err(|()| ProviderError::incomplete(PROVIDER, resource))?.extend(["providers", "Microsoft.Resources", "tags", "default"]);
         url.query_pairs_mut().clear().append_pair("api-version", "2021-04-01");
@@ -269,6 +298,9 @@ impl OperationResponse {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+#[must_use]
+pub fn location_name(region: &str) -> String { crate::resource::azure_name(region).collect() }
+
 fn started(method: Method, response: &Response) -> Result<Option<Operation>, ProviderError> {
     let request = &*response.call.endpoint;
     let header = |name| response.headers.get(name)?.to_str().ok().map(str::trim).filter(|link| !link.is_empty());
@@ -294,6 +326,12 @@ fn provisioning(properties: &Value) -> Option<PollerStatus> { PollerStatus::dese
 #[must_use]
 pub const fn is_pending(status: &PollerStatus) -> bool { matches!(status, PollerStatus::InProgress | PollerStatus::UnknownValue(_)) }
 
+fn is_busy(error: &ProviderError) -> bool {
+    let ProviderError::Answered { body, .. } = error else { return false };
+    let code = parse::<ErrorResponse>(body.as_bytes()).ok().and_then(|response| response.error?.code);
+    matches!(code.as_deref(), Some("AnotherOperationInProgress" | "ServerIsBusy"))
+}
+
 fn visible<T>(answer: Result<T, ProviderError>) -> Result<Option<T>, ProviderError> {
     let is_unseen = |error: &ProviderError| matches!(error, ProviderError::Answered { body, .. } if body.contains("SubscriptionNotFound"));
     match answer {
@@ -312,6 +350,8 @@ pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
     }
 }
 
+fn stated(variable: &str) -> Option<String> { env::var(variable).ok().filter(|value| !value.trim().is_empty()) }
+
 fn cloud(authority: &str) -> Result<CloudConfiguration, ProviderError> {
     match authority.trim_start_matches("https://").trim_end_matches('/') {
         "login.microsoftonline.com" => Ok(CloudConfiguration::AzurePublic),
@@ -325,5 +365,5 @@ fn cloud(authority: &str) -> Result<CloudConfiguration, ProviderError> {
 
 pub use resources::{
     COMPUTE_API, DISK_API, DeleteOption, InterfaceAddress, InterfaceSettings, NETWORK_API, NETWORK_INTERFACES, NetworkInterface, NetworkProfile, PUBLIC_ADDRESSES, Reference, Resource, ResourceId,
-    ResourceType, Revision, Sku, Subscription, VIRTUAL_MACHINES, failure,
+    ResourceIndex, ResourceType, Revision, Sku, Subscription, VIRTUAL_MACHINES, failure,
 };

@@ -52,7 +52,7 @@ impl MachineError {
         match self {
             #[cfg(feature = "ssh")]
             Self::Ssh(source) => source.is_retryable(),
-            _ => false,
+            Self::Malformed { .. } | Self::Failed { .. } | Self::Command { .. } | Self::Timeout { .. } | Self::Io(_) => false,
         }
     }
 
@@ -61,7 +61,7 @@ impl MachineError {
         match self {
             #[cfg(feature = "ssh")]
             Self::Ssh(source) => source.is_transport_loss() || matches!(source, zirbana_ssh::SshError::NoExitStatus { .. }),
-            _ => false,
+            Self::Malformed { .. } | Self::Failed { .. } | Self::Command { .. } | Self::Timeout { .. } | Self::Io(_) => false,
         }
     }
 }

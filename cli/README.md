@@ -1,6 +1,6 @@
 # [CLI]
 
-`zirbana` runs, deploys and repairs the backend defined by the nearest `backend.ts` or `backend.py` in the current folder or a parent. Start with [installation](#016-installation) or `zirbana <command> --help`.
+`zirbana` runs, deploys and repairs the backend that the nearest [definition](../docs/design/definition.md) in the current folder or a parent describes. Start with [installation](#016-installation) or `zirbana <command> --help`.
 
 ```sh
 zirbana up
@@ -27,7 +27,10 @@ zirbana rollback production
 |  [04]   | `apply`                      | Installs services, containers and daemons that outlast a session       | Apps, which only `up` starts  |
 |  [05]   | `prune`                      | Removes what ended sessions, unused engines and deleted checkouts left | Volumes, which it lists       |
 |  [06]   | `rebind <engine>`            | Binds the checkout to the Docker engine in use, in place of a lost one | Engines that hold its data    |
-|  [07]   | `init`                       | Discovers apps and writes a backend definition                         | Existing definitions          |
+|  [07]   | `copy ../main`               | Starts this checkout with the data of another checkout                 | Data here without `--replace` |
+|  [08]   | `init`                       | Discovers apps and writes a backend definition                         | Existing definitions          |
+
+`exec` starts your command in the folder of the app and passes every word after `--` on unchanged. Your shell expands an unquoted pattern first, in the folder you are in. Quote it, as in `zirbana exec app:shop -- sh -c 'ls *.sql'`, to have it read in the folder of the app.
 
 `prune` prints the engines and checkouts it removed. [Development](../docs/design/development.md) explains sessions and how to delete local data. On a machine you deploy to, `prune --system` cleans the engine installed there.
 
@@ -67,7 +70,7 @@ zirbana run cancel <id> production
 zirbana run resume <id> production
 ```
 
-`run follow` waits for the run to finish. It exits with status 0 when it delivers the report, even if the deployment failed. Read `status.state` for the outcome and `status.failure` for the cause when available.
+`run follow` waits for the run to finish. It exits with status 0 when it delivers the report, even if the deployment failed. Read `status.state` for the outcome and `status.failure` for the cause when available. The events of a successful run can contain a `failed` one from an earlier attempt, so they never decide the outcome. When you filter the events of a page, pass its `cursor` all the same, also when no event matched.
 
 Each report includes up to 128 events after the requested sequence. Each event identifies the worker attempt. Pass the page's `cursor` as `--after` until it reaches the final sequence in `end`.
 
@@ -79,14 +82,15 @@ Cancellation can take time while a step finishes. [Resuming a run](../docs/desig
 
 ### [01.3]-[RUNNING_SYSTEM]
 
-| [INDEX] | [COMMAND]                                 | [EFFECT]                                                          |
-| :-----: | :---------------------------------------- | :---------------------------------------------------------------- |
-|  [01]   | `logs app:shop production`                | Prints every copy of every process, and the last run of each task |
-|  [02]   | `connect machine:web production`          | Opens an SSH shell                                                |
-|  [03]   | `connect app:shop/process:web production` | Opens a shell in the container                                    |
-|  [04]   | `connect app:shop/database:db production` | Opens `psql` with the login of the app                            |
-|  [05]   | `connect instance:main production`        | Opens `psql` as administrator of the server                       |
-|  [06]   | `daemon restart daemon:sync production`   | Restarts the installed daemon, and does not update it             |
+| [INDEX] | [COMMAND]                                           | [EFFECT]                                                          |
+| :-----: | :-------------------------------------------------- | :---------------------------------------------------------------- |
+|  [01]   | `logs app:shop production`                          | Prints every copy of every process, and the last run of each task |
+|  [02]   | `logs instance:main/container:pgbouncer production` | Prints the pooler beside a PostgreSQL server                      |
+|  [03]   | `connect machine:web production`                    | Opens an SSH shell                                                |
+|  [04]   | `connect app:shop/process:web production`           | Opens a shell in the container                                    |
+|  [05]   | `connect app:shop/database:db production`           | Opens `psql` with the login of the app                            |
+|  [06]   | `connect instance:main production`                  | Opens `psql` as administrator of the server                       |
+|  [07]   | `daemon restart daemon:sync production`             | Restarts the installed daemon, and does not update it             |
 
 - `connect <address> production -- <command>` runs one command there. It gets no database login
 - After Ctrl+C such a command ends on the other side too, and also when the reader of its output leaves, as in `| head`
@@ -98,7 +102,7 @@ State records what the engine made, which releases an environment had and who ch
 
 `state --help` lists the commands that read, repair and move it. None of them touches your data, and only `state repair` touches containers. Before a second person or a runner deploys, [move the state to a store](#047-teammate_needs_access).
 
-`inspect`, `history` and `unlock` take `local` for the state of this checkout, which lies in `~/.zirbana/checkouts`.
+`state inspect`, `state history` and `state unlock` take `local` for the state of this checkout, which lies in `~/.zirbana/checkouts`. They also take the name of a preview, as `zirbana preview list production` prints it.
 
 ### [01.5]-[OTHER_COMMANDS]
 
@@ -107,7 +111,7 @@ State records what the engine made, which releases an environment had and who ch
 - [`workload`](../docs/design/processes.md#041-scheduled_and_requested_runs) starts jobs on request and reads scheduled and requested runs
 - [`queue`](../docs/design/jobs-and-streams.md) manages jobs, dead letters and consumer groups
 - [`maintain`](../docs/design/machines.md#031-upkeep) applies pending host updates during a maintenance window
-- [`rotate`](../docs/design/security.md#041-rotation) replaces credentials and moves their consumers
+- [`rotate`](../docs/design/security.md#041-rotation) shows what new credentials would restart, and replaces them with `--apply`
 - [`preview`](../docs/design/releases.md#061-previews) lists and removes pull request environments
 - [`drift` and `inventory`](../docs/design/releases.md#011-observation) compare declarations, records and live objects
 - `reindex` rebuilds the PostgreSQL indexes that an extension update left as they were. [Extensions](../docs/design/postgresql.md#05-extensions)
@@ -135,7 +139,7 @@ End `up` with Ctrl+C and run `zirbana apply production` to deploy.
 - Supply `--port` for a single HTTP app and `--host` to add an SSH machine in `production`. `--user` and `--ssh-port` set its login
 - Set `ZIRBANA_MACHINE_SERVER_KEY` for the generated machine or declare its SSH agent in the definition
 - Point the DNS record for `--domain` at the deployment machine before applying
-- `--language` selects `typescript` or `python`. Python-only projects default to Python
+- `--language` selects `typescript`, `python`, `csharp` or `rust`. The default is the language all apps share, or TypeScript
 
 Choose a supported lockfile for your package manager. [Build inputs](../docs/design/builds.md)
 
@@ -143,12 +147,13 @@ Choose a supported lockfile for your package manager. [Build inputs](../docs/des
 
 Choose a starting folder with `-C`, `--directory` or `ZIRBANA_DIR`. For a name beginning with a hyphen, attach the value with `=`, as in `zirbana --directory="-team's checkout" apply production`. `init` writes in that folder. Project commands resolve paths from the nearest definition.
 
+Use `--definition <file>` for a [compiled definition](../docs/design/definition.md#011-compiled_definitions) in place of the one in your folder, or `--definition -` to read it from standard input. Its paths start in the folder you chose, without a search. `mcp` refuses `-`, as its requests arrive there.
+
 - Commands use the shorter of `--timeout` and the declared `timeout`. Deployment workers get their limit from the request
 - Time limits cover startup for `up`, `exec`, `connect`, `logs --follow` and `telemetry probe --watch`. These run until you stop them
 - `--parallel` limits concurrent deployment operations
-- When standard error is a terminal, progress defaults to text. When redirected, most events go through the log filter
-- Use `--progress text` or `--progress json` even when redirecting. JSON writes one event per line and suppresses tracing
-- Use `--progress none` or `-q` to hide progress. Explicit `--progress` settings take precedence over `-q`
+- `--progress json` writes one [event](#031-progress) per line and suppresses tracing
+- `--progress none` or `-q` hides progress. An explicit `--progress` takes precedence over `-q`
 - Invalid `--log` or `ZIRBANA_LOG` filters stop the CLI before definition evaluation, even with `--progress json`. SDK operations ignore both
 - Use an absolute `--history` path to share telemetry across folders
 - Relative `--history` paths start in the definition's folder for project commands and the starting folder for standalone commands
@@ -177,11 +182,7 @@ Commands use the [declared secret sources](../docs/design/security.md#011-source
 
 ## [03]-[RESULTS]
 
-Reports go to standard output, errors and progress to standard error. Commands can print partial reports before failing. After `error:` with the causes, a line with `next:` can suggest a command. Run it from the same working directory so relative paths in `--directory` still select the same project.
-
-Before `backup restore --apply` or `apply --plan` submits a bucket restore, standard error lists each bucket's write conditions and what its ETag can miss, even when redirected. Before resending an unconfirmed Slack message part, `telemetry alert` warns of a possible duplicate. With redirected standard error, the log filter controls that warning by default.
-
-Select `--progress json` for `bucketRestore` and `slackRetry` events. These warnings precede the action and stay outside the numbered events that `run follow` replays. Errors can still appear as text on standard error.
+Reports go to standard output, errors and progress to standard error. Commands can print partial reports before failing. After `error:` with the causes, a line with `next:` can suggest a command. Run it from the same working directory so relative paths in `--directory` and `--definition` still select the same project. After `--definition -` no command is suggested, as it could not read the same input again.
 
 Use `--json` for a report as JSON. `config` prints the evaluated definition and `config --json` includes the defaults the engine applies. For a typed result, failure and progress events, use the [TypeScript](../sdks/typescript/zirbana/README.md), [Python](../sdks/python/zirbana/README.md) or [.NET](../sdks/dotnet/Zirbana.Engine/README.md) SDK.
 
@@ -199,6 +200,26 @@ SDK operation timeouts start before the engine reads the arguments. If the deadl
 
 `connect` and `exec` return the status of your command, or 128 plus the number of the signal that ended it. Use the table for failures of the CLI itself.
 
+### [03.1]-[PROGRESS]
+
+Commands that change something print a line for each thing that happened. In a terminal, a line for each part still on its way stands below them, with what it is doing, the bytes of a transfer and the time since that step began.
+
+```text
+app:api/artifacts completed in 41s
+instance:primary ready at 127.0.0.1:49731 for port 5432
+app:worker/artifacts      [build 4/6] RUN npm ci                 12s
+app:api/process:web       waits for app:api/process:migrate       3s
+```
+
+- `up` prints its lines to standard output, as they are its result
+- With `up --json`, standard output gets the whole session after each change, and the lines go to standard error
+- All other commands print their lines to standard error and their report to standard output
+- Without a terminal the same lines go out as text, without the changing ones below them
+- `exec`, `connect` and `logs` leave a redirected standard error to your command, unless you set `--progress`
+- Failed builds, starts and probes print their reason on their line. For a build, what the failed step printed stands below it
+
+Before `backup restore --apply` or `apply --plan` submits a bucket restore, a line per bucket names the write conditions and what its ETag can miss. Before `telemetry alert` sends an unconfirmed part of a message again, a line warns of a possible duplicate. Neither belongs to the numbered events that `run follow` replays.
+
 ## [04]-[SITUATIONS]
 
 ### [04.1]-[APPLY_STOPPED]
@@ -208,7 +229,7 @@ Ctrl+C or a lost connection can leave a worker running. Follow the run ID with `
 After a timeout, failure or cancellation, review `zirbana state history production`. Use `zirbana run resume <id> production` to continue from retained inputs. A fresh `apply` uses your current definition.
 
 - One app failed -> it serves its former version, and the others are released. Correct it and apply again
-- `another order that may exist at its supplier` -> you edited the definition in between. Run `state repair production`, then `apply`
+- `another order that may exist at its supplier` -> you edited the definition in between. Run `state repair production`, then `apply`. If the order stays open, [settle it](#043-order_without_answer)
 - You want to go back -> `rollback production --apply`. If it refuses because a `release` task ran, restore the former definition and apply it
 
 `release` and `seed` tasks that failed, or lost their container, are not repeated by the next `apply`, which reports the same failure. The first command shows the failed run with its output. Look at what it did to your data, then run it again with the second:
@@ -239,16 +260,18 @@ Read `removed` in the JSON report for the holders whose claims the command ended
 
 ### [04.3]-[ORDER_WITHOUT_ANSWER]
 
-`apply` stops with `has an unknown outcome` when a provider never answered an order and a second one could buy a second object. That error holds the ID of the request, as `state inspect production` does. Look for the object in the console of the provider, record what you found and apply again.
+`apply` stops with `has an unknown outcome` when a provider never answered an order and a second one could buy a second object. That error holds the ID of the request, as `state inspect production` does. Look for the object in the console of the provider, say what you found and apply again.
 
 ```sh
 zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --id i-0123456789abcdef0
 zirbana state settle production 0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55 --absent
 ```
 
-- `--id` continues with that object and manages it from then on, removal included
-- `--absent` lets the next `apply` order again. Objects you overlooked stay and are billed
-- Task whose machine is gone for good -> `--absent`, and the next `apply` runs it
+- `--id` continues with that object once its provider shows it, and manages it from then on, removal included. A wrong ID changes nothing
+- `--absent` asks the provider once more. Where it shows nothing, the next `apply` orders again. Objects you overlooked stay and are billed
+- If the provider shows the object after all, the command records it. If it is still at work or cannot be asked, the request stays open and the report says why
+- Task whose container is gone -> `--absent`, and the next `apply` runs it. If its machine is gone too, recover it or take it out of the definition first
+- Archive whose store is gone for good -> `--absent`, and the next `backup create` captures the data again
 
 ### [04.4]-[PLAN_REFUSED]
 

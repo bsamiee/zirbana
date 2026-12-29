@@ -109,21 +109,25 @@ pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
         Some(CredentialsError::CredentialsNotLoaded(_) | CredentialsError::InvalidConfiguration(_) | CredentialsError::NonRecoverable(_) | CredentialsError::SourceExpired(_)) =>
             Some(StatusCode::UNAUTHORIZED),
         #[cfg(feature = "aws")]
-        None => source
-            .downcast_ref::<SdkError<AssumeRoleError, HttpResponse>>()
-            .and_then(response_status)
-            .or_else(|| source.downcast_ref::<SdkError<AssumeRoleWithWebIdentityError, HttpResponse>>().and_then(response_status)),
+        None => role_status(source),
         _ => None,
     });
     Some(Answer { status, is_unsent: true, .. })
 }
 
+#[cfg(feature = "aws")]
+pub(crate) fn role_status(cause: &(dyn error::Error + 'static)) -> Option<StatusCode> {
+    let assumed = cause.downcast_ref::<SdkError<AssumeRoleError, HttpResponse>>().and_then(response_status);
+    assumed.or_else(|| cause.downcast_ref::<SdkError<AssumeRoleWithWebIdentityError, HttpResponse>>().and_then(response_status))
+}
+
 pub fn read_error<E>(provider: Provider, operation: &'static str) -> impl Fn(SdkError<E, HttpResponse>) -> ProviderError
 where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
     move |source| {
-        let status = response_status(&source).or_else(|| Answer::of(&source).status);
-        let after = source.raw_response().and_then(|answer| retry_after(|name| answer.headers().get(name)));
-        ProviderError::unreachable(&source).unwrap_or_else(|| ProviderError::Sdk { provider, operation, status, after, source: Box::new(source) })
+        let answer = Answer::of(&source);
+        let status = response_status(&source).or(answer.status);
+        let after = source.raw_response().and_then(|response| retry_after(|name| response.headers().get(name))).or(answer.after);
+        Answer { status, after, ..answer }.error(provider, operation, source)
     }
 }
 

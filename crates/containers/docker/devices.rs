@@ -3,7 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use bollard::models::{ContainerInspectResponse, DeviceInfo, DeviceRequest, HostConfig};
-use bollard::query_parameters::ListContainersOptions;
 use futures::{StreamExt, TryStreamExt, future, stream};
 use itertools::Itertools;
 use schemars::JsonSchema;
@@ -152,7 +151,7 @@ impl Accelerators {
 }
 
 async fn active(docker: &Docker, bound: NonZero<usize>) -> Result<BTreeMap<String, ContainerInspectResponse>, DockerError> {
-    let listed = docker.api().list_containers(None::<ListContainersOptions>).await?;
+    let listed = docker.running_containers().await?;
     let ids = listed.iter().map(|held| summary_id(held).map(str::to_owned)).collect::<Result<Vec<_>, _>>()?;
     let inspected = stream::iter(ids).map(async |id| Ok::<_, DockerError>(docker.container(&id).await?.filter(is_active).map(|container| (id, container))));
     inspected.buffer_unordered(bound.get()).try_filter_map(async |container| Ok(container)).try_collect().await

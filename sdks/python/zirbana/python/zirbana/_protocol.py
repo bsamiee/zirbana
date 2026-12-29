@@ -1,3 +1,3 @@
 """Worker protocol of this package, written by `cargo xtask generate` from `crates/messaging/jobs/bindings.rs`."""
 
-PROTOCOL = "5bedbb17"
+PROTOCOL = "f195ca76"

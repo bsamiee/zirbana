@@ -1,8 +1,8 @@
-use core::{fmt, num::NonZero};
+use core::{fmt, iter, num::NonZero};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::{collections::BTreeMap, collections::btree_map::Entry, ffi::OsStr};
+use std::{collections::BTreeMap, collections::BTreeSet, collections::btree_map::Entry, ffi::OsStr};
 
 use futures::{StreamExt, future::OptionFuture, stream};
 use itertools::{Either, Itertools};
@@ -12,6 +12,8 @@ use zirbana::app::App;
 use zirbana::app::source::{Base, Files, Source};
 use zirbana::decoding::read;
 use zirbana::names::{Folder, VariableName};
+use zirbana::project::Document;
+use zirbana::resource::Request;
 use zirbana_filesystem::existing;
 use zirbana_terminal::process::{CommandOutput, ExitStatus, Process};
 
@@ -36,12 +38,9 @@ pub struct SourceTree<'root> {
 }
 
 impl SourceTree<'_> {
-    #[must_use]
-    pub fn reader_secrets(app: &App) -> &[VariableName] {
-        match Self::reader(app) {
-            Some(Either::Left(Base::Dotnet(package))) => &package.secrets,
-            _ => &[],
-        }
+    pub fn reader_secrets(app: &App) -> impl Iterator<Item = &VariableName> {
+        let package = if let Some(Either::Left(Base::Dotnet(package))) = Self::reader(app) { Some(package) } else { None };
+        package.into_iter().flat_map(|package| package.secrets.keys())
     }
 
     pub(super) fn reader(app: &App) -> Option<Either<&Base, &Folder>> {
@@ -58,8 +57,8 @@ impl SourceTree<'_> {
     pub async fn locate<'app, 'held>(
         &self,
         apps: impl IntoIterator<Item = &'app App>,
-        held: impl Fn(&VariableName) -> Option<&'held str>,
-    ) -> Result<Vec<(&'app App, Result<GeneratedFile, ProjectError>)>, ProjectError> {
+        held: impl Fn(&App, &VariableName) -> Option<&'held str>,
+    ) -> Result<Vec<(&'app App, Result<Reader, ProjectError>)>, ProjectError> {
         let apps = apps.into_iter().filter_map(|app| Some((app, Self::reader(app)?)));
         let canonical = async |path: &Path| fs_err::tokio::canonicalize(path).await.map_err(inaccessible(path));
         let build = OptionFuture::from(self.build_root.map(canonical));
@@ -74,21 +73,21 @@ impl SourceTree<'_> {
                     let file = match source {
                         Either::Right(folder) => {
                             let folder = origin.join(&**folder);
-                            fs_err::tokio::read_dir(&folder).await.map_err(inaccessible(&folder)).map(|_| typescript::generated_file(&folder, true))
+                            fs_err::tokio::read_dir(&folder).await.map_err(inaccessible(&folder)).map(|_| Reader::within(&folder, Target::JavaScript, Library::Embedded))
                         }
                         Either::Left(base) => {
                             let project = origin.join(&*base.package().path);
                             match base {
                                 Base::Node(_) => typescript::locate(workspace, &project).await,
-                                Base::Python(_) => python::locate(project).await,
-                                Base::Rust(krate) => cargo::locate(workspace, &project, krate.bin.as_ref().map(AsRef::as_ref)).await,
+                                Base::Python(_) => python::locate(workspace, project).await,
+                                Base::Rust(krate) => cargo::locate(workspace, &project, krate.bin.as_ref().map(AsRef::as_ref), app).await,
                                 Base::Dotnet(package) => {
                                     let names = package
                                         .secrets
-                                        .iter()
-                                        .map(|name| held(name).map(|value| (name.as_ref(), value)).ok_or_else(|| refused(&project, format_args!("needs the build secret `{name}` for MSBuild"))))
+                                        .keys()
+                                        .map(|name| held(app, name).map(|value| (name.as_ref(), value)).ok_or_else(|| refused(&project, format_args!("needs the build secret `{name}` for MSBuild"))))
                                         .collect::<Result<Vec<_>, _>>()?;
-                                    dotnet::locate(workspace, &project, &names).await
+                                    dotnet::locate(workspace, &project, &names, app).await
                                 }
                             }
                         }
@@ -142,23 +141,35 @@ impl Workspace<'_> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GeneratedFile {
+pub struct Reader {
     pub path: PathBuf,
     pub target: Target,
+    pub library: Library = Library::Embedded,
+    pub features: BTreeSet<String> = BTreeSet::new(),
 }
 
-impl GeneratedFile {
-    async fn inside(self, root: &Path) -> Result<Self, ProjectError> {
-        let Self { path, target } = self;
-        let tree = root.to_owned();
-        let relative = spawn_blocking(move || Self::relative(&tree, &path)).await.map_err(|error| inaccessible(root)(error.into()))??;
-        Ok(Self { path: relative, target })
+impl Reader {
+    fn within(parent: &Path, target: Target, library: Library) -> Self {
+        let Layout { folder, reader, .. } = target.layout();
+        Self { path: parent.join(folder).join(reader), target, library, .. }
     }
 
-    pub(super) fn relative(root: &Path, file: &Path) -> Result<PathBuf, ProjectError> {
-        let parent = file.ancestors().skip(1).find(|folder| !matches!(existing(fs_err::symlink_metadata(folder)), Ok(None))).unwrap_or(file);
-        let real = fs_err::canonicalize(parent).map_err(inaccessible(parent))?.join(file.strip_prefix(parent).unwrap_or(file));
-        real.normalize_lexically().ok().and_then(|real| real.strip_prefix(root).ok().map(Path::to_owned)).ok_or_else(|| refused(file, "is outside the source tree"))
+    async fn inside(self, root: &Path) -> Result<Self, ProjectError> {
+        let (tree, file) = (root.to_owned(), self.path.clone());
+        let path = spawn_blocking(move || relative(&tree, &file)).await.map_err(|error| inaccessible(root)(error.into()))??;
+        Ok(Self { path, ..self })
+    }
+
+    #[must_use]
+    pub fn render(&self, document: &Document, app: &App) -> Vec<(PathBuf, String)> {
+        let variables = Variables::new(document, app, self.library);
+        self.files(&variables, self.target.reader(&variables))
+    }
+
+    pub(crate) fn files(&self, variables: &Variables<'_>, reader: String) -> Vec<(PathBuf, String)> {
+        let Layout { messages, connections, .. } = self.target.layout();
+        let beside = iter::chain(connections.zip(self.target.connections(variables)), self.target.messages(variables).map(|text| (messages, text)));
+        iter::chain([(self.path.clone(), reader)], beside.map(|(name, text)| (self.path.with_file_name(name), text))).collect()
     }
 }
 
@@ -167,28 +178,70 @@ pub enum Target {
     TypeScript,
     JavaScript,
     Python,
-    Rust { library: Library },
-    CSharp { library: Library },
+    Rust,
+    CSharp,
+}
+
+impl Target {
+    pub(crate) const fn layout(self) -> Layout {
+        match self {
+            Self::TypeScript => Layout { folder: "zirbana", reader: "resources.ts", messages: "messages.ts", queries: "queries.ts", connections: None },
+            Self::JavaScript => Layout { folder: "zirbana", reader: "resources.js", messages: "messages.d.ts", queries: "queries.js", connections: None },
+            Self::Python => Layout { folder: "app_resources", reader: "__init__.py", messages: "messages.py", queries: "queries.py", connections: Some("connections.py") },
+            Self::Rust => Layout { folder: "resources", reader: "mod.rs", messages: "messages.rs", queries: "queries.rs", connections: None },
+            Self::CSharp => Layout { folder: "zirbana", reader: "Zirbana.g.cs", messages: "Messages.g.cs", queries: "Queries.g.cs", connections: Some("Connections.g.cs") },
+        }
+    }
+
+    fn files(self, app: &App) -> impl Iterator<Item = &'static str> {
+        let Layout { reader, messages, queries, connections, .. } = self.layout();
+        let states = |has: fn(&Request) -> bool| app.resources.values().any(has);
+        let has_messages = states(|request| request.message().is_some());
+        let has_queries = states(|request| matches!(request, Request::Postgres(database) if database.queries.is_some()));
+        iter::chain([reader], connections).chain(has_messages.then_some(messages)).chain(has_queries.then_some(queries))
+    }
+
+    pub(crate) fn reader(self, variables: &Variables<'_>) -> String {
+        match self {
+            Self::TypeScript => crate::typescript::render(variables, true),
+            Self::JavaScript => crate::typescript::render(variables, false),
+            Self::Python => crate::python::render(variables),
+            Self::Rust => crate::rust::render(variables),
+            Self::CSharp => crate::csharp::render(variables),
+        }
+    }
+
+    fn connections(self, variables: &Variables<'_>) -> Option<String> {
+        let embedded = match self {
+            Self::TypeScript | Self::JavaScript | Self::Rust => None,
+            Self::Python => Some(crate::python::embedded_connections(variables)),
+            Self::CSharp => Some(crate::csharp::embedded_connections(variables)),
+        };
+        embedded.filter(|_| variables.library == Library::Embedded)
+    }
+
+    fn messages(self, variables: &Variables<'_>) -> Option<String> {
+        (!variables.messages.declarations.is_empty()).then(|| match self {
+            Self::TypeScript | Self::JavaScript => crate::typescript::messages::render(variables),
+            Self::Python => crate::python::messages::render(variables),
+            Self::Rust => crate::rust::messages::render(variables),
+            Self::CSharp => crate::csharp::messages::render(variables),
+        })
+    }
+}
+
+pub(crate) struct Layout {
+    pub(crate) folder: &'static str,
+    pub(crate) reader: &'static str,
+    pub(crate) messages: &'static str,
+    pub(crate) queries: &'static str,
+    pub(crate) connections: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Library {
     Embedded,
     Referenced,
-}
-
-impl Target {
-    #[must_use]
-    pub fn render(self, app: &App) -> String {
-        let variables = Variables::from(app);
-        match self {
-            Self::TypeScript => crate::typescript::render(&variables, true, None),
-            Self::JavaScript => crate::typescript::render(&variables, false, None),
-            Self::Python => crate::python::render(&variables, None),
-            Self::Rust { library } => crate::rust::render(&variables, library),
-            Self::CSharp { library } => crate::csharp::render(&variables, library),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -198,6 +251,17 @@ pub struct Toolchain<'root> {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn relative(root: &Path, file: &Path) -> Result<PathBuf, ProjectError> {
+    let parent = file.ancestors().skip(1).find(|folder| !matches!(existing(fs_err::symlink_metadata(folder)), Ok(None))).unwrap_or(file);
+    let real = fs_err::canonicalize(parent).map_err(inaccessible(parent))?.join(file.strip_prefix(parent).unwrap_or(file));
+    real.normalize_lexically().ok().and_then(|real| real.strip_prefix(root).ok().map(Path::to_owned)).ok_or_else(|| refused(file, "is outside the source tree"))
+}
+
+fn nearest(folder: &Path, root: &Path, names: &[&str]) -> Result<Option<(PathBuf, String)>, ProjectError> {
+    let files = folder.ancestors().take_while(|location| location.starts_with(root)).flat_map(|location| names.iter().map(move |name| location.join(name)));
+    files.map(|file| existing(fs_err::read_to_string(&file)).map_err(inaccessible(&file)).map(|text| Some((file, text?)))).find_map(Result::transpose).transpose()
+}
 
 fn diagnostic(environment: &[(&str, &str)], detail: impl fmt::Display) -> impl fmt::Display {
     fmt::from_fn(move |formatter| match environment.iter().find(|(_, value)| !value.is_empty()) {

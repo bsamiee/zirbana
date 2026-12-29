@@ -1,10 +1,14 @@
 use core::fmt;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::nonpoison::Mutex;
 
 use uuid::Uuid;
+
+use crate::image;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,11 +37,14 @@ struct Reaper {
 
 impl Reaper {
     fn start(engine: Option<&str>) -> io::Result<Self> {
-        const SOCKET: &str = "type=bind,src=/var/run/docker.sock,dst=/var/run/docker.sock";
-        let images: BTreeMap<String, String> = toml::from_str(include_str!("../../../../crates/containers/docker/containers/images.toml")).map_err(io::Error::other)?;
-        let image = images.get("curl").ok_or_else(|| io::Error::other("missing curl image in helper catalog"))?;
+        let (image, standard) = (image("curl")?, Path::new("/var/run/docker.sock"));
+        let socket = match engine {
+            None if cfg!(target_os = "linux") => engine_socket()?,
+            _ => standard,
+        };
+        let mount = format!("type=bind,src={},dst={}", socket.display(), standard.display());
         let mut client = Command::new("docker")
-            .args(["run", "--rm", "--interactive", "--user=0", "--network=none", "--log-driver=none", "--env=STOP=0", "--mount", SOCKET, "--entrypoint=sh", image, "-c"])
+            .args(["run", "--rm", "--interactive", "--user=0", "--network=none", "--log-driver=none", "--env=STOP=0", "--mount", &mount, "--entrypoint=sh", &image, "-c"])
             .arg(include_str!("../../../../crates/containers/docker/projects/reaper.sh"))
             .envs(engine.map(|engine| ("DOCKER_HOST", engine)))
             .stdin(Stdio::piped())
@@ -50,14 +57,14 @@ impl Reaper {
 
     fn hold(&mut self, object: Object<'_>) -> io::Result<()> {
         let mut answer = String::new();
-        let asked = writeln!(self.input, "{object}").and_then(|()| self.answers.read_line(&mut answer));
-        match (asked, answer.trim_end()) {
+        let exchange = writeln!(self.input, "{object}").and_then(|()| self.answers.read_line(&mut answer));
+        match (exchange, answer.trim_end()) {
             (Ok(_), "0") => Ok(()),
-            (asked, answer) => {
+            (exchange, answer) => {
                 self.client.kill()?;
                 let mut reason = String::new();
                 self.client.stderr.take().map(|mut errors| errors.read_to_string(&mut reason)).transpose()?;
-                Err(io::Error::other(format!("nothing reaps {object}: {asked:?} {answer} {reason}")))
+                Err(io::Error::other(format!("nothing reaps {object}: {exchange:?} {answer} {reason}")))
             }
         }
     }
@@ -78,7 +85,7 @@ pub fn own(engine: Option<&str>, objects: &[Object<'_>]) -> io::Result<()> {
     Ok(())
 }
 
-pub fn named(purpose: &str) -> io::Result<String> {
+pub fn unique_name(purpose: &str) -> io::Result<String> {
     let name = format!("{purpose}-{}", Uuid::new_v4().simple());
     own(None, &[Object::Named(&name), Object::Image(&name)])?;
     Ok(name)
@@ -90,4 +97,13 @@ pub fn docker(arguments: &[&str], input: &str) -> io::Result<String> {
     let output = child.wait_with_output()?;
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim_ascii().to_owned();
     if output.status.success() { Ok(text(&output.stdout)) } else { Err(io::Error::other(format!("docker {}: {}", arguments.join(" "), text(&output.stderr)))) }
+}
+
+pub fn engine_socket() -> io::Result<&'static Path> {
+    static SOCKET: OnceLock<PathBuf> = OnceLock::new();
+    let find = || {
+        let host = docker(&["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"], "")?;
+        host.strip_prefix("unix://").map(PathBuf::from).ok_or_else(|| io::Error::other(format!("`docker` uses {host}, which is no local socket")))
+    };
+    SOCKET.get_or_try_init(find).map(PathBuf::as_path)
 }

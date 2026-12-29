@@ -2,7 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#values";
+import { build, type Declared } from "#values";
 
 /** Purchase and set up a prepaid VPS in the selected data center. */
 export type Order = {
@@ -13,8 +13,7 @@ export type Order = {
     readonly template: number;
 };
 
-/** A VPS plan in the Hostinger billing catalog. Without `order`, the plan prices the offering and creates nothing. */
-export type Vps = {
+export type VpsOptions = {
     /** Credential variable prefix for Hostinger. */
     readonly credential?: string;
     /** The VPS data center ID. Omit it to discover every VPS data center the account can see. Required with `order`. */
@@ -25,9 +24,10 @@ export type Vps = {
 };
 
 /** A VPS plan in the Hostinger billing catalog. Without `order`, the plan prices the offering and creates nothing. */
-function vps(options: Vps): {
-    readonly "hostinger.vps": Vps;
-};
+export interface Vps extends Declared<"hostinger.vps"> {}
+
+/** A VPS plan in the Hostinger billing catalog. Without `order`, the plan prices the offering and creates nothing. */
+function vps(options: VpsOptions): Vps;
 function vps(...stated: unknown[]): unknown {
     return build({"builder":"hostinger.vps","kind":"Capacity","tag":"hostinger.vps"}, stated);
 }

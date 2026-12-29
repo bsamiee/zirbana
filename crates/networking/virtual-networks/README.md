@@ -75,9 +75,9 @@ Let one process at a time reconcile a network, as nothing here holds a lock. Run
 - `nat` of a subnet: [NAT gateway](#031-nat_gateways), through which its machines without a public address reach the internet
 - `ingress`: traffic that can enter through the [firewall](#04-firewalls)
 
-Pass the identity of each machine in `routes` to `Topology::new`, as a route without it is skipped without an error. Runs let that machine forward at its supplier, and you turn on forwarding in its operating system. At AWS, only subnets that name a machine get the routes of a peering, and runs return the reason of a failed peering for up to 2 hours.
+Pass the identity of each machine in `routes` to `Topology::new`. A missing identity defers only the routes through that machine. Runs let that machine forward at its supplier, and you turn on forwarding in its operating system. At AWS, only subnets that name a machine get the routes of a peering, and runs return the reason of a failed peering for up to 2 hours.
 
-`source` says how a network or subnet comes into the declaration. `Create` makes it. `Read` uses the one with a native ID and never deletes it, but writes the rules and routes you state. `Adopt` takes it over, and deletes it when it later leaves the declaration.
+`source` says how a network or subnet comes into the declaration. `Create` makes it. `Read` uses the one with a native ID and never deletes it, but writes the rules and routes you state. `Adopt` names the native `id` and the ownership `mark` you expect, if any. Once adopted, the resource is deleted when it leaves the declaration.
 
 ### [03.1]-[NAT_GATEWAYS]
 
@@ -113,8 +113,8 @@ You can lock yourself out or open too much:
 - Nothing compares the rules with your own address. Before a run, look for a rule in `Topology::ingress` that `covers` it
 - Azure and DigitalOcean refuse all other traffic once the firewall is attached, also to machines that already run
 - `0.0.0.0/0` admits IPv4 alone. Add `::/0` for IPv6
-- On AWS, any `ingress`, even an empty set, attaches an internet gateway, with a route for subnets you did not declare too
-- New instances in the declared subnets then get a public IPv4 address
+- On AWS, `ingress`, even empty, routes each declared public subnet through the internet gateway using a separate table for each subnet
+- New instances in those public subnets then get a public IPv4 address
 
 `Firewall` lists other owners' rules in `unmanaged` and `undecoded`. When an unmanaged rule covers a request, `reconcile` leaves that rule with its owner and skips creating a duplicate. If the owner withdraws access, the next run opens the requested rule.
 

@@ -1,33 +1,207 @@
 use core::hash::BuildHasher;
-use core::mem::{self, DropGuard};
+use core::mem::DropGuard;
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{Metadata, Permissions};
 use std::hash::RandomState;
-use std::io::{self, ErrorKind, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io::{self, BufReader, ErrorKind, Read, Write};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{self, Path, PathBuf};
 
-use atomic_write_file::{AtomicWriteFile, unix};
 use fs_err::os::unix::fs::{chown, symlink};
 use rustix::fs::{Access, AtFlags, CWD, RenameFlags, accessat, renameat_with};
-use tempfile::NamedTempFile;
+use secrecy::{ExposeSecret, SecretSlice};
+use tempfile::{Builder, NamedTempFile};
 
-use crate::existing;
+use crate::{Owner, existing};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
+pub enum Source {
+    Bytes(SecretSlice<u8>),
+    File(PathBuf),
+}
+
+impl Source {
+    pub fn length(&self) -> io::Result<u64> {
+        match self {
+            Self::Bytes(bytes) => Ok(bytes.expose_secret().len() as u64),
+            Self::File(path) => {
+                let metadata = fs_err::metadata(path)?;
+                metadata.is_file().then_some(metadata.len()).ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, format!("`{}` is no regular file", path.display())))
+            }
+        }
+    }
+
+    fn write_to(&self, file: &mut fs_err::File) -> io::Result<()> {
+        match self {
+            Self::Bytes(bytes) => file.write_all(bytes.expose_secret()),
+            Self::File(path) => {
+                let length = self.length()?;
+                let copied = io::copy(&mut fs_err::File::open(path)?, file)?;
+                (copied == length).ok_or_else(|| io::Error::new(ErrorKind::InvalidData, format!("`{}` changed while it was read", path.display())))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum Content {
     Absent,
-    File { bytes: Vec<u8>, mode: u32 },
+    File { source: Source, mode: u32, owner: Option<Owner> = None },
     Link(PathBuf),
     Copy(PathBuf),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl Content {
+    #[must_use]
+    pub fn file(bytes: impl Into<Vec<u8>>, mode: u32) -> Self { Self::File { source: Source::Bytes(SecretSlice::from(Into::<Vec<u8>>::into(bytes))), mode, .. } }
+
+    fn write(&self, destination: &Path, batch: &str) -> io::Result<()> {
+        match self {
+            Self::Absent => Ok(()),
+            Self::File { source, mode, owner } => {
+                let mut file = fs_err::os::unix::fs::OpenOptionsExt::mode(fs_err::OpenOptions::new().write(true).create_new(true), 0o600).open(prepare_parent(destination)?)?;
+                source.write_to(&mut file)?;
+                owner.as_ref().map_or(Ok(()), |owner| owner.give(destination))?;
+                file.set_permissions(Permissions::from_mode(*mode))?;
+                file.sync_all()
+            }
+            Self::Link(target) => symlink(target, prepare_parent(destination)?),
+            Self::Copy(source) => copy_entry(source, &fs_err::symlink_metadata(source)?, &prepare_parent(destination)?, batch),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct Placement {
     pub path: PathBuf,
     pub content: Content,
+}
+
+impl<P: Into<PathBuf>> From<(P, Content)> for Placement {
+    fn from((path, content): (P, Content)) -> Self { Self { path: path.into(), content } }
+}
+
+#[derive(Debug)]
+pub struct Step {
+    pub path: PathBuf,
+    pub outer: Option<PathBuf>,
+    pub content: Content,
+    placement: PathBuf,
+}
+
+impl Step {
+    fn outermost(&self) -> &Path { self.outer.as_ref().unwrap_or(&self.path) }
+}
+
+#[derive(Debug)]
+pub struct Batch {
+    pub steps: Vec<Step>,
+}
+
+impl Batch {
+    pub fn new(placements: impl IntoIterator<Item: Into<Placement>>, resolve: impl Fn(PathBuf) -> io::Result<PathBuf>) -> io::Result<Self> {
+        let resolved = |path: PathBuf| resolve(path).map(|path| path.components().collect::<PathBuf>());
+        let steps = placements.into_iter().map(Into::into).try_fold(Vec::<Step>::new(), |mut steps, Placement { path: placement, content }| {
+            placement.file_name().ok_or(ErrorKind::InvalidInput).map_err(replacement_error(&placement))?;
+            let path = resolved(placement.clone())?;
+            let outer = steps.iter().filter(|step| step.outer.is_none()).rfind(|step| path.starts_with(&step.path)).map(|step| step.path.clone());
+            let content = match content {
+                Content::Copy(source) => Content::Copy(resolved(source)?),
+                content => content,
+            };
+            steps.push(Step { path, outer, content, placement });
+            Ok::<_, io::Error>(steps)
+        });
+        Ok(Self { steps: steps? })
+    }
+
+    #[must_use]
+    pub fn placements(self, changed: &BTreeSet<PathBuf>) -> BTreeSet<PathBuf> { self.steps.into_iter().filter(|step| changed.contains(step.outermost())).map(|step| step.placement).collect() }
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Exchange,
+    Remove,
+    Rename,
+}
+
+struct Staged<'batch> {
+    path: &'batch Path,
+    content: &'batch Content,
+    temporary: PathBuf,
+}
+
+impl Staged<'_> {
+    fn write(&self, Step { path, outer, content, .. }: &Step, batch: &str) -> io::Result<()> {
+        let inner = path.strip_prefix(self.path).map_err(io::Error::other)?;
+        let destination = self.temporary.iter().chain(inner).collect::<PathBuf>();
+        let link = parent(&destination).ancestors().take_while(|folder| folder.starts_with(&self.temporary)).find(|folder| fs_err::read_link(folder).is_ok());
+        let content = match content {
+            Content::Copy(source) if existing(fs_err::symlink_metadata(source))?.is_none() => &Content::Absent,
+            content => content,
+        };
+        outer.as_ref().map_or_else(|| self.admits(content), |_| Ok(()))?;
+        match (link, content) {
+            (Some(_), Content::Absent) => Ok(()),
+            (Some(_), Content::File { .. } | Content::Link(_) | Content::Copy(_)) => Err(ErrorKind::NotADirectory).map_err(replacement_error(path)),
+            (None, _) => {
+                clear(&destination)?;
+                content.write(&destination, batch)?;
+                inner.parent().map_or(Ok(()), |_| existing(sync(parent(&destination))).map(drop))
+            }
+        }
+    }
+
+    fn admits(&self, content: &Content) -> io::Result<()> {
+        match (existing(fs_err::symlink_metadata(self.path))?, content) {
+            (Some(current), Content::File { .. } | Content::Link(_)) if current.is_dir() => Err(ErrorKind::IsADirectory.into()),
+            (Some(_), Content::Absent) => accessat(CWD, parent(self.path), Access::WRITE_OK | Access::EXEC_OK, AtFlags::EACCESS).map_err(io::Error::from),
+            (Some(_), Content::File { .. } | Content::Link(_) | Content::Copy(_)) | (None, _) => Ok(()),
+        }
+        .map_err(replacement_error(self.path))
+    }
+
+    fn action(&self) -> io::Result<Option<Action>> {
+        Ok(match (existing(fs_err::symlink_metadata(&self.temporary))?, existing(fs_err::symlink_metadata(self.path))?) {
+            (None, None) => None,
+            (None, Some(_)) => Some(Action::Remove),
+            (Some(staged), Some(current)) if staged.is_dir() || current.is_dir() => Some(Action::Exchange),
+            (Some(staged), Some(current)) if self.is_same(&staged, &current)? => None,
+            (Some(_), _) => Some(Action::Rename),
+        })
+    }
+
+    fn is_same(&self, staged: &Metadata, current: &Metadata) -> io::Result<bool> {
+        let Self { path, content, temporary } = self;
+        let has_group = !matches!(content, Content::File { owner: None, .. });
+        let attributes = |file: &Metadata| (file.len(), file.mode(), file.uid(), has_group.then(|| file.gid()));
+        let bytes = |file: &Path| fs_err::File::open(file).map(|file| BufReader::new(file).bytes().map(Result::ok));
+        let has_same_bytes = || bytes(temporary).is_ok_and(|left| bytes(path).is_ok_and(|right| left.eq(right)));
+        let is_linked = (staged.dev(), staged.ino()) == (current.dev(), current.ino());
+        let is_same_file = is_linked || staged.is_file() && attributes(staged) == attributes(current) && has_same_bytes();
+        Ok(is_same_file || staged.is_symlink() && current.is_symlink() && fs_err::read_link(temporary)? == fs_err::read_link(path)?)
+    }
+
+    fn commit(&self, action: Action, cleanup: &mut BTreeSet<PathBuf>) -> io::Result<()> {
+        let Self { path, temporary, .. } = self;
+        let moved = match action {
+            Action::Exchange => exchange(temporary, path),
+            Action::Remove => existing(fs_err::rename(path, temporary)).map(drop),
+            Action::Rename => return fs_err::rename(temporary, path),
+        };
+        let is_unsupported =
+            moved.map(|()| false).or_else(|refused| matches!(refused.kind(), ErrorKind::CrossesDevices | ErrorKind::InvalidInput | ErrorKind::Unsupported).then_some(true).ok_or(refused))?;
+        cleanup.remove(temporary);
+        let replace = || {
+            sync(parent(path)).and_then(|()| clear(path))?;
+            existing(fs_err::rename(temporary, path))
+        };
+        is_unsupported.then(replace).transpose().map(drop)
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -45,104 +219,44 @@ fn preserve_owner(destination: &Path, metadata: &Metadata) -> io::Result<()> {
 
 // --- [FILES]
 
-pub fn replace(file: &Path, mode: u32, source: impl Read) -> io::Result<()> {
-    let staged = temporary_file(file)?;
-    existing(fs_err::symlink_metadata(file))?.map(|metadata| preserve_owner(staged.path(), &metadata)).transpose()?;
-    write(staged, file, mode, source)
+pub fn replace(file: &Path, mode: Option<u32>, mut source: impl Read) -> io::Result<()> {
+    let file = prepare_parent(file)?;
+    let former = existing(fs_err::symlink_metadata(&file))?;
+    let mode = mode.or_else(|| former.as_ref().filter(|former| former.is_file()).map(Metadata::mode));
+    let mut staged = Builder::new().permissions(Permissions::from_mode(mode.map_or(0o666, |_| 0o600))).tempfile_in(parent(&file)).map_err(replacement_error(&file))?;
+    io::copy(&mut source, &mut staged).map_err(replacement_error(&file))?;
+    former.map_or(Ok(()), |former| preserve_owner(staged.path(), &former))?;
+    commit(staged, &file, mode)
 }
 
-pub fn create(file: &Path, mode: u32, source: impl Read) -> io::Result<()> { write(temporary_file(file)?, file, mode, source) }
-
-pub fn stage(file: &Path, mode: u32) -> io::Result<AtomicWriteFile> { unix::OpenOptionsExt::preserve_mode(&mut AtomicWriteFile::options(), false).mode(mode).open(prepare_parent(file)?) }
-
-pub(super) fn temporary_file(file: &Path) -> io::Result<NamedTempFile> { NamedTempFile::new_in(parent(&prepare_parent(file)?)) }
-
-fn write(mut staged: NamedTempFile, file: &Path, mode: u32, mut source: impl Read) -> io::Result<()> {
-    io::copy(&mut source, &mut staged).map_err(replacement_error(file))?;
-    commit(staged, file, mode)
-}
-
-pub(super) fn commit(staged: NamedTempFile, file: &Path, mode: u32) -> io::Result<()> {
+pub(super) fn commit(staged: NamedTempFile, file: &Path, mode: Option<u32>) -> io::Result<()> {
     let temporary = staged.as_file();
-    temporary.set_permissions(Permissions::from_mode(mode)).and_then(|()| temporary.sync_all()).and_then(|()| staged.persist(file).map_err(io::Error::from)).map_err(replacement_error(file))?;
-    sync(parent(&path::absolute(file)?))
+    let permitted = mode.map_or(Ok(()), |mode| temporary.set_permissions(Permissions::from_mode(mode & 0o7777)));
+    permitted.and_then(|()| temporary.sync_all()).and_then(|()| staged.persist(file).map_err(io::Error::from)).map_err(replacement_error(file))?;
+    sync(parent(file))
 }
 
 // --- [BATCHES]
 
-pub fn place(placements: impl IntoIterator<Item = Placement>) -> io::Result<()> {
-    let batch = format!(".{:016x}", RandomState::new().hash_one(()));
-    let mut cleanup = DropGuard::new(Vec::new(), |paths: Vec<PathBuf>| paths.iter().for_each(|path| drop(clear(path))));
-    let mut staged = Vec::<(PathBuf, PathBuf)>::new();
-    placements.into_iter().enumerate().try_for_each(|(index, Placement { path, content })| {
-        path.file_name().ok_or(ErrorKind::InvalidInput).map_err(replacement_error(&path))?;
-        let path = path::absolute(path)?.components().collect::<PathBuf>();
-        let content = match content {
-            Content::Copy(source) if existing(fs_err::symlink_metadata(&source))?.is_none() => Content::Absent,
-            content => content,
-        };
-        let within = staged.iter().rev().find_map(|(temporary, outer)| path.strip_prefix(outer).ok().map(|rest| (temporary, temporary.iter().chain(rest).collect::<PathBuf>())));
-        match within {
-            Some((outer, destination)) if parent(&destination).ancestors().take_while(|folder| folder.starts_with(outer)).any(|folder| fs_err::read_link(folder).is_ok()) =>
-                (content == Content::Absent).ok_or(ErrorKind::NotADirectory).map_err(replacement_error(&path))?,
-            Some((_, destination)) => {
-                clear(&destination)?;
-                stage_content(&destination, content, &batch)?;
-                existing(sync(parent(&destination)))?;
-            }
-            None => {
-                match (existing(fs_err::symlink_metadata(&path))?, &content) {
-                    (Some(metadata), Content::File { .. } | Content::Link(_)) if metadata.is_dir() => Err(ErrorKind::IsADirectory.into()),
-                    (Some(_), Content::Absent) => accessat(CWD, parent(&path), Access::WRITE_OK | Access::EXEC_OK, AtFlags::EACCESS).map_err(io::Error::from),
-                    _ => Ok(()),
-                }
-                .map_err(replacement_error(&path))?;
-                let temporary = path.with_file_name(format!("{batch}.{index}"));
-                cleanup.push(temporary.clone());
-                stage_content(&temporary, content, &batch)?;
-                staged.push((temporary, path));
-            }
-        }
-        Ok::<_, io::Error>(())
+pub fn place(placements: impl IntoIterator<Item: Into<Placement>>) -> io::Result<BTreeSet<PathBuf>> {
+    let batch = Batch::new(placements, path::absolute)?;
+    let name = format!(".{:016x}", RandomState::new().hash_one(()));
+    let outermost = batch.steps.iter().enumerate().filter(|(_, step)| step.outer.is_none());
+    let staged = outermost.map(|(index, Step { path, content, .. })| Staged { path, content, temporary: path.with_file_name(format!("{name}.{index}")) }).collect::<Vec<_>>();
+    let temporaries = staged.iter().map(|entry| entry.temporary.clone()).collect::<BTreeSet<_>>();
+    let mut cleanup = DropGuard::new(temporaries, |paths| paths.iter().for_each(|path| drop(clear(path))));
+    batch.steps.iter().try_for_each(|step| staged.iter().filter(|entry| entry.path == step.outermost()).try_for_each(|entry| entry.write(step, &name)))?;
+    let changes = staged.iter().filter_map(|entry| Some(entry.action().transpose()?.map(|action| (entry, action)))).collect::<io::Result<Vec<_>>>()?;
+    changes.chunk_by(|(left, _), (right, _)| parent(left.path) == parent(right.path)).try_for_each(|folder| {
+        folder.iter().try_for_each(|(entry, action)| entry.commit(*action, &mut cleanup))?;
+        folder.first().map_or(Ok(()), |(entry, _)| existing(sync(parent(entry.path))).map(drop))
     })?;
-    let entries = staged.iter().map(|(temporary, path)| Ok((temporary, path, existing(fs_err::symlink_metadata(temporary))?))).collect::<io::Result<Vec<_>>>()?;
-    entries.chunk_by(|(_, left, _), (_, right, _)| parent(left) == parent(right)).try_for_each(|folder| {
-        folder.iter().try_for_each(|(temporary, path, metadata)| swap(temporary, path, metadata.as_ref(), || Ok(mem::take(&mut *cleanup))).inspect(|()| cleanup.clear()))?;
-        folder.first().map_or(Ok(()), |(_, path, _)| existing(sync(parent(path))).map(drop))
-    })?;
-    staged.iter().map(|(temporary, _)| clear(temporary)).fold(Ok(()), Result::and)
+    staged.iter().map(|entry| clear(&entry.temporary)).fold(Ok(()), Result::and)?;
+    let changed = changes.into_iter().map(|(entry, _)| entry.path.to_owned()).collect();
+    Ok(batch.placements(&changed))
 }
 
-pub(super) fn swap<T>(temporary: &Path, path: &Path, staged: Option<&Metadata>, before_deletion: impl FnOnce() -> io::Result<T>) -> io::Result<()> {
-    let delete = |refused: io::Error| match refused.kind() {
-        ErrorKind::CrossesDevices | ErrorKind::InvalidInput | ErrorKind::Unsupported => before_deletion().and_then(|_| sync(parent(path))).and_then(|()| clear(path)),
-        _ => Err(refused),
-    };
-    match (staged, existing(fs_err::symlink_metadata(path))?) {
-        (None, Some(metadata)) if metadata.is_dir() => fs_err::rename(path, temporary).or_else(delete),
-        (None, _) => clear(path),
-        (Some(staged), Some(metadata)) if staged.is_dir() || metadata.is_dir() => {
-            let exchanged = renameat_with(CWD, temporary, CWD, path, RenameFlags::EXCHANGE).map_err(replacement_error(path));
-            exchanged.or_else(|refused| delete(refused).and_then(|()| fs_err::rename(temporary, path)))
-        }
-        (Some(_), _) => fs_err::rename(temporary, path),
-    }
-}
-
-fn stage_content(destination: &Path, content: Content, batch: &str) -> io::Result<()> {
-    (content != Content::Absent).then(|| prepare_parent(destination)).transpose()?;
-    match content {
-        Content::Absent => Ok(()),
-        Content::File { bytes, mode } => {
-            let mut file = fs_err::os::unix::fs::OpenOptionsExt::mode(fs_err::OpenOptions::new().write(true).create_new(true), mode).open(destination)?;
-            file.write_all(&bytes)?;
-            file.set_permissions(Permissions::from_mode(mode))?;
-            file.sync_all()
-        }
-        Content::Link(target) => symlink(target, destination),
-        Content::Copy(source) => copy_entry(&source, &fs_err::symlink_metadata(&source)?, destination, batch),
-    }
-}
+pub(super) fn exchange(staged: &Path, path: &Path) -> io::Result<()> { renameat_with(CWD, staged, CWD, path, RenameFlags::EXCHANGE).map_err(replacement_error(path)) }
 
 fn copy_entry(source: &Path, metadata: &Metadata, destination: &Path, batch: &str) -> io::Result<()> {
     let finish = || preserve_owner(destination, metadata).and_then(|()| fs_err::set_permissions(destination, metadata.permissions())).and_then(|()| sync(destination));

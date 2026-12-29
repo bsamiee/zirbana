@@ -1,11 +1,10 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
-mod bindings;
+mod builders;
 pub mod operations;
-mod python;
 mod schema;
-mod typescript;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use bindings::{Bindings, DeclarationError, Language};
+pub use builders::{Builders, Language};
+pub use schema::DeclarationError;

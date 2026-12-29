@@ -3,6 +3,7 @@ use core::{future::ready, iter, pin::pin, time::Duration};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use backon::{BackoffBuilder, ExponentialBuilder};
 use bytes::Bytes;
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
@@ -17,6 +18,7 @@ use uuid::Uuid;
 use crate::claim::{Claim, ClaimGuard, Holder, Scope};
 use crate::encryption::{Readers, Seal, StateKey, Vault};
 use crate::errors::{KeyFault, StateFailure};
+use crate::journal::{CLOSED, Journal};
 use crate::records::{Address, Change, Snapshot, Value};
 use crate::store::{Store, decode, write_confirmed};
 
@@ -26,13 +28,13 @@ mod transfer;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const CLOSED: Bytes = Bytes::from_static(b"closed");
+const CONTENTION: ExponentialBuilder = ExponentialBuilder::new().with_min_delay(Duration::from_millis(100)).with_max_delay(Duration::from_secs(2)).without_max_times().with_jitter();
 
 const HEAD: &str = "head";
 
 const HELD: &str = "held";
 
-const MAX_CONCURRENT_REQUESTS: usize = 32;
+pub(crate) const MAX_CONCURRENT_REQUESTS: usize = 32;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -103,15 +105,15 @@ impl<A: Address, V: Value> Claim<A, V> {
     pub async fn reset(self) -> Result<(), StateFailure> {
         self.rewrite(async {
             let store = &self.environment;
-            let (records, opened) = tokio::join!(store.list_state_records(), store.read_head());
-            let listed = records?;
+            let (records, attachments, opened) = tokio::join!(store.list_state_records(), store.list_attachments(), store.read_head());
+            let (listed, attached) = (records?, attachments?);
             let (version, head) = opened?.filter(|(_, head)| head.is_held(self.id())).ok_or_else(|| store.ended())?;
             let checkpoint = store.save_checkpoint(b"[]".to_vec(), &Seal::of(None, None)?).await?;
             let mut empty = Head { lineage: vec![Uuid::new_v4()], departures: Vec::new(), claims: Vec::new(), checkpoint, vault: None, ..head };
             self.require_current().await?;
             store.write_head(Some(&version), &mut empty).await?.ok_or_else(|| store.ended())?;
             store.remove_obsolete_records(listed, &empty, self.id()).await;
-            Ok(())
+            store.remove_records(attached).await
         })
         .await
     }
@@ -212,7 +214,10 @@ impl Environment {
             let logs = head.claims.iter().filter(|held| included(held)).map(|held| held.id).collect::<Vec<_>>();
             let reading = async {
                 let listed = if logs.is_empty() { Vec::new() } else { self.store.list(&self.claims()).await? };
-                let entries = logs.iter().copied().flat_map(|claim| (1..=self.last_log_sequence(&listed, claim)).map(move |sequence| self.log_entry(claim, sequence)));
+                let entries = logs.iter().copied().flat_map(|claim| {
+                    let journal = self.journal(claim);
+                    (1..=self.last_log_sequence(&listed, claim)).map(move |sequence| journal.entry(sequence))
+                });
                 let read = stream::iter(entries).map(|key| self.changes(key, &seal)).buffered(MAX_CONCURRENT_REQUESTS).try_collect::<Vec<_>>().await?;
                 Ok::<_, StateFailure>(read.into_iter().collect::<Option<Vec<Vec<Change<A, V>>>>>())
             };
@@ -261,12 +266,14 @@ impl Environment {
         }
     }
 
-    pub async fn claim<A: Address, V: Value>(&self, scope: Scope, holder: &Holder) -> Result<Claim<A, V>, StateFailure> {
+    pub async fn claim<A: Address, V: Value>(&self, scope: Scope, holder: &Holder) -> Result<Claim<A, V>, StateFailure> { self.claim_until(scope, holder, ready(())).await }
+
+    pub async fn claim_until<A: Address, V: Value>(&self, scope: Scope, holder: &Holder, stop: impl Future) -> Result<Claim<A, V>, StateFailure> {
         let id = Uuid::new_v4();
         let (guard, opened) = tokio::join!(self.acquire_claim_guard(id), self.read_head());
         let guard = guard?;
         let opening = async {
-            let LoadedSnapshot { state, seal, .. } = self.register_claim(id, &scope, holder, opened?).await?;
+            let LoadedSnapshot { state, seal, .. } = self.await_registration((id, &scope, holder), opened?, stop).await?;
             let claim = Claim::new(self.clone(), id, scope, (state, seal), guard);
             claim.require_current().await?;
             Ok(claim)
@@ -278,6 +285,25 @@ impl Environment {
                 Err(refused)
             }
         }
+    }
+
+    async fn await_registration<A: Address, V: Value>(
+        &self,
+        (id, scope, holder): (Uuid, &Scope, &Holder),
+        opened: Option<(UpdateVersion, Head)>,
+        stop: impl Future,
+    ) -> Result<LoadedSnapshot<A, V>, StateFailure> {
+        let (mut stop, mut pauses) = (pin!(stop), CONTENTION.build());
+        let mut answer = self.register_claim(id, scope, holder, opened).await;
+        while let Err(StateFailure::Held { .. }) = &answer {
+            tokio::select! {
+                biased;
+                _ = stop.as_mut() => break,
+                () = sleep(pauses.next().unwrap_or(self.lease)) => (),
+            }
+            answer = self.register_claim(id, scope, holder, self.read_head().await?).await;
+        }
+        answer
     }
 
     pub async fn take_over(&self, scope: &Scope) -> Result<Vec<Holder>, StateFailure> {
@@ -345,13 +371,7 @@ impl Environment {
         Some(StateFailure::Held { environment: self.name(), address, holder: Box::new(held.holder.clone()) })
     }
 
-    async fn close_claim_log(&self, claim: Uuid) -> Result<(), StateFailure> {
-        let mut sequence = self.last_log_sequence(&self.store.list(&self.log(claim)).await?, claim).max(1);
-        while write_confirmed(&*self.store, &self.log_entry(claim, sequence), None, &CLOSED).await?.is_none() {
-            sequence += 1;
-        }
-        Ok(())
-    }
+    async fn close_claim_log(&self, claim: Uuid) -> Result<(), StateFailure> { self.journal(claim).close(1, |position, _| Ok(position + 1)).await.map(drop) }
 
     pub(crate) async fn release_claim<A: Address, V: Value>(
         &self,
@@ -454,6 +474,8 @@ impl Environment {
         Ok(saved.chain(logs).collect())
     }
 
+    pub(crate) async fn list_attachments(&self) -> Result<Vec<Path>, StateFailure> { Ok(self.store.list(&self.attachments()).await?) }
+
     async fn remove_obsolete_records(&self, listed: Vec<Path>, next: &Head, claim: Uuid) {
         let is_named = |key: &Path| *key == self.checkpoint(next.checkpoint) || next.claims.iter().any(|held| key.prefix_matches(&self.log(held.id)));
         let owner = |key: &Path| key.parent().filter(|_| key.filename() == Some(HELD))?.filename()?.parse().ok().filter(|owner| *owner != claim);
@@ -464,7 +486,7 @@ impl Environment {
         drop(self.remove_records(unused.buffer_unordered(MAX_CONCURRENT_REQUESTS).filter_map(ready).collect().await).await);
     }
 
-    async fn remove_records(&self, keys: Vec<Path>) -> Result<(), StateFailure> {
+    pub(crate) async fn remove_records(&self, keys: Vec<Path>) -> Result<(), StateFailure> {
         stream::iter(keys).map(async |key| self.store.remove(&key).await).buffer_unordered(MAX_CONCURRENT_REQUESTS).fold(Ok(()), async |removed, result| removed.and(result)).await.map_err(Into::into)
     }
 
@@ -546,7 +568,9 @@ impl Environment {
 
     fn log(&self, claim: Uuid) -> Path { self.claims().join(claim.to_string()) }
 
-    pub(crate) fn log_entry(&self, claim: Uuid, sequence: u64) -> Path { self.log(claim).join(sequence.to_string()) }
+    pub(crate) fn journal(&self, claim: Uuid) -> Journal { Journal::new(self.clone(), self.log(claim)) }
 
     fn lease_path(&self, claim: Uuid) -> Path { self.log(claim).join(HELD) }
+
+    pub(crate) fn attachments(&self) -> Path { self.root.clone().join("attachments") }
 }

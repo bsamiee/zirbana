@@ -60,7 +60,7 @@ impl CheckError {
         match self {
             Self::Request(_) => true,
             Self::Machine(_) if machine.is_disconnected() => true,
-            Self::Machine(MachineError::Ssh(source)) => !source.is_retryable() && !source.is_resource_shortage(),
+            Self::Machine(MachineError::Ssh(source)) => !source.is_retryable(),
             _ => false,
         }
     }
@@ -81,29 +81,29 @@ pub async fn wait(machine: &Machine, scope: Scope, name: &str, readiness: &Readi
 pub(crate) async fn wait_until_ready_or_exit(ended: impl Future<Output = ()>, machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<(), ServiceError> {
     let Readiness::Check { check, within, .. } = readiness else { return Ok(()) };
     let within = *within;
-    let answered = async {
+    let probing = async {
         match check {
             Check::Tcp(port) => probe_loopback(machine, *port, None, within).await,
             Check::Http { port, path } => probe_loopback(machine, *port, Some(PathAndQuery::try_from(path.as_str()).map_err(http::Error::from)?), within).await,
             Check::Command(words) => retry(machine, within, async |left| probe_command(machine, scope, words, left).await.map_err(CheckError::from)).await,
         }
     };
-    let settled = tokio::select! {
+    let outcome = tokio::select! {
         biased;
         () = ended => Err(CheckError::ProcessEnded),
-        settled = answered => settled,
+        outcome = probing => outcome,
     };
-    settled.map_err(|source| ServiceError::NotReady { service: name.to_owned(), check: check.clone(), within, source: Box::new(source) })
+    outcome.map_err(|source| ServiceError::NotReady { service: name.to_owned(), check: check.clone(), within, source: Box::new(source) })
 }
 
 pub(crate) async fn is_ready(machine: &Machine, scope: Scope, name: &str, readiness: &Readiness) -> Result<bool, ServiceError> {
-    let asked = match readiness {
+    let probe = match readiness {
         Readiness::Check { check: Check::Command(words), within, .. } => time::timeout(*within, probe_command(machine, scope, words, *within).map_err(ServiceError::from)).await,
         Readiness::Notify { within } | Readiness::Check { within, .. } => time::timeout(probe_timeout(*within), wait_until_ready_or_exit(pending(), machine, scope, name, readiness)).await,
     };
-    match asked {
-        Ok(Err(lost)) if lost.is_connection_lost() => Err(lost),
-        answered => Ok(matches!(answered, Ok(Ok(())))),
+    match probe {
+        Ok(Err(error)) if error.is_connection_lost() => Err(error),
+        outcome => Ok(matches!(outcome, Ok(Ok(())))),
     }
 }
 
@@ -120,7 +120,7 @@ async fn retry(machine: &Machine, within: Duration, attempt: impl AsyncFn(Durati
             match attempt(left()).await {
                 Err(CheckError::Stalled) if last.is_answer() => (),
                 Err(error) if !error.is_final(machine) => last = error,
-                settled => break settled,
+                outcome => break outcome,
             }
             time::sleep(pauses.next().unwrap_or_default().min(left() / 2).max(SHORTEST)).await;
         }

@@ -4,7 +4,8 @@ use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use futures::future::OptionFuture;
+use futures::FutureExt;
+use futures::future::{BoxFuture, OptionFuture};
 use heck::AsShoutySnakeCase;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::{sync::OnceCell, task, task_local};
@@ -15,11 +16,11 @@ use zirbana::names::VariableName;
 use zirbana::project::Document;
 use zirbana::secrets::{Identity, Source};
 use zirbana_accounts::{ProviderError, SecretVersion, aws, doppler, openbao};
-use zirbana_registry::credentials::InvalidHost;
-use zirbana_registry::{AuthConfig, Client, Connection};
+use zirbana_registry::credentials::{CredentialError, InvalidHost};
+use zirbana_registry::{AuthConfig, Client, Connection, Credential, Credentials};
 use zirbana_state::StateKey;
 
-use super::credentials::{DOPPLER_TOKEN, Secret};
+use super::credentials::{Azure, DOPPLER_TOKEN, Google, Secret};
 use super::{AccountError, Accounts};
 use crate::host::Host;
 
@@ -88,6 +89,10 @@ impl Secrets {
 
     pub async fn state(document: &Document, environment: Option<&Environment>, host: &Host) -> Result<Self, AccountError> { Self::read(document.secret_sources(environment).state, host).await }
 
+    pub(crate) async fn exchange(document: &Document, environment: Option<&Environment>, host: &Host) -> Result<Self, AccountError> {
+        Self::read(document.secret_sources(environment).exchange, host).await
+    }
+
     // --- [CLIENTS]
 
     #[must_use]
@@ -95,17 +100,15 @@ impl Secrets {
 
     pub(crate) const fn is_ambient(&self) -> bool { self.ambient }
 
-    pub(crate) fn registry(&self, declared: &Document, host: &Host) -> Result<Client, InvalidHost> {
-        let connections = declared.registries.iter().map(|(server, connection)| {
-            let connection = match connection {
-                RegistryConnection::Http => Connection::Http,
-                RegistryConnection::Authority(certificate) => Connection::Authority(certificate.to_string()),
-            };
-            Ok((server.as_ref().parse()?, connection))
-        });
+    pub(crate) fn registry(&self, declared: &Document, host: &Host) -> Result<Client, InvalidHost> { registry(declared, self.docker_config(host)) }
+
+    pub(crate) fn supplier_registry(document: &Document, environment: Option<&Environment>, host: &Host) -> Result<Client, InvalidHost> {
+        registry(document, SupplierLogins { source: document.secret_sources(environment).suppliers.clone(), host: host.clone(), config: OnceCell::new() })
+    }
+
+    fn docker_config(&self, host: &Host) -> AuthConfig {
         let file = self.ambient.then(|| AuthConfig::user(&host.home)).and_then(|inherited| inherited.file);
-        let credentials = AuthConfig { document: self.names.get(AuthConfig::VARIABLE).cloned(), file, ..AuthConfig::default() };
-        Ok(Client::new(credentials).with_connections(connections.collect::<Result<_, _>>()?))
+        AuthConfig { document: self.names.get(AuthConfig::VARIABLE).cloned(), file, ..AuthConfig::default() }
     }
 
     // --- [SOURCES]
@@ -158,16 +161,16 @@ impl Secrets {
             Source::AwsSecretsManager { secret, region, stage, credential } => {
                 let target = format!("AWS Secrets Manager secret `{secret}`");
                 let configured = bootstrap().scope(credential.as_ref()).aws(region.as_deref(), &target).await?;
-                payload(aws::secret(&configured, secret, stage.as_deref()).await, target)?
+                payload(aws::secret(configured.config(), secret, stage.as_deref()).await, target)?
             }
             Source::GoogleSecretManager { secret, version, endpoint, credential } => {
                 let target = format!("Google Secret Manager secret `{secret}`");
-                let client = bootstrap().scope(credential.as_ref()).google(&target)?;
+                let client = bootstrap().scope(credential.as_ref()).client(Google, &target).await?;
                 payload(client.secret(secret, version.as_deref(), endpoint.as_ref().map(AsRef::as_ref)).await, target)?
             }
             Source::AzureKeyVault { vault, secret, version, credential } => {
                 let target = format!("Azure Key Vault secret `{secret}` at {vault}");
-                let client = bootstrap().scope(credential.as_ref()).azure(&target)?;
+                let client = bootstrap().scope(credential.as_ref()).client(Azure, &target).await?;
                 payload(client.secret(vault.as_ref(), secret, version.as_deref()).await, target)?
             }
             Source::OpenBao { endpoint, mount, path, version, namespace, token } => {
@@ -187,7 +190,35 @@ impl Secrets {
     fn inherited() -> Accounts { Self::new(env::vars_os().filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?.into()))).collect(), true).accounts() }
 }
 
+#[derive(Debug)]
+struct SupplierLogins {
+    source: Source,
+    host: Host,
+    config: OnceCell<AuthConfig>,
+}
+
+impl Credentials for SupplierLogins {
+    fn find<'lookup>(&'lookup self, registry: &'lookup zirbana_registry::Host) -> BoxFuture<'lookup, Result<Option<Credential>, CredentialError>> {
+        async move {
+            let read = self.config.get_or_try_init(async || Ok::<_, AccountError>(Secrets::read(&self.source, &self.host).await?.docker_config(&self.host))).await;
+            read.map_err(|source| CredentialError::Provider { host: registry.clone(), source: Arc::new(source) })?.find(registry).await
+        }
+        .boxed()
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn registry(declared: &Document, credentials: impl Credentials + 'static) -> Result<Client, InvalidHost> {
+    let connections = declared.registries.iter().map(|(server, connection)| {
+        let connection = match connection {
+            RegistryConnection::Http => Connection::Http,
+            RegistryConnection::Authority(certificate) => Connection::Authority(certificate.to_string()),
+        };
+        Ok((server.as_ref().parse()?, connection))
+    });
+    Ok(Client::new(credentials).with_connections(connections.collect::<Result<_, _>>()?))
+}
 
 fn payload<T: AsRef<[u8]> + ?Sized>(reply: Result<Option<SecretVersion<impl ExposeSecret<T>>>, ProviderError>, target: String) -> Result<BTreeMap<String, SecretString>, AccountError> {
     let SecretVersion { value, version } = reply.map_err(ProviderError::unread(&target))?.ok_or_else(|| AccountError::Unavailable { target: target.clone(), missing: "secret value" })?;

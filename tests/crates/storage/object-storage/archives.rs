@@ -14,10 +14,12 @@ use aws_types::SdkConfig;
 use http::{StatusCode, header};
 use rstest::rstest;
 use tempfile::NamedTempFile;
+use zirbana_accounts::Provider;
 use zirbana_accounts::aws_sdk::AccessKey;
+use zirbana_object_storage::buckets::Enforcement;
 use zirbana_object_storage::tenants::{Engine, Server};
 use zirbana_object_storage::transfers::{Upload, Uploaded};
-use zirbana_object_storage::{BucketError, BucketStore, Enforcement, ObjectProperty, ObjectStorage, RestoreCondition, RestoreConditions};
+use zirbana_object_storage::{BucketArchive, BucketChanges, BucketError, ObjectProperty, ObjectStorage, RestoreConditions};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -33,6 +35,7 @@ struct Objects {
 impl HttpConnector for Objects {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
         let (status, body) = match request.method() {
+            "GET" if request.uri().contains("versioning") => (StatusCode::OK, "<VersioningConfiguration/>"),
             "GET" if request.uri().contains("tagging") => (StatusCode::OK, "<Tagging><TagSet/></Tagging>"),
             "GET" if request.uri().contains("/empty") || self.writes.load(Ordering::Relaxed) > 0 => (StatusCode::OK, "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"),
             "GET" if request.uri().contains("list-type=") =>
@@ -73,6 +76,10 @@ impl Objects {
     }
 }
 
+async fn archive_bucket(storage: &ObjectStorage, bucket: &str, archive: &NamedTempFile) -> Result<BucketArchive, BucketError> {
+    storage.snapshot_bucket(bucket, |_| false).await?.archive(archive.reopen()?, NonZero::<usize>::MIN).await?.complete()
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -83,7 +90,7 @@ async fn a_reviewed_deletion_cannot_follow_a_bucket_to_another_engine() -> Resul
     let target = Server::new(Engine::Rustfs, &config);
     let archive = NamedTempFile::new()?;
     let bound = NonZero::<usize>::MIN;
-    source.storage().archive_bucket("empty", archive.reopen()?, bound).await?;
+    archive_bucket(source.storage(), "empty", &archive).await?;
     let reviewed = source.storage().plan_bucket_restore("files", archive.path(), bound).await?;
     let result = target.storage().restore_bucket("files", archive.path(), &reviewed, bound).await;
     assert_matches!((result, objects.writes.load(Ordering::Relaxed)), (Err(BucketError::Plan), 0), "the same revisions on another engine");
@@ -99,7 +106,7 @@ async fn a_property_change_alone_invalidates_a_reviewed_deletion(#[case] propert
     let source = Server::new(Engine::Seaweedfs, &objects.config());
     let archive = NamedTempFile::new()?;
     let bound = NonZero::<usize>::MIN;
-    source.storage().archive_bucket("empty", archive.reopen()?, bound).await?;
+    archive_bucket(source.storage(), "empty", &archive).await?;
     let plan = source.storage().plan_bucket_restore("files", archive.path(), bound).await?;
     let edited = edit(objects);
     let target = Server::new(Engine::Seaweedfs, &edited.config());
@@ -122,7 +129,7 @@ async fn a_lost_bucket_during_deletion_is_a_store_failure() -> Result<(), Bucket
     let storage = server.storage();
     let archive = NamedTempFile::new()?;
     let bound = NonZero::<usize>::MIN;
-    storage.archive_bucket("empty", archive.reopen()?, bound).await?;
+    archive_bucket(storage, "empty", &archive).await?;
     let plan = storage.plan_bucket_restore("files", archive.path(), bound).await?;
     let result = storage.restore_bucket("files", archive.path(), &plan, bound).await;
     assert_matches!((result, objects.writes.load(Ordering::Relaxed)), (Err(BucketError::Transfer(error)), 1) if error.status() == Some(StatusCode::NOT_FOUND), "lost destination");
@@ -130,11 +137,24 @@ async fn a_lost_bucket_during_deletion_is_a_store_failure() -> Result<(), Bucket
 }
 
 #[tokio::test]
-async fn a_key_lost_between_listing_and_download_invalidates_capture() -> Result<(), BucketError> {
+async fn an_omitted_key_is_neither_read_nor_archived() -> Result<(), BucketError> {
     let objects = Objects { missing_at_download: true, ..Objects::default() };
     let server = Server::new(Engine::Rustfs, &objects.config());
-    let result = server.storage().archive_bucket("files", tempfile::tempfile()?, NonZero::<usize>::MIN).await;
-    assert_matches!(result, Err(BucketError::Changed(_)), "a bodyless 404 during conditional download");
+    let archive = NamedTempFile::new()?;
+    let bound = NonZero::<usize>::MIN;
+    let archived = server.storage().snapshot_bucket("files", |key| key == b"row").await?.archive(archive.reopen()?, bound).await?.complete()?;
+    let plan = server.storage().plan_bucket_restore("empty", archive.path(), bound).await?;
+    assert_eq!((archived, plan.changes()), (BucketArchive { objects: 0, bytes: 0 }, BucketChanges::default()), "the only object of the bucket stays behind");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_key_lost_between_listing_and_download_is_named_and_left_out() -> Result<(), BucketError> {
+    let objects = Objects { missing_at_download: true, ..Objects::default() };
+    let server = Server::new(Engine::Rustfs, &objects.config());
+    let captured = server.storage().snapshot_bucket("files", |_| false).await?.archive(tempfile::tempfile()?, NonZero::<usize>::MIN).await?;
+    assert_eq!((captured.archive, captured.changed.as_slice()), (BucketArchive { objects: 0, bytes: 0 }, &["row".to_owned()][..]), "a bodyless 404 during conditional download");
+    assert_matches!(captured.complete(), Err(BucketError::Changed(_)), "a copy that has to be whole");
     Ok(())
 }
 
@@ -148,12 +168,12 @@ async fn a_bodyless_rejection_of_a_conditional_creation_preserves_the_conflict(#
     let storage = ObjectStorage::from(server.storage().s3().clone());
     let archive = NamedTempFile::new()?;
     let bound = NonZero::<usize>::MIN;
-    storage.archive_bucket("files", archive.reopen()?, bound).await?;
+    archive_bucket(&storage, "files", &archive).await?;
     let plan = storage.plan_bucket_restore("empty", archive.path(), bound).await?;
     let result = storage.restore_bucket("empty", archive.path(), &plan, bound).await;
     assert_matches!(
         (plan.conditions().add, result, objects.writes.load(Ordering::Relaxed)),
-        (Some(upload), Err(BucketError::Changed(_)), 1) if matches!(upload.put_object, RestoreCondition::AbsentKey { enforcement: Enforcement::Requested }),
+        (Some(Enforcement::Requested), Err(BucketError::Changed(_)), 1),
         "a compatible store rejected the creation with {status}"
     );
     Ok(())
@@ -179,18 +199,11 @@ async fn an_r2_restore_reports_the_delete_it_cannot_guard_before_writing() -> Re
     let storage = ObjectStorage::cloudflare("http://store.example", login).configured(|config| config.http_client(client));
     let archive = NamedTempFile::new()?;
     let bound = NonZero::<usize>::MIN;
-    storage.archive_bucket("empty", archive.reopen()?, bound).await?;
+    archive_bucket(&storage, "empty", &archive).await?;
     let result = storage.plan_bucket_restore("files", archive.path(), bound).await;
-    assert_matches!(
-        (result, objects.writes.load(Ordering::Relaxed)),
-        (Err(BucketError::Unsupported(plan)), 0) if matches!(plan.conditions(), RestoreConditions {
-            store: BucketStore::Cloudflare,
-            remove: Some(RestoreCondition::ReviewedEtag { enforcement: Enforcement::Unsupported }),
-            add: None,
-            replace: None,
-            ..
-        }) && plan.changes().removed == 1,
-        "R2 has no conditional deletion for the extra object"
-    );
+    let Err(BucketError::Unsupported(plan)) = result else { return result.map(drop) };
+    let conditions = RestoreConditions { provider: Provider::Cloudflare, add: None, replace: None, remove: Some(Enforcement::Unsupported), etag_omissions: plan.conditions().etag_omissions.clone() };
+    assert_eq!((plan.conditions(), plan.changes()), (&conditions, BucketChanges { removed: 1, ..BucketChanges::default() }), "R2 has no conditional deletion for the extra object");
+    assert_eq!(objects.writes.load(Ordering::Relaxed), 0, "a refused plan writes nothing");
     Ok(())
 }

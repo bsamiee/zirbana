@@ -55,9 +55,9 @@ const ADDRESS: &str = "an address: `<kind>:<name>` parts joined by `/`, such as 
 
 segments! {
     named {
-        App(Name), Process(Name), Replica(NonZero<u32>),
+        App(Name), Process(Name), Replica(NonZero<usize>),
         Database(Key), Cache(Key), Kv(Key), Stream(Key), Identity(Key), Setting(Key), Bucket(Label), Queue(Label),
-        Environment(Name), Machine(Name), Disk(Name), Snapshot(Name), Address(Name), Image(Name),
+        Backend(Name), Environment(Name), Machine(Name), Disk(Name), Snapshot(Name), Address(Name), Image(Name),
         Network(Name), Subnet(IpNet), Peering(Name),
         Instance(Name), Container(Name), Daemon(Name), Volume(Name), Zone(Domain), Route(Domain), Order(Uuid),
     }
@@ -259,11 +259,6 @@ pub struct ProcessReference {
 impl ProcessReference {
     #[must_use]
     pub fn hostname(&self) -> impl fmt::Display + '_ { fmt::from_fn(|out| write!(out, "{}.{}", self.app.name(), self.process)) }
-
-    pub fn from_hostname(hostname: &str) -> Result<Self, InvalidValue> {
-        let (app, process) = hostname.split_once('.').ok_or_else(|| InvalidValue::new("a process hostname: its app's name, a dot, and its process name", hostname))?;
-        Ok(Self { app: Id::parse_name(app)?, process: Name::try_new(process)? })
-    }
 }
 
 impl FromStr for ProcessReference {
@@ -289,23 +284,63 @@ impl From<&ProcessReference> for Address {
 
 // --- [RECORDED_OBJECTS]
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, derive_more::Display)]
-#[display("{backend}/{}/{address}@{revision}", environment.name())]
-pub struct RecordedAddress {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
+#[schemars(with = "String", description = "Environment of a backend, such as `shop/production`.")]
+#[display("{backend}/{}", environment.name())]
+pub struct EnvironmentAddress {
     pub backend: Name,
     pub environment: Id<{ Kind::Environment }>,
+}
+
+impl FromStr for EnvironmentAddress {
+    type Err = InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (backend, environment) = s.split_once('/').ok_or_else(|| InvalidValue::new("an environment of a backend, written `<backend>/<environment>`", s))?;
+        Ok(Self { backend: backend.parse()?, environment: Id::parse_name(environment)? })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display)]
+#[schemars(
+    with = "String",
+    description = "Object another environment grants, such as `studio/production/app:shop/database:db@67e55044-10b1-426f-9247-bb680e5fe0c8`. \
+    The revision after `@` names what you reviewed. A plan prints it for an address without one."
+)]
+#[display("{producer}/{address}{}", prefixed("@", *revision))]
+pub struct RecordedAddress {
+    pub producer: EnvironmentAddress,
     pub address: Address,
-    pub revision: Uuid,
+    pub revision: Option<Uuid>,
 }
 
 impl FromStr for RecordedAddress {
     type Err = InvalidValue;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let unread = || InvalidValue::new("an address another backend recorded, written `<backend>/<environment>/<address>@<revision>`", s);
-        let (place, revision) = s.rsplit_once('@').ok_or_else(unread)?;
+        let unread = || InvalidValue::new("an object of another backend, written `<backend>/<environment>/<address>@<revision>`", s);
+        let (place, revision) = s.rsplit_once('@').map_or((s, None), |(place, revision)| (place, Some(revision)));
         let [backend, environment, address] = place.splitn(3, '/').collect_array().ok_or_else(unread)?;
-        Ok(Self { backend: backend.parse()?, environment: Id::parse_name(environment)?, address: address.parse()?, revision: revision.parse().map_err(|_| unread())? })
+        let producer = EnvironmentAddress { backend: backend.parse()?, environment: Id::parse_name(environment)? };
+        Ok(Self { producer, address: address.parse()?, revision: revision.map(str::parse).transpose().map_err(|_| unread())? })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, DeserializeFromStr, SerializeDisplay, JsonSchema, derive_more::Display, derive_more::From)]
+#[schemars(with = "String", description = "Object that supplies values: an address of this backend, or one another environment grants, written `<backend>/<environment>/<address>@<revision>`.")]
+pub enum Producer {
+    Declared(Address),
+    Recorded(RecordedAddress),
+}
+
+impl FromStr for Producer {
+    type Err = InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.split_once('/') {
+            Some((first, _)) if !first.contains(':') => s.parse().map(Self::Recorded),
+            _ => s.parse().map(Self::Declared),
+        }
     }
 }
 

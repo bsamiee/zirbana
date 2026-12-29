@@ -5,10 +5,11 @@ use serde::Serialize;
 use sqlx::types::Json;
 use sqlx::{FromRow, PgConnection};
 
-use crate::connection::{Server, identifier, literal};
 use crate::databases::{Database, DatabaseSpec};
 use crate::errors::PostgresError;
-use crate::maintenance::change;
+use crate::maintenance::{change, record_builds};
+use crate::roles::assume;
+use crate::server::{Server, identifier, literal};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -50,10 +51,10 @@ impl Server<'_> {
             return Ok(Default::default());
         }
         let template = cfg_select! {
-            feature = "docker" => (self.endpoints.container.is_some() && wanted.values().flatten().any(|database| !held.contains_key(database.name))).then_some("template1"),
+            feature = "docker" => (self.hosting.container().is_some() && wanted.values().flatten().any(|database| !held.contains_key(database.name))).then_some("template1"),
             _ => None,
         };
-        let resolving = self.with_cluster(template.unwrap_or(self.endpoints.database), None, async |connection| {
+        let resolving = self.with_cluster(template.unwrap_or(self.administrator.database), None, async |connection| {
             let mut outcomes = Vec::with_capacity(databases.len());
             for (paths, sharing) in wanted.into_iter().sorted_by(|(left, _), (right, _)| left.cmp(right)) {
                 select_paths(connection, &paths).await?;
@@ -99,7 +100,10 @@ async fn resolved(
 
 // --- [EXECUTION]
 
-pub(crate) async fn apply(connection: &mut PgConnection, database: &str, requested: &BTreeMap<String, Option<String>>, paths: &BTreeMap<String, String>) -> Result<(), PostgresError> {
+pub(crate) async fn apply(connection: &mut PgConnection, (database, owner): (&str, &str), requested: &BTreeMap<String, Option<String>>, paths: &BTreeMap<String, String>) -> Result<(), PostgresError> {
+    let holder = sqlx::query_scalar::<_, String>("SELECT pg_get_userbyid(datdba)::text FROM pg_catalog.pg_database WHERE datname = $1").bind(database).fetch_one(&mut *connection).await?;
+    assume(&mut *connection, &[&holder]).await?;
+    record_builds(&mut *connection, (database, owner)).await?;
     select_paths(connection, paths).await?;
     for outcome in resolved(connection, &BTreeMap::from([(database, requested)]), None).await? {
         let (_, changes) = outcome.map_err(|(_, refusal)| refusal)?;
@@ -107,5 +111,5 @@ pub(crate) async fn apply(connection: &mut PgConnection, database: &str, request
             change(connection, database, update.statement()).await?;
         }
     }
-    Ok(())
+    Ok(record_builds(connection, (database, owner)).await?)
 }

@@ -10,7 +10,8 @@ use tokio::runtime::Runtime;
 use zirbana::reference::Address;
 use zirbana_accounts::digitalocean::{Client, network_tag};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, connected, reply};
-use zirbana_deployment::drift;
+use zirbana_deployment::changes::comparison::{Field, Reading};
+use zirbana_deployment::plan::drift;
 use zirbana_docker_tests::docker;
 
 use crate::support::machine::{Machine, app, handover, unrouted, with};
@@ -65,7 +66,7 @@ impl Cloud for Digitalocean {
 
 pub(super) fn supplied<C: Cloud + 'static>(purpose: &str, cloud: impl FnOnce(&Machine) -> C, credential: &str, run: impl AsyncFnOnce(&Machine) -> Outcome) -> Outcome {
     let beside = Runtime::new()?;
-    let machine = beside.block_on(Machine::start(purpose))?;
+    let machine = beside.block_on(Machine::with_engine(purpose))?;
     let known = fs_err::read(env::var_os("SSL_CERT_FILE").unwrap_or_else(|| "/etc/ssl/certs/ca-certificates.crt".into()))?;
     connected(cloud(&machine), |_, runtime| {
         let both = machine.path("authorities.pem");
@@ -109,7 +110,7 @@ async fn shared_ssh(supplier: &Client, source: &str) -> Outcome<String> {
     Ok(made.pointer("/firewall/id").and_then(Value::as_str).ok_or("the supplier names the firewall")?.to_owned())
 }
 
-async fn firewall_changes(machine: &Machine) -> Outcome<Vec<drift::Field>> {
+async fn firewall_changes(machine: &Machine) -> Outcome<Vec<Field>> {
     let plan = machine.plan().await?;
     let report = drift::Report::deserialize(plan.get("drift").ok_or("the plan omitted drift")?)?;
     let firewall = "network:office/ingress".parse::<Address>()?;
@@ -117,7 +118,7 @@ async fn firewall_changes(machine: &Machine) -> Outcome<Vec<drift::Field>> {
 }
 
 fn answering(word: &str, port: u16) -> Value {
-    let script = format!("mkdir /www && printf '{word}' > /www/index.html && exec httpd -f -p {port} -h /www");
+    let script = format!("mkdir -p /www && printf '{word}' > /www/index.html && exec httpd -f -p {port} -h /www");
     json!({ "entry": ["sh", "-c", script], "port": port, "keep": { "ready": { "http": "/" } } })
 }
 
@@ -265,13 +266,13 @@ fn access_supplied_by_another_firewall_drifts_only_when_that_access_disappears()
             let other = shared_ssh(&supplier, "10.0.0.0/8").await?;
             guarded(machine, &web, "first", &[OFFICE], &[APART, &format!("{}/32", machine.private)])?;
             let stated = firewall_changes(machine).await?;
-            let proposed = stated.iter().find(|field| field.observed != drift::Reading::Unknown).ok_or("the new operator should change the declaration")?;
+            let proposed = stated.iter().find(|field| field.observed != Reading::Unknown).ok_or("the new operator should change the declaration")?;
             assert!(!proposed.is_drifted(), "{stated:?}");
             machine.converge().await?;
             assert_eq!(firewall_changes(machine).await?, []);
             supplier.delete(["firewalls", &other]).await?;
             let lost = firewall_changes(machine).await?;
-            let expected = drift::Field { name: proposed.name.clone(), declared: proposed.declared.clone(), recorded: proposed.declared.clone(), observed: proposed.recorded.clone() };
+            let expected = Field { name: proposed.name.clone(), declared: proposed.declared.clone(), recorded: proposed.declared.clone(), observed: proposed.recorded.clone() };
             assert_eq!(lost, [expected]);
             Ok(())
         },
@@ -318,7 +319,7 @@ fn a_saved_plan_opens_ssh_from_a_computer_that_is_shut_out_and_continues_behind_
 
 #[tokio::test]
 async fn a_plan_announces_an_interruption_exactly_where_the_old_copy_stops_first() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("interruptions").await?;
+    let machine = Machine::with_engine("interruptions").await?;
     let apps = |word: &str, memory: &str| {
         let waiting = json!({ "entry": ["sh", "-c", format!("echo {word}; exec sleep infinity")] });
         let stored = json!({ "id": "app:stored", "source": { "image": { "reference": STORING } }, "processes": { "serve": waiting } });

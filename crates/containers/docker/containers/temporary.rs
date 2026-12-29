@@ -5,6 +5,7 @@ use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
 use bollard::query_parameters::CreateContainerOptions;
 use oci_spec::image::Platform;
 use serde::Deserialize;
+use serde_with::{As, DisplayFromStr};
 use tokio::io::AsyncWrite;
 use zirbana_registry::{PinnedImage, platforms};
 use zirbana_terminal::process::CommandOutput;
@@ -21,10 +22,12 @@ pub static IMAGES: LazyLock<Images> = LazyLock::new(|| toml::from_str(include_st
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[serde_with::apply(PinnedImage => #[serde(with = "As::<DisplayFromStr>")])]
 #[derive(Debug, Deserialize)]
 pub struct Images {
     pub curl: PinnedImage,
     pub kube_proxy: PinnedImage,
+    pub sshd: PinnedImage,
 }
 
 #[derive(Debug)]

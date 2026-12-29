@@ -20,16 +20,16 @@ use crate::services::reverse_proxy;
 
 pub(super) struct Eligible<'model> {
     pub(super) demand: &'model Demand,
-    pub(super) active: BTreeMap<&'model Id<{ Kind::Machine }>, RangeInclusive<usize>>,
-    pub(super) omitted: BTreeMap<&'model Id<{ Kind::Machine }>, (bool, PlacementConflict)>,
+    pub(super) feasible: BTreeMap<&'model Id<{ Kind::Machine }>, RangeInclusive<usize>>,
+    pub(super) excluded: BTreeMap<&'model Id<{ Kind::Machine }>, (bool, PlacementConflict)>,
 }
 
 impl<'model> Eligible<'model> {
-    fn capacity(&self) -> usize { self.active.values().map(RangeInclusive::end).sum() }
+    fn capacity(&self) -> usize { self.feasible.values().map(RangeInclusive::end).sum() }
 
     pub(super) fn bounds(&self) -> impl Iterator<Item = (&'model Id<{ Kind::Machine }>, RangeInclusive<usize>)> {
         let capacity = self.capacity();
-        self.active.iter().map(move |(&machine, copies)| {
+        self.feasible.iter().map(move |(&machine, copies)| {
             let declared = self.demand.machines.get(machine).map_or(0, |declared| *declared.end());
             let minimum = (self.demand.copies + copies.end()).saturating_sub(capacity).min(declared).max(*copies.start());
             (machine, minimum..=*copies.end())
@@ -45,7 +45,7 @@ impl<'model> Eligible<'model> {
     fn refusals(&self) -> impl Iterator<Item = PlacementConflict> {
         let (copies, assigned) = (self.demand.copies, self.capacity());
         let count = (assigned < copies).then(|| PlacementConflict::Count { workload: self.demand.workload.clone(), copies, assigned });
-        self.omitted.values().filter(move |(required, _)| *required || assigned < copies).map(|(_, reason)| reason.clone()).dedup().chain(count)
+        self.excluded.values().filter(move |(required, _)| *required || assigned < copies).map(|(_, reason)| reason.clone()).dedup().chain(count)
     }
 }
 
@@ -59,7 +59,7 @@ pub(super) struct Model<'model> {
 
 impl<'model> Model<'model> {
     pub(super) fn neighbors(&self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'model Demand, usize)> + Clone {
-        self.workloads.held.values().filter_map(move |demand| Some((demand, *demand.machines.get(machine)?.end())))
+        self.workloads.current.values().filter_map(move |demand| Some((demand, *demand.machines.get(machine)?.end())))
     }
 
     pub(super) fn prices(&self, machines: impl IntoIterator<Item = &'model Id<{ Kind::Machine }>>) -> BTreeMap<&'model Id<{ Kind::Machine }>, Option<&'model Price>> {
@@ -73,9 +73,9 @@ impl<'model> Model<'model> {
 
     pub(super) fn room(&self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'model Limits, Resource, Option<u64>, bool)> {
         self.evidence.machines.get(machine.name()).into_iter().cartesian_product(Resource::VARIANTS).map(move |(limits, &resource)| {
-            let held = u64::try_from(required(machine, limits, self.neighbors(machine), resource)).unwrap_or(u64::MAX);
+            let reserved = u64::try_from(required(machine, limits, self.neighbors(machine), resource)).unwrap_or(u64::MAX);
             let proxy = (resource == Resource::Memory && limits.memory_bytes.is_some()).then(|| self.neighbors(machine).map(|(demand, _)| demand.proxy_bytes).max().unwrap_or_default());
-            let room = limits.capacity(resource).unwrap_or_default().saturating_sub(held).saturating_sub(proxy.unwrap_or_default());
+            let room = limits.capacity(resource).unwrap_or_default().saturating_sub(reserved).saturating_sub(proxy.unwrap_or_default());
             let active = required(machine, limits, self.invocations(machine, resource), resource);
             (limits, resource, u64::try_from(active).ok().and_then(|busy| room.checked_sub(busy)), proxy == Some(0))
         })
@@ -106,17 +106,17 @@ impl<'model> Model<'model> {
             observed: limits.capacity(resource),
             others: Some(limits.occupied_bytes()).filter(|bytes| resource == Resource::Memory && *bytes > 0),
         });
-        let stated = |demand: &Demand| Site::from(demand.workload.clone()).key("port");
-        let wanted = demands.iter().flat_map(move |&(demand, _)| demand.ports.iter().map(move |&port| (port, stated(demand))));
-        let ports = grouped::<_, _, Vec<_>>(wanted.clone().map(|(port, claim)| (port, [claim])));
+        let site = |demand: &Demand| Site::from(demand.workload.clone()).key("port");
+        let claimed = demands.iter().flat_map(move |&(demand, _)| demand.ports.iter().map(move |&port| (port, site(demand))));
+        let ports = grouped::<_, _, Vec<_>>(claimed.clone().map(|(port, claim)| (port, [claim])));
         let occupied = ports.into_iter().filter_map(move |(port, claims)| {
-            let held = self.neighbors(machine).filter(|(demand, _)| demand.ports.contains(&port)).map(|(demand, _)| stated(demand));
-            let claims = NEVec::try_from_vec(claims.into_iter().chain(held).chain(self.ports.get(&(machine.clone(), port)).cloned()).collect())?;
+            let current = self.neighbors(machine).filter(|(demand, _)| demand.ports.contains(&port)).map(|(demand, _)| site(demand));
+            let claims = NEVec::try_from_vec(claims.into_iter().chain(current).chain(self.ports.get(&(machine.clone(), port)).cloned()).collect())?;
             (claims.len() > NonZero::<usize>::MIN).then(|| PlacementConflict::Port { machine: machine.name().clone(), port, claims })
         });
         let limits = self.evidence.machines.get(machine.name());
         let is_taken = move |port| limits.is_some_and(|limits| limits.is_taken(port, |address| address.is_unspecified() || address == Ipv4Addr::LOCALHOST));
-        let taken = wanted.filter(move |&(port, _)| is_taken(port)).map(move |(port, claim)| PlacementConflict::Taken { machine: machine.name().clone(), port, claim });
+        let taken = claimed.filter(move |&(port, _)| is_taken(port)).map(move |(port, claim)| PlacementConflict::Taken { machine: machine.name().clone(), port, claim });
         resources.chain(occupied).chain(taken)
     }
 
@@ -147,7 +147,7 @@ impl<'model> Model<'model> {
     fn unreachable(&self, demand: &Demand, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = PlacementConflict> {
         let edges = self.workloads.prerequisites.iter();
         let providers = edges.clone().filter(move |edge| edge.workload == demand.workload).filter_map(move |edge| self.missing(edge, machine));
-        let callers = edges.filter(move |edge| edge.target == demand.workload && self.workloads.held.contains_key(&edge.workload));
+        let callers = edges.filter(move |edge| edge.target == demand.workload && self.workloads.current.contains_key(&edge.workload));
         let isolated = callers.filter(move |edge| self.candidates(&edge.workload).any(|source| !self.reached(edge, source).any(|target| demand.copies > 1 || target == machine)));
         providers.chain(isolated.map(move |edge| PlacementConflict::Unreachable { workload: demand.workload.clone(), machine: machine.name().clone(), destination: edge.workload.to_string() }))
     }
@@ -173,17 +173,17 @@ impl<'model> Model<'model> {
         unsuitable.chain(disconnected)
     }
 
-    fn parted(&self) -> impl Iterator<Item = PlacementConflict> {
-        let Workloads { requested, held, prerequisites, .. } = self.workloads;
-        let joined = prerequisites.iter().filter(move |edge| edge.is_new && !requested.contains_key(&edge.workload) && held.contains_key(&edge.target));
+    fn unready(&self) -> impl Iterator<Item = PlacementConflict> {
+        let Workloads { requested, current, prerequisites, .. } = self.workloads;
+        let joined = prerequisites.iter().filter(move |edge| edge.is_new && !requested.contains_key(&edge.workload) && current.contains_key(&edge.target));
         joined.flat_map(move |edge| {
-            let absent = edge.target.kind() == Kind::Machine && !held.contains_key(&edge.workload);
+            let absent = edge.target.kind() == Kind::Machine && !current.contains_key(&edge.workload);
             let missing = absent.then(|| PlacementConflict::Count { workload: edge.workload.clone(), copies: 1, assigned: 0 });
             missing.into_iter().chain(self.candidates(&edge.workload).filter_map(move |source| self.missing(edge, source)))
         })
     }
 
-    fn conflicts(&self) -> Vec<PlacementConflict> { self.overcommitted(self.placed()).into_iter().chain(self.misplaced()).chain(self.parted()).collect() }
+    fn conflicts(&self) -> Vec<PlacementConflict> { self.overcommitted(self.placed()).into_iter().chain(self.misplaced()).chain(self.unready()).collect() }
 
     pub(super) fn admit(&self) -> Result<(), PlanError> { require_empty(self.conflicts()).map_err(PlanError::Conflicts) }
 
@@ -197,31 +197,31 @@ impl<'model> Model<'model> {
     }
 
     pub(super) fn choice(&self, demand: &'model Demand) -> Eligible<'model> {
-        let (active, omitted) = demand.machines.iter().partition_map(|(machine, copies)| match self.eligible(demand, machine, copies) {
+        let (feasible, excluded) = demand.machines.iter().partition_map(|(machine, copies)| match self.eligible(demand, machine, copies) {
             Ok(copies) => Either::Left((machine, copies)),
             Err(conflict) => Either::Right((machine, (*copies.start() > 0, conflict))),
         });
-        Eligible { demand, active, omitted }
+        Eligible { demand, feasible, excluded }
     }
 
     fn assigned(&self, placed: impl IntoIterator<Item = (&'model Demand, &'model Id<{ Kind::Machine }>, usize)>) -> Workloads {
-        let Workloads { requested, held, prerequisites, .. } = self.workloads;
+        let Workloads { requested, current, prerequisites, .. } = self.workloads;
         let hosts = grouped::<_, _, Vec<_>>(placed.into_iter().map(|(demand, machine, copies)| (&demand.workload, [(machine.clone(), copies)])));
         let requested = requested.iter().map(|(workload, demand)| (workload.clone(), demand.clone().assigned(hosts.get(workload).into_iter().flatten().cloned())));
-        Workloads { requested: requested.collect(), held: held.clone(), prerequisites: prerequisites.clone(), ..Workloads::default() }
+        Workloads { requested: requested.collect(), current: current.clone(), prerequisites: prerequisites.clone(), ..Workloads::default() }
     }
 
     fn shortages(&self, choices: &[Eligible<'model>], options: &mut SolveOptions) -> Vec<PlacementConflict> {
         let movable = choices.iter().filter(|choice| !choice.is_settled()).map(|choice| choice.demand.workload.clone()).collect();
-        let relieved = assign(self, choices, Search::Nearest, options).ok().map(|(placed, _)| self.assigned(placed));
-        let found = relieved.iter().flat_map(|workloads| Model { workloads, ..*self }.conflicts());
-        NEVec::try_from_vec(movable).map(PlacementConflict::Joint).into_iter().chain(found).collect()
+        let relieved = assign(self, choices, Search::Relaxed, options).ok().map(|(placed, _)| self.assigned(placed));
+        let conflicts = relieved.iter().flat_map(|workloads| Model { workloads, ..*self }.conflicts());
+        NEVec::try_from_vec(movable).map(PlacementConflict::Joint).into_iter().chain(conflicts).collect()
     }
 
     pub(super) fn solve(&self, search: Search, options: &mut SolveOptions) -> Result<(Workloads, Option<TerminationReason>), PlanError> {
         let choices = self.workloads.requested.values().map(|demand| self.choice(demand)).collect_vec();
         let certain = choices.iter().flat_map(Eligible::certain).collect_vec();
-        require_empty(choices.iter().flat_map(Eligible::refusals).chain(self.overcommitted(certain.iter().copied())).chain(self.parted())).map_err(PlanError::Conflicts)?;
+        require_empty(choices.iter().flat_map(Eligible::refusals).chain(self.overcommitted(certain.iter().copied())).chain(self.unready())).map_err(PlanError::Conflicts)?;
         let settled = choices.iter().all(Eligible::is_settled).then_some((certain, None));
         let solved = settled.map_or_else(|| assign(self, &choices, search, options), Ok);
         let (placed, termination) = solved.map_err(|error| match error {

@@ -1,7 +1,10 @@
 use core::iter;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use futures::future::join;
 use itertools::Itertools;
 use procfs_core::process::{MountInfo, MountInfos};
 use procfs_core::{FromBufRead, ProcResult};
@@ -44,8 +47,7 @@ impl Filesystem {
 
     pub async fn local(machine: &Machine) -> Result<Vec<Self>, MachineError> {
         const SIZES: &str = r#"for path do timeout -s KILL 5 stat -f -c '%S %b %f %a %c %d' -- "$path" 2>/dev/null || echo; done"#;
-        let table = machine.exec(["cat", "/proc/self/mountinfo"], &[], Privilege::User).await?;
-        let mounts = parse_mount_table(&table).map_err(|source| machine.malformed("mount table", Some(source.into())))?;
+        let mounts = mount_table(machine).await?;
         let is_disk = |(path, mount): &(PathBuf, MountInfo)| path == Path::new("/") || mount.fs_type == "zfs" || mount.mount_source.as_ref().is_some_and(|source| source.starts_with("/dev/"));
         let disks = mounts.into_iter().filter(is_disk).sorted_by_key(|(_, mount)| is_read_only(mount)).unique_by(|(_, mount)| mount.majmin.clone()).collect::<Vec<_>>();
         let sizes = machine.exec(shell(SIZES, disks.iter().map(|(path, _)| path)), &[], Privilege::User).await?;
@@ -113,16 +115,27 @@ impl BlockDevice {
         machine.decode("Linux block devices", &reply).map(|Report { blockdevices }| blockdevices)
     }
 
+    pub async fn find(machine: &Machine, links: &[PathBuf], serials: &[String]) -> Result<Option<Self>, MachineError> {
+        const LINKS: &str = r#"for name do readlink -e -- "$name" || :; done"#;
+        let (targets, devices) = join(machine.exec(shell(LINKS, links), &[], Privilege::User), Self::observe(machine)).await;
+        let targets = targets?;
+        let is_linked = |device: &Self| targets.split(|byte| *byte == b'\n').any(|target| Path::new(OsStr::from_bytes(target)) == device.path);
+        let found = devices?.into_iter().filter(|device| match &device.serial {
+            Some(serial) if !serial.is_empty() && !serials.is_empty() => serials.contains(serial),
+            Some(_) | None => is_linked(device),
+        });
+        found.at_most_one().map_err(|_| machine.malformed("block devices, as several have the same identity", None))
+    }
+
     pub(crate) async fn mounted_at(&self, machine: &Machine, path: &Path) -> Result<bool, MachineError> {
-        let table = machine.exec(["cat", "/proc/self/mountinfo"], &[], Privilege::User).await?;
-        let mounts = parse_mount_table(&table).map_err(|source| machine.malformed("mount table", Some(source.into())))?;
+        let mounts = mount_table(machine).await?;
         let Some(root) = mounts.get(path) else { return Ok(false) };
-        let same = |mount: &MountInfo| mount.majmin == root.majmin;
+        let is_on_device = |mount: &MountInfo| mount.majmin == self.device_number;
         Ok(root.root == "/"
-            && root.majmin == self.device_number
+            && is_on_device(root)
             && !is_read_only(root)
-            && self.mounts.iter().all(|target| mounts.get(target).is_some_and(same))
-            && mounts.values().filter(|mounted| same(mounted) && mounted.root == "/").all(|mounted| mounted.mount_point == path))
+            && self.mounts.iter().all(|target| mounts.get(target).is_some_and(is_on_device))
+            && mounts.iter().filter(|(_, mounted)| is_on_device(mounted) && mounted.root == "/").all(|(target, _)| target == path))
     }
 
     pub async fn rescan(&self, machine: &Machine) -> Result<(), MachineError> {
@@ -138,8 +151,15 @@ impl BlockDevice {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) async fn mount_table(machine: &Machine) -> Result<BTreeMap<PathBuf, MountInfo>, MachineError> {
+    let table = machine.exec(["cat", "/proc/self/mountinfo"], &[], Privilege::User).await?;
+    parse_mount_table(&table).map_err(|source| machine.malformed("mount table", Some(source.into())))
+}
+
 fn parse_mount_table(table: &[u8]) -> ProcResult<BTreeMap<PathBuf, MountInfo>> {
-    Ok(MountInfos::from_buf_read(table)?.0.into_iter().map(|mount| (mount.mount_point.display().to_string().replace(r"\040", " ").into(), mount)).collect())
+    const ESCAPES: [(&str, &str); 4] = [(r"\040", " "), (r"\011", "\t"), (r"\012", "\n"), (r"\134", r"\")];
+    let target = |mount: &MountInfo| ESCAPES.iter().fold(mount.mount_point.display().to_string(), |path, (escape, character)| path.replace(escape, character));
+    Ok(MountInfos::from_buf_read(table)?.0.into_iter().map(|mount| (target(&mount).into(), mount)).collect())
 }
 
 fn is_read_only(MountInfo { mount_options, super_options, .. }: &MountInfo) -> bool { [mount_options, super_options].iter().any(|options| options.contains_key("ro")) }

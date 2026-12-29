@@ -4,9 +4,9 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "aws", feature = "azure", feature = "google"))]
 use zirbana_accounts::ProviderError;
-use zirbana_accounts::{Company, Observation, Provider, Refusal, Resource, Standing, is_same};
+use zirbana_accounts::{Comparison, Difference, Observation, Provider, Refusal, Resource, SyncStatus, is_same};
 
-use crate::disks::{Attachment, Placement, defer_while_pending};
+use crate::disks::{Attachment, Placement};
 use crate::machines::Machine;
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -22,10 +22,17 @@ mod google;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub moves_directly: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Address {
     pub ip: Option<IpAddr>,
     pub assigned: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String> = None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +59,21 @@ pub struct Request<'input> {
     pub machine: Option<&'input Observation<Machine>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Former<'input> {
+    Machine(Placement<'input>),
+    Gone(&'input str),
+}
+
+impl<'input> Former<'input> {
+    const fn id(self) -> &'input str {
+        match self {
+            Self::Machine(place) => place.machine.identity.id.as_str(),
+            Self::Gone(id) => id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, strum::IntoStaticStr, strum::VariantNames)]
 #[serde(rename_all = "kebab-case")]
 pub enum Change<'input> {
@@ -63,10 +85,19 @@ pub enum Change<'input> {
     Unassign(Placement<'input>),
 }
 
-impl Address {
-    #[must_use]
-    pub const fn moves_directly(provider: Provider) -> bool { matches!(provider, Provider::Aws | Provider::Digitalocean | Provider::Other(Company { moves_addresses: true, .. })) }
+impl<'input> Change<'input> {
+    pub fn between(provider: Provider, capabilities: Capabilities, former: Option<Former<'input>>, target: Option<Placement<'input>>) -> impl Iterator<Item = Self> {
+        let changes = match (former, target) {
+            (Some(Former::Machine(place)), Some(to)) if is_same_interface(provider, &place, &to) => [None, Some(Self::Assign(to))],
+            (Some(former), Some(to)) if capabilities.moves_directly => [Some(Self::Move { from: former.id(), to }), None],
+            (Some(Former::Machine(place)), target) => [Some(Self::Unassign(place)), target.map(Self::Assign)],
+            (Some(Former::Gone(_)) | None, target) => [None, target.map(Self::Assign)],
+        };
+        changes.into_iter().flatten()
+    }
+}
 
+impl Address {
     #[must_use]
     pub fn is_at(&self, provider: Provider, machine: &str, interface: Option<&str>) -> bool {
         let is_within = |held: &Attachment| interface.is_none_or(|wanted| held.interface.as_deref().is_some_and(|held| is_interface_prefix(provider, wanted, held)));
@@ -77,28 +108,45 @@ impl Address {
 impl Resource for Address {
     type Request<'input> = Request<'input>;
     type Change<'input> = Change<'input>;
+    type Capabilities = Capabilities;
 
     const MANAGED: &'static [&'static str] = <Change<'static> as strum::VariantNames>::VARIANTS;
 
-    fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider) -> Standing {
+    fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider, capabilities: Capabilities) -> Comparison {
         let (Change::Assign(place) | Change::Move { to: place, .. } | Change::Unassign(place)) = change;
         let is_at = |interface| found.observed.is_at(provider, &place.machine.identity.id, interface);
-        let standing = match (change, found.observed.assigned.as_slice(), resolve_interface(place, provider)) {
-            (Change::Unassign(_), ..) if !is_at(None) => Standing::Settled,
-            (_, _, Err(refusal)) => Standing::Refused(refusal),
-            (Change::Unassign(_), _, Ok(interface)) if is_at(interface) => Standing::Differs,
-            (Change::Unassign(_), ..) => Standing::Refused(Refusal::State("it is assigned at another interface")),
-            (_, _, Ok(interface)) if is_at(interface) => Standing::Settled,
-            (_, [], _) => Standing::Differs,
-            (Change::Move { from, .. }, [held], _) if held.is_at(provider, from, None) && Self::moves_directly(provider) => Standing::Differs,
-            (Change::Move { from, .. }, [held], _) if held.is_at(provider, from, None) => Standing::Refused(Refusal::Unsupported("the provider moves an address only after it is unassigned")),
-            _ => Standing::Refused(Refusal::State("it is assigned elsewhere")),
+        let resolved = resolve_interface(place, provider);
+        let status = match (change, found.observed.assigned.as_slice(), resolved) {
+            (Change::Unassign(_), ..) if !is_at(None) => SyncStatus::Synced,
+            (_, _, Err(refusal)) => SyncStatus::Refused(refusal),
+            (Change::Unassign(_), _, Ok(interface)) if is_at(interface) => SyncStatus::OutOfSync,
+            (Change::Unassign(_), ..) => SyncStatus::Refused(Refusal::State("it is assigned at another interface")),
+            (_, _, Ok(interface)) if is_at(interface) && found.observed.replaces.is_some() => SyncStatus::OutOfSync,
+            (_, _, Ok(interface)) if is_at(interface) => SyncStatus::Synced,
+            (_, [], _) => SyncStatus::OutOfSync,
+            (Change::Move { from, .. }, [held], _) if held.is_at(provider, from, None) && capabilities.moves_directly => SyncStatus::OutOfSync,
+            (Change::Move { from, .. }, [held], _) if held.is_at(provider, from, None) => SyncStatus::Refused(Refusal::Unsupported("the provider moves an address only after it is unassigned")),
+            _ => SyncStatus::Refused(Refusal::State("it is assigned elsewhere")),
         };
-        defer_while_pending(found, standing)
+        let place = Placement { interface: resolved.ok().flatten().or(place.interface), ..*place };
+        let desired = match change {
+            Change::Assign(_) | Change::Move { .. } => vec![place.slot()],
+            Change::Unassign(_) => Vec::new(),
+        };
+        let occupied = place.occupied(&found.observed.assigned);
+        let difference = match &found.observed.replaces {
+            Some(former) if occupied == desired => Difference::new("replaces", None::<&str>, former),
+            Some(_) | None => Difference::new("assigned", desired, occupied),
+        };
+        Comparison { is_changing: found.is_pending(), ..Comparison::of(status, difference) }
     }
 
-    fn removal(found: &Observation<Self>) -> Standing {
-        defer_while_pending(found, if found.observed.assigned.is_empty() { Standing::Differs } else { Standing::Refused(Refusal::State("it is still assigned")) })
+    fn removal(found: &Observation<Self>) -> SyncStatus {
+        match found.observed.assigned.as_slice() {
+            [_, ..] => SyncStatus::Refused(Refusal::State("it is still assigned")),
+            [] if found.is_pending() => SyncStatus::Progressing,
+            [] => SyncStatus::OutOfSync,
+        }
     }
 }
 
@@ -107,6 +155,11 @@ impl Resource for Address {
 fn is_interface_prefix(provider: Provider, interface: &str, held: &str) -> bool {
     let mut parts = held.split('/');
     interface.split('/').all(|wanted| parts.next().is_some_and(|part| is_same(provider, wanted, part)))
+}
+
+fn is_same_interface(provider: Provider, former: &Placement<'_>, target: &Placement<'_>) -> bool {
+    let [left, right] = [former, target].map(|place| resolve_interface(place, provider).ok().flatten());
+    is_same(provider, &former.machine.identity.id, &target.machine.identity.id) && left.xor(right).is_none() && left.zip(right).is_none_or(|(left, right)| is_same(provider, left, right))
 }
 
 fn resolve_interface<'input>(place: &Placement<'input>, provider: Provider) -> Result<Option<&'input str>, Refusal> {

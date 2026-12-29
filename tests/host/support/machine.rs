@@ -3,8 +3,10 @@ use core::net::Ipv4Addr;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
+use std::fs::Permissions;
 use std::net::TcpListener;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::Arc;
@@ -31,11 +33,14 @@ use tokio_util::task::AbortOnDropHandle;
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::reference::Address;
-use zirbana_deployment::drift::{self, Field};
-use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::host::{Engine, Host};
-use zirbana_deployment::ownership::{NAMESPACE, project};
-use zirbana_deployment::record::Instance;
+use zirbana_deployment::changes::comparison::Field;
+use zirbana_deployment::definition::Source;
+use zirbana_deployment::host::Host;
+use zirbana_deployment::host::engine::Engine;
+use zirbana_deployment::host::ownership::{NAMESPACE, project};
+use zirbana_deployment::host::paths::{EngineHome, Location};
+use zirbana_deployment::plan::drift;
+use zirbana_deployment::state::record::Instance;
 use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_docker::{Docker, DockerError, Label, Project};
 use zirbana_docker_tests::Object;
@@ -43,12 +48,12 @@ use zirbana_faults::{Line, wire};
 use zirbana_filesystem::{Cache, digest};
 use zirbana_placement::catalog::Generated;
 use zirbana_postgres::installation::PORT;
+use zirbana_postgres_tests::login;
 use zirbana_state::Files;
 
-use crate::database::server::login;
 use crate::support::endpoint::{listening, local_docker};
 use crate::support::services::{recorded_port, secret};
-use crate::support::{BUSYBOX, ENGINE, Report, changes, home, own, running, succeeded, unique};
+use crate::support::{BUSYBOX, ENGINE, Report, changes, home, link_sdk, own, running, succeeded, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -62,6 +67,8 @@ CMD [\"/sbin/init\"]
 pub(crate) const WITHIN: Duration = Duration::from_mins(2);
 
 const ASSETS: &str = "ZIRBANA_ENGINE_ASSETS";
+
+const CHECKSUMS: &str = "SHA256SUMS";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -81,11 +88,15 @@ pub(crate) struct Machine {
 }
 
 impl Machine {
-    pub(crate) async fn start(purpose: &str) -> Result<Self, Box<dyn Error>> {
+    pub(crate) async fn start(purpose: &str) -> Result<Self, Box<dyn Error>> { Self::boot(purpose, |_| Ok(None)).await }
+
+    pub(crate) async fn with_engine(purpose: &str) -> Result<Self, Box<dyn Error>> { Self::boot(purpose, |assets| installed_engine(assets).map(Some)).await }
+
+    async fn boot(purpose: &str, engine: impl FnOnce(&Path) -> Result<Option<String>, Box<dyn Error>>) -> Result<Self, Box<dyn Error>> {
         const SSH: u16 = 2222;
         let (docker, folder, backend) = (local_docker().await?, home()?, Name::try_new(unique(purpose))?);
         let (project, container) = (project(&backend, &literal!(Name, "production")), unique("release-machine"));
-        own(&docker, &[Object::Named(&container), Object::Image(&container), Object::Image(&format!("{NAMESPACE}/{backend}/web")), Object::Labelled(&NAMESPACE.key(Label::Project), &project.name)])?;
+        own(&docker, &[Object::Named(&container), Object::Image(&format!("{NAMESPACE}/{backend}/web")), Object::Labelled(&NAMESPACE.key(Label::Project), &project.name)])?;
         let [user, sshd, relay] = ["home", "sshd", "relay"].map(|part| folder.path().join(part));
         [&user, &sshd, &relay].into_iter().try_for_each(fs_err::create_dir)?;
         let [host, login] = [PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?, PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?];
@@ -102,15 +113,17 @@ impl Machine {
             None => (folder.path().to_owned(), bundle(folder.path()).await?),
         };
         let options = ["run", "--detach", "--privileged", "--cgroupns=private", "--tmpfs=/run", "--network=host", "--env=container=docker", "--name", &container];
-        let arguments = options.into_iter().chain(mounts.iter().chain(&libraries).map(String::as_str)).chain([container.as_str()]);
-        zirbana_docker_tests::docker(&["build", "--quiet", "--tag", &container, "-"], IMAGE)?;
+        let (engine, image) = (engine(&assets)?, format!("zirbana-tests-machine:{}", hex::encode(digest(IMAGE.as_bytes())?)));
+        let arguments = options.into_iter().chain(mounts.iter().chain(&libraries).chain(&engine).map(String::as_str)).chain([image.as_str()]);
+        zirbana_docker_tests::docker(&["image", "inspect", "--format", "{{.Id}}", &image], "").or_else(|_| zirbana_docker_tests::docker(&["build", "--quiet", "--tag", &image, "-"], IMAGE))?;
         zirbana_docker_tests::docker(&arguments.collect::<Vec<_>>(), "")?;
         let assign = ["ip", "address", "add", &private, "dev", "lo", "valid_lft", "1800", "preferred_lft", "1800", "noprefixroute"].map(str::to_owned);
         let (ready, assigned) = tokio::join!(listening(address, SSH, WITHIN), docker.output(&container, ExecConfig { cmd: Some(assign.into()), ..ExecConfig::default() }));
         ready?;
         assigned?;
         let connection = json!({ "capacity": { "ssh": { "host": address, "port": SSH } }, "connection": { "host": { "hostKey": host.public_key().to_openssh()? } } });
-        let [author, runner] = [TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?, TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?];
+        link_sdk(folder.path())?;
+        let [author, runner] = [TempDir::new_in(folder.path())?, TempDir::new_in(folder.path())?];
         let machine = Self { docker, project, private, container, author, runner, folder, assets, backend, connection, key: login.to_openssh(LineEnding::LF)?.to_string(), relay: Mutex::default() };
         machine.reconnect()?;
         Ok(machine)
@@ -132,6 +145,13 @@ impl Machine {
     }
 
     pub(crate) fn reconnect(&self) -> io::Result<()> { self.relayed(wire::relay) }
+
+    pub(crate) fn stage_engine(&self) -> Result<(&'static str, &'static str), Box<dyn Error>> {
+        let relay = self.path("relay");
+        symlink(EngineHome::System.path(Location::CurrentEngine), relay.join(asset()?))?;
+        fs_err::copy(self.assets.join(CHECKSUMS), relay.join(CHECKSUMS))?;
+        Ok((ASSETS, "/srv/relay"))
+    }
 
     pub(crate) fn disconnect(&self) -> io::Result<()> {
         let mut held = self.relay.lock();
@@ -170,6 +190,8 @@ impl Machine {
 
     pub(crate) fn exec(&self, command: &[&str]) -> io::Result<String> { zirbana_docker_tests::docker(&[&["exec", self.container.as_str()], command].concat(), "") }
 
+    pub(crate) fn boot_apart(&self) -> io::Result<()> { self.exec(&["sh", "-ec", "cat /proc/sys/kernel/random/uuid > /etc/boot && mount --bind /etc/boot /proc/sys/kernel/random/boot_id"]).map(drop) }
+
     pub(crate) fn use_authorized_keys(&self) -> io::Result<()> {
         self.exec(&["install", "-Dm600", "/etc/ssh/sshd_config.d/authorized", "/root/.ssh/authorized_keys"])?;
         fs_err::write(self.path("sshd/authorized.conf"), "AuthorizedKeysFile .ssh/authorized_keys\n")?;
@@ -203,6 +225,7 @@ impl Machine {
     pub(crate) fn host(&self) -> Result<Host, Box<dyn Error>> {
         Ok(Host {
             root: self.author.path().to_owned(),
+            definition: Source::Project,
             secret_root: None,
             sql: None,
             home: self.path("home"),
@@ -228,9 +251,9 @@ impl Machine {
     pub(crate) async fn plan(&self) -> Result<Value, Box<dyn Error>> {
         let output = timeout(WITHIN, self.engine(&["plan", "--json", "production"]).envs(internet()).output()).await??;
         let plan: Value = zirbana::decoding::read(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?;
-        let failures = plan.get("failures").and_then(Value::as_array).ok_or_else(|| format!("the plan omitted its failures: {output:?}"))?;
-        match (ExitCode::try_from(output.status), failures.as_slice()) {
-            (Ok(ExitCode::Ok), []) | (Ok(ExitCode::Unavailable), [_, ..]) => Ok(plan),
+        let listed = |place: &str| plan.pointer(place).and_then(Value::as_array).ok_or_else(|| format!("the plan omitted {place}: {output:?}"));
+        match (ExitCode::try_from(output.status), listed("/failures")?.is_empty(), listed("/drift/unread")?.is_empty()) {
+            (Ok(ExitCode::Ok), true, _) | (Ok(ExitCode::Unavailable), false, _) | (Ok(ExitCode::Unavailable), _, false) => Ok(plan),
             _ => Err(format!("the exit disagrees with the plan: {output:?}").into()),
         }
     }
@@ -247,7 +270,7 @@ impl Machine {
 
     // --- [OBSERVATIONS]
 
-    pub(crate) fn store(&self) -> ClaimStore { ClaimStore::new(Files::new(EngineHome::User(&self.path("home")).path(Location::Directory(Directory::Store))), &self.backend, None) }
+    pub(crate) fn store(&self) -> ClaimStore { ClaimStore::new(Files::new(EngineHome::User(&self.path("home")).path(Location::Store)), &self.backend, None) }
 
     pub(crate) async fn state(&self) -> Result<Snapshot, Box<dyn Error>> { Ok(self.store().read(&literal!(Name, "production")).await?) }
 
@@ -310,7 +333,7 @@ pub(crate) fn app(name: &str, resources: &Value, processes: &Value) -> Value {
 }
 
 fn httpd(word: &str, port: u16) -> Value {
-    json!({ "entry": ["sh", "-c", format!("mkdir /www && printf {word} > /www/index.html && exec httpd -f -p {port} -h /www")], "keep": { "ready": { "tcp": port }, "stop": { "within": "1s" } } })
+    json!({ "entry": ["sh", "-c", format!("mkdir -p /www && printf {word} > /www/index.html && exec httpd -f -p {port} -h /www")], "keep": { "ready": { "tcp": port }, "stop": { "signal": "KILL", "within": "1s" } } })
 }
 
 pub(crate) fn unrouted(word: &str) -> Value { httpd(word, 8080) }
@@ -322,18 +345,30 @@ pub(crate) fn loopback_server() -> io::Result<impl Fn(&str) -> Value> {
     Ok(move |word: &str| with(httpd(word, port), &json!({ "port": port })))
 }
 
+fn asset() -> Result<&'static str, String> {
+    match env::consts::ARCH {
+        "x86_64" => Ok("zirbana-linux-x64"),
+        "aarch64" => Ok("zirbana-linux-arm64"),
+        arch => Err(format!("no Linux engine for {arch}")),
+    }
+}
+
+fn installed_engine(assets: &Path) -> Result<String, Box<dyn Error>> {
+    let (asset, checksums) = (asset()?, fs_err::read_to_string(assets.join(CHECKSUMS))?);
+    let checksum = checksums.lines().find_map(|line| line.strip_suffix(asset)?.strip_suffix("  ")).ok_or("the assets state no digest of this engine")?;
+    let (version, engine) = (format!("{}+{}-linux-musl.{checksum}", env!("CARGO_PKG_VERSION"), env::consts::ARCH), fs_err::canonicalize(assets.join(asset))?);
+    fs_err::set_permissions(&engine, Permissions::from_mode(0o755))?;
+    Ok(format!("--volume={}:{}:ro", engine.display(), EngineHome::System.path(Location::Engine { version: &version }).display()))
+}
+
 async fn bundle(folder: &Path) -> Result<Vec<String>, Box<dyn Error>> {
-    let asset = match env::consts::ARCH {
-        "x86_64" => "zirbana-linux-x64",
-        "aarch64" => "zirbana-linux-arm64",
-        arch => return Err(format!("no Linux engine for {arch}").into()),
-    };
+    let asset = asset()?;
     let file = fs_err::metadata(ENGINE)?;
     let key = format!("{}.{}.{}.{}", file.dev(), file.ino(), file.mtime(), file.mtime_nsec());
     let cache = Cache::new(Path::new(env!("CARGO_TARGET_TMPDIR")).join("engines"), ENGINE.into());
     let hash = cache.get_or_insert::<io::Error>(&key, ENGINE, async || tokio::task::spawn_blocking(|| digest(fs_err::File::open(ENGINE)?).map(Vec::from)).await?).await?;
     symlink(ENGINE, folder.join(asset))?;
-    fs_err::write(folder.join("SHA256SUMS"), format!("{}  {asset}\n", hex::encode(hash)))?;
+    fs_err::write(folder.join(CHECKSUMS), format!("{}  {asset}\n", hex::encode(hash)))?;
     let libraries = cfg_select! {
         all(target_env = "gnu", not(target_feature = "crt-static")) => succeeded(Command::new(ENGINE).env_clear().env("LD_TRACE_LOADED_OBJECTS", "1").output().await?)?,
         _ => String::new(),

@@ -8,4 +8,4 @@ mod server;
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use repositories::{committed, git};
-pub use server::{CodeHosts, LOGIN, State, TOKEN, pull};
+pub use server::{CodeHosts, LOGIN, State, TOKEN, comment, pull};

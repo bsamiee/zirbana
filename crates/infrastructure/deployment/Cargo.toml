@@ -20,8 +20,6 @@ path = "../../../tests/crates/infrastructure/deployment/main.rs"
 
 [dependencies]
 async-trait.workspace = true
-aws-credential-types.workspace = true
-aws-types.workspace = true
 backon.workspace = true
 base64.workspace = true
 bollard.workspace = true
@@ -36,14 +34,12 @@ futures = { workspace = true, features = ["alloc"] }
 heck.workspace = true
 hex.workspace = true
 http.workspace = true
-ignore.workspace = true
 ipnet = { workspace = true, features = ["serde"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
 microlp.workspace = true
 nonempty-collections.workspace = true
-notify = { workspace = true, features = ["macos_fsevent", "tokio"] }
-object_store = { workspace = true, features = ["aws", "azure", "gcp"] }
+object_store.workspace = true
 oci-spec = { workspace = true, features = ["distribution", "image"] }
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-proto = { workspace = true, features = ["gen-tonic-messages", "logs", "metrics", "trace", "with-serde"] }
@@ -67,10 +63,11 @@ strum.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
-tokio-util = { workspace = true, features = ["io"] }
+tokio-util = { workspace = true, features = ["io", "rt"] }
 tracing.workspace = true
-url.workspace = true
+url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde", "std", "v4", "v5", "v7"] }
+walkdir.workspace = true
 validated.workspace = true
 zirbana-accounts = { workspace = true, features = ["aws", "aws-pricing", "aws-secrets", "azure", "azure-key-vault", "cloudflare", "digitalocean", "doppler", "google", "google-compute", "google-secrets", "hostinger", "incus", "object-store", "openbao"] }
 zirbana-backup = { workspace = true, features = ["azure", "google"] }
@@ -83,19 +80,19 @@ zirbana-dns = { workspace = true, features = ["aws", "azure", "cloudflare", "dig
 zirbana-docker = { workspace = true, features = ["opentelemetry"] }
 zirbana-edge.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache", "downloads"] }
-zirbana-jobs = { workspace = true, features = ["postgres", "schema", "time-zones"] }
+zirbana-jobs = { workspace = true, features = ["opentelemetry", "postgres", "schema", "time-zones"] }
 zirbana-leases.workspace = true
 zirbana-lima.workspace = true
 zirbana-machine = { workspace = true, features = ["opentelemetry", "ssh"] }
 zirbana-managed-databases = { workspace = true, features = ["aws", "azure", "digitalocean", "google"] }
 zirbana-mesh-networks = { workspace = true, features = ["netbird", "tailscale"] }
-zirbana-monitoring = { workspace = true, features = ["opentelemetry", "schema", "storage"] }
-zirbana-object-storage = { workspace = true, features = ["tenants", "transfers"] }
+zirbana-monitoring = { workspace = true, features = ["schema", "storage"] }
+zirbana-object-storage = { workspace = true, features = ["docker", "transfers"] }
 zirbana-placement.workspace = true
 zirbana-postgres = { workspace = true, features = ["docker", "opentelemetry", "schema"] }
 zirbana-provisioning = { workspace = true, features = ["suppliers"] }
 zirbana-registry.workspace = true
-zirbana-reverse-proxy.workspace = true
+zirbana-reverse-proxy = { workspace = true, features = ["docker", "opentelemetry"] }
 zirbana-service-manager = { workspace = true, features = ["manager", "schema"] }
 zirbana-ssh.workspace = true
 zirbana-state = { workspace = true, features = ["postgres"] }
@@ -106,15 +103,20 @@ zirbana-virtual-networks = { workspace = true, features = ["aws", "azure", "digi
 zirbana.workspace = true
 
 [dev-dependencies]
-axum = { workspace = true, features = ["http1", "tokio"] }
+aws-credential-types.workspace = true
+axum = { workspace = true, features = ["http1", "json", "tokio"] }
 futures = { workspace = true, features = ["executor"] }
 proptest.workspace = true
 rand = { workspace = true, features = ["std_rng"] }
 rstest.workspace = true
 temp-env.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+tokio-util = { workspace = true, features = ["rt"] }
 zirbana-accounts-tests.workspace = true
+zirbana-docker-tests.workspace = true
 zirbana-placement-tests.workspace = true
+zirbana-project-tests.workspace = true
+zirbana-ssh-tests.workspace = true
 
 [lints]
 workspace = true

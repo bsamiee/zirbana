@@ -3,16 +3,18 @@ use std::error::Report;
 use std::io::{self, ErrorKind};
 use std::{path::PathBuf, sync::Arc};
 
-use bollard::errors::Error;
+use bollard::{errors::Error, models::ContainerState};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use oci_spec::image::Digest;
 use zirbana_registry::RegistryError;
+use zirbana_service_manager::supervision::Signal;
 #[cfg(feature = "ssh")]
 use zirbana_ssh::SshError;
+use zirbana_terminal::TerminalError;
 use zirbana_terminal::process::CommandError;
 
-use crate::{containers::health::NotReady, containers::ports, projects::Owner, projects::plan::Resource};
+use crate::{containers::files::FileOwner, containers::health::NotReady, containers::ports, projects::Owner, projects::plan::Resource};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -61,6 +63,22 @@ impl From<Conflict> for DockerError {
     fn from(conflict: Conflict) -> Self { Self::Conflict(NEVec::new(conflict)) }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartFailure {
+    Network,
+    Volume { device: PathBuf },
+}
+
+impl StartFailure {
+    #[must_use]
+    pub fn read(state: &ContainerState) -> Option<Self> {
+        let message = state.error.as_deref()?;
+        let volume = message.split_once("failed to mount local volume: mount ").and_then(|(_, mount)| mount.split_once(':'));
+        let network = message.contains("failed to set up container networking").then_some(Self::Network);
+        volume.map(|(device, _)| Self::Volume { device: device.into() }).or(network)
+    }
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConnectionError {
@@ -105,8 +123,12 @@ pub enum DockerError {
     InputChanged { resource: Resource },
     #[error("Docker could not publish host port {port} because it is already allocated")]
     PortAllocated { port: NonZero<u16>, source: Error },
+    #[error("Docker no longer has the events since {since}. Observe the containers again and follow the events from there")]
+    EventsLost { since: jiff::Timestamp },
     #[error("container `{name}` is not ready: {reason}")]
     NotReady { name: String, reason: NotReady },
+    #[error("the reaper heard nothing from its owner for too long and removes what it registered")]
+    OwnerTimeout,
     #[error("a command in container `{container}` failed")]
     Exited { container: String, source: CommandError },
     #[error("Docker could not {operation} `{subject}`")]
@@ -115,6 +137,12 @@ pub enum DockerError {
     OutputLimit { container: String, limit: usize },
     #[error("`{path}` in container `{container}` is no regular file")]
     NotRegularFile { container: String, path: String },
+    #[error("container `{container}` knows no {owner}")]
+    UnknownOwner { container: String, owner: FileOwner },
+    #[error("container `{container}` has to run before its files can change")]
+    Stopped { container: String },
+    #[error("the program of container `{container}` ignores SIG{signal}, so it would keep the former file. Reload it by a signal it handles or by a command, or let the file replace the container")]
+    IgnoredSignal { container: String, signal: Signal },
     #[error("a container named `{name}` cannot stay beside its replacement")]
     Unretainable { name: String },
     #[error("uploading `{path}` to container `{name}` would overwrite what its {holder} holds")]
@@ -129,6 +157,8 @@ pub enum DockerError {
     Cleanup { failure: Box<Self>, cleanup: Box<Self> },
     #[error(transparent)]
     Registry(#[from] RegistryError),
+    #[error(transparent)]
+    Terminal(#[from] TerminalError),
     #[error(transparent)]
     Io(io::Error),
 }
@@ -148,9 +178,18 @@ impl DockerError {
     #[must_use]
     pub fn is_stopped(&self) -> bool { matches!(self, Self::Unreachable(ConnectionError::Socket { source, .. }) if matches!(source.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused)) }
 
+    pub(crate) fn is_disconnected(&self) -> bool {
+        match self {
+            Self::Unreachable(ConnectionError::Socket { source, .. }) if source.kind() == ErrorKind::PermissionDenied => false,
+            Self::Engine(Error::IOError { err }) | Self::Operation { source: Error::IOError { err }, .. } | Self::Io(err) => err.kind() != ErrorKind::InvalidData,
+            Self::Unreachable(_) | Self::TimedOut { .. } | Self::Engine(Error::HyperResponseError { .. }) | Self::Operation { source: Error::HyperResponseError { .. }, .. } => true,
+            refused => matches!(refused.status(), Some(502..=504)),
+        }
+    }
+
     pub fn exited(container: &str) -> impl Fn(CommandError) -> Self { move |source| Self::Exited { container: container.to_owned(), source } }
 
-    pub(crate) fn missing(subject: impl Into<String>) -> Self { Self::Missing { subject: subject.into() } }
+    pub fn missing(subject: impl Into<String>) -> Self { Self::Missing { subject: subject.into() } }
 
     pub(crate) fn malformed(subject: impl Into<String>, source: impl Into<Box<dyn core::error::Error + Send + Sync>>) -> Self { Self::Malformed { subject: subject.into(), source: source.into() } }
 
@@ -217,5 +256,7 @@ pub(crate) fn combine_failures(failures: Vec<DockerError>) -> Result<(), NEVec<D
 pub(crate) fn reject_conflicts(conflicts: Vec<Conflict>) -> Result<(), DockerError> { NEVec::try_from_vec(conflicts).map_or(Ok(()), |conflicts| Err(DockerError::Conflict(conflicts))) }
 
 pub(crate) fn decode<T: serde::de::DeserializeOwned>(subject: &str, bytes: &[u8]) -> Result<T, DockerError> {
-    zirbana_registry::decode(bytes).map_err(|source| DockerError::malformed(subject, source))
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let value = serde_path_to_error::deserialize(&mut json).map_err(|source| DockerError::malformed(subject, source))?;
+    json.end().map(|()| value).map_err(|source| DockerError::malformed(subject, source))
 }

@@ -1,4 +1,4 @@
-import { app, backend, environment, ingress, instance, local, machine, node, place, postgres, queue, receive, route } from 'zirbana';
+import { app, backend, container, environment, ingress, instance, join, local, machine, node, place, postgres, queue, receive, route, secret, setting } from 'zirbana';
 import { aws } from 'zirbana/aws';
 import { azure } from 'zirbana/azure';
 import { cloudflare } from 'zirbana/cloudflare';
@@ -15,13 +15,16 @@ const billing = app('billing', node('./apps/billing'), {
     resources: { ledger, warehouse, invoices: receive(invoices, { database: ledger }), imports: queue({ database: warehouse }) },
     processes: { work: { entry: ['work.js'], port: 4000 } },
 });
+const region = setting('eu');
 const shop = app('shop', node('./apps/shop', { env: { MODE: 'standard' } }), {
     resources: { db: orders, invoices, billing },
-    settings: { region: 'eu', retries: 3, beta: false },
+    settings: { region, retries: 3, beta: false },
+    env: { DATABASE_URL: orders.poolUrl, TITLE: join`${region} at ${billing.processes.work.host}:${billing.processes.work.port}` },
     processes: { web: { port: 3000 }, fill: { run: { seed: orders } } },
 });
+const search = container('search', { image: 'busybox:1.37.0', env: { SOURCE: shop.resource(orders).url, TOKEN: secret('SEARCH_TOKEN'), REGION: shop.setting(region) } });
 const letters = queue('letters');
-const mail = app('mail', node('./apps/mail'), { resources: { letters: receive(letters) } });
+const mail = app('mail', node('./apps/mail'), { resources: { letters: receive(letters) }, settings: { region: shop.setting(region) } });
 const primary = machine('primary', aws.ec2({ instanceType: 'c8g.large', region: 'us-east-1', zone: 'us-east-1a' }));
 
 const production = environment(
@@ -34,6 +37,7 @@ const production = environment(
     place(billing, { on: primary }),
     route(shop.processes.web),
     ingress(primary),
+    search,
     { zone: cloudflare.zone('example.com'), apps: [billing, shop, mail] },
 );
 

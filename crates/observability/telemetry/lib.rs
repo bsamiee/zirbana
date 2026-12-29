@@ -1,5 +1,6 @@
 #![cfg_attr(any(feature = "export", feature = "storage"), feature(default_field_values))]
 #![cfg_attr(all(feature = "export", feature = "storage"), feature(error_reporter))]
+#![cfg_attr(feature = "prometheus", feature(once_cell_try))]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -7,9 +8,9 @@
 pub mod export;
 #[cfg(feature = "signals")]
 pub mod metrics;
-mod otlp;
 #[cfg(feature = "prometheus")]
 pub mod prometheus;
+mod protocol;
 #[cfg(feature = "receive")]
 pub mod receive;
 #[cfg(feature = "signals")]
@@ -21,7 +22,7 @@ pub mod storage;
 
 #[cfg(feature = "export")]
 pub use export::OtlpExporter;
-pub use otlp::Protocol;
+pub use protocol::Protocol;
 #[cfg(feature = "receive")]
 pub use receive::OtlpReceiver;
 #[cfg(feature = "signals")]

@@ -5,28 +5,26 @@
 ```rust
 #![feature(default_field_values)]
 
-use core::slice;
 use std::path::Path;
 
-use zirbana::App;
+use zirbana::project::Document;
 use zirbana_configuration::SourceTree;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let web: App = serde_json::from_str(r#"{"id":"app:web","source":{"node":{"path":"./web"}},"resources":{"db":{"postgres":{}}}}"#)?;
+    let document = Document::decode(&std::fs::read("document.json")?)?;
     let tree = SourceTree { root: Path::new("."), .. };
     let mut files = Vec::new();
-    for (app, file) in tree.locate([&web], |_| None).await? {
-        let file = file?;
-        files.push((app.id.name(), file.path, file.target.render(app)));
+    for (app, reader) in tree.locate(&document.apps, |_, _| None).await? {
+        files.extend(reader?.render(&document, app).into_iter().map(|(path, text)| (app.id.name(), path, text)));
     }
-    let written = tree.write(slice::from_ref(&web), files).await.map_err(|(_, error)| error)?;
+    let written = tree.write(&document.apps, files).await.map_err(|(_, error)| error)?;
     written.files.iter().for_each(|path| println!("{}", path.display()));
     Ok(())
 }
 ```
 
-Code in `web` then imports `getDb` from `zirbana/resources.ts`. [App access](../../../docs/design/definition.md#06-app_access) lists the file and folder of each language. The crate needs a nightly Rust toolchain and a Tokio runtime with I/O enabled.
+`zirbana config` prints such a document. With an app `web` that has a database `db`, its code then imports `getDb` from `zirbana/resources.ts`. [App access](../../../docs/design/definition.md#06-app_access) lists the file and folder of each language. The crate needs a nightly Rust toolchain and a Tokio runtime with I/O enabled.
 
 ## [01]-[SOURCES]
 
@@ -34,7 +32,7 @@ Code in `web` then imports `getDb` from `zirbana/resources.ts`. [App access](../
 
 Python discovery reads Hatch wheel and build packages, explicit Poetry package paths and uv module names and roots before searching for package folders.
 
-For a C# app with a private project SDK, supply its named build secrets through the second argument to `locate`. MSBuild receives each as an environment variable. A missing value affects only the app that requests it.
+For a C# app with a private project SDK, supply its build secrets through the second argument to `locate`, a function of the app and the ID of a secret. MSBuild receives each as an environment variable of that ID. A missing value affects only the app that requests it.
 
 These programs have to be installed:
 - Node 26 and TypeScript 7.1 or later, for Node apps with a `tsconfig.json` or `jsconfig.json`
@@ -44,13 +42,13 @@ These programs have to be installed:
 
 ## [02]-[WRITING]
 
-`write` replaces a file it wrote before, with any change somebody made in it. In a folder that holds other code of the app, it returns `Taken` and writes no file at all. If a later file fails, earlier ones are already new, so repeat the call.
+`write` replaces a file it wrote before, with any change somebody made in it. In a folder that holds other code of the app, it returns `Taken`. A refusal, a full disk or a missing right changes no file. A kill or a failed rename can leave some new and others old, and the next call completes them.
 
-`write` adds a `.gitignore` beside each reader. Switching between JavaScript and TypeScript in one folder keeps that rule. Delete it to commit the reader. Regeneration preserves that choice.
+Other files can stand beside the reader, for its [connection types](#031-connection_types) and [messages](#04-messages). They move and go with it. `write` adds a `.gitignore` beside them. Switching between JavaScript and TypeScript in one folder keeps that rule. Delete it to commit the reader. Regeneration preserves that choice.
 
-`write` records each file's path and digest in `.zirbana/generated.json` under `root`, also out of the repository. Pass every app of the definition with the files you write now. A recorded file goes when its app disappears, switches to a Dockerfile or existing image, or moves its file elsewhere. Files of the other apps stay.
+`write` records each file's path and digest in `.zirbana/generated.json` under `root`. Git ignores that folder too, except for a `Cargo.lock`, which belongs in the repository. Pass every app of the definition with the files you write now. A recorded file goes when its app disappears, switches to a Dockerfile or existing image, or moves its file elsewhere. Files of the other apps stay.
 
-`Written::removed` lists the files that went. `Written::kept` lists a file whose text somebody changed, and a folder that holds other files. They stay, and the record forgets them. After an error, call `write` again to finish the removal. Runs that write in one `root` at once wait for each other.
+`Written::removed` lists the files that went. `Written::kept` lists a file whose text somebody changed, and a folder that holds other files. They stay, and the record forgets them. Runs that write in one `root` at once wait for each other.
 
 ## [03]-[GENERATED_CODE]
 
@@ -67,27 +65,75 @@ Declare each credential as a secret. Records and errors show the value of any ot
 
 C# files declare everything in a namespace of their own, so no name of the project conflicts with theirs. The app `shop` states `using Zirbana.ShopApp;`.
 
-Generated files need no package, except for SQL queries and [messages](#04-messages). To pass a Rust or C# connection to another library, make the app depend on [`zirbana-resources`](../resources/README.md) or [`Zirbana`](../../../sdks/dotnet/Zirbana/README.md), and the file uses their types. In Cargo this has to be a normal dependency, not optional, renamed or for one platform. In .NET, every target framework needs it.
+`authority` is the file of the certificate authority to trust a database, cache or bucket by. It is `null` or `None` without TLS, and when the system trusts the certificate.
+
+### [03.1]-[CONNECTION_TYPES]
+
+An app that depends on the SDK of its language gets the SDK's connection types, and any other app gets a copy of its own. With the SDK's types, a library takes a connection as a parameter and depends on the SDK alone:
+
+```ts
+import type { RelationalDatabase } from 'zirbana/connections';
+
+export const address = (database: RelationalDatabase): string => `${database.host}:${database.port}`;
+```
+
+| [INDEX] | [LANGUAGE]             | [SDK]                 | [DEPENDENCY_THAT_COUNTS]                                        | [COPY]                         |
+| :-----: | :--------------------- | :-------------------- | :-------------------------------------------------------------- | :----------------------------- |
+|  [01]   | TypeScript, JavaScript | `zirbana/connections` | `dependencies` or `peerDependencies` in the next `package.json` | In the reader                  |
+|  [02]   | Python                 | `zirbana.connections` | In `pyproject.toml`, or `requirements.txt` where it lists none  | `app_resources/connections.py` |
+|  [03]   | Rust                   | `zirbana-resources`   | Under `[dependencies]` by its own name, and not optional        | In the reader                  |
+|  [04]   | C#                     | `Zirbana`             | In every target framework, also through a referenced project    | `zirbana/Connections.g.cs`     |
+
+A dependency for development, for one platform or in an extra does not count, as the app can run without it. In Python, a library of the app can bring the SDK too, as `uv.lock` or `poetry.lock` records it. [`zirbana-resources`](../resources/README.md) builds on stable Rust. Static apps always have a copy, with public fields alone. Named SQL queries need the driver they are written for.
+
+### [03.2]-[FIXTURES]
+
+Readers of a server app also state what a test can lease from the definition: each resource that has a server, and the app with all its resources and running processes. Each entry has the key of the definition, and what the definition states about the servers of the development computer. A leased queue sends and receives, whichever side the app has, as a test has nobody else for the other one. In Rust and C# that is `resources::RECEIPTS.queue()` and `Resources.Receipts.Queue`. A process answers with its host, port, URL and a public URL. The SDK of each language leases them, and Rust and C# readers have them only with the SDK.
+
+| [INDEX] | [LANGUAGE]                     | [RESOURCE]      | [APP]            | [PROCESS]                   |
+| :-----: | :----------------------------- | :-------------- | :--------------- | :-------------------------- |
+|  [01]   | TypeScript, JavaScript, Python | `fixtures.db`   | `fixtures.app`   | `fixtures.app.processes`    |
+|  [02]   | Rust                           | `resources::DB` | `resources::APP` | `resources::processes::WEB` |
+|  [03]   | C#                             | `Resources.Db`  | `Resources.App`  | `Processes.Web`             |
 
 ## [04]-[MESSAGES]
 
-When a queue or stream states a `message`, the file declares its type and a connection that holds it. The type is named after the queue, or else the key of the resource, with `Message` at the end. Keys of one named queue share it. With it, a type checker refuses a wrong message in `send`, and handlers get their payload typed.
+When a queue or stream declares a `message`, a second file beside the reader has its types. It holds no connection and no credential, so a browser module or a library can import it alone.
 
-| [INDEX] | [LANGUAGE] | [TYPE]                      | [CONNECTION_OF_A_RECEIVER]                                    | [PACKAGE]        |
-| :-----: | :--------- | :-------------------------- | :------------------------------------------------------------ | :--------------- |
-|  [01]   | TypeScript | `type ReceiptsMessage`      | `QueueReceiver & jobs.QueueReceiver<ReceiptsMessage>`         | `zirbana`        |
-|  [02]   | Python     | `TypedDict` or `type` alias | `QueueReceiver[ReceiptsMessage]`                              | Standard library |
-|  [03]   | C#         | `record`, or the plain type | `MessageConnection<QueueReceiverConnection, ReceiptsMessage>` | `Zirbana`        |
+| [INDEX] | [LANGUAGE] | [FILE]                      | [OBJECT]    | [ONE_OF_OBJECTS]           | [CONNECTION_OF_A_RECEIVER]                 |
+| :-----: | :--------- | :-------------------------- | :---------- | :------------------------- | :----------------------------------------- |
+|  [01]   | TypeScript | `zirbana/messages.ts`       | `interface` | Union                      | `QueueReceiver<ReceiptsMessage>`           |
+|  [02]   | JavaScript | `zirbana/messages.d.ts`     | `interface` | Union                      | `QueueReceiver<ReceiptsMessage>`           |
+|  [03]   | Python     | `app_resources/messages.py` | `TypedDict` | Union                      | `QueueReceiver[ReceiptsMessage]`           |
+|  [04]   | C#         | `zirbana/Messages.g.cs`     | `record`    | `[JsonPolymorphic]` record | `QueueReceiverConnection<ReceiptsMessage>` |
+|  [05]   | Rust       | `resources/messages.rs`     | `struct`    | Tagged `enum`              | `Channel<QueueReceiver, ReceiptsMessage>`  |
 
-- `message` takes the JSON Schema keywords `type`, `properties`, `required`, `items`, `enum`, `const`, `anyOf`, `oneOf` and `description` alone
-- Each schema has to state one type, so an object needs `properties` and an array `items`
-- Nested objects are named after their place, as `ReceiptsMessageLinesItem`. A second type of one name gets a number
-- TypeScript uses `number | bigint` for numeric message fields. Send integers outside the safe `number` range as `bigint`
-- Python readers return the app's dataclasses. Both `get_inbox()` and `resources().inbox` keep the receiver's role, connection fields and message type
-- C# reads a value of more than one kind as `JsonElement`, and an `enum` as the type of its values
-- Only C# checks a message when it arrives, and only for its required fields
-- JavaScript, Rust and browser apps get the connection without a type, and so do C# apps without the package
+Such a connection also holds the JSON Schema of its messages, and the SDK checks what the app sends and receives against it. In C# and Rust that takes the [SDK's types](#031-connection_types), and so does the type of the messages in JavaScript.
+
+### [04.1]-[SCHEMA]
+
+- `type`, `enum`, `const`, `anyOf` and `oneOf` describe values, `items` those of an array
+- `properties`, `required` and `additionalProperties` describe objects
+- `$defs`, `$ref` and `description` complete the JSON Schema keywords that `message` takes
+- Each schema has to state one type, so an object needs `properties` or `additionalProperties`, and an array `items`
+- `$ref` points to `#/$defs/<name>` or to `#`, the message itself. A schema can refer to itself inside an object or array
+- Fields that `properties` does not name pass and have no type. `additionalProperties` gives them one, or refuses them with `false`
+- `anyOf` and `oneOf` give the same types. The check of a message refuses a value that fits more than one schema of a `oneOf`
+
+### [04.2]-[TYPES]
+
+Types are named after the queue, or else the key of the resource, with `Message` at the end. Keys of one named queue share it. Types inside it add their place, as in `ReceiptsMessageLinesItem`, or their name under `$defs`, as in `ReceiptsMessageLine`. A second type of one name gets a number.
+
+Objects of one `anyOf` or `oneOf` are told apart by a required field with a constant text of its own in each. `{ "type": { "const": "paid" } }` gives `EventsMessagePaid`, a case of `EventsMessage`. In C# and Rust that field is the tag of the case, and its record leaves it out. A definition that the schema also uses elsewhere keeps the field, and then the union has no tag.
+
+- Constants that `anyOf` or `oneOf` lists are one enumeration, each with its `description`
+- TypeScript has `number | bigint` for `integer`, as a whole number beyond 2^53 arrives as `bigint`. Declare a field that can hold one as `integer`
+- Python apps with a message need Python 3.15, as its types state other fields through `closed` and `extra_items`
+- C# has other fields in `Others`, and `JsonElement` for a union without a tag whose values differ in kind
+- `MessagesJson` in C# has the contracts for trimmed apps and Native AOT. Other options need `AllowOutOfOrderMetadataProperties` to read a tag
+- Rust apps need `serde` with its feature `derive`, and discovery refuses an app without it. Other fields are in `others`
+- Unions without a tag in Rust try narrow types first: words before text, integers before numbers, and records by their required fields
 
 ## [05]-[SQL_QUERIES]
 
-With the `postgres` feature, `Target::render_with_queries` groups statements by resource in any input order and adds a typed function for each SQL statement of a Node or Python app. Pass each statement with its [description](../../databases/postgres/README.md#051-statement_description) from PostgreSQL. The functions work with [Postgres.js and Psycopg](../../../docs/SHAPE.md#03-app_access). Rust and C# apps cannot have queries.
+With the `postgres` feature, `Reader::render_with_queries` also writes a file with a typed function for each SQL statement of a server app, grouped by resource. Pass each statement with its [description](../../databases/postgres/README.md#061-statement_description) from PostgreSQL. The functions are for [Postgres.js, Psycopg, Npgsql or `sqlx`](../../../docs/design/postgresql.md#07-named_queries). It returns every `QueryError` of the statements together: repeated columns, names that become one, types `sqlx` cannot read with the features of the app, and an app without `sqlx`.

@@ -1,321 +1,236 @@
 # [TYPESCRIPT]
 
-TypeScript can retain the relationship between an operation and its result, a resource and its fields, or a receiver and its messages. Start with the declaration that supplies that information. Use [SDK architecture](../architecture/TypeScript.md) to find the declaration's owner and [functional TypeScript](../functional/TypeScript.md) to make decisions from the result.
+What the compiler and the runtime do with our TypeScript and JavaScript, for whoever changes it. Use [functional TypeScript](../functional/TypeScript.md) to choose a form and [architecture](../architecture/TypeScript.md) for the place of a declaration.
 
-## [01]-[INFERENCE]
+Our sources compile with the nightly of the native compiler that the [workspace catalog](../../pnpm-workspace.yaml) names. Node 26 and later runs them, from the sources during development and compiled in the published package. Development uses an alpha of 27.
 
-### [01.1]-[OPERATIONS]
+## [01]-[HOSTS]
 
-In [operations.ts][operations], each property of `Operations` pairs an input with its output. [`Engine.invoke`][engine] infers the argument tuple as `Call extends Invocation`. Its first element selects the return type through `Operations[Call[0]]['output']`. A literal operation name selects one input and one output.
+| [INDEX] | [FIRST_NODE] | [MEMBERS]                                                                                                      |
+| :-----: | :----------- | :------------------------------------------------------------------------------------------------------------- |
+|  [01]   | 22           | `Array.fromAsync`, `Object.groupBy`, `Promise.withResolvers`, `AbortSignal.any`, `isWellFormed`, `Set` methods |
+|  [02]   | 22           | Iterator methods `map`, `filter`, `take`, `find` and `toArray`, `JSON.rawJSON`, `source` in a reviver          |
+|  [03]   | 24           | `Promise.try`, `Error.isError`, `RegExp.escape`, `using`, `AsyncDisposableStack`                               |
+|  [04]   | 26           | `getOrInsertComputed`, `Iterator.concat`, `Uint8Array.fromBase64`, `Temporal`                                  |
+|  [05]   | 27           | `Math.sumPrecise`, `Iterator.zip`, iterator methods `join` and `includes`                                      |
+|  [06]   | None         | `Promise.allKeyed`, iterator methods `chunks` and `windows`                                                    |
+
+Readers generated into an app use row 01 alone. All browsers have it since June 2024, and row 02 since March 2025, which is too new for some visitors. Browsers also lack `process` and every `node:` module.
+
+Declarations of the compiler do not follow the runtime. `target` is unset, so the SDK sees ES2026 and the DOM: `Math.sumPrecise` and `document` compile there and throw on Node 26. Tests set `lib: ["esnext"]`, which also declares `Temporal`, `Iterator.zip`, `chunks` and `Promise.allKeyed`. As development runs on 27, no test here reports a member that 26 lacks.
+
+## [02]-[MODULES]
+
+Node replaces types with spaces, so lines and columns stay those of the source. It checks nothing and reads no `tsconfig.json`, so `paths` changes what the compiler finds and never what runs.
+
+- Relative imports name the file with its extension. For `./name.js` the compiler finds `name.ts`, and Node does not
+- Projects that emit refuse `.ts` in a relative import (TS5097), unless they set `rewriteRelativeImportExtensions`
+- `imports` in the manifest maps `#name` to the source or to the output. Declaration files keep that specifier, so publish the map with them
+- `import { type A }` still loads the module. `import type { A }` loads nothing
+- Node strips no types under `node_modules`, so a published package holds JavaScript
+- `import.meta.resolve(specifier)` finds a package as this module does, and `createRequire(join(folder, 'package.json'))` as that folder does
+- `import()` fails with `ERR_MODULE_NOT_FOUND` for a missing dependency of a package too. `import.meta.resolve(name)` fails for the package alone
+- `/** … */` comments pass into the declaration, and an editor shows them at each call
+
+### [02.1]-[HOOKS]
+
+`registerHooks` changes resolution and loading in the same thread, in the turn that calls it. Static imports of the registering module are already loaded, so import what the hooks should reach with `await import()`.
+
+- Hooks registered last run first. `nextResolve` and `nextLoad` call the one before, down to Node's own
+- Let the normal resolution fail first, then retry with another `parentURL`. Packages the author installed then win over ours
+- `format: 'module-typescript'` in the context of `load` makes Node strip a file whatever its extension or package says
+
+### [02.2]-[POSITIONS]
+
+Errors record their call sites when they are made and format them when somebody first reads `stack`. An `Error` created in a function the author calls is therefore a cheap record of the author's line.
+
+- `Error.prepareStackTrace` receives the call sites at that first read. Set it, read `stack` and restore it in one turn
+- `getFileName()` gives a URL for modules and a path for CommonJS. Lines and columns start at one
+- Skip frames of our own package and of `node:` to find the author's. Raise `Error.stackTraceLimit` from ten, as helpers can go deeper
+- `setSourceMapsSupport(true)` applies to modules loaded after it. `findSourceMap(file)` then has their maps
+- `findOrigin(line, column)` takes positions from one, as call sites have them. `findEntry` takes offsets from zero
+
+## [03]-[TYPES]
+
+### [03.1]-[INFERENCE]
+
+Calls infer type arguments in a fixed order. Give the argument that decides a type an early place, and let the others follow.
+
+- One type argument written by the caller ends inference for all. The rest take their defaults
+- Arguments are read from left to right, and functions that have a parameter without annotation wait. What is known by then fixes their parameters
+- Values infer the supertype among them, never their union, so `same(1, 'a')` is refused. Object literals infer the union of their shapes
+- Without a candidate, a parameter silently becomes its default or `unknown`
+- Mapped types over `keyof Row` infer `Row` backwards, so one member of a row types the callback beside it. An `as` clause ends that
+- `Parameters`, `ReturnType` and `infer` see the last overload alone
+- `T extends U ? A : B` runs per member of a union. `[T] extends [U]` compares the whole, and `[T] extends [never]` finds the empty one
+- Since 7.1, `T` in such a branch is the member at hand. What was constrained to the whole union no longer fits it, so test it again there
+- `Pick` and `Omit` make one record of a union's common keys. `T extends unknown ? Omit<T, Key> : never` keeps its cases
+
+### [03.2]-[ASSIGNABILITY]
+
+- Write operations of a public type as function-valued properties. Methods accept an implementation that takes fewer cases than its callers send
+- Parameters no member uses check nothing. Give one that exists for the checker an optional member under a `declare const …: unique symbol` key
+- Type that member `(value: T) => void` where the value takes a `T` from its callers, and `T` where it supplies one
+- Fresh object literals refuse unknown keys. The same object read from a variable passes
+- `readonly` arrays do not fit mutable ones, so accept them where you only read. `readonly` properties fit mutable ones and protect nothing
+- `as` compiles when either type fits the other, so it also narrows without proof
+
+### [03.3]-[NARROWING]
+
+- Assignments inside a callback do not reach the code around the call. After `let isDone = false`, that code reads `false` whatever the callback set
+- Callbacks keep the narrowing of a `const`, and of a `let` after its last assignment. They lose it for a property of a mutable object
+- Fields destructured together from a union stay related while nobody assigns them. A rest object loses its relation to the tag
+- `'id' in item` proves text for `id?: string`, and still allows `undefined` for `id: string | undefined`
+- `Job['id']` of an optional field includes `undefined`, so an option declared with it accepts an explicit one
+- `filter((value) => value !== undefined)` narrows the array, and `filter(Boolean)` does not
+
+### [03.4]-[COST]
+
+Checking stops with TS2589, TS2590 or TS5114 at 100 nested instantiations, 1,000 steps of a tail-recursive conditional type, 5,000,000 instantiations in one statement or 100,000 members of a union.
+
+- Put the recursive call of a conditional type in tail position, with its result in an accumulator parameter
+- Interpolating unions in a template literal multiplies their sizes. Generate large sets of names from their schema
+- Select one entry of a large map by a type parameter. Building the union of all entries first compares each of them
+- `--extendedDiagnostics` counts types and instantiations, `--generateTrace` attributes them to files and `--pprofDir` profiles the compiler
+
+## [04]-[CHECKS]
+
+Projects extend [`tsconfig.base.json`](../../tsconfig.base.json), and [`.oxlintrc.json`](../../.oxlintrc.json) turns on whole categories, performance and nursery rules included. These options and rules decide the form of code:
+
+| [INDEX] | [CHECK]                                   | [REFUSES]                                   | [WRITE]                                        |
+| :-----: | :---------------------------------------- | :------------------------------------------ | :--------------------------------------------- |
+|  [01]   | `exactOptionalPropertyTypes`              | `{ delay: undefined }` for `delay?: string` | No key, or `\| undefined` in the option's type |
+|  [02]   | `noUncheckedIndexedAccess`                | `rows[0].id`, `record[name].id`             | `for…of`, a default in the pattern, `Map`      |
+|  [03]   | `noPropertyAccessFromIndexSignature`      | `reply.status` for a key nobody declared    | Decoded type                                   |
+|  [04]   | `erasableSyntaxOnly`                      | `enum`, parameter property, `namespace`     | Table, assigned field, module                  |
+|  [05]   | `typescript/no-unsafe-assignment` and kin | `any`, also from `JSON.parse`               | `unknown` at the source, then a decoder        |
+|  [06]   | `no-await-in-loop`                        | `await` in `for…of` or `while`              | `Promise.all`, `Array.fromAsync`, recursion    |
+|  [07]   | `unicorn/no-array-callback-reference`     | `items.map(read)`                           | `items.map((item) => read(item))`              |
+|  [08]   | `typescript/no-confusing-void-expression` | `() => controller.abort()`                  | `() => { controller.abort(); }`                |
+|  [09]   | `typescript/strict-boolean-expressions`   | Optional text or number as a condition      | `=== undefined`, as `''` and `0n` are values   |
+|  [10]   | `typescript/no-floating-promises`         | Promise as a statement                      | `await`, or `void` where it cannot reject      |
+|  [11]   | `typescript/switch-exhaustiveness-check`  | Missing case, also beside a `default`       | Every case                                     |
+|  [12]   | `max-classes-per-file`                    | Second class in a module                    | Module of its own, or a function               |
+
+- `for await…of` is exempt from row 06, as each round already waits for its source
+- Narrowing by `as` and taking a method off its object pass without a finding, so prove them yourself
+- Fixtures state what an author must not be able to write as `// @ts-expect-error <reason>`, which fails once the error is gone
+
+## [05]-[JSON]
+
+Numbers are exact up to 2^53. `JSON.parse` rounds a longer integer before anyone sees it, and its digits survive in `source` alone.
+
+- Decode in a reviver: `Number.isSafeInteger(value) ? value : BigInt(source)`, for a `source` of digits alone. `1e3` and `1.0` are numbers too
+- Encode a bigint as `JSON.rawJSON(String(value))`. `JSON.stringify` throws on a plain one
+- `JSON.stringify` writes `NaN` and infinities as `null`. Refuse them in the replacer, before a transaction or request starts
+- Replacers get the result of `toJSON`, so a `Date` is already text there
+- `Date` drops the digits after milliseconds. Keep the text of a timestamp that identifies a row
+- `undefined` disappears as a field and becomes `null` in an array. Encode `[value]` where nothing is a valid result
+- Types of what JSON returns test `toJSON` first, then primitives, arrays and objects, as a `Date` and an array are objects too
+- Text can hold half a surrogate pair, which Rust and PostgreSQL refuse. Test `isWellFormed()`, or send `toWellFormed()`
+- `Number('')` is zero and `Number('0x10')` is 16. Compare `String(number) === text` to accept canonical decimals alone
+
+## [06]-[STREAMS_AND_ITERATORS]
+
+Pipes deliver chunks that end anywhere, also inside a character and inside a message. Decode bytes with state, then split at the separator and keep the rest.
+
+- `stream.setEncoding('utf8')` holds back an unfinished character. `chunk.toString()` turns both halves into `\ufffd`
+- Split protocol lines at `\n` alone. `readline` also splits at `\r`, and from Node 24 at U+2028 and U+2029, which JSON text can contain
+- Lines that end without `\n` come from a writer that stopped. Drop such a message, and keep such a line of diagnostics
+- `for await` over a stream destroys it on `break` and on a throw. `stream.iterator({ destroyOnReturn: false })` leaves it to the next reader
+- Iterator methods read their source once, on demand. A second chain over the same iterator goes on where the first stopped
+- `find`, `some`, `every` and `take` close their source when they have the answer, which runs the `finally` and `using` of a generator
+- Array methods skip holes. `Array.from`, `values` and `find` visit them as `undefined`
+
+## [07]-[EVENT_LOOP]
+
+Code runs in turns. All microtasks (`await`, `then`) of a turn run before the next timer, event or I/O, so a loop that awaits ready values starves I/O.
+
+- Top-level `await` on a promise that nothing settles ends the process with status 13, after `beforeExit`
+- `process.exit()` cuts off output that a pipe has not taken yet. Set `process.exitCode` and let the program end
+- Where code of others keeps the program alive, exit in the callback of `stdout.write('', done)`, which waits for everything written before
+- Children, servers and timers keep a process alive until `unref()`. Pipes of a child count apart, so call `process.unref(child.stdout)` too
+- Listeners for `SIGTERM` or `SIGINT` replace the default end of the process. Remove yours when the drain starts, so that a second signal ends it
+- Emitters warn at more than ten listeners for one event. Share one listener on `process` among all users of it
+- `emit` calls listeners at once, in order, and ignores what they return. An `async` listener that fails is a rejection without a handler
+- `once(emitter, event)` listens from the moment of the call and rejects on `error`. Call it before the action that causes the event
+
+`AsyncLocalStorage.run` gives a value to a callback and to all async work it starts. Work started by an earlier attempt still reads its own old value, so compare the ID in it with the current one. Event listeners see the store of whoever emits.
+
+### [07.1]-[SIGNALS]
+
+- `AbortSignal.any` takes the first reason among its sources. `throwIfAborted()` throws the reason itself, which can be any value
+- Functions of Node reject with an `AbortError` that has the reason as its `cause`. `fetch` rejects with the reason itself
+- `addAbortListener` returns a disposable registration. It calls a listener one microtask later if the signal is already aborted
+
+### [07.2]-[DISPOSAL]
+
+- `using` and `await using` skip `undefined`, so an optional resource needs no branch
+- Stacks take a disposable with `use`, a value and its release with `adopt` and an action with `defer`. Disposing one again does nothing
+- Children, servers, timers, file handles and temporary folders (`mkdtempDisposable`) are disposable already
+- Disposing a child sends `SIGTERM` and waits for nothing
+
+## [08]-[CHILD_PROCESSES]
+
+Programs block once a pipe is full, and a parent that waits for the end first waits forever. Read both outputs, send the input and wait for `close` at the same time:
 
 ```ts
-import type { Engine } from 'zirbana/engine';
-import type { Operations } from 'zirbana/operations';
+import { spawn } from 'node:child_process';
+import { addAbortListener, once } from 'node:events';
+import { Readable } from 'node:stream';
+import { text } from 'node:stream/consumers';
+import { pipeline } from 'node:stream/promises';
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-const submit = (engine: Engine, environment: string) => {
-    const request = { environment, detach: true } satisfies Operations['apply']['input'];
-    return engine.invoke('apply', request);
+const run = async (command: string, args: readonly string[], input: string, signal: AbortSignal) => {
+    signal.throwIfAborted();
+    const child = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    using _stopping = addAbortListener(signal, () => { child.kill(); });
+    const [stdout, stderr] = await Promise.all([
+        text(child.stdout),
+        text(child.stderr),
+        pipeline(Readable.from([input]), child.stdin).catch((error: unknown) => error),
+        once(child, 'close'),
+    ]);
+    signal.throwIfAborted();
+    return { stdout, stderr, status: child.exitCode, signal: child.signalCode };
 };
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-export { submit };
 ```
 
-Here `'apply'` selects `ApplyInput` and `ApplyReport`. The inferred return type of `submit` is `Promise<OperationResult<ApplyReport>>`. The `detach` argument affects the engine's behavior. It leaves the declared return type unchanged. Narrow the returned report by its `kind` before reading its value as a receipt.
-
-[`satisfies`](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-4-9.html) checks an expression against a target and keeps the type inferred in that context. An annotation gives the variable the target type. A type assertion can hide a mismatch.
-
-### [01.2]-[CORRELATED_ARGUMENTS]
-
-For a queue of different operations, use the SDK's [`Invocation`][engine] type. It maps each name to a tuple of the name, input and optional call settings. Indexing that map by `keyof Operations` gives a [union of matching tuples](https://github.com/microsoft/TypeScript/pull/47109). Here a client can request a plan for an environment or follow a run it already knows.
-
-```ts
-import type { Invocation } from 'zirbana/engine';
-import type { RunHandle } from 'zirbana/operations';
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-const requests = (run: RunHandle) => [
-    ['plan', { environment: run.environment }],
-    ['run follow', run],
-] satisfies Invocation[];
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-export { requests };
-```
-
-For a union of names, each position in `[Names, Operations[Names]['input']]` varies independently. That tuple can pair `'run follow'` with an input that lacks `id`. In `Invocation`, narrowing the first position narrows the second. Pass each tuple intact with `engine.invoke(...request)` or destructure both positions into `const` bindings together to keep the [dependency between the values](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-4-6.html).
-
-Here `satisfies Invocation[]` preserves the tuple types inferred for `plan` and `run follow`. To accept any follow request in a signature, use `Extract<Invocation, { 0: 'run follow' }>`. That projection includes the optional third argument.
-
-Plain object types permit additional properties on structurally compatible values. A fresh literal can trigger an excess property error that an existing variable avoids. Neither a tuple nor `satisfies` inspects JSON at runtime.
-
-### [01.3]-[LITERALS_AND_TUPLES]
-
-[`Engine.start`][engine] uses `const Stdio extends StdioOptions` to retain the positions of an inline `stdio` array. Its return type `Child<Stdio>` projects each position through `Piped`.
-
-```ts
-import type { Engine } from 'zirbana/engine';
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-const open = (engine: Engine, args: readonly string[]) =>
-    engine.start(args, { stdio: ['ignore', 'pipe', 'inherit'] });
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-export { open };
-```
-
-Here the caller requests a pipe only for `stdout`, so the child exposes a readable `stdout` and sets `stdin` and `stderr` to `null`. Widening the array to `string[]` before the call loses the type at each position. Using a [`const` type parameter](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-0.html) preserves literal candidates that fit its constraint. Accept a readonly tuple when a function only reads it. Requiring a mutable tuple can force inference to fall back to a wider type.
-
-TypeScript uses a type parameter's default when inference supplies no candidate. Supplying the first type argument explicitly can also select defaults for the remaining parameters. When callers need to specify one type and infer the rest, consider letting them choose that type on the enclosing object and infer the others at each method call.
-
-## [02]-[TYPE_PROJECTION]
-
-### [02.1]-[RESOURCE_FIELDS]
-
-When you call the generated [app builder][definition], TypeScript infers `Resources`, `Settings` and `Input` from the declarations. `ProgramEnvironment` uses [`NoInfer`](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-4.html) so `env` can refer to those choices without contributing new candidates. With `connectionField(key, field)`, the enclosing declaration determines which app supplies the resource. Passing `{ app }` lets TypeScript check the key and field against that app at the call site.
-
-```ts
-import { app, connectionField, join, node, type Request } from 'zirbana';
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-type Service = Extract<Request, { postgres: unknown } | { cache: unknown }>;
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-const api = (service: Service) =>
-    app('api', node('./api'), {
-        resources: { service },
-        env: { ENDPOINT: join([connectionField('service', 'host'), ':', connectionField('service', 'port')]) },
-    });
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-export { api };
-```
-
-[`Scoped`][values] pairs each string resource key with its allowed fields, then indexes that map by `keyof Resources & string`. It applies the same rule to every part of a join. For the key `service`, `Fields` applies `keyof` to the union of the PostgreSQL and cache records. Only names common to both records qualify. Here `host` and `port` work for either service. Choosing `poolUrl` would fail because only PostgreSQL offers it.
-
-For each resource, the [generator](../../crates/definition/bindings/typescript.rs) derives public and private fields from the [Rust connection model](../../crates/definition/project/resource/connection.rs). When the app's source type permits static files, TypeScript allows a database's `host` but excludes its `url` because it contains credentials. Rust applies separate [app rules](../design/definition.md#061-static_files) to the resource itself. For example, a static app cannot request another app's process even when the selected field is public.
-
-### [02.2]-[MAPPED_TYPES]
-
-[Mapped types](https://www.typescriptlang.org/docs/handbook/2/mapped-types.html) over `keyof T` can preserve the source's `readonly` and optional modifiers. Add `-readonly` or `-?` only when the operation returns writable or required properties. Remapping a key to `never` omits it.
-
-`Keyed` in [values.ts][values] describes which settings a caller can override. For a local setting, it uses the deployed value. It drops keys for which `Extract` finds no eligible value and gets the primitive type of each remaining value through `valueOf`. Callers can then replace a string with any other string even when TypeScript inferred a literal for the original value.
-
-In a [conditional type](https://www.typescriptlang.org/docs/handbook/2/conditional-types.html), choose the scope of the comparison deliberately.
-
-| [INDEX] | [FORM]                                     | [MEANING]                                               |
-| :-----: | :----------------------------------------- | :------------------------------------------------------ |
-|  [01]   | `T extends U ? A<T> : B<T>`                | Choose a branch for each member of `T`                  |
-|  [02]   | `[T] extends [U] ? A<T> : B<T>`            | Compare `T` as a whole with `U`                         |
-|  [03]   | `[T] extends [never] ? A : B`              | Detect an empty union                                   |
-|  [04]   | `Extract<T, { kind: K }>`                  | Keep members of `T` that have the selected tag          |
-|  [05]   | `T extends { value: infer V } ? V : never` | Collect the value types from members with that property |
-
-Distributing a conditional over `never` yields `never` because the union has no members. Inside each branch, `T` represents the current member. Since [TypeScript 7.1](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1/), the compiler distinguishes that member from the original parameter. Given `Selected extends All`, the selected type can fit the whole union while failing to fit one member of `All`. Apply constraints on the whole union before distributing or narrow again within each branch.
-
-### [02.3]-[GENERATED_READERS]
-
-In the [fixture reader](../../sdks/typescript/zirbana/database.ts), each connection field has a pair of literals. The first names an environment variable suffix. The second names its encoding. For example, `port` has `['PORT', 'port']` and `tls` has `['TLS', 'flag']`. Keeping the pairs as constant tuples lets the [reader template](../../crates/definition/configuration/typescript/reading.ts) project the public type from the same descriptions it decodes.
-
-1. For a scalar encoding, `Parsed<Form>` looks up `Scalars[Form]`. A port becomes a number and a flag becomes a Boolean
-2. For a record, it maps each property and uses `infer` to extract the second member of a pair
-3. It applies `Parsed` again to that member. A literal field such as the role of a queue stays a literal
-
-TypeScript's `number` includes values outside the port range. At runtime the reader requires an integer from 1 through 65,535 in canonical decimal form. It collects faults across the requested fields before returning a result or throwing. Keep the scalar types and their decoders together when changing an encoding.
-
-[Named queries](../../crates/definition/configuration/typescript/queries.rs) infer a second kind of result from the client that executes the SQL. When `keyof Client['typed']` is `never`, the generated query uses the database's column types and nullability. With custom parsers, the query keeps the column names but gives each value type `unknown`. Pass the concrete client or transaction so the return type reflects that choice. The [guestbook API](../../examples/guestbook/api/server.ts) passes its client to `queries.db.search`.
-
-### [02.4]-[RECORDED_VALUES]
-
-Recording a step can change the type of its result. [`Recorded<Value>`][jobs] describes what the worker returns after recording the callback's result and on later attempts.
-
-```ts
-import type { Recorded } from 'zirbana/jobs';
-
-// --- [TYPES] ---------------------------------------------------------------------------
-
-type Entry = Recorded<readonly [Date, bigint, undefined]>;
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-export type { Entry };
-```
-
-Here `Entry` is `readonly [string, number | bigint, null]`. The type infers the result of `Date.toJSON`, allows small integers to return as numbers and preserves tuple positions. Object properties whose values can be `undefined` need their own rule because JSON can omit them. See [JavaScript](../javascript/JavaScript.md) for the runtime encoding.
-
-[`Awaited<T>`](https://www.typescriptlang.org/docs/handbook/utility-types.html) unwraps promise-like values recursively. It says nothing about storage. A function that reads a step result needs the recorded type. Restrict inputs to values the protocol supports, since even `object` can include cycles and functions.
-
-## [03]-[FUNCTIONS]
-
-### [03.1]-[CALLBACKS]
-
-In [jobs.ts][jobs], `send` takes the message type from the connection, then applies `NoInfer` to the payload. `work` and `subscribe` take it from the receiver and apply `NoInfer` to the handler's type argument. A callback's annotation cannot expand the set of messages the connection declares.
-
-Optional symbol properties on the connections describe the direction a message moves. Suppose every invoice is a document. Under [`strictFunctionTypes`](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-2-6.html), the position of `Message` determines which connections can replace each other.
-
-| [INDEX] | [TYPE]                   | [POSITION]             | [SUBSTITUTION]                                         |
-| :-----: | :----------------------- | :--------------------- | :----------------------------------------------------- |
-|  [01]   | `QueueProducer<Message>` | Function parameter     | Producers that accept any document can accept invoices |
-|  [02]   | `QueueReceiver<Message>` | Readonly property      | Receivers that yield invoices can supply documents     |
-|  [03]   | `Stream<Message>`        | Parameter and property | Both directions must hold                              |
-
-Function-valued properties enforce the parameter comparison. Method parameters permit bivariance, so a method can appear compatible even when its implementation accepts fewer cases than a caller can send. [Variance annotations](https://www.typescriptlang.org/docs/handbook/2/generics.html#variance-annotations) apply to certain comparisons between instantiations of the same generic. They cannot change a structural comparison with another declaration.
-
-Functions that return a value can satisfy `() => void`, but callers using that signature see the result as `void`. When callers need asynchronous work to finish, declare the callback's return type as `void | Promise<void>` and await its result, as `Engine.invoke` does with `OperationOptions.onProgress`. See [function return types](https://www.typescriptlang.org/docs/handbook/2/functions.html).
-
-### [03.2]-[SIGNATURES]
-
-Keep the part of the signature that determines the result visible to inference.
-
-- Use a [variadic tuple][variadic] to preserve argument order through partial application
-- Declare `this: Receiver` to check the receiver. Bind extracted methods that use instance state
-- Put a type parameter on a call signature for a choice per call, or on the enclosing object for one choice per object
-- Use an [instantiation expression][instantiation] to specialize compatible signatures of a function
-
-[`fixture`](../../sdks/typescript/zirbana/testing.ts) accepts a generated `Fixture<Resource>` and returns `Promise<Resource & AsyncDisposable>`. A PostgreSQL request selects the overload with `RelationalDatabase`. `Parameters` and `ReturnType` infer from the last overload signature. They cannot recover the input and result of a particular call. Let the call select the overload before extracting a type from the result.
-
-### [03.3]-[INFERENCE_FROM_FIELDS]
-
-For a heterogeneous object, let one member of each entry supply a type that another member consumes. TypeScript can infer an input by working backward through a [mapped type](https://github.com/microsoft/TypeScript/wiki/Reference-Checker-Inference). Here it infers each field of a running worker's report independently.
-
-```ts
-import type { RunStateRunning } from 'zirbana/operations';
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-const columns = <Row>(fields: {
-    readonly [Key in keyof Row]: {
-        readonly value: Row[Key];
-        readonly render: (value: NoInfer<Row[Key]>) => string;
-    };
-}, order: readonly NoInfer<keyof Row>[]): readonly string[] =>
-    order.map(key => fields[key].render(fields[key].value));
-
-const line = ({ attempt, worker }: RunStateRunning) => columns({
-    attempt: { value: attempt, render: count => count.toString(10) },
-    worker: { value: worker, render: name => name.trim() },
-}, ['worker', 'attempt']);
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-export { line };
-```
-
-TypeScript infers `number | bigint` for `attempt` and `string` for `worker`. The renderers receive those types through contextual typing. The order selects the columns to render without adding keys to the inferred row. Preserve the original keys during inference and remap them later if the output requires other names. For positional data, a [mapping over a tuple](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-3-1.html) can retain a distinct type at each position.
-
-## [04]-[NARROWING]
-
-### [04.1]-[PRESENCE]
-
-With the [shared compiler options][base], TypeScript distinguishes a missing property from an explicit `undefined` and a declared key from an unchecked lookup. Compare the inputs each declaration permits with the type of a read.
-
-| [INDEX] | [DECLARATION]             | [ALLOWED_INPUT]                            | [READ]                        |
-| :-----: | :------------------------ | :----------------------------------------- | :---------------------------- |
-|  [01]   | `id: string`              | Required text                              | `string`                      |
-|  [02]   | `id?: string`             | Omission or text                           | `string \| undefined`         |
-|  [03]   | `id?: string \| null`     | Omission, text or explicit `null`          | `string \| null \| undefined` |
-|  [04]   | `id: string \| undefined` | Required key, text or explicit `undefined` | `string \| undefined`         |
-
-With [`exactOptionalPropertyTypes`](https://www.typescriptlang.org/tsconfig/exactOptionalPropertyTypes.html), `'id' in item` rules out omission. For row 02 the value is then a string. Row 04 still permits `undefined`. Use a required key with a union when callers have to state a choice, and an optional key when they can omit it.
-
-In [jobs.ts][jobs], `Job` declares `position?: number | bigint` because queue jobs omit the field. The indexed access type `Job['position']` includes `undefined` on read. With `from?: 'start' | 'end' | Job['position']`, `SubscribeOptions` accepts both an omitted `from` and an explicit `from: undefined`.
-
-For stream records, the [decoder](../javascript/JavaScript.md#04-json_and_numbers) returns safe integer positions as `number` and larger positions as `bigint`. To request that exact position for a [new group](../design/jobs-and-streams.md#07-streams) on the same stream, pass `{ from: record.position }` to `subscribe`. Existing groups continue from their saved position.
-
-[`noUncheckedIndexedAccess`](https://www.typescriptlang.org/tsconfig/noUncheckedIndexedAccess.html) adds `undefined` to unchecked array and index signature reads. A finite `Record<Key, Value>` with a known key has a required entry. A `ReadonlyMap<Key, Value>` can contain only some of those keys. Use bracket access for properties known through an index signature alone.
-
-### [04.2]-[TYPE_GUARDS]
-
-Keep external data as `unknown` until the decoder establishes the required shape. An assertion on a parsed reply trusts the wire contract. In particular, the generic type of `Engine.invoke` describes what the corresponding engine promises. Parsing JSON alone cannot establish that the result matches the selected operation.
-
-Use a [type predicate](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-5.html) when the result partitions the input in both directions. `values.filter(value => value !== undefined)` retains zero. A truthiness test can drop a valid sequence number. TypeScript can infer a predicate from a single return expression that narrows its unmodified parameter. It trusts explicit predicates even when their false branch excludes too much.
-
-[Discriminated unions](https://www.typescriptlang.org/docs/handbook/2/narrowing.html) narrow by a literal property. After every case has been handled the remaining value has type `never`. Preserve the whole record until the discriminant identifies its fields. A `readonly` annotation prevents writes through that reference. Another part of the program can still mutate the object. Capture the exact identity needed after suspension before passing control to a callback.
-
-Declaring a key as a `unique symbol` gives it a distinct type identity. In [jobs.ts][jobs], `declare const` introduces the keys of the optional message properties without creating symbols at runtime. TypeScript uses those properties to compare connection types. In [values.ts][values], the evaluator reads the declaration symbol at runtime, so the module creates it with `Symbol.for`.
-
-## [05]-[COMPILER]
-
-### [05.1]-[PROGRAMS]
-
-SDK development uses the compiler from the [workspace catalog](../../pnpm-workspace.yaml). Both the [SDK project][config] and the [discovery project](../../crates/definition/configuration/discovery/tsconfig.json) inherit `module: "nodenext"` and Node types from the [base configuration][base].
-
-| [INDEX] | [PROJECT]     | [INPUTS]                    | [OUTPUTS]                                 |
-| :-----: | :------------ | :-------------------------- | :---------------------------------------- |
-|  [01]   | SDK           | `*.ts` and `providers/*.ts` | JavaScript and declarations under `dist/` |
-|  [02]   | App discovery | `typescript.mts`            | No emitted files                          |
-
-Setting [`rootDir`](https://www.typescriptlang.org/tsconfig/rootDir.html) to the package root preserves the SDK's directory layout under `dist/`. Project files, patterns and dependencies determine which sources the compiler includes. For the SDK, `allowImportingTsExtensions` is `false`. App discovery inherits `noEmit` and can import files by their TypeScript extensions.
-
-[`erasableSyntaxOnly`](https://www.typescriptlang.org/tsconfig/erasableSyntaxOnly.html) restricts the source to TypeScript syntax the runtime can erase. Compiler library declarations can describe operations the installed runtime lacks. See [JavaScript](../javascript/JavaScript.md) for Node's loading rules.
-
-### [05.2]-[MODULES_AND_DECLARATIONS]
-
-Under [`verbatimModuleSyntax`](https://www.typescriptlang.org/tsconfig/verbatimModuleSyntax.html), `import type { Progress }` disappears from emitted JavaScript. A mixed import keeps the values. An import with only inline `type` modifiers can leave an empty import that still evaluates the module. Use `import type` when the dependency is entirely a type.
-
-TypeScript applies [extension substitution](https://www.typescriptlang.org/docs/handbook/modules/reference.html) after resolving an installed package entry. For a target ending in `.js` the compiler can use an adjacent `.d.ts` while Node loads the JavaScript. A `paths` entry changes compiler lookup without rewriting the emitted specifier. Use the [package mappings](../architecture/TypeScript.md) for imports that survive emission.
-
-Declaration emit must describe every exposed signature. A named public result can avoid repeating an inferred structure in every consumer's declaration. A private implementation type can appear in the same declaration file, but an inferred export in another module can require a name that module cannot import. Keep distinct result and failure types reachable through the entry that publishes the operation.
-
-### [05.3]-[APP_DISCOVERY]
-
-For a [Node source](../../crates/definition/configuration/discovery.rs), the compiler that locates the app's reader can differ from the SDK's compiler. The [Rust caller][locate] searches from the app directory up to the workspace root. It stops at the nearest directory with `tsconfig.json` or `jsconfig.json`. It also accepts `tsconfig.*.json` in the app directory itself. Static files without a build source get JavaScript in the served folder directly.
-
-- Without a configuration, Rust selects `zirbana/resources.ts` in the app directory without starting the compiler
-- With only `jsconfig.json`, it requests `zirbana/resources.js`. A TypeScript configuration in the same directory takes precedence
-- With a configuration, Rust runs the embedded [discovery module][discovery] in Node and receives a folder or a typed failure
-
-Configured projects need [TypeScript 7.1 or later](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1/). Discovery resolves `typescript/sync` from the app and then the compiler root, which defaults to the workspace root. It loads `typescript/fs` from the same installation.
-
-On a first run the reader does not exist yet. The module asks `API.parseConfigFile` which paths the project includes. During another parse, `getAccessibleEntries` presents candidate directories and reader paths while configuration reads still use the real file system. The compiler can then apply the project's patterns before the reader is written.
-
-1. Search the main configuration and its references in order. Try the full set of configurations only when that search yields no root
-2. Within each search, try candidates the compiler includes under `rootDir` first, then existing source directories under that root
-3. Within each project, rank candidates by how many local projects can use them. A composite project counts only when it includes the file
-4. Take the first match in the main search. In the full search, distinct roots require an explicit choice
-
-When neither search finds a root, discovery uses the app folder unless a local configuration places it outside `rootDir`. For competing projects, list them in the desired order under `references` in `tsconfig.json`.
-
-Empty input lists are allowed during discovery. Other configuration diagnostics can return `Refused` with the project and reason. Failure to load the compiler returns `Unavailable`. Rust maps these replies to separate [project errors](../../crates/definition/configuration/errors.rs).
-
-### [05.4]-[COMPILER_LIFETIMES]
-
-Discovery needs configuration parsing alone. A tool that also needs symbol resolution or inferred types must create a program. The [native compiler API](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1/#snapshots) offers synchronous and asynchronous clients. The client owns compiler resources outside the JavaScript heap.
-
-- Use `api.createProgram` for a single set of root files and options
-- Use `api.createSnapshot` for a version of the projects and files. Derive the next snapshot with `snapshot.update`
-- Pass a program ID to `ensurePrograms` when updating. Obtain the new program from the new snapshot before reading changed types
-- Keep nodes, symbols and types with their snapshot. Store paths and spans with the version that produced them
-- Scope synchronous handles with `using`. Acquire the client, snapshot and program in that order so the program releases first
-
-### [05.5]-[TYPE_COST]
-
-For large generated declarations, preserve the relationships that a call needs and limit the number of types the compiler must compare. Select a single operation by name before projecting its output. Build a union of all requests only when the collection really holds different operations.
-
-- Prefer named interfaces for stable records. An intersection of incompatible properties can reduce a field to `never`
-- Generate large finite sets from the owning schema. Template literal types expand independent unions into their Cartesian product
-- Put a recursive conditional's next call in tail position when an accumulator can hold the work already done
-
-[Compiler performance](https://github.com/microsoft/TypeScript/wiki/Performance) describes how the checker reuses named types. [Tail recursion elimination](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-4-5.html) can reduce intermediate instantiations. Different accumulator states and large unions still cost work.
-
-[variadic]: https://www.typescriptlang.org/docs/handbook/release-notes/typescript-4-0.html
-[instantiation]: https://www.typescriptlang.org/docs/handbook/release-notes/typescript-4-7.html
-[base]: ../../tsconfig.base.json
-[config]: ../../sdks/typescript/zirbana/tsconfig.json
-[locate]: ../../crates/definition/configuration/discovery/typescript.rs
-[discovery]: ../../crates/definition/configuration/discovery/typescript.mts
-[operations]: ../../sdks/typescript/zirbana/operations.ts
-[engine]: ../../sdks/typescript/zirbana/engine.ts
-[definition]: ../../sdks/typescript/zirbana/definition.ts
-[values]: ../../sdks/typescript/zirbana/values.ts
-[jobs]: ../../sdks/typescript/zirbana/jobs.ts
+Programs may end without reading their input, so a failed write is no failure of the run. The listener asks the program to stop, and `run` still returns after its end. With the `signal` option of `spawn`, `once` rejects at the abort, while the program can go on for as long as it likes.
+
+| [INDEX] | [EVENT] | [MEANING]                                                                     |
+| :-----: | :------ | :---------------------------------------------------------------------------- |
+|  [01]   | `spawn` | Program started                                                               |
+|  [02]   | `error` | Program could not start or be signalled, or the `signal` option was aborted   |
+|  [03]   | `exit`  | Program ended with a status or by a signal. Its pipes can still hold output   |
+|  [04]   | `close` | All pipes closed too. The only event after `error` when the program never ran |
+
+- Processes that the program leaves behind keep its pipes, so `close` waits for them. After `exit`, limit that wait and destroy the pipes
+- When a reader fails, kill the child, call `resume()` on the pipe it left and wait for `close` before the failure goes on
+- `killed` says that a signal was sent, also by the `timeout` option, and nothing about the end
+- Children end by `status` or by `signal`, and the other one is `null`. Programs that handle the signal end with a status
+- Writes to a child that closed its input raise `EPIPE` on `stdin`. Without an `error` listener there, it ends the parent
+- `write` returns `false` when its buffer is full and accepts the text anyway. `pipeline` waits, and `write` in a loop fills the memory
+- Variables set to `undefined` in `env` are left out
+- Missing folders in `cwd` report `ENOENT` for the program
+
+Workers and the engine exchange messages in both directions for as long as the child lives:
+- One reader owns `stdout` and goes on while handlers run, as they wait for replies that only it delivers
+- `stdin.write` queues whole frames in order, so all handlers share it. Its `error` listener does nothing, as the end of the output reports the loss
+- End in order: ask for the shutdown, let the handlers send their last frames, read until the child confirms, call `stdin.end()` and wait for `close`
+
+`process.execve` replaces the running program and keeps its process ID and standard streams. No `exit` handler runs, and it throws when the file cannot be started. A launcher that uses it passes on signals and exit status without code for either.
+
+## [09]-[COMPILER_API]
+
+[Discovery](../../crates/definition/configuration/discovery/) asks the compiler of an app where a generated file belongs, before that file exists. `typescript/sync` answers in the same turn. It starts the native compiler as a process, so close the client with `using` in a program that goes on.
+
+Callbacks under `fs` replace what the compiler sees of the disk. An invented folder listing makes it apply the project's own `files`, `include` and `exclude` to a file nobody wrote yet. Matching those patterns by hand repeats the compiler and misses `${configDir}`, inherited options and defaults.
+
+- `serverFS.useOS` from `typescript/fs` hands a callback, or one answer of it, back to the disk. Leave reading of configurations there
+- Callbacks run while the compiler waits for them, so they must not call the client
+- `parseConfigFile` returns options and files after `extends`. Its `raw` is what the file itself states
+- `readConfigFile` reports a syntax error of the file. TS18002 and TS18003 say that a project has no files yet, which is expected before generation
+- Load the client from the app with `createRequire`, and use members of 7.1 alone. `typeof import('typescript/sync')` types it and loads nothing
+
+[Node](https://nodejs.org/api/) · [Module hooks](https://nodejs.org/api/module.html) · [Type stripping](https://nodejs.org/api/typescript.html) · [Modules](https://www.typescriptlang.org/docs/handbook/modules/reference.html) · [TypeScript 7.1](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1/) · [Lint rules](https://oxc.rs/docs/guide/usage/linter/rules.html) · [Browser support](https://web-platform-dx.github.io/web-features/)

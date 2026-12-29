@@ -1,11 +1,15 @@
 use core::error::Error;
+use core::net::Ipv4Addr;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use itertools::Itertools;
 use serde_json::Value;
+use tokio::net::{TcpListener, TcpStream};
 use zirbana_machine::Machine;
 use zirbana_machine::commands::{Privilege, shell};
 use zirbana_machine::facts::Host;
+use zirbana_machine::facts::network::Socket;
 use zirbana_machine::facts::storage::Filesystem;
 use zirbana_ssh_tests::Container;
 
@@ -79,5 +83,18 @@ async fn a_closed_source_loses_its_own_facts_alone_and_a_full_mount_takes_no_byt
         let filesystem = Filesystem::observe(&machine, Path::new("/mnt")).await?;
         assert_eq!(filesystem.writable_bytes() > 0, is_writable, "{options}: {filesystem:?}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sockets_name_the_program_that_listens_and_the_one_that_is_connected() -> Result<(), Box<dyn Error>> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let server = listener.local_addr()?;
+    let connected = TcpStream::connect(server).await?;
+    let (_accepted, client) = listener.accept().await?;
+    let sockets = Socket::observe(&Machine::Local).await?;
+    let own = sockets.into_iter().filter(|socket| socket.program.as_ref().is_some_and(|program| program.pid == std::process::id()));
+    let want = [(server, None), (client, Some(server)), (server, Some(client))];
+    assert_eq!(own.map(|socket| (socket.address, socket.peer)).collect::<BTreeSet<_>>(), want.into(), "{connected:?}");
     Ok(())
 }

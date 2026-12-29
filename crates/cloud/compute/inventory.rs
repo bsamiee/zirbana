@@ -75,10 +75,10 @@ pub struct Inventory {
 impl fmt::Display for Inventory {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(out, "{}", self.machines.lines("machine"))?;
-        self.disks.iter().try_for_each(|held| write!(out, "{}", held.lines("disk")))?;
-        self.snapshots.iter().try_for_each(|held| write!(out, "{}", held.lines("snapshot")))?;
-        self.images.iter().try_for_each(|held| write!(out, "{}", held.lines("image")))?;
-        self.addresses.iter().try_for_each(|held| write!(out, "{}", held.lines("address")))
+        self.disks.iter().try_for_each(|survey| write!(out, "{}", survey.lines("disk")))?;
+        self.snapshots.iter().try_for_each(|survey| write!(out, "{}", survey.lines("snapshot")))?;
+        self.images.iter().try_for_each(|survey| write!(out, "{}", survey.lines("image")))?;
+        self.addresses.iter().try_for_each(|survey| write!(out, "{}", survey.lines("address")))
     }
 }
 
@@ -90,19 +90,24 @@ impl dyn Compute + '_ {
         let attachments = async {
             let machines = suppliers.machines.survey(records, &declared.machines).await;
             let place = |attachment: Option<&'input Attachment>| {
-                let held = attachment?;
+                let attachment = attachment?;
                 let matches = machines
                     .resources
                     .iter()
-                    .filter(|machine| is_same(provider, &machine.found.identity.id, &held.machine) || machine.requested.as_deref().is_some_and(|id| is_same(provider, id, &held.machine)));
-                let unread = || provider.refuse(&held.machine, "the survey read no such machine, so what attaches to it is not compared");
-                Some(provider.unique(&held.machine, matches).and_then(|machine| machine.ok_or_else(unread)).map(|machine| Placement { machine: &machine.found, interface: held.interface.as_deref() }))
+                    .filter(|machine| is_same(provider, &machine.found.identity.id, &attachment.machine) || machine.requested.as_deref().is_some_and(|id| is_same(provider, id, &attachment.machine)));
+                let unread = || provider.refuse(&attachment.machine, "the survey read no such machine, so what attaches to it is not compared");
+                Some(
+                    provider
+                        .unique(&attachment.machine, matches)
+                        .and_then(|machine| machine.ok_or_else(unread))
+                        .map(|machine| Placement { machine: &machine.found, interface: attachment.interface.as_deref() }),
+                )
             };
-            let disks = declared.disks.iter().map(|(wanted, bytes)| {
-                let attached = place(wanted.attachment).map(|place| place.map(disks::Change::Attach));
-                (wanted.id, bytes.map(disks::Change::Grow).map(Ok).into_iter().chain(attached).collect())
+            let disks = declared.disks.iter().map(|(declaration, bytes)| {
+                let attach = place(declaration.attachment).map(|place| place.map(disks::Change::Attach));
+                (declaration.id, bytes.map(disks::Change::Grow).map(Ok).into_iter().chain(attach).collect())
             });
-            let addresses = declared.addresses.iter().map(|wanted| (wanted.id, place(wanted.attachment).map(|place| place.map(addresses::Change::Assign)).into_iter().collect()));
+            let addresses = declared.addresses.iter().map(|declaration| (declaration.id, place(declaration.attachment).map(|place| place.map(addresses::Change::Assign)).into_iter().collect()));
             let (disks, addresses) = join(survey_attachments(suppliers.disks, records, disks), survey_attachments(suppliers.addresses, records, addresses)).await;
             (machines, disks, addresses)
         };
@@ -116,14 +121,14 @@ impl dyn Compute + '_ {
 fn survey_attachments<'input, T, C>(
     supplier: Option<&'input dyn Supplier<T>>,
     records: &'input Records,
-    wanted: impl IntoIterator<Item = (&'input str, Vec<Result<C, ProviderError>>)>,
+    declarations: impl IntoIterator<Item = (&'input str, Vec<Result<C, ProviderError>>)>,
 ) -> impl Future<Output = Option<Survey<T>>> + Send
 where
     T: Resource<Change<'input> = C>,
     C: Copy + Into<&'static str> + Send + Sync,
 {
     OptionFuture::from(supplier.map(|supplier| {
-        let resolved = wanted.into_iter().map(|(id, changes)| {
+        let resolved = declarations.into_iter().map(|(id, changes)| {
             let (changes, unplaced): (Vec<_>, Vec<_>) = changes.into_iter().partition_result();
             (Declaration::new(id, changes), unplaced)
         });

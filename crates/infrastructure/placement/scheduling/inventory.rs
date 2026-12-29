@@ -23,6 +23,7 @@ pub struct Evidence {
     pub machines: BTreeMap<Name, Limits>,
     pub running: BTreeMap<Address, BTreeMap<Name, usize>>,
     pub reviewed: BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, usize>>,
+    pub released: BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, usize>>,
     pub present: BTreeSet<Address>,
     pub retained: BTreeMap<Address, Name>,
     pub servers: BTreeMap<Address, (ServiceKind, ServiceEngine)>,
@@ -49,7 +50,8 @@ impl Evidence {
 
     pub(super) fn reviews(&self, unit: &Address) -> bool { self.reviewed.keys().any(|workload| unit.contains(workload)) }
 
-    pub(super) fn hosts(&self) -> BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, usize>> {
+    #[must_use]
+    pub fn hosts(&self) -> BTreeMap<Address, BTreeMap<Id<{ Kind::Machine }>, usize>> {
         let stored = self.retained.iter().map(|(instance, machine)| (instance.clone(), (machine, 1)));
         let running = self.running.iter().filter(|(workload, _)| !self.retained.contains_key(*workload));
         let running = running.flat_map(|(workload, hosts)| hosts.iter().map(move |(machine, &copies)| (workload.clone(), (machine, copies))));
@@ -111,7 +113,7 @@ impl Limits {
         }
     }
 
-    pub(super) fn is_taken(&self, port: NonZero<u16>, blocks: impl Fn(IpAddr) -> bool) -> bool { self.listeners.iter().any(|held| held.port() == port.get() && blocks(held.ip())) }
+    pub(super) fn is_taken(&self, port: NonZero<u16>, blocks: impl Fn(IpAddr) -> bool) -> bool { self.listeners.iter().any(|listener| listener.port() == port.get() && blocks(listener.ip())) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]

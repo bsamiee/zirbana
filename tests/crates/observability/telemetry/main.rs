@@ -1,9 +1,10 @@
-#![feature(nonpoison_mutex, once_cell_try, sync_nonpoison)]
+#![feature(array_try_map, nonpoison_mutex, once_cell_try, sync_nonpoison)]
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod delivery;
 mod fixtures;
+mod host;
 mod metrics;
 mod prometheus;
 mod queries;

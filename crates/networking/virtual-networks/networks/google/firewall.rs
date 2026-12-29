@@ -25,14 +25,14 @@ impl Supplier<Firewall> for Project {
         discover_by_network(self, |native: &model::Firewall| native.network.as_deref(), |network, natives| vec![firewall(network, natives, None, const { &BTreeSet::new() })])
     }
 
-    async fn recover(&self, wanted: &FirewallRequest<'_>, owner: Uuid) -> Result<Option<Observation<Firewall>>, ProviderError> {
+    async fn find_order(&self, wanted: &FirewallRequest<'_>, owner: Uuid) -> Result<Option<Observation<Firewall>>, ProviderError> {
         Ok(Some(firewall(wanted.network, &list_in_network::<model::Firewall>(self, wanted.network).await?, Some(owner), &wanted.ingress)))
     }
 
     fn marks(&self) -> bool { false }
 
-    async fn apply(&self, found: &Observation<Firewall>, wanted: &FirewallRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        write(self, wanted.network, PROVIDER.owner(found)?, Some(wanted)).await
+    async fn apply(&self, _: &Observation<Firewall>, wanted: &FirewallRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
+        write(self, wanted.network, wanted.owner, Some(wanted)).await
     }
 
     async fn delete(&self, found: &Observation<Firewall>, _: Uuid) -> Result<Option<Operation>, ProviderError> { write(self, &found.identity.id, PROVIDER.owner(found)?, None).await }

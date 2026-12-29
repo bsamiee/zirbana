@@ -31,6 +31,8 @@ Use `scrape` for other services that publish metrics. Endpoints can share a serv
 
 `metrics` reports failed reads and rejected metric families, keeps successful readings and exits with status 69 for a partial sample. The retained `collection.success` series records 1 for success and 0 for a failed or partial attempt. `collection.source` names the source. Failure logs use `collection.failed`.
 
+Each machine has one `host` reading at the time of the attempt, also when nobody reached the machine. When the history refuses a sample, it stores that reading as failed in place of the sample.
+
 Failed reads leave the last successful value at its original timestamp. Compare its age with the latest attempt. A gap in both can mean the collector itself stopped.
 
 ## [02]-[HISTORY]
@@ -46,6 +48,8 @@ zirbana telemetry query services --shared production --deployment <release> --ba
 ```
 
 `--environment` filters records in the selected history. `--shared production` queries the [shared receiver](#033-continuous_collection) directly at its declared URL. For historical queries, the backend and environment become the default filters. History defaults to the last hour and 100 records. Set `--since`, `--until` and `--limit` to change the range. Use `--before` with a batch sequence to read earlier batches.
+
+`errors` names the latest trace of each failure. `telemetry query traces --trace <id>` then shows that request in every service, with the exceptions and logs at the span they belong to, whatever its age. The dashboard opens it at `/?trace=<id>`. Give `errors` a `--deployment` and a `--baseline` to see which exceptions are new. Add `--follow` to keep reporting what arrives in the selected history.
 
 Use `zirbana state history production` for release IDs. Compare `--deployment` with `--baseline` over a range covering both releases. The dashboard and CLI compare request counts, p50, p95, p99 and error rates by source.
 
@@ -69,6 +73,37 @@ Receiver acknowledgments follow a batch's SQLite commit. The receiver allows eig
 `telemetry releases production` imports release operations from deployment state. The release ID becomes the trace ID and `deployment.id`. A request contributes a log and, once finished, a span under the release that made it. The import skips requests outside releases.
 
 Most addresses retain only their latest request in deployment state. Import after each deployment to preserve request history before later changes replace it. Later imports add newly observed records. Use the release ID for telemetry queries. To [follow or resume an interrupted deployment](releases.md#03-interruption), keep the run ID from the progress events.
+
+### [02.2]-[SESSIONS]
+
+`up` and `exec` store what local apps report without a declaration. The background process of a [session](development.md#01-sessions) receives it and writes to `~/.zirbana/store/observations.sqlite3` for all your checkouts. An `exec` that needs no container opens no session, so what its command reports is not stored.
+
+`up` shows what the processes of the checkout print, and each exception with a link to its trace. It includes processes another `up` started, and exceptions of a command that `exec` runs in place of a process.
+
+```text
+app:api/process:web raised TypeError: fetch failed in charge payments.ts http://127.0.0.1:4318/?trace=5b8aa5a2d2c872e8321cf37308d69df2
+```
+
+Exceptions come from spans, log records, printed lines of JSON and the stack traces that Python, Node, .NET and Rust print. When the same trace reports one twice, `up` shows it once.
+
+```sh
+zirbana telemetry query errors --checkout shop-1ea034288973
+zirbana telemetry query traces --trace <id>
+zirbana telemetry query batches --signal logs --process web --follow
+```
+
+- Its receiver and dashboard listen on `127.0.0.1:4318`, or on another port when a program holds that one
+- Containers reach it at `http://telemetry.internal:4318`
+- Traces, metrics and logs need an OpenTelemetry SDK in the app, whose exporter reads `OTEL_EXPORTER_OTLP_ENDPOINT`
+- Spans leave the app after one second and metrics every ten seconds
+- Output of containers needs no SDK, also for services and containers of `local`
+- Lines of JSON keep the severity, trace and exception they state
+- Services and containers that outlast a session keep printing. The next session stores what Docker still has of those lines
+- Declared `telemetry` stays in effect. Sessions then store the output of those containers alone
+- OTLP endpoints in an app's `env` stay in effect for the signals they name. The session receives the others
+- Sessions always write to this file. `--history` and `ZIRBANA_OBSERVATIONS` choose what other commands read
+
+After the last session, open the same history with `zirbana telemetry serve`.
 
 ## [03]-[COLLECTOR]
 
@@ -94,20 +129,23 @@ Each header names an [application secret](security.md#011-sources). Apps that ex
 
 ### [03.1]-[APP_SIGNALS]
 
-Processes and tasks receive `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`. A declared collector adds `OTEL_EXPORTER_OTLP_*` variables. Applications need an OpenTelemetry SDK or exporter to send signals. File servers created with `files` receive neither the variables nor an exporter.
+Processes and tasks receive `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`. A declared collector or a local [session](#022-sessions) adds `OTEL_EXPORTER_OTLP_*` variables. Applications need an OpenTelemetry SDK or exporter to send signals. File servers created with `files` receive neither the variables nor an exporter.
 
-| [INDEX] | [ATTRIBUTE]                   | [VALUE]                             |
-| :-----: | :---------------------------- | :---------------------------------- |
-|  [01]   | `service.namespace`           | Backend                             |
-|  [02]   | `deployment.environment.name` | Environment                         |
-|  [03]   | `service.name`                | App                                 |
-|  [04]   | `service.instance.id`         | Container name                      |
-|  [05]   | `host.name`                   | Declared machine                    |
-|  [06]   | `zirbana.application`         | App and process, such as `shop.web` |
-|  [07]   | `service.version`             | Release that created the container  |
-|  [08]   | `deployment.id`               | Release that created the container  |
+| [INDEX] | [ATTRIBUTE]                   | [VALUE]                                                         |
+| :-----: | :---------------------------- | :-------------------------------------------------------------- |
+|  [01]   | `service.namespace`           | Backend                                                         |
+|  [02]   | `deployment.environment.name` | Environment, `local` in a checkout                              |
+|  [03]   | `zirbana.checkout`            | Folder and digest of a checkout, such as `shop-1ea034288973`    |
+|  [04]   | `session.id`                  | Local session                                                   |
+|  [05]   | `service.name`                | App                                                             |
+|  [06]   | `zirbana.process`             | Process of the app, such as `web`                               |
+|  [07]   | `container.name`              | Container name                                                  |
+|  [08]   | `service.instance.id`         | Container name, or app and process ID of a command under `exec` |
+|  [09]   | `host.name`                   | Declared machine                                                |
+|  [10]   | `service.version`             | Release or local revision that created the container            |
+|  [11]   | `deployment.id`               | Release or local revision that created the container            |
 
-Local processes use `local` for environment. Tasks and local processes omit machine and release. Container metrics carry the workload identity and `container.id`. An unchanged container keeps its original version. Until the receiver accepts app signals, buffering and retries depend on the app's exporter.
+Tasks of an environment omit machine and release, and local processes omit the machine. A local revision names the captured files a container started from. An edit that leaves an app alone keeps its container and that revision. Container metrics carry the workload identity and `container.id`. An unchanged container keeps its original version. Until the receiver accepts app signals, buffering and retries depend on the app's exporter.
 
 ### [03.2]-[EXPORT]
 
@@ -121,7 +159,7 @@ Temporary failures leave batches for the next export to that name, oldest first 
 zirbana telemetry query exports --shared production --signal logs
 ```
 
-`exports` shows current outbound queues in one store. With `--shared`, it reads the receiver's queues. Each sending machine keeps its own queues. The report gives pending batches and bytes, drops, refusals, the oldest pending receipt, last attempt, next availability and failure. Only `--signal` and `--limit` filter the report.
+`exports` shows current outbound queues in one store. With `--shared`, it reads the receiver's queues. Each sending machine keeps its own queues. The report gives pending batches and bytes, drops, refusals, the oldest pending receipt, last attempt, next availability and failure. Only `--signal` filters the report.
 
 ### [03.3]-[CONTINUOUS_COLLECTION]
 
@@ -142,7 +180,7 @@ Each collector samples its machine and workloads every minute by default and wri
 
 `observationStore` names a host, its listen address and a private URL reachable by app containers, collecting machines and operators. The receiver combines local and incoming records for the dashboard and query API. It forwards to `telemetry` when configured. Without a shared store, each collector exports directly to `telemetry` or keeps only its own history.
 
-Collectors read project container output and supervised service logs from the system journal. They start at the log retention horizon, commit the cursor with the records and resume after it on restart. Entries lost from the journal before collection leave gaps.
+Collectors read project container output and supervised service logs from the system journal. Lines of JSON keep the severity, trace and exception they state. A line of a daemon that states no severity takes the priority of its journal entry. Collectors start at the log retention horizon, commit the cursor with the records and resume after it on restart. Where the journal has dropped entries before their collection, a `collection.failed` log marks the gap. An entry too large for the history leaves such a log in its place, and collection goes on behind it.
 
 Set `collection.retention` per signal on each machine, including the shared receiver. `size` limits compressed payload bytes, including pending batches. SQLite indexes and other overhead take additional space. Stores refuse individual batches larger than the limit. After removing expired batches, each store enforces `size` by dropping batches in order of receipt. Lower batch sequences expire first on a tie.
 
@@ -253,13 +291,13 @@ When [moving deployment state](definition.md#05-stores) with controller records,
 
 Controllers from the previous store do not count toward the heartbeat. Until you [reinstall](releases.md#041-controllers) at the new shared store, pings can resume without a leader. Installing the first controller there starts a new enrollment and requires fresh health reports. Local state does not support controllers.
 
-Controller leaders schedule queue, backup and drift reviews once per leadership lease. With the default one-minute lease, the leader reports health every ten seconds. Each review must succeed for the active whole-environment release within the last 2 lease periods. New leaders start without those results. Failed reviews clear their previous success. Missing or stale results for even one review prevent a healthy report. Heartbeats can continue while an alert fires or delivery is pending.
+Controller leaders schedule queue, backup and drift reviews once per leadership lease. With the default one-minute lease, the leader reports health every ten seconds. A review that failed or could not read everything makes the report unhealthy until a later turn succeeds. One that waits behind a deployment or machine upkeep, or for its first turn, does not. Heartbeats can continue while an alert fires or delivery is pending.
 
 Without the [retained release inputs](releases.md#041-controllers), the leader can dispatch a new deployment but cannot refresh its health report.
 
 ### [04.5]-[CONTROLLER_ALERTS]
 
-Controller leaders send `drift`, `backup-late`, `rehearsal-late` and `dead-job` observations to the environment monitor. Drift review runs before automatic repair and can wait behind deployment or [machine upkeep](machines.md#031-upkeep). If the review fails or the monitor cannot receive it, the leader skips repair for that cycle. Repair proceeds only while the whole-environment release under review remains current.
+Controller leaders send `drift`, `backup-late`, `rehearsal-late` and `dead-job` observations to the environment monitor. Drift review runs before automatic repair and can wait behind deployment or [machine upkeep](machines.md#031-upkeep). Repair does not depend on it: if the review fails or the monitor cannot receive it, the leader logs that and still repairs. Repair proceeds only while the whole-environment release under review remains current.
 
 Partial reports can open drift alerts for known differences and still allow repair. While the default `drift` rule is enabled, unread resources prevent the leader from reporting a successful review. Omitting a subject from a partial report leaves its existing drift alert open.
 
@@ -290,11 +328,11 @@ Temporary failures retry with the same delivery ID after a delay. A lost respons
 
 Slack notifications split into parts of up to 4,000 characters. Each part includes the occurrence ID. Before sending a part, the monitor records its number and how many earlier parts Slack confirmed. After restart it skips those confirmed parts. Delivery requires confirmation of every part.
 
-After a lost reply or interruption, `zirbana alert list production` identifies the unconfirmed part and warns that a retry may duplicate it. Part numbers start at 1. In `--json` output, `"completedParts": 2` and `"uncertainPart": 3` mean Slack confirmed parts 1 and 2 and may have posted part 3. Confirmation clears the uncertainty. Refusal on retry leaves the earlier outcome unknown, even when retries end.
+After a lost reply or interruption, `zirbana alert list production` identifies the unconfirmed part, which a retry sends again. Slack may then show it twice. Other receivers take one part with a key by which they can recognize the repeat. Part numbers start at 1. In `--json` output, `"completedParts": 2` and `"uncertainPart": 3` mean Slack confirmed parts 1 and 2 and may have posted part 3. Confirmation clears the uncertainty. Refusal on retry leaves the earlier outcome unknown, even when retries end.
 
 When an alert ends, the monitor sends recovery if Slack confirmed any part of the firing notification or may have posted one. For example, if Slack never replied to part 1 and refused the retry, the monitor still sends recovery.
 
-Before resending an unconfirmed part, the deployed monitor logs a warning with the receiver, delivery ID, occurrence ID and part number. For a manual evaluation, use `telemetry alert production --progress text` to see the warning on standard error.
+Before resending an unconfirmed part to Slack, the deployed monitor logs a warning with the receiver, delivery ID, occurrence ID and part number. For a manual evaluation, use `telemetry alert production --progress text` to see the warning on standard error.
 
 ### [04.7]-[INCIDENTS]
 
@@ -308,13 +346,13 @@ These commands reach deployed monitors over SSH. Each machine keeps its own `mon
 
 `alert list` shows active silences, up to 100 occurrences per machine by default and the evidence for each occurrence. Drift alerts show recorded, observed and declared values. Omit `--active` to include alerts that recovered after repair. Use `--since` and `--limit` to narrow the list. Use `--machine` to read one host, including a former monitor still in the environment. A partial response names unread machines.
 
-For each receiver, the report lists firing and recovery deliveries separately as accepted, pending, refused or suppressed. Add `--json` for attempt counts, provider receipts and the next retry time in `retryAt`. A pending delivery can wait past that time for an earlier notification, a silence or the receiver's rate limit.
+For each receiver, the report lists firing and recovery deliveries separately as accepted, pending, refused or suppressed. Add `--json` for attempt counts, provider receipts and the next retry time in `state.retryAt`. A pending delivery can wait past that time for an earlier notification, a silence or the receiver's rate limit.
 
 Acknowledgement suppresses further firing notifications for that occurrence. A silence delays matching notifications while evaluation continues. If the alert recovers during the silence, receivers that saw or may have seen the firing still get recovery. Set `monitoring.retain` to change the default 90 days of recovered occurrences. Pending deliveries can keep them longer.
 
 ## [05]-[COST]
 
-`zirbana cost production` lists catalog quotes for machines, disks and hosted PostgreSQL instances, available quotas and reservations, and resources without quotes. A line groups identical machines at the price of one. The report keeps provider currencies and gives no environment total.
+`zirbana cost production` lists catalog quotes for machines, disks, snapshots, images, reserved addresses and hosted PostgreSQL instances, available quotas and reservations, and resources without quotes. A line groups identical machines at the price of one. Snapshots and images show the rate of their supplier per gigabyte, as their size is unknown until they exist. The report keeps provider currencies and gives no environment total.
 
 ```sh
 zirbana cost production --billed-from 2026-11-01 --billed-until 2026-12-01

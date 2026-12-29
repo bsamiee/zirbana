@@ -5,7 +5,7 @@ use serde::Deserialize;
 use tokio::time::{self, timeout};
 use tokio::{task::yield_now, time::error::Elapsed};
 use uuid::Uuid;
-use zirbana_jobs::{DeadLetter, Envelope, GroupChange, JobStatus, JobsError, Lease, MemoryQueue, NewJob, Replay, ScheduleError, Worker, WorkerConfig, WorkerEvent};
+use zirbana_jobs::{DeadLetter, Delivery, GroupChange, JobStatus, JobsError, Lease, MemoryQueue, NewJob, Replay, ScheduleError, Worker, WorkerConfig};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -27,7 +27,7 @@ pub trait Store {
 
     fn worker(&self, config: WorkerConfig) -> Worker;
 
-    fn send(&self, job: &NewJob) -> impl Future<Output = Result<Uuid, JobsError>>;
+    fn send<M: Clone>(&self, job: &NewJob<M>) -> impl Future<Output = Result<Uuid, JobsError>>;
 
     fn signal(&self, name: &str, payload: u32) -> impl Future<Output = Result<usize, JobsError>>;
 
@@ -55,7 +55,7 @@ impl Store for MemoryQueue {
 
     fn worker(&self, config: WorkerConfig) -> Worker { self.worker(config) }
 
-    fn send(&self, job: &NewJob) -> impl Future<Output = Result<Uuid, JobsError>> { ready(Ok(self.send(job.clone()))) }
+    fn send<M: Clone>(&self, job: &NewJob<M>) -> impl Future<Output = Result<Uuid, JobsError>> { ready(Ok(self.send(job.clone()))) }
 
     fn signal(&self, name: &str, payload: u32) -> impl Future<Output = Result<usize, JobsError>> { ready(self.signal(name.to_owned(), &payload)) }
 
@@ -88,23 +88,12 @@ pub enum Failed {
     Schedule(#[from] ScheduleError),
     #[error("worker timed out waiting for a job")]
     Idle(#[from] Elapsed),
-    #[error("worker returned {0:?} while waiting for a job")]
-    Unworked(Box<WorkerEvent>),
+    #[error("worker stopped while a job was awaited")]
+    Stopped,
     #[error("{0}")]
     Unlike(String),
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn work(worker: &Worker) -> Result<Envelope, Failed> {
-    let delivery = async {
-        loop {
-            match worker.poll(1).await? {
-                WorkerEvent::Work(envelope) => break Ok(envelope),
-                WorkerEvent::Cancel(_) => {}
-                stopped @ WorkerEvent::Shutdown => break Err(Failed::Unworked(Box::new(stopped))),
-            }
-        }
-    };
-    timeout(Duration::from_secs(60), delivery).await?
-}
+pub async fn work(worker: &Worker) -> Result<Delivery, Failed> { timeout(Duration::from_secs(60), worker.poll(1)).await??.ok_or(Failed::Stopped) }

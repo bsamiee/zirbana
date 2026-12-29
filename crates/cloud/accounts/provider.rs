@@ -1,7 +1,6 @@
-use core::{error::Error, fmt, num::NonZero, time::Duration};
+use core::{error::Error, fmt, iter, num::NonZero, time::Duration};
 
-use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder, Retryable};
-use futures::future::join_all;
+use futures::{FutureExt, TryStreamExt, future::join_all, stream};
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
@@ -18,8 +17,6 @@ pub struct Company {
     pub name: &'static str,
     #[serde(skip)]
     pub ignores_case: bool = false,
-    #[serde(skip)]
-    pub moves_addresses: bool = false,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
@@ -44,8 +41,12 @@ pub enum Provider {
     Netbird,
     #[display("OpenBao")]
     OpenBao,
+    #[display("RustFS")]
+    Rustfs,
     #[display("S3-compatible storage")]
     S3Compatible,
+    #[display("SeaweedFS")]
+    Seaweedfs,
     Tailscale,
     #[display("{}", _0.name)]
     #[serde(untagged, skip_deserializing)]
@@ -82,20 +83,42 @@ impl Provider {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display)]
 #[display("{provider} operation {receipt}")]
-pub struct Operation {
+pub struct OperationReceipt {
     provider: String,
     receipt: serde_json::Value,
 }
 
-impl Operation {
-    #[must_use]
-    pub fn new(provider: Provider, receipt: serde_json::Value) -> Self { Self { provider: provider.to_string(), receipt } }
-
-    pub fn receipt<T>(&self, provider: Provider) -> Result<T, ProviderError>
+impl OperationReceipt {
+    pub fn decode<T>(&self, provider: Provider) -> Result<T, ProviderError>
     where T: DeserializeOwned {
         (self.provider == provider.to_string()).ok_or_else(|| provider.refuse(self, "the operation belongs to another provider"))?;
         provider.decode(&self.receipt)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Operation {
+    first: OperationReceipt,
+    others: Vec<OperationReceipt>,
+}
+
+impl Operation {
+    #[must_use]
+    pub fn new(provider: Provider, receipt: serde_json::Value) -> Self { Self { first: OperationReceipt { provider: provider.to_string(), receipt }, others: Vec::new() } }
+
+    #[must_use]
+    pub fn collect(operations: impl IntoIterator<Item = Self>) -> Option<Self> {
+        let mut operations = operations.into_iter();
+        let mut batch = operations.next()?;
+        batch.others.extend(operations.flat_map(|operation| iter::chain([operation.first], operation.others)));
+        Some(batch)
+    }
+
+    pub(crate) fn receipts(&self) -> impl Iterator<Item = &OperationReceipt> { iter::chain([&self.first], &self.others) }
+}
+
+impl fmt::Display for Operation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { write!(formatter, "{}", self.receipts().format(", ")) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,15 +131,19 @@ pub enum Progress {
     Expired,
 }
 
-#[derive(Debug)]
-pub struct PollingBackoff(ExponentialBackoff);
-
-impl Default for PollingBackoff {
-    fn default() -> Self { Self(retry_backoff().build()) }
-}
-
-impl PollingBackoff {
-    pub fn after(&mut self, asked: Option<Duration>) -> Duration { asked.or_else(|| self.0.next()).unwrap_or_default() }
+impl Progress {
+    pub(crate) fn combine(self, next: Self) -> Self {
+        match (self, next) {
+            (Self::Failed { reason }, Self::Failed { reason: other }) => Self::Failed { reason: format!("{reason}, {other}") },
+            (failed @ Self::Failed { .. }, _) | (_, failed @ Self::Failed { .. }) => failed,
+            (step @ Self::Awaiting(_), _) | (_, step @ Self::Awaiting(_)) => step,
+            (Self::Pending { after }, Self::Pending { after: other }) => Self::Pending { after: after.max(other) },
+            (pending @ Self::Pending { .. }, _) | (_, pending @ Self::Pending { .. }) => pending,
+            (ending @ Self::Ending { .. }, _) | (_, ending @ Self::Ending { .. }) => ending,
+            (Self::Expired, _) | (_, Self::Expired) => Self::Expired,
+            (Self::Finished, Self::Finished) => Self::Finished,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,17 +165,22 @@ pub struct MutationBatch {
 
 impl MutationBatch {
     pub fn then(self, mutations: impl IntoIterator<Item = impl Future<Output = Result<Option<Operation>, ProviderError>>>) -> impl Future<Output = Result<Self, ProviderError>> {
-        let results = join_all(mutations);
-        async move {
-            let (batch, failure) = results.await.into_iter().fold((self, None), |(batch, failure), result| match result {
-                Ok(operation) => (Self { is_begun: true, operation: operation.or(batch.operation) }, failure),
-                Err(error) => (batch, failure.filter(|first: &ProviderError| !first.is_rejected() || error.is_rejected()).or(Some(error))),
-            });
-            match failure {
-                Some(error) if batch.is_begun => Err(error.unconfirmed()),
-                Some(error) => Err(error),
-                None => Ok(batch),
-            }
+        join_all(mutations).map(move |results| self.complete(results))
+    }
+
+    pub async fn then_each(self, mutations: impl IntoIterator<Item = impl Future<Output = Result<Option<Operation>, ProviderError>>>) -> Result<Self, ProviderError> {
+        stream::iter(mutations.into_iter().map(Ok)).try_fold(self, |batch, mutation| mutation.map(move |result| batch.complete([result]))).await
+    }
+
+    fn complete(self, results: impl IntoIterator<Item = Result<Option<Operation>, ProviderError>>) -> Result<Self, ProviderError> {
+        let (batch, failure) = results.into_iter().fold((self, None), |(batch, failure), result| match result {
+            Ok(operation) => (Self { is_begun: true, operation: Operation::collect(batch.operation.into_iter().chain(operation)) }, failure),
+            Err(error) => (batch, failure.filter(|first: &ProviderError| !first.is_rejected() || error.is_rejected()).or(Some(error))),
+        });
+        match failure {
+            Some(error) if batch.is_begun => Err(error.unconfirmed()),
+            Some(error) => Err(error),
+            None => Ok(batch),
         }
     }
 }
@@ -171,13 +203,4 @@ impl Replay {
             Self::Mark | Self::Never => false,
         }
     }
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-const fn retry_backoff() -> ExponentialBuilder { ExponentialBuilder::new().with_jitter().with_max_delay(Duration::from_secs(15)).without_max_times() }
-
-pub async fn uncontended<T, Sent>(is_contended: fn(&ProviderError) -> bool, send: impl FnMut() -> Sent + Send) -> Result<T, ProviderError>
-where Sent: Future<Output = Result<T, ProviderError>> + Send {
-    send.retry(retry_backoff().with_total_delay(Some(Duration::from_mins(4)))).when(is_contended).await
 }

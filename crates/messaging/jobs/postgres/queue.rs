@@ -1,4 +1,4 @@
-use core::{num::NonZero, time::Duration};
+use core::time::Duration;
 use std::borrow::Cow;
 
 use futures::future::OptionFuture;
@@ -19,12 +19,21 @@ use uuid::Uuid;
 use super::{Postgres, REQUEST_LIMIT, RESPONSE_LIMIT, retry_transient, schema::Schema, with_connection};
 use crate::errors::JobsError;
 use crate::job::{Envelope, GroupChange, InitialPosition, Lease, NewJob};
-use crate::worker::Draining;
-use crate::worker::state_machine::{DeliveryChange, LeaseRequest, LeaseStatus, Leased, Recorded, ScheduleState, truncate_interval};
-use crate::workflow::{Answer, Operation, OperationKind, StepRequest};
-use crate::{schedule::PositiveDuration, worker::WorkerConfig, worker::driver::Store};
+use crate::schedule::{PositiveDuration, truncate_interval};
+use crate::store::{DeliveryChange, LeaseRequest, LeaseStatus, Leased, ScheduleState, StepRequest, Store};
+use crate::worker::workflow::{Answer, Operation};
+use crate::worker::{Draining, WorkerConfig};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, sqlx::Type)]
+#[sqlx(type_name = "text", rename_all = "lowercase")]
+enum StepKind {
+    Step,
+    Effect,
+    Sleep,
+    Wait,
+}
 
 #[derive(Debug)]
 pub(super) struct Consumer {
@@ -52,9 +61,9 @@ impl Store for Consumer {
                     leasing.bind(attempts).bind(version).bind(from_start).bind(position.flatten())
                 }
             };
-            Ok::<_, sqlx::Error>((Instant::now() + lease, leasing.fetch_all(connection).await?))
+            leasing.fetch_all(connection).await
         });
-        let (deadline, rows) = asking.await?;
+        let rows = asking.await?;
         let (envelopes, due) = match rows.as_slice() {
             [row] if row.try_get_raw("id")?.is_null() => (Vec::new(), row.try_get::<Option<i64>, _>("due")?),
             rows => (rows.iter().map(Envelope::from_row).collect::<Result<_, _>>()?, None),
@@ -64,8 +73,7 @@ impl Store for Consumer {
             0.. => Duration::from_micros(due.unsigned_abs()),
         });
         let polled = (!*self.heard.borrow()).then_some(config.poll_interval.get());
-        let present = version.map(|_| lease / 2);
-        Ok(Leased { envelopes, deadline, next_poll: [due, polled, present].into_iter().flatten().min().map(|wait| Instant::now() + wait) })
+        Ok(Leased { envelopes, next_visible: due.into_iter().chain(polled).min().map(|wait| Instant::now() + wait) })
     }
 
     async fn update(&self, changes: &[(Lease, DeliveryChange)], config: &WorkerConfig) -> Result<Vec<LeaseStatus>, JobsError> {
@@ -98,9 +106,11 @@ impl Store for Consumer {
         Ok(ScheduleState { last: last.map(jiff_sqlx::Timestamp::to_jiff), clock: clock.to_jiff() })
     }
 
-    async fn record_step(&self, step: &StepRequest) -> Recorded {
+    async fn record_step(&self, step: &StepRequest) -> Result<Answer, JobsError> {
         retry_transient(async || with_connection(self.postgres.leases(), REQUEST_LIMIT, async |connection| self.postgres.schema().record_step(connection, step).await).await).await
     }
+
+    fn postgres(&self) -> Option<&Postgres> { Some(&self.postgres) }
 
     async fn observe_draining(&self, worker: Uuid, mut states: watch::Receiver<Option<Draining>>, config: &WorkerConfig) {
         let (schema, pool) = (self.postgres.schema(), self.postgres.pool());
@@ -117,10 +127,10 @@ impl Store for Consumer {
                 let now = Instant::now();
                 let remaining = |until: Instant| truncate_interval(until.saturating_duration_since(now));
                 sqlx::query(schema.sql(
-                    "INSERT INTO jobs.draining_worker (id, queue, stream_group, version, handling, settling, leasing, cancellations, handling_until, shutdown_until, process)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, jobs.now() + $9, jobs.now() + $10, $11)
+                    "INSERT INTO jobs.draining_worker (id, queue, stream_group, version, handling, settling, leasing, handling_until, shutdown_until, process)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, jobs.now() + $8, jobs.now() + $9, $10)
                      ON CONFLICT (id) DO UPDATE SET handling = excluded.handling, settling = excluded.settling,
-                        leasing = excluded.leasing, cancellations = excluded.cancellations, handling_until = excluded.handling_until, shutdown_until = excluded.shutdown_until",
+                        leasing = excluded.leasing, handling_until = excluded.handling_until, shutdown_until = excluded.shutdown_until",
                 ))
                 .bind(worker)
                 .bind(&self.name)
@@ -129,7 +139,6 @@ impl Store for Consumer {
                 .bind(&held.handling)
                 .bind(&held.settling)
                 .bind(held.leasing)
-                .bind(i64::try_from(held.cancellations).unwrap_or(i64::MAX))
                 .bind(remaining(held.handling_until))
                 .bind(remaining(held.shutdown_until))
                 .bind(i64::from(std::process::id()))
@@ -165,13 +174,13 @@ impl InitialPosition {
 }
 
 impl Schema {
-    pub async fn send(&self, executor: impl PgExecutor<'_>, queue: &str, job: &NewJob) -> Result<Uuid, JobsError> {
-        let NewJob { payload, key, key_retention, delay, headers } = job;
+    pub async fn send<M>(&self, executor: impl PgExecutor<'_>, queue: &str, job: &NewJob<M>) -> Result<Uuid, JobsError> {
+        let NewJob { payload, key, key_retention, delay, headers, message: _ } = job;
         let send = sqlx::query_scalar(self.sql("SELECT jobs.send($1, $2::json, $3, $4, $5, $6)")).bind(queue).bind(payload.get());
         Ok(send.bind(key.as_deref()).bind(delay.map(PositiveDuration::get)).bind(Json(headers)).bind(key_retention.map(PositiveDuration::get)).fetch_one(executor).await?)
     }
 
-    pub async fn send_batch<'row>(&self, executor: impl PgExecutor<'_>, jobs: impl Iterator<Item = (&'row str, &'row NewJob)> + Clone + 'row) -> Result<Vec<Uuid>, JobsError> {
+    pub async fn send_batch<'row, M: 'row>(&self, executor: impl PgExecutor<'_>, jobs: impl Iterator<Item = (&'row str, &'row NewJob<M>)> + Clone + 'row) -> Result<Vec<Uuid>, JobsError> {
         let send = sqlx::query_scalar(self.sql("SELECT * FROM jobs.send_batch($1, $2, $3, $4, $5, $6)"))
             .bind(jobs.clone().map(|(name, _)| name).bind_iter())
             .bind(jobs.clone().map(|(_, job)| job.payload.get()).bind_iter())
@@ -192,30 +201,23 @@ impl Schema {
         Ok(sqlx::query_scalar(self.sql("SELECT jobs.complete($1, $2)")).bind(lease.id).bind(lease.delivery).fetch_one(executor).await?)
     }
 
-    pub async fn step(&self, executor: impl PgExecutor<'_>, lease: &Lease, (name, number): (&str, NonZero<u32>), result: Option<&RawValue>) -> Result<Option<Box<RawValue>>, JobsError> {
-        let operation = Operation { kind: OperationKind::Step, name: name.to_owned() };
-        let id = StepRequest::identify(lease, None, &operation, number);
-        let step = StepRequest { lease: *lease, id, operation, parent: None, result: result.map(ToOwned::to_owned), delay: None, external: false, receipt: None };
-        self.record_step(executor, &step).await.map(Answer::recorded)
-    }
-
-    pub(super) async fn record_step(&self, executor: impl PgExecutor<'_>, step: &StepRequest) -> Recorded {
-        let StepRequest { lease, id, operation, parent, result, delay, external, receipt } = step;
+    async fn record_step(&self, executor: impl PgExecutor<'_>, step: &StepRequest) -> Result<Answer, JobsError> {
+        let StepRequest { lease, id, operation, parent, result, receipt } = step;
+        let kind = match operation {
+            Operation::Step { .. } => StepKind::Step,
+            Operation::Effect { .. } => StepKind::Effect,
+            Operation::Sleep { .. } => StepKind::Sleep,
+            Operation::Wait { .. } => StepKind::Wait,
+            Operation::Completion => {
+                let completed = "SELECT coalesce(settled = $2 AND outcome = 'done', false) FROM jobs.job WHERE id = $1 FOR SHARE";
+                let is_completed = sqlx::query_scalar::<_, bool>(self.sql(completed)).bind(lease.id).bind(lease.delivery).fetch_one(executor).await?;
+                return Ok(step.answer(is_completed.then(|| RawValue::NULL.to_owned()), false, None));
+            }
+        };
         let recording =
-            sqlx::query_as::<_, (Option<Json<Box<RawValue>>>, Option<bool>, Option<String>)>(self.sql("SELECT * FROM jobs.record_step($1, $2, $3, $4::jobs.operation_kind, $5, $6, $7, $8, $9, $10)"));
-        let (recorded, unknown, receipt) = recording
-            .bind(lease.id)
-            .bind(lease.delivery)
-            .bind(id)
-            .bind(operation.kind)
-            .bind(&operation.name)
-            .bind(parent)
-            .bind(result.as_deref().map(Json))
-            .bind(*delay)
-            .bind(*external)
-            .bind(receipt.as_deref())
-            .fetch_one(executor)
-            .await?;
+            sqlx::query_as::<_, (Option<Json<Box<RawValue>>>, Option<bool>, Option<String>)>(self.sql("SELECT * FROM jobs.record_step($1, $2, $3, $4::jobs.operation_kind, $5, $6, $7, $8, $9)"));
+        let recording = recording.bind(lease.id).bind(lease.delivery).bind(id).bind(kind).bind(operation.name()).bind(parent);
+        let (recorded, unknown, receipt) = recording.bind(result.as_deref().map(Json)).bind(operation.delay()).bind(receipt.as_deref()).fetch_one(executor).await?;
         Ok(step.answer(recorded.map(|Json(value)| value), unknown.unwrap_or(false), receipt))
     }
 

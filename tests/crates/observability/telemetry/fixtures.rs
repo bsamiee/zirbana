@@ -19,6 +19,7 @@ use zirbana_faults::unflushed;
 use zirbana_telemetry::export::{Destination, Destinations};
 use zirbana_telemetry::metrics::{Instrument, Series, number};
 use zirbana_telemetry::signals::{resource_logs, resource_metrics, resource_spans};
+use zirbana_telemetry::storage::Query;
 use zirbana_telemetry::{Batch, OtlpExporter, Protocol, TelemetryStore};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -53,6 +54,8 @@ pub(crate) fn destinations(endpoint: &str, protocol: Protocol) -> Result<Destina
 pub(crate) fn exporter(endpoint: &str, protocol: Protocol, variables: &[(&str, &str)]) -> Result<OtlpExporter, Failure> {
     Ok(OtlpExporter::new(&destinations(endpoint, protocol)?, variables.iter().map(|(name, value)| (name.into(), value.into())))?)
 }
+
+pub(crate) fn everything<F>(filter: F) -> Query<F> { Query { since: Some(Timestamp::UNIX_EPOCH), ..Query::from(filter) } }
 
 pub(crate) fn at(second: u64) -> Timestamp { Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second.cast_signed()) }
 

@@ -1,11 +1,11 @@
 use core::{iter, num::NonZero, time::Duration};
 use std::collections::BTreeMap;
 
-use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, ResourcesUlimits};
+use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, ResourcesUlimits, RestartPolicy, RestartPolicyNameEnum};
 use itertools::Itertools;
 use nonempty_collections::{NEVec, nev};
 use secrecy::{ExposeSecret, SecretString};
-use zirbana_docker::containers::files::{Upload, UploadChange};
+use zirbana_docker::containers::files::{FileOwner, Upload, UploadChange};
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::{
     ContainerSpec, DockerError,
@@ -29,41 +29,72 @@ const INI: &str = "/etc/pgbouncer/pgbouncer.ini";
 
 const USERS: &str = "/etc/pgbouncer/userlist.txt";
 
-pub(super) const PASSWORD: &str = "POSTGRES_PASSWORD";
-
 pub(super) const PASSWORD_FILE: &str = "/etc/postgres-password";
 
 pub(super) const ADMINISTRATOR_FILE: &str = "/etc/postgres-administrator";
 
 pub(super) const READY: Duration = Duration::from_mins(1);
 
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Storage {
+    #[default]
+    Durable,
+    Unsynced,
+    Memory,
+}
+
+impl Storage {
+    pub(super) const fn settings(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Durable => &[],
+            Self::Unsynced => &[("fsync", "off"), ("full_page_writes", "off"), ("max_connections", "500")],
+            Self::Memory => &[("fsync", "off"), ("full_page_writes", "off"), ("max_connections", "500"), ("synchronous_commit", "off")],
+        }
+    }
+
+    const fn initialization(self) -> Option<&'static str> {
+        match self {
+            Self::Durable => None,
+            Self::Unsynced | Self::Memory => Some("POSTGRES_INITDB_ARGS=--no-sync"),
+        }
+    }
+
+    pub(super) fn mount(self, volume: Option<String>) -> Option<Vec<Mount>> {
+        let mount = |typ, source| vec![Mount { target: Some("/var/lib/postgresql".to_owned()), typ: Some(typ), source, ..Mount::default() }];
+        match self {
+            Self::Durable => volume.map(|volume| mount(MountType::VOLUME, Some(volume))),
+            Self::Unsynced => None,
+            Self::Memory => Some(mount(MountType::TMPFS, None)),
+        }
+    }
+
+    fn lifetime(self) -> HostConfig {
+        match self {
+            Self::Durable => HostConfig::default(),
+            Self::Unsynced => HostConfig { restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..RestartPolicy::default() }), ..HostConfig::default() },
+            Self::Memory => HostConfig { auto_remove: Some(true), ..HostConfig::default() },
+        }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn upload(path: &str, contents: impl Into<Vec<u8>>) -> Upload { Upload { path: path.to_owned(), uid: 999, gid: 999, bytes: contents.into().into(), .. } }
+pub(super) fn upload(path: &str, contents: impl Into<Vec<u8>>) -> Upload { Upload { path: path.to_owned(), owner: FileOwner::Ids(999, 999), bytes: contents.into().into(), .. } }
 
 pub(super) fn settings(parameters: &BTreeMap<String, String>) -> Vec<u8> { configuration::render(&format!("{DATA}/postgresql.conf"), parameters) }
 
 #[must_use]
 pub fn readiness(port: NonZero<u16>) -> NEVec<String> { nev!["pg_isready".to_owned(), "--host=127.0.0.1".to_owned(), format!("--port={port}"), "--quiet".to_owned()] }
 
-pub(super) fn storage(volume: Option<String>) -> Mount {
-    let typ = if volume.is_some() { MountType::VOLUME } else { MountType::TMPFS };
-    Mount { target: Some("/var/lib/postgresql".to_owned()), typ: Some(typ), source: volume, ..Mount::default() }
-}
-
-pub(super) fn server(password: &SecretString, parameters: &BTreeMap<String, String>, disposable: Option<&[&str]>) -> (ContainerCreateBody, Vec<Upload>) {
+pub(super) fn server(parameters: &BTreeMap<String, String>, overrides: &[(&str, &str)]) -> (Vec<String>, [Upload; 2]) {
     const HBA: &str = "/etc/pg_hba.conf";
-    let [config_file, hba_file] = [("config_file", CONFIG), ("hba_file", HBA)].map(|(setting, path)| format!("{setting}={path}"));
-    let unsynced = ["fsync=off", "synchronous_commit=off", "full_page_writes=off", "shared_buffers=128MB", "huge_pages=off"];
-    let stated = ["listen_addresses=*", &config_file, &hba_file].into_iter().chain(disposable.into_iter().flat_map(|settings| unsynced.iter().chain(settings).copied()));
-    let body = ContainerCreateBody {
-        cmd: Some(iter::once("postgres".to_owned()).chain(stated.flat_map(|setting| ["-c".to_owned(), setting.to_owned()])).collect()),
-        env: Some(iter::once(format!("{PASSWORD}={}", password.expose_secret())).chain(disposable.map(|_| "POSTGRES_INITDB_ARGS=--no-sync".to_owned())).collect()),
-        stop_timeout: Some(600),
-        ..ContainerCreateBody::default()
-    };
+    let settled = [("listen_addresses", "*"), ("config_file", CONFIG), ("hba_file", HBA)];
+    let options = settled.iter().chain(overrides).flat_map(|(setting, value)| ["-c".to_owned(), format!("{setting}={value}")]);
+    let command = iter::once("postgres".to_owned()).chain(options).collect();
     let file = Upload { on_change: UploadChange::Keep, ..upload(CONFIG, settings(parameters)) };
-    (body, vec![file, upload(HBA, format!("include {DATA}/pg_hba.conf\nhost all all all scram-sha-256\n"))])
+    (command, [file, upload(HBA, format!("include {DATA}/pg_hba.conf\nhost all all all scram-sha-256\n"))])
 }
 
 impl Container<'_> {
@@ -75,7 +106,7 @@ impl Container<'_> {
         {
             let entry = str::from_utf8(&file).ok().and_then(|text| text.lines().next());
             let fields = entry.and_then(|line| line.strip_prefix('"')?.strip_suffix('"')?.split_once("\" \""));
-            return Ok(fields.map(|(name, password)| (name.to_owned(), password.replace("\"\"", "\"").into())));
+            return Ok(fields.map(|(name, password)| (name.replace("\"\"", "\""), password.replace("\"\"", "\"").into())));
         }
         let primary = self.primary_name();
         let (role, password) = tokio::join!(read(&primary, ADMINISTRATOR_FILE), read(&primary, PASSWORD_FILE));
@@ -86,30 +117,35 @@ impl Container<'_> {
         &self,
         (administrator, former): ((&str, &SecretString), Option<(&str, &SecretString)>),
         configuration: &Configuration,
-        published: Option<(NonZero<u16>, Option<NonZero<u16>>, &str)>,
-        keeps_data: bool,
+        (server_port, pooler_port): (NonZero<u16>, Option<NonZero<u16>>),
+        owner: &str,
     ) -> Result<NEVec<ContainerSpec>, PostgresError> {
         let Self { project, name, .. } = *self;
         let spec = |alias: &str, ports: (NonZero<u16>, Option<NonZero<u16>>), uploads: Vec<Upload>, body: ContainerCreateBody| {
-            let host = HostConfig { auto_remove: (!keeps_data).then_some(true), init: Some(true), ..body.host_config.unwrap_or_default() };
+            let HostConfig { auto_remove, restart_policy, .. } = configuration.storage.lifetime();
+            let host = HostConfig { auto_remove, restart_policy, init: Some(true), ..body.host_config.unwrap_or_default() };
             let service = ContainerSpec::service(project, alias, configuration.image.clone(), &[ports], ContainerCreateBody { host_config: Some(host), ..body });
             ContainerSpec { probe: Probe { check: Some(Check::Command(readiness(ports.0))), within: READY, .. }, uploads, ..service }
         };
-        let (mut body, mut uploads) = server(administrator.1, &configuration.parameters()?, (!keeps_data).then_some(&[][..]));
-        if let Some((_, _, owner)) = published {
-            body.env = Some(vec![format!("{PASSWORD}_FILE={PASSWORD_FILE}")]);
-            uploads.extend(super::administration::bootstrap(administrator, former, owner));
-        }
+        let (command, uploads) = server(&configuration.parameters()?, &[]);
+        let environment = iter::once(format!("POSTGRES_PASSWORD_FILE={PASSWORD_FILE}")).chain(configuration.storage.initialization().map(str::to_owned));
+        let uploads = uploads.into_iter().chain(super::administration::bootstrap(administrator, former, owner)).collect();
         let host = HostConfig {
-            mounts: Some(vec![storage(keeps_data.then(|| self.primary_name()))]),
+            mounts: configuration.storage.mount(Some(self.primary_name())),
             shm_size: i64::try_from(configuration.rounded_memory_bytes().unwrap_or(1 << 30)).ok(),
             ..HostConfig::default()
         };
-        let primary = spec(name, (PORT, published.map(|(server, ..)| server)), uploads, ContainerCreateBody { host_config: Some(host), ..body });
+        let primary = spec(name, (PORT, Some(server_port)), uploads, ContainerCreateBody {
+            cmd: Some(command),
+            env: Some(environment.collect()),
+            stop_timeout: Some(600),
+            host_config: Some(host),
+            ..ContainerCreateBody::default()
+        });
         let descriptors = i64::try_from(Container::OPEN_FILES).ok();
         let limits = PoolerLimits { clients: Container::OPEN_FILES / 2, ..PoolerLimits::default() };
         let files = self.pooler_files(administrator, former).into_iter().chain([upload(LIMITS, limits.to_string())]).collect();
-        let pooler = spec(&format!("{name}-{POOLER}"), (POOLER_PORT, published.and_then(|(_, pooler, _)| pooler)), files, ContainerCreateBody {
+        let pooler = spec(&format!("{name}-{POOLER}"), (POOLER_PORT, pooler_port), files, ContainerCreateBody {
             cmd: Some(["pgbouncer", INI].map(str::to_owned).into()),
             user: Some("postgres".to_owned()),
             stop_signal: Some("SIGINT".to_owned()),
@@ -142,8 +178,8 @@ dns_nxdomain_ttl = 1
 %include {LIMITS}
 "
         );
-        let users =
-            iter::once(active).chain(previous).format_with("", |(name, secret), write| write(&format_args!("\"{name}\" \"{}\"\n", secret.expose_secret().split('"').format("\"\"")))).to_string();
+        let quoted = |text: &str| text.replace('"', "\"\"");
+        let users = iter::once(active).chain(previous).format_with("", |(name, secret), write| write(&format_args!("\"{}\" \"{}\"\n", quoted(name), quoted(secret.expose_secret())))).to_string();
         [upload(USERS, users), upload(INI, ini)].map(|file| Upload { on_change: UploadChange::Keep, ..file })
     }
 }

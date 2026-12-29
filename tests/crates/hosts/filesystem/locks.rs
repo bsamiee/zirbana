@@ -6,7 +6,7 @@ use proptest::property_test;
 use tempfile::TempDir;
 use tokio::runtime::Builder;
 use tokio::time::{Duration, timeout};
-use zirbana_filesystem::locks::{Access, Lock};
+use zirbana_filesystem::locks::{Access, Condition, Lock};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -27,7 +27,7 @@ fn locks_allow_one_writer_or_shared_readers_while_processes_start(
             let has_writer = held.contains(&Access::Exclusive);
             for (access, available) in [(Access::Shared, !has_writer), (Access::Exclusive, held.is_empty())] {
                 let is_blocked = available && waiting.iter().any(|(requested, _)| *requested == access);
-                assert_eq!((Lock::try_acquire(&path, access)?.is_some(), is_blocked), (available, false), "{access:?} with {held:?}");
+                assert_eq!((Lock::acquire_if(&path, access, Condition::Free)?.is_some(), is_blocked), (available, false), "{access:?} with {held:?}");
             }
             assert_eq!((Lock::is_held(&path)?, held.len() < 2 || !has_writer), (has_writer, true), "{held:?}");
         }
@@ -35,4 +35,28 @@ fn locks_allow_one_writer_or_shared_readers_while_processes_start(
     };
     let runtime = Builder::new_current_thread().enable_all().start_paused(true).build()?;
     crate::observe(|| runtime.block_on(acquire()), || Command::new("true").status().map(drop))?;
+}
+
+#[test]
+fn a_lock_on_an_existing_folder_ends_with_the_folder() -> io::Result<()> {
+    let root = TempDir::new()?;
+    let folder = root.path().join("attempt");
+    let runtime = Builder::new_current_thread().enable_all().start_paused(true).build()?;
+    runtime.block_on(async {
+        assert!(Lock::acquire_if_async(folder.as_path(), Access::Exclusive, Condition::Exists).await?.is_none(), "nothing is there to lock");
+        assert!(!fs_err::exists(&folder)?, "an attempt on a missing folder created it");
+        fs_err::create_dir(&folder)?;
+        let worker = Lock::acquire_if_async(folder.as_path(), Access::Exclusive, Condition::ExistsAndFree).await?.ok_or(io::ErrorKind::WouldBlock)?;
+        assert!(Lock::acquire_if_async(folder.as_path(), Access::Shared, Condition::ExistsAndFree).await?.is_none(), "two hold {}", worker.path().display());
+        let removing = async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            fs_err::remove_dir(worker.path())?;
+            drop(worker);
+            Ok::<_, io::Error>(())
+        };
+        let (waited, removed) = tokio::join!(Lock::acquire_if_async(folder.as_path(), Access::Exclusive, Condition::Exists), removing);
+        removed?;
+        assert!(waited?.is_none(), "the lock outlived the folder it was for");
+        Ok(())
+    })
 }

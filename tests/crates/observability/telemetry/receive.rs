@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, io};
 use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
-use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE};
+use axum::http::header::{ACCEPT, CONTENT_ENCODING, CONTENT_TYPE};
 use axum::middleware::{Next, from_fn, map_request_with_state};
 use futures::{FutureExt, StreamExt, future::join_all, stream};
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
@@ -35,10 +35,11 @@ use uuid::Uuid;
 use zirbana_faults::{ran, wire::served};
 use zirbana_telemetry::export::{Delivery, Destinations, Disposition};
 use zirbana_telemetry::metrics::{Instrument, Series, number};
-use zirbana_telemetry::storage::{Query, QueryKind, QueryResult};
-use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, Signal, TelemetryStore, prometheus::scrape, receive::Limits, signals::text};
+use zirbana_telemetry::receive::{Limits, fetch};
+use zirbana_telemetry::storage::{BatchFilter, ErrorGroup, JournalEntry, Page, Query, QueueQuery, Queues};
+use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, ServiceIdentity, Signal, TelemetryStore, prometheus::Scraper, signals::text};
 
-use crate::fixtures::{Failure, PROTOBUF, at, attributes, destinations, empty_store, exporter, gauge, line, logs, metrics, request, temporary_store, traces};
+use crate::fixtures::{Failure, PROTOBUF, at, attributes, destinations, empty_store, everything, exporter, gauge, line, logs, metrics, request, temporary_store, traces};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -63,7 +64,7 @@ async fn start_receiver(limits: Limits) -> Result<(TempDir, TelemetryStore, Stri
 }
 
 async fn stored_batches(store: &TelemetryStore) -> Result<Vec<String>, Failure> {
-    let page = store.batches(&Query { since: Some(at(0)), ..Query::default() }, jiff::Timestamp::now()).await?;
+    let page = store.read(&everything(BatchFilter::default()), jiff::Timestamp::now()).await?;
     Ok(page.records.iter().rev().map(|held| format!("{:?}", held.batch)).collect())
 }
 
@@ -236,7 +237,7 @@ async fn a_batch_that_arrived_is_stored_though_its_sender_left_and_the_receiver_
     let (stopped, committed) = tokio::join!(receiver.serve(listener, ready(())), sqlx::raw_sql("COMMIT").execute(&mut writer));
     committed?;
     stopped?;
-    let page = store.batches(&Query { since: Some(at(0)), ..Query::default() }, jiff::Timestamp::now()).await?;
+    let page = store.read(&everything(BatchFilter::default()), jiff::Timestamp::now()).await?;
     assert_eq!(page.records.iter().flat_map(|stored| stored.batch.log_records().map(|(_, log)| log)).collect::<Vec<_>>(), [&record]);
     Ok(())
 }
@@ -286,7 +287,7 @@ async fn a_slow_receiver_ages_batches_locally_but_orders_revisions_by_source(#[v
         let delivery = sender.deliver(&exporter, "receiver", origin).await?;
         assert_eq!(delivery.accepted, 1, "{delivery:?}");
     }
-    let page = store.batches(&Query { since: Some(at(0)), ..Query::default() }, jiff::Timestamp::now()).await?;
+    let page = store.read(&everything(BatchFilter::default()), jiff::Timestamp::now()).await?;
     assert_eq!(page.records.iter().flat_map(|stored| stored.batch.log_records().map(|(_, log)| log)).collect::<Vec<_>>(), [&current]);
     Ok(())
 }
@@ -312,8 +313,8 @@ async fn stopping_forwarding_settles_the_active_batch_and_leaves_the_next_one_qu
         _ = started.changed().await;
     };
     timeout(limits().timeout, receiver.forward(shutdown)).await?;
-    let queue = store.exports(&Query::default(), second).await?;
-    let [remaining] = queue.records.as_slice() else { return Err(format!("{queue:?}").into()) };
+    let Queues(queues) = store.read(&QueueQuery::default(), second).await?;
+    let [remaining] = queues.as_slice() else { return Err(format!("{queues:?}").into()) };
     assert_eq!((remaining.pending, remaining.oldest, remaining.available), (1, Some(second), None));
     Ok(())
 }
@@ -342,7 +343,9 @@ async fn a_promoted_collector_inherits_the_unfinished_export_of_its_own_logs() -
     next.record(&replay, now(), replay_id, &[]).await?;
     former.record(&logs(&[("deployment.id", "previous")], vec![retained.clone()]), now(), None, &[]).await?;
     next.replicate(destination, Some("former"), now()).await?;
-    next.record_checkpoint(&logs(&[("deployment.id", "current")], vec![pending.clone()]), now(), &[destination], "containers", "cursor").await?;
+    let current = || ServiceIdentity { deployment: Some("current".to_owned()), ..ServiceIdentity::default() };
+    let entry = JournalEntry { position: Some("cursor".to_owned()), records: vec![(current(), pending.clone())] };
+    next.record_journal("containers", &[entry], now(), &[destination], |_| (current(), line(2, "refused"))).await?;
     next.deliver(&replica(&old_url)?, destination, now()).await?;
     next.record(&replay, now(), replay_id, &[destination]).await?;
     next.deliver(&replica(&old_url)?, destination, now()).await?;
@@ -361,8 +364,9 @@ async fn a_promoted_collector_inherits_the_unfinished_export_of_its_own_logs() -
     let (new_url, _new_service) = receiver(&promoted).await?;
     let upstream = replica(&new_url)?;
     collector.deliver(&upstream, destination, now()).await?;
-    let query = Query { since: Some(at(0)), deployment: Some("previous".to_owned()), signal: Some(Signal::Logs), ..Query::default() };
-    let QueryResult::Batches(history) = QueryKind::Batches.fetch(&Client::new(), &new_url.parse()?, &query, limits()).await? else { return Err("expected log batches".into()) };
+    let origin = ServiceIdentity { deployment: Some("previous".to_owned()), ..ServiceIdentity::default() };
+    let query = Query { origin, ..everything(BatchFilter { signal: Some(Signal::Logs), before: Some(i64::MAX), ..BatchFilter::default() }) };
+    let history = fetch(&Client::new(), &new_url.parse()?, &query, limits()).await?;
     assert_eq!(history.records.iter().flat_map(|stored| stored.batch.log_records().map(|(_, log)| log)).collect::<Vec<_>>(), [&retained]);
     promoted.deliver(&onward, destination, now()).await?;
     promoted.replicate(destination, None, now()).await?;
@@ -370,7 +374,7 @@ async fn a_promoted_collector_inherits_the_unfinished_export_of_its_own_logs() -
     promoted.record(&delivered, now(), confirmed, &[destination]).await?;
     collector.deliver(&upstream, destination, now()).await?;
     promoted.deliver(&onward, destination, now()).await?;
-    let sent = archive.batches(&Query { since: Some(at(0)), ..Query::default() }, now()).await?;
+    let sent = archive.read(&everything(BatchFilter::default()), now()).await?;
     assert_eq!(sent.records.iter().flat_map(|stored| stored.batch.log_records().map(|(_, log)| log)).collect::<Vec<_>>(), [&repeated, &pending, &corrected, &accepted]);
     Ok(())
 }
@@ -395,7 +399,7 @@ async fn the_receiver_counts_what_it_accepted_and_refused() -> Result<(), Failur
     for body in [torn, vec![0x0F]] {
         client.post(format!("{endpoint}/v1/logs")).header(CONTENT_TYPE, PROTOBUF).body(body).send().await?;
     }
-    let scraped = scrape(&client, &format!("{endpoint}/metrics").parse()?, Duration::from_secs(8), NonZero::<u64>::MAX, Resource::default()).await?;
+    let scraped = Scraper::new("receiver").scrape(&format!("{endpoint}/metrics").parse()?, Duration::from_secs(8), NonZero::<u64>::MAX, Resource::default()).await?;
     let counts = scraped.batch.metrics().filter_map(|(_, metric)| match metric.data.as_ref()? {
         Data::Sum(sum) => sum.data_points.first().and_then(|point| Some((metric.name.as_str(), (point.value?, text(&point.attributes, "reason"))))),
         _ => None,
@@ -422,5 +426,32 @@ async fn queries_wait_for_their_turn_and_answer_as_json_or_say_what_is_wrong(#[c
         let page = answer.json::<serde_json::Value>().await.ok();
         assert_eq!(page.and_then(|held| held.get("records")?.as_array().map(Vec::len)).unwrap_or_default(), records);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_live_query_reports_what_arrives_and_ends_with_the_receiver() -> Result<(), Failure> {
+    let (_folder, store) = temporary_store()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (stop, stopped) = oneshot::channel::<()>();
+    let mut serving = JoinSet::from_iter([OtlpReceiver::new(store.clone(), limits(), []).serve(listener, stopped.map(drop))]);
+    let mut live = Client::new().get(format!("{endpoint}/query/errors?after=0")).header(ACCEPT, "text/event-stream").send().await?;
+    let failure = LogRecord { time_unix_nano: 0, severity_number: 17, ..line(0, "declined") };
+    store.record(&logs(&[], vec![failure]), jiff::Timestamp::now(), None, &[]).await?;
+    let reading = async {
+        let mut text = String::new();
+        while !text.ends_with("\n\n") {
+            text.push_str(str::from_utf8(&live.chunk().await?.ok_or("the live query ended")?)?);
+        }
+        Ok::<_, Failure>(text)
+    };
+    let event = timeout(Duration::from_secs(8), reading).await??;
+    let data = event.lines().find_map(|line| line.strip_prefix("data:")).ok_or("an event without data")?;
+    let page = Page::<ErrorGroup>::deserialize(&mut Deserializer::from_str(data))?;
+    assert_eq!((page.after, page.records.iter().map(|group| group.exception.message.as_deref()).collect::<Vec<_>>()), (1, vec![Some("declined")]));
+    assert!(event.lines().any(|line| line.replace(' ', "") == "id:1"), "{event}");
+    stop.send(()).map_err(|()| "the receiver stopped by itself")?;
+    timeout(Duration::from_secs(8), serving.join_next()).await?.ok_or("the receiver was never started")???;
     Ok(())
 }

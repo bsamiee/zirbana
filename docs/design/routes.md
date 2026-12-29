@@ -49,11 +49,11 @@ When publishing a direct HTTPS hostname, the engine looks for a current certific
 
 Declare an existing zone and grant access to its records. Deployment finds the zone by domain or provider ID. [Adoption](definition.md#03-existing_objects) gives it responsibility for the zone itself. Direct routes publish `A` or `AAAA` records. With `externalZone`, write the answers yourself. `apply` waits for authoritative name servers to serve the expected change. Recursive resolvers can still hold older answers.
 
-Set `ingress.ttl` in seconds for managed direct records at Route 53, Cloud DNS, Azure DNS and DigitalOcean. Cloudflare accepts an automatic TTL. Before the first publication, `plan` reports a missing required TTL, a value below the selected provider's minimum or a value above the DNS limit of 2,147,483,647 seconds.
+Set `ingress.ttl` in seconds for managed direct records at Route 53, Cloud DNS, Azure DNS and DigitalOcean. Cloudflare also accepts an automatic TTL. For explicit values it accepts 60 through 86,400 seconds, or 30 through 86,400 on Enterprise. Before the first publication, `plan` reports a missing required TTL or a value outside the limits of DNS or the zone.
 
 Plans show public addresses from the host and supplier or SSH connection. Assigned reserved addresses take precedence within each address family. Set `ingress.addresses` to override discovery, for example behind address translation. A direct public route needs at least one address.
 
-Records of other names and types stay. An old `AAAA` can still attract IPv6 visitors. Foreign records at the same name and type or a conflicting `CNAME` can block publication even when values match. If a recorded set changed outside the engine, restore its previous value or delete it to let the engine publish it again.
+Records of other names and types stay. An old `AAAA` can still attract IPv6 visitors. Cloudflare proxies all addresses of one name together. Publication refuses to proxy one family when the other would stay direct. Foreign records at the same name and type or a conflicting `CNAME` can block publication even when values match. If a recorded set changed outside the engine, restore its previous value or delete it to let the engine publish it again.
 
 DNS publication records its intended answers before sending them. After an interruption, `apply` can finish an earlier publication before changing it again. A failed confirmation can leave records in service. `state repair` can confirm a completed publication.
 
@@ -77,7 +77,7 @@ Traefik probes the backends every five seconds without following redirects. It s
 
 For restart decisions, the [liveness daemon](processes.md#021-liveness) uses each copy's own probe settings.
 
-After [host maintenance](machines.md#031-upkeep), the engine restores the recorded routes on each affected gateway and probes their backends from the proxy's network. Maintenance waits for Traefik to serve those routes and report each backend healthy.
+After [host maintenance](machines.md#031-upkeep), the engine restores the recorded routes on each affected gateway and probes their backends from the proxy's network. Maintenance waits for Traefik to serve those routes and report each backend healthy. When its time ends first, it names each backend that is not ready.
 
 Proxy publication records previous routes and new backend IDs before switching. A failed publication can return all routes of that app to the earlier version. When a public entrance changes, rollback can send traffic from the new entrance to the previous public backend. A private route with the same hostname and path stays private.
 
@@ -97,7 +97,9 @@ One Cloudflare tunnel per zone carries public routes through a `cloudflared` con
 route(shop.processes.web, { edge: cloudflare.tunnel({ cache: true }) })
 ```
 
-Routes in that zone share the tunnel's credential and ownership settings. The tunnel and zone must belong to the same account. Cloudflare terminates visitor TLS. Its base certificate covers the zone and one label below it. A deeper name needs `SSL and Certificates Read` and an active certificate that covers it. See [Cloudflare access](../../crates/networking/edge/README.md).
+Routes in that zone share the tunnel's credential and ownership settings. The tunnel and zone must belong to the same account. Cloudflare terminates visitor TLS. Its base certificate covers the zone and one label below it. For a deeper name, give the token `SSL and Certificates Read`. Deployment looks for coverage in active certificate packs and uploaded certificates. See [Cloudflare access](../../crates/networking/edge/README.md).
+
+Deployment obtains the connector credentials before changing routes. Before publishing the name it waits for every connected replica to report the current configuration. A replica waiting to reconnect cannot confirm a route. If the wait expires, the tunnel and its connectors can still serve traffic. Run `apply` again to continue.
 
 `cache: true` follows the app's `Cache-Control` for that hostname and leaves responses without that header uncached. Apps can read the visitor's address from `CF-Connecting-IP`. The connector sends HTTP to Traefik, so redirecting on `X-Forwarded-Proto: http` can loop.
 
@@ -124,3 +126,4 @@ Review `zirbana destroy production` and add `--apply` to withdraw obsolete manag
 - Trust forwarded visitor identity from a declared edge alone so other clients cannot supply it
 - Retry model calls at another supplier only before the caller receives an answer or tool call it could act on
 - Reserve the maximum cost of a model call until the supplier confirms usage, as unanswered requests can still incur charges
+- An `apply` that turns certificates on or off for a direct route and then fails can leave visitors with a 404 until one succeeds. After turning them on, the proxy already redirects to port 443, and the former routes answer at port 80 alone

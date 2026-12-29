@@ -1,4 +1,4 @@
-#![feature(default_field_values)]
+#![feature(default_field_values, deref_patterns, exit_status_error)]
 
 use core::{num::NonZero, time::Duration};
 
@@ -8,7 +8,10 @@ use zirbana_jobs::{MemoryQueue, NewJob, PositiveDuration, RetryPolicy, WorkerCon
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod bindings;
+mod host;
+mod message;
 mod queue;
+mod resources;
 mod schedule;
 mod worker;
 mod workflow;

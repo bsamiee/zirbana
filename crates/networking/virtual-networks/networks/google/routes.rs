@@ -11,9 +11,9 @@ use ipnet::IpNet;
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Native, current, last, resource_path};
+use zirbana_accounts::compute_engine::{Native, current, identified, last, resource_path};
 use zirbana_accounts::google::{Mutation, Project};
-use zirbana_accounts::{Discovery, Kind, Location, Lookup, MutationBatch, Observation, Operation, Owner, ProviderError, Refusal, Resource, Standing, Submission, Supplier, uncontended};
+use zirbana_accounts::{Discovery, Kind, Location, Lookup, MutationBatch, Observation, Operation, Owner, ProviderError, Refusal, Resource, Submission, Supplier, SyncStatus, uncontended};
 
 use super::{PROVIDER, discover_by_network, insert, is_stale, linked, list_in_network, mark, remove};
 use crate::networks::{NAME, named, part_name};
@@ -38,7 +38,7 @@ impl Supplier<RouteTable> for Project {
         )
     }
 
-    async fn recover(&self, wanted: &RouteTableRequest<'_>, owner: Uuid) -> Result<Option<Observation<RouteTable>>, ProviderError> {
+    async fn find_order(&self, wanted: &RouteTableRequest<'_>, owner: Uuid) -> Result<Option<Observation<RouteTable>>, ProviderError> {
         let tag = named(owner);
         let members = join_all(wanted.members.iter().map(|machine| tagging(self, machine, wanted.subnet, &tag)));
         let (natives, members) = join(list_in_network::<model::Route>(self, wanted.network), members).await;
@@ -51,7 +51,7 @@ impl Supplier<RouteTable> for Project {
         let is_served = taggings.iter().all(Option::is_none);
         let found = found.map(|table| RouteTable { subnets: is_served.then(|| wanted.subnet.to_owned()).into_iter().collect(), ..table });
         let found = Observation { failure: refused.into_iter().chain(rival).next(), ..found };
-        Ok(Some(found).filter(|found| found.owner.is_some() || RouteTable::compare(found, wanted, PROVIDER) == Standing::Settled))
+        Ok(Some(found).filter(|found| found.owner.is_some() || RouteTable::compare(found, wanted, PROVIDER, ()).status() == SyncStatus::Synced))
     }
 
     async fn create(&self, wanted: RouteTableRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> { Ok(Submission::new(named(owner), write(self, &wanted, owner, &BTreeSet::new()).await?)) }
@@ -69,7 +69,7 @@ impl Supplier<RouteTable> for Project {
 
 async fn write(project: &Project, wanted: &RouteTableRequest<'_>, owner: Uuid, held: &BTreeSet<Route>) -> Result<Option<Operation>, ProviderError> {
     let tag = named(owner);
-    let (current, stale): (Vec<_>, Vec<_>) = held.iter().partition(|route| wanted.routes.get(&route.destination) == Some(&route.next_hop));
+    let (current, stale): (Vec<_>, Vec<_>) = held.iter().partition(|route| wanted.keeps(route));
     let stated = wanted.routes.iter().filter_map(|(destination, hop)| Some((*destination, hop.as_ref()?)));
     let missing = stated.filter(|(destination, _)| !current.iter().any(|route| route.destination == *destination)).collect_vec();
     let replaced = stale.into_iter().filter(|stale| current.iter().all(|route| route.ready || route.destination != stale.destination)).collect_vec();
@@ -137,10 +137,10 @@ impl Kind<Project> for IpForwarding {
         native.observation(native.status == Some(Status::Running), Self { network, enabled: native.can_ip_forward == Some(true), next_hops })
     }
 
-    async fn recover(project: &Project, wanted: &IpForwardingRequest<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn find_order(project: &Project, wanted: &IpForwardingRequest<'_>, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         match member(project, wanted.machine, wanted.subnet).await {
-            Err(error) if error.refusal().is_some() => Ok(None),
-            native => Ok(Some(Observation { owner: Some(Owner::Request(owner)), ..Self::observe(project, native?).await? })),
+            Err(error) if error.refusal() == Some(Refusal::Absent) => Ok(None),
+            native => Self::observe(project, native?.observed).await.map(Some),
         }
     }
 
@@ -174,17 +174,23 @@ async fn assign(project: &Project, machine: &Machine, subnet: &str, tag: &str) -
 }
 
 async fn tagging(project: &Project, machine: &Machine, subnet: &str, tag: &str) -> Result<Option<SetTagsRequest>, ProviderError> {
-    let Instance { name, zone, tags, .. } = member(project, machine, subnet).await?;
-    let tags = tags.unwrap_or_default();
-    let items = tags.items.iter().map(String::as_str).chain([tag]).unique().map(str::to_owned).collect_vec();
+    let found = member(project, machine, subnet).await?;
+    let Instance { name, zone, tags, .. } = found.observed;
+    let mut tags = tags.unwrap_or_default();
+    if tags.items.iter().any(|item| item == tag) {
+        return Ok(None);
+    }
+    (found.owner == machine.owner.map(Owner::Request)).then_some(()).ok_or_else(|| PROVIDER.refuse(&machine.identity.id, Refusal::Foreign))?;
+    tags.items.push(tag.to_owned());
     let call = SetTagsRequest::new().set_zone(last(zone.as_deref()).unwrap_or_default()).set_instance(name.unwrap_or_default());
-    Ok((items.len() > tags.items.len()).then(|| call.set_body(tags.set_items(items))))
+    Ok(Some(call.set_body(tags)))
 }
 
-async fn member(project: &Project, Machine { identity, zone }: &Machine, subnet: &str) -> Result<Instance, ProviderError> {
-    let located = Observation { location: Location { region: None, zone: zone.clone() }, ..Observation::new(&identity.id, &identity.immutable, None, true, ()) };
-    let (_, native) = current::<Instance, _>(project, &located).await?;
-    let inside = native.network_interfaces.iter().filter(|held| held.subnetwork.as_deref().is_some_and(|link| resource_path(link) == subnet));
+async fn member(project: &Project, Machine { identity, zone, .. }: &Machine, subnet: &str) -> Result<Observation<Instance>, ProviderError> {
+    let location = Location { region: None, zone: zone.clone() };
+    let path = Instance::path(project, &location, &identity.id)?;
+    let found = identity.confirm(PROVIDER, identified::<Instance>(project, path).await?)?;
+    let inside = found.observed.network_interfaces.iter().filter(|held| held.subnetwork.as_deref().is_some_and(|link| resource_path(link) == subnet));
     let interface = inside.exactly_one().map_err(|_| PROVIDER.refuse(&identity.id, "it needs one network interface in the subnet"))?.clone();
-    Ok(native.set_network_interfaces([interface]))
+    Ok(found.map(|native| native.set_network_interfaces([interface])))
 }

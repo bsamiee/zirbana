@@ -41,6 +41,8 @@ pub struct UnavailableReading {
 }
 
 impl<T> Fact<T> {
+    fn failure(&self) -> Option<&Arc<MachineError>> { self.0.as_ref().err() }
+
     fn and_then<U>(&self, read: impl FnOnce(&T) -> Result<U, MachineError>) -> Fact<U> { Fact(self.0.as_ref().map_err(Arc::clone).and_then(|value| read(value).map_err(Arc::new))) }
 }
 
@@ -177,6 +179,24 @@ impl Host {
             #[cfg(any(target_os = "linux", feature = "ssh"))]
             _ => linux::observe(machine).await,
         }
+    }
+
+    pub fn failures(&self) -> impl Iterator<Item = &Arc<MachineError>> {
+        let Self { architecture: _, operating_system: _, kernel: _, distribution, boot_id, cpus, memory, load, pressure, activity } = self;
+        let Activity { uptime_seconds, cpu_seconds, disks, interfaces, filesystems } = activity;
+        let facts = [
+            distribution.failure(),
+            boot_id.failure(),
+            cpus.failure(),
+            memory.failure(),
+            load.failure(),
+            uptime_seconds.failure(),
+            cpu_seconds.failure(),
+            disks.failure(),
+            interfaces.failure(),
+            filesystems.failure(),
+        ];
+        facts.into_iter().chain(pressure.values().map(Fact::failure)).flatten()
     }
 }
 

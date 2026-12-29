@@ -10,6 +10,7 @@ use zirbana_code_hosts_tests::{CodeHosts, State, committed, git, pull};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod actions;
 mod checkout;
 mod github;
 mod origin;

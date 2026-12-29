@@ -21,7 +21,7 @@ where T: DeserializeOwned + 'scope {
         let region = config.region().map_or("", AsRef::as_ref);
         let home = home_region(region);
         (home != "us-gov-west-1").ok_or_else(|| Provider::Aws.refuse(region, "AWS GovCloud has no price list endpoint"))?;
-        let client = aws_sdk_pricing::Client::from_conf(Builder::from(config).region(Region::from_static(home)).build());
+        let client = aws_sdk_pricing::Client::from_conf(Builder::from(config).region(Region::new(home)).build());
         let rows = items(client.get_products().service_code(service_code).set_filters(Some(filters)).into_paginator().items().send(), "read the price list");
         Ok(rows.and_then(|json| ready(parse(json.as_bytes()).map_err(ProviderError::sdk(Provider::Aws, "decode a price list product")))))
     };

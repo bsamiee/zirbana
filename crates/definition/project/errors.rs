@@ -1,6 +1,8 @@
 use core::fmt;
 use std::{borrow::Cow, collections::BTreeMap};
 
+use itertools::Itertools;
+use petgraph::{algo::astar, graphmap::DiGraphMap};
 use serde::{Deserialize, Serialize};
 
 use crate::reference::Address;
@@ -20,7 +22,7 @@ impl InvalidValue {
     pub fn withheld(expected: impl Into<Cow<'static, str>>) -> Self { Self { expected: expected.into(), found: None } }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, thiserror::Error)]
 #[error("{at}: {reason}")]
 pub struct Refusal {
     pub at: Site,
@@ -162,6 +164,22 @@ pub fn repeated<K: Ord>(claims: impl IntoIterator<Item = (K, Site)>, reason: imp
 pub(crate) fn contested<K: Ord>(claims: impl IntoIterator<Item = (K, Site)>, reason: impl Fn(&K, &Site) -> String) -> Vec<Refusal> {
     let sites = grouped::<_, _, Vec<_>>(claims.into_iter().map(|(key, site)| (key, [site])));
     sites.into_iter().filter_map(|(key, sites)| Refusal::among(sites, |first| reason(&key, first))).collect()
+}
+
+pub(crate) fn divided<K: Ord, V: PartialEq>(claims: impl IntoIterator<Item = (K, V, Site)>, reason: impl Fn(&K) -> String) -> Vec<Refusal> {
+    let objects = grouped::<_, _, Vec<_>>(claims.into_iter().map(|(object, value, at)| (object, [(value, at)])));
+    let differing = objects.into_iter().filter(|(_, rows)| !rows.iter().map(|(value, _)| value).all_equal());
+    differing.filter_map(|(object, rows)| Refusal::among(rows.into_iter().map(|(_, at)| at), |_| reason(&object))).collect()
+}
+
+pub(crate) fn circular(references: &[(Address, Address, Option<Site>)], relation: &str) -> Vec<Refusal> {
+    let graph = DiGraphMap::<_, ()>::from_edges(references.iter().map(|(from, to, _)| (from, to)));
+    let refused = references.iter().filter_map(|(from, to, at)| {
+        let (_, way) = astar(&graph, to, |address| address == from, |_| 1_u32, |_| 0)?;
+        let between = way.split_last().filter(|(_, between)| !between.is_empty()).map(|(_, between)| between.iter().map(|address| format!("`{address}`")).join(", "));
+        Some(at.clone()?.refuse(format!("`{from}` {relation} itself{}", prefixed(", by way of ", between))))
+    });
+    refused.unique_by(|refusal| refusal.at.clone()).collect()
 }
 
 pub(crate) fn prefixed(prefix: &str, value: Option<impl fmt::Display>) -> impl fmt::Display { fmt::from_fn(move |out| value.iter().try_for_each(|value| write!(out, "{prefix}{value}"))) }

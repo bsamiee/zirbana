@@ -24,10 +24,10 @@ use zirbana_monitoring::InvalidSetting;
 use zirbana_postgres::PostgresError;
 use zirbana_postgres::errors::Cause;
 use zirbana_postgres::statements::DescribeError;
-use zirbana_provisioning::execution::Fault;
+use zirbana_provisioning::errors::{Fault, Unusable};
 use zirbana_provisioning::graph::Invalid;
 use zirbana_registry::RegistryError;
-use zirbana_registry::credentials::InvalidHost;
+use zirbana_registry::credentials::{CredentialError, InvalidHost};
 use zirbana_reverse_proxy::traefik::RouteError;
 use zirbana_service_manager::ServiceError;
 use zirbana_ssh::SshError;
@@ -39,9 +39,9 @@ use zirbana_valkey::ValkeyError;
 
 use super::RecordError;
 use crate::accounts::AccountError;
-use crate::delivery::ReconcileError;
 use crate::development::checkouts::CheckoutError;
 use crate::network::connectivity::PathError;
+use crate::releases::delivery::ReconcileError;
 use crate::retirement::RemovalError;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -117,12 +117,19 @@ classified! {
         BuildError::Io(source) | BuildError::Source(SourceError::Io(source)) => source.into(),
         BuildError::Registry(source) => source.into(),
         BuildError::Docker(source) => source.into(),
-        BuildError::Source(_) | BuildError::Ecosystem(_) | BuildError::Command { .. } | BuildError::Secret { .. } | BuildError::Unoffered { .. } => Self::Refused,
+        BuildError::Source(_) | BuildError::Ecosystem(_) | BuildError::Command { .. } | BuildError::Secret { .. } | BuildError::SecretEncoding { .. } | BuildError::Unoffered { .. } => Self::Refused,
         _ => Self::Unavailable,
     }
     CheckoutError {
         CheckoutError::Volumes { .. } => Self::Unavailable,
-        CheckoutError::Daemon { .. } | CheckoutError::Identity { .. } | CheckoutError::Held { .. } | CheckoutError::Unbound { .. } => Self::Refused,
+        CheckoutError::InUse { .. } => Self::Retry,
+        CheckoutError::Daemon { .. }
+        | CheckoutError::Empty { .. }
+        | CheckoutError::Held { .. }
+        | CheckoutError::Identity { .. }
+        | CheckoutError::Mixed { .. }
+        | CheckoutError::Occupied { .. }
+        | CheckoutError::Unbound { .. } => Self::Refused,
     }
     DeliveryError {
         DeliveryError::Encode(source) => source.into(),
@@ -152,16 +159,20 @@ classified! {
         stopped @ DockerError::Unreachable(ConnectionError::Socket { source, .. }) if !stopped.is_stopped() => Self::from(&**source),
         DockerError::Unreachable(ConnectionError::Ssh(source)) => Self::from(&**source),
         DockerError::Registry(source) => source.into(),
+        DockerError::Terminal(source) => source.into(),
         DockerError::Fenced(source) => source.downcast_ref::<StateFailure>().map_or(Self::Retry, Self::from),
         DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => Self::Retry,
         DockerError::Conflict(_)
         | DockerError::Exited { .. }
+        | DockerError::IgnoredSignal { .. }
         | DockerError::ImageStore { .. }
         | DockerError::Lifetime { .. }
         | DockerError::NotRegularFile { .. }
         | DockerError::Occupied { .. }
         | DockerError::Outdated { .. }
         | DockerError::SharedNetwork { .. }
+        | DockerError::Stopped { .. }
+        | DockerError::UnknownOwner { .. }
         | DockerError::Unretainable { .. }
         | DockerError::UnsupportedHost { .. } => Self::Refused,
         DockerError::Encode(_) => Self::Defect,
@@ -176,14 +187,14 @@ classified! {
     Fault {
         Fault::Unrecorded(source) => source.downcast_ref::<StateFailure>().map_or(Self::Unavailable, Self::from),
         Fault::Stale | Fault::Unfinished(_) => Self::Retry,
-        Fault::Unusable { source: None, .. } => Self::Defect,
-        Fault::Open | Fault::Rejected(_) | Fault::Unresolved(_) | Fault::Unusable { source: Some(_), .. } => Self::Refused,
+        Fault::Unusable { source: Unusable::Missing | Unusable::Visibility | Unusable::Type, .. } => Self::Defect,
+        Fault::Open | Fault::Rejected(_) | Fault::Unresolved(_) | Fault::Unusable { source: Unusable::Malformed(_), .. } => Self::Refused,
     }
     Invalid<Address> { _ => Self::Refused }
     InvalidHost { _ => Self::Refused }
     InvalidSetting { _ => Self::Refused }
     JobsError {
-        JobsError::Schema { source, .. } => Self::from(&**source),
+        JobsError::Schema { source, .. } | JobsError::SchemaInUse { source, .. } => Self::from(&**source),
         JobsError::Store { code: ErrorCode::Unavailable | ErrorCode::Refused, cause } => Cause::from(cause.as_ref()).into(),
         JobsError::WorkerStopped { .. } => Self::Defect,
         JobsError::CommitUnknown { .. } | JobsError::IncompleteShutdown { .. } => Self::Unavailable,
@@ -191,13 +202,11 @@ classified! {
         _ => Self::Refused,
     }
     LeaseError {
-        LeaseError::Admission(source) | LeaseError::LeaseLost(source) => Self::from(&**source),
         LeaseError::Start(source) | LeaseError::Endpoint { source, .. } | LeaseError::Io(source) => match Self::from(source) {
             Self::Refused => Self::Unavailable,
             class => class,
         },
         LeaseError::Locked { .. } | LeaseError::Timeout { .. } => Self::Retry,
-        LeaseError::InvalidKey { .. } | LeaseError::InvalidLifetime { .. } => Self::Refused,
         LeaseError::Encode(_) => Self::Defect,
         _ => Self::Unavailable,
     }
@@ -250,15 +259,16 @@ classified! {
         | ReconcileError::Removing(_) | ReconcileError::GitHub(GitHubError::Limited { .. }) => Self::Retry,
         ReconcileError::GitHub(GitHubError::GitHub(source)) => source.into(),
         ReconcileError::GitHub(GitHubError::Io(source)) => source.into(),
-        ReconcileError::GitHub(GitHubError::Origin | GitHubError::WrongOrigin { .. }) => Self::Refused,
+        ReconcileError::GitHub(GitHubError::Origin | GitHubError::WrongOrigin { .. } | GitHubError::Variable(_) | GitHubError::Event(_)) => Self::Refused,
         ReconcileError::GitHub(_) => Self::Unavailable,
         _ => Self::Refused,
     }
     RecordError { _ => Self::Refused }
     RegistryError {
         RegistryError::Io(source) => source.into(),
+        RegistryError::Credential(CredentialError::Provider { source, .. }) => source.downcast_ref::<AccountError>().map_or(Self::Forbidden, Self::from),
         RegistryError::Credential(_) => Self::Forbidden,
-        RegistryError::Reference { .. } | RegistryError::Platform { .. } | RegistryError::Artifact { .. } => Self::Refused,
+        RegistryError::Reference { .. } | RegistryError::Platform { .. } | RegistryError::DuplicatePlatform { .. } | RegistryError::Artifact { .. } => Self::Refused,
         answered => answered.status().into(),
     }
     RemovalError {
@@ -268,24 +278,39 @@ classified! {
     RepositoryError {
         RepositoryError::Source(source) => source.into(),
         RepositoryError::Storage(source) => source.into(),
-        RepositoryError::Unremoved { left, unsettled, .. } => left.iter().chain(unsettled).map(|(_, _, source)| Self::from(source)).max().unwrap_or(Self::Unavailable),
+        RepositoryError::Unfinished { failures, .. } => failures.iter().map(|(_, source)| Self::from(source)).max().unwrap_or(Self::Unavailable),
+        RepositoryError::Deleting { .. } | RepositoryError::Held { .. } | RepositoryError::Released { .. } | RepositoryError::Reserved { .. } => Self::Retry,
         _ => Self::Refused,
     }
     RouteError {
-        RouteError::Path { .. } | RouteError::Duplicate { .. } | RouteError::Upstream(_) | RouteError::MissingHealth(_) => Self::Refused,
-        RouteError::Encode(_) => Self::Defect,
+        RouteError::Path { .. } | RouteError::Duplicate { .. } | RouteError::Unready(_) => Self::Refused,
+        RouteError::Encode(_) | RouteError::Interrupted(_) => Self::Defect,
         RouteError::Unanswered { .. } | RouteError::Resolve { .. } => Self::Retry,
         RouteError::Decode(_) | RouteError::Unloaded { .. } | RouteError::Uncertified { .. } => Self::Unavailable,
+        RouteError::Docker(source) => Self::from(&**source),
     }
     ServiceError {
         ServiceError::Machine(source) => source.into(),
-        ServiceError::DependencyCycle { .. } | ServiceError::Duplicate { .. } | ServiceError::Overridden { .. } | ServiceError::Unowned { .. } | ServiceError::Unsupported { .. } => Self::Refused,
+        ServiceError::ContestedFile { .. }
+        | ServiceError::DependencyCycle { .. }
+        | ServiceError::Duplicate { .. }
+        | ServiceError::ForeignFile { .. }
+        | ServiceError::Overridden { .. }
+        | ServiceError::Unowned { .. }
+        | ServiceError::Unsupported { .. } => Self::Refused,
         _ => Self::Unavailable,
     }
     SshError {
         SshError::HostKey { .. } | SshError::Login { .. } | SshError::Agent { .. } => Self::Forbidden,
         SshError::Disconnected { source, .. } => Self::from(&**source),
-        SshError::PrivateKey { .. } | SshError::KnownHosts { .. } | SshError::KnownHostsLine { .. } | SshError::Argument { .. } => Self::Refused,
+        SshError::AgentIdentity { .. }
+        | SshError::Algorithm { .. }
+        | SshError::Argument { .. }
+        | SshError::Certificate { .. }
+        | SshError::KnownHosts { .. }
+        | SshError::KnownHostsLine { .. }
+        | SshError::PrivateKey { .. }
+        | SshError::PublicKey { .. } => Self::Refused,
         _ => Self::Unavailable,
     }
     StateFailure {
@@ -301,6 +326,9 @@ classified! {
     }
     TerminalError { TerminalError { source, .. } => source.into() }
     ValkeyError {
+        ValkeyError::Docker(source) => Self::from(&**source),
+        ValkeyError::Interrupted { .. } | ValkeyError::NotDurable { .. } | ValkeyError::Unloaded { .. } | ValkeyError::Unsaved | ValkeyError::Unstaged { .. } => Self::Refused,
+        ValkeyError::Login { .. } => Self::Forbidden,
         ValkeyError::Snapshot { source } => source.into(),
         _ => Self::Unavailable,
     }

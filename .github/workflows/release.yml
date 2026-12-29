@@ -171,15 +171,23 @@ jobs:
                         for project in sdks/dotnet/*/; do
                           dotnet pack "$project" "-p:Version=$VERSION" "-p:EngineRuntimes=$PWD/runtimes" --output nuget
                         done
+                  - name: Pack the crate of definitions
+                    run: |-
+                        cargo package --package zirbana-declarations --no-verify --exclude-lockfile --target-dir "$RUNNER_TEMP/cargo"
+                        mkdir cargo rust
+                        cp "$RUNNER_TEMP"/cargo/package/*.crate cargo
+                        tar -xzf cargo/*.crate --strip-components=1 -C rust
             - name: Upload installation artifacts
               uses: actions/upload-artifact@v7.0.2
               timeout-minutes: *net
               with:
                   name: install-${{ needs.plan.outputs.version }}
                   path: |
+                      cargo
                       engines
                       npm
                       nuget
+                      rust
                       typescript
                       wheels
                   compression-level: 0
@@ -222,4 +230,4 @@ jobs:
               timeout-minutes: *net
               env:
                   GH_TOKEN: ${{ github.token }}
-              run: gh release create "$GITHUB_REF_NAME" engines/* npm/*.tgz nuget/*.nupkg wheels/*/*.whl --verify-tag --generate-notes --prerelease="${{ needs.plan.outputs.tag == 'next' }}"
+              run: gh release create "$GITHUB_REF_NAME" cargo/*.crate engines/* npm/*.tgz nuget/*.nupkg wheels/*/*.whl --verify-tag --generate-notes --prerelease="${{ needs.plan.outputs.tag == 'next' }}"

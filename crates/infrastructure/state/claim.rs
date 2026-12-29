@@ -2,7 +2,6 @@ use core::ops::Bound::{Included, Unbounded};
 use core::{any::Any, fmt::Display, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
-use bytes::Bytes;
 use futures::future::BoxFuture;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -11,8 +10,8 @@ use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
 use crate::encryption::{Readers, Seal};
+use crate::journal::{Entry, Writer};
 use crate::records::{Address, Change, Draft, Fingerprint, Snapshot, Value};
-use crate::store::write_confirmed;
 use crate::{environment::Environment, errors::StateFailure};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -89,17 +88,9 @@ impl ClaimGuard {
 // --- [WRITES]
 
 #[derive(Debug)]
-struct Journal<A, V> {
-    next_sequence: u64,
+struct Changes<A, V> {
     written: Vec<Change<A, V>>,
-    pending: Option<PendingWrite<A, V>>,
-}
-
-#[derive(Debug)]
-struct PendingWrite<A, V> {
-    entry: Bytes,
-    changes: Vec<Change<A, V>>,
-    state: Snapshot<A, V>,
+    writer: Writer<(Vec<Change<A, V>>, Snapshot<A, V>)>,
 }
 
 // --- [CLAIMS]
@@ -110,18 +101,18 @@ pub struct Claim<A, V> {
     pub(crate) environment: Environment,
     id: Uuid,
     scope: Scope,
-    seal: Seal,
+    pub(crate) seal: Seal,
     found: Snapshot<A, V>,
     state: watch::Sender<Snapshot<A, V>>,
-    journal: Mutex<Journal<A, V>>,
+    changes: Mutex<Changes<A, V>>,
     guard: ClaimGuard,
 }
 
 impl<A: Address, V: Value> Claim<A, V> {
     pub(crate) fn new(environment: Environment, id: Uuid, scope: Scope, (found, seal): (Snapshot<A, V>, Seal), guard: ClaimGuard) -> Self {
         let state = watch::Sender::new(found.within(&scope));
-        let journal = Mutex::new(Journal { next_sequence: 1, written: Vec::new(), pending: None });
-        Self { environment, id, scope, seal, found, state, journal, guard }
+        let changes = Mutex::new(Changes { written: Vec::new(), writer: Writer::new(environment.journal(id), 1) });
+        Self { environment, id, scope, seal, found, state, changes, guard }
     }
 
     #[must_use]
@@ -137,23 +128,24 @@ impl<A: Address, V: Value> Claim<A, V> {
 
     pub async fn update<T, E>(&self, change: impl FnOnce(&mut Draft<'_, A, V>) -> Result<T, E>) -> Result<T, E>
     where E: From<StateFailure> {
-        let mut journal = self.journal.lock().await;
+        let mut written = self.changes.lock().await;
         self.require_open()?;
-        self.environment.require_live(self.guard.renewed.as_ref())?;
-        self.append(&mut journal).await?;
+        self.settle(&mut written).await?;
         let mut draft = Draft { state: self.state(), changes: Vec::new(), scope: &self.scope };
         let output = change(&mut draft)?;
         let Draft { state, changes, .. } = draft;
         if !changes.is_empty() {
-            let key = self.environment.log_entry(self.id, journal.next_sequence);
-            let entry = self.seal.seal(&key, serde_json::to_vec(&changes).map_err(StateFailure::from)?)?;
-            journal.pending = Some(PendingWrite { entry, changes, state });
-            self.append(&mut journal).await?;
+            let position = written.writer.position();
+            let contents = self.seal.seal(&self.environment.journal(self.id).entry(position), serde_json::to_vec(&changes).map_err(StateFailure::from)?)?;
+            written.writer.stage(Entry { contents, after: position + 1, outcome: (changes, state) });
+            self.settle(&mut written).await?;
         }
-        drop(journal);
+        drop(written);
         self.require_current().await?;
         Ok(output)
     }
+
+    pub(crate) fn require_whole(&self) -> Result<(), StateFailure> { self.scope.writes(&"").ok_or_else(|| StateFailure::conflict(&self.environment, "requires a claim on the entire environment")) }
 
     fn require_open(&self) -> Result<(), StateFailure> { (!*self.guard.released.borrow()).ok_or_else(|| self.environment.ended()) }
 
@@ -188,9 +180,9 @@ impl<A: Address, V: Value> Claim<A, V> {
     }
 
     pub async fn require_basis(&self, planned: &BTreeMap<A, Fingerprint>, accepted: impl Fn(&A, &V) -> bool) -> Result<(), StateFailure> {
-        let mut journal = self.journal.lock().await;
+        let mut written = self.changes.lock().await;
         self.require_open()?;
-        self.append(&mut journal).await?;
+        self.settle(&mut written).await?;
         self.require_current().await?;
         let state = self.state();
         let is_kept = |address: &A, value: &V| Ok::<_, serde_json::Error>(planned.get(address) == Some(&Fingerprint::of(value)?) || accepted(address, value));
@@ -203,12 +195,12 @@ impl<A: Address, V: Value> Claim<A, V> {
 
     pub(crate) async fn rewrite(&self, change: impl Future<Output = Result<(), StateFailure>>) -> Result<(), StateFailure> {
         let rewriting = async {
-            self.scope.writes(&"").ok_or_else(|| StateFailure::conflict(&self.environment, "requires a claim on the entire environment"))?;
+            self.require_whole()?;
             self.require_current().await?;
-            let mut journal = self.journal.lock().await;
+            let mut written = self.changes.lock().await;
             self.require_open()?;
-            self.append(&mut journal).await?;
-            drop(journal);
+            self.settle(&mut written).await?;
+            drop(written);
             change.await
         };
         match rewriting.await {
@@ -225,26 +217,23 @@ impl<A: Address, V: Value> Claim<A, V> {
 
     pub(crate) async fn release_with_readers(&self, readers: Option<&Readers>) -> Result<bool, StateFailure> {
         self.guard.released.send_replace(true);
-        let mut journal = self.journal.lock().await;
-        self.environment.require_live(self.guard.renewed.as_ref())?;
-        self.append(&mut journal).await?;
-        let released = Box::pin(self.environment.release_claim(self.id, &journal.written, readers, self.guard.renewed.as_ref())).await?;
+        let mut changes = self.changes.lock().await;
+        self.settle(&mut changes).await?;
+        let released = Box::pin(self.environment.release_claim(self.id, &changes.written, readers, self.guard.renewed.as_ref())).await?;
         self.guard.end();
         Ok(released)
     }
 
-    async fn append(&self, journal: &mut Journal<A, V>) -> Result<(), StateFailure> {
-        let Some(PendingWrite { entry, .. }) = &journal.pending else { return Ok(()) };
+    async fn settle(&self, changes: &mut Changes<A, V>) -> Result<(), StateFailure> {
         self.environment.require_live(self.guard.renewed.as_ref())?;
-        let stored = write_confirmed(&*self.environment.store, &self.environment.log_entry(self.id, journal.next_sequence), None, entry).await?;
-        stored.ok_or_else(|| {
-            self.guard.end();
-            self.environment.ended()
+        let applied = changes.writer.settle().await.inspect_err(|failure| {
+            if matches!(failure, StateFailure::Ended { .. }) {
+                self.guard.end();
+            }
         })?;
-        if let Some(PendingWrite { changes, state, .. }) = journal.pending.take() {
+        if let Some((applied, state)) = applied {
             self.state.send_replace(state);
-            journal.written.extend(changes);
-            journal.next_sequence += 1;
+            changes.written.extend(applied);
         }
         Ok(())
     }

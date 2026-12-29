@@ -1,7 +1,7 @@
+use core::fmt::Display;
 use std::collections::BTreeSet;
 
 use itertools::Itertools;
-use jiff::Timestamp;
 use opentelemetry_proto::tonic::metrics::v1::{AggregationTemporality, Metric, Sum, metric};
 use opentelemetry_proto::tonic::trace::v1::status::StatusCode;
 use opentelemetry_proto::tonic::trace::v1::{Span, Status};
@@ -10,9 +10,9 @@ use proptest::{collection::vec, option, prop_assert_eq, property_test, sample::s
 use rstest::rstest;
 use zirbana_telemetry::Batch;
 use zirbana_telemetry::metrics::{Instrument, Point, Series, number, points};
-use zirbana_telemetry::storage::{Query, QueryKind};
+use zirbana_telemetry::storage::{BatchFilter, ErrorFilter, Request, ServiceFilter, TraceFilter};
 
-use crate::fixtures::{Failure, INSTRUMENTS, SECOND, at, attributes, line, logs, request, temporary_store, traces};
+use crate::fixtures::{Failure, INSTRUMENTS, SECOND, at, attributes, everything, line, logs, request, temporary_store, traces};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -66,14 +66,15 @@ fn every_known_state_is_sent_beside_the_one_held(#[case] held: &str, #[case] exp
 // --- [DISPLAY]
 
 #[rstest]
-#[case::log_of_two_lines(QueryKind::Batches, refused(), r#"    1970-01-01T00:00:01Z · shop · ERROR · "first\nsecond" release="r7""#)]
-#[case::failed_span(QueryKind::Errors, late(), r#"  1970-01-01T00:00:01.04Z · failed · GET /cart · "late" · shop · trace 00000000000000000000000000000001"#)]
-#[case::route(QueryKind::Services, late(), "  shop http GET /cart · 1 of 1 requests failed · p50 40ms, p95 40ms, p99 40ms")]
+#[case::log_of_two_lines(everything(BatchFilter::default()), refused(), r#"    1970-01-01T00:00:01Z · shop · ERROR · "first\nsecond" release="r7""#)]
+#[case::failed_span(everything(ErrorFilter::default()), late(), r#"  1970-01-01T00:00:01.04Z · failed · GET /cart · "late" · shop · trace 00000000000000000000000000000001"#)]
+#[case::route(everything(ServiceFilter::default()), late(), "  shop http GET /cart · 1 of 1 requests failed · p50 40ms, p95 40ms, p99 40ms")]
+#[case::span_of_a_trace(everything(TraceFilter::default()), late(), r#"    GET /cart · 40ms · failed · "late" · shop"#)]
 #[tokio::test]
-async fn a_printed_record_states_what_it_holds_on_one_line(#[case] kind: QueryKind, #[case] batch: Batch, #[case] expected: &str) -> Result<(), Failure> {
+async fn a_printed_record_states_what_it_holds_on_one_line(#[case] query: impl Request<Response: Display>, #[case] batch: Batch, #[case] expected: &str) -> Result<(), Failure> {
     let (_folder, store) = temporary_store()?;
     store.record(&batch, at(2), None, &[]).await?;
-    let text = store.search(kind, &Query { since: Some(Timestamp::UNIX_EPOCH), ..Query::default() }, at(2)).await?.to_string();
+    let text = store.read(&query, at(2)).await?.to_string();
     assert!(text.lines().any(|held| held == expected), "{text}");
     Ok(())
 }

@@ -9,45 +9,43 @@ use aws_sdk_s3::primitives::DateTime;
 use aws_types::SdkConfig;
 use futures::{FutureExt, Stream};
 use http::StatusCode;
+use url::Url;
 use zirbana_accounts::aws_sdk::{self, AccessKey};
 use zirbana_accounts::{Location, Provider, ProviderError, Refusal, http::pages, present};
 
-// --- [VALUES] --------------------------------------------------------------------------
-
-const AUTOMATIC: &str = "auto";
+use crate::buckets::{Capabilities, Enforcement, cloudflare};
+use crate::endpoint::{AUTOMATIC, AddressingStyle, ChecksumMode, Endpoint};
+use crate::objects::ObjectProperty;
 
 // --- [TYPES] ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AddressingStyle {
-    Path,
-    VirtualHosted,
-}
 
 #[derive(Debug, Clone)]
 pub struct ObjectStorage {
     pub(crate) s3: Client,
     pub(crate) provider: Provider,
+    pub(crate) capabilities: Capabilities,
     pub(crate) location: Location,
-    #[cfg(feature = "transfers")]
-    pub(crate) store: crate::BucketStore,
+    pub(crate) account: Option<String>,
     #[cfg(feature = "transfers")]
     pub(crate) transfers: Arc<tokio::sync::OnceCell<aws_s3_transfer::Client>>,
 }
 
 impl From<Client> for ObjectStorage {
-    fn from(s3: Client) -> Self { Self::new(s3, Provider::S3Compatible) }
+    fn from(s3: Client) -> Self { Self::new(s3, Provider::S3Compatible, Capabilities { .. }) }
 }
 
 impl ObjectStorage {
-    fn new(s3: Client, provider: Provider) -> Self {
+    const AWS: Capabilities = Capabilities { conditional_writes: Enforcement::Supported, conditional_deletes: Enforcement::Supported, .. };
+    const SPACES: Capabilities = Capabilities { object_lock: false, missing_properties: &[ObjectProperty::EventHold], .. };
+
+    fn new(s3: Client, provider: Provider, capabilities: Capabilities) -> Self {
         let region = s3.config().region().map(AsRef::as_ref).filter(|region| *region != AUTOMATIC).map(str::to_owned);
         Self {
             s3,
             provider,
+            capabilities,
             location: Location { region, zone: None },
-            #[cfg(feature = "transfers")]
-            store: crate::BucketStore::for_provider(provider),
+            account: None,
             #[cfg(feature = "transfers")]
             transfers: Arc::default(),
         }
@@ -56,24 +54,38 @@ impl ObjectStorage {
     #[must_use]
     pub fn aws(config: &SdkConfig, location: Location) -> Self {
         let region = location.region.clone().map(Region::new).or_else(|| config.region().cloned()).unwrap_or(Region::from_static("us-east-1"));
-        let storage = Self::new(Client::from_conf(Builder::from(config).region(region).build()), Provider::Aws);
+        let storage = Self::new(Client::from_conf(Builder::from(config).region(region).build()), Provider::Aws, Self::AWS);
         Self { location, ..storage }
     }
 
     #[must_use]
-    pub fn cloudflare(endpoint: &str, key: AccessKey<'_>) -> Self { Self::from_endpoint(Provider::Cloudflare, endpoint, AUTOMATIC, key, AddressingStyle::Path) }
-
-    #[must_use]
-    pub fn digitalocean(region: &str, key: AccessKey<'_>) -> Self {
-        Self::from_endpoint(Provider::Digitalocean, &format!("https://{region}.digitaloceanspaces.com"), region, key, AddressingStyle::VirtualHosted)
+    pub fn cloudflare(endpoint: &str, key: AccessKey<'_>) -> Self {
+        let account = host(endpoint).and_then(|host| Some(host.strip_suffix(cloudflare::HOST)?.split('.').next()?.to_owned()));
+        let capabilities = Capabilities { object_lock: false, ..cloudflare::Buckets::CAPABILITIES };
+        Self { account, ..Self::from_endpoint(Provider::Cloudflare, capabilities, &Endpoint::cloudflare(endpoint), key) }
     }
 
     #[must_use]
-    pub fn compatible(endpoint: &str, region: &str, key: AccessKey<'_>, addressing: AddressingStyle) -> Self { Self::from_endpoint(Provider::S3Compatible, endpoint, region, key, addressing) }
+    pub fn digitalocean(region: &str, key: AccessKey<'_>) -> Self { Self::from_endpoint(Provider::Digitalocean, Self::SPACES, &Endpoint::digitalocean(region), key) }
 
-    pub(crate) fn from_endpoint(provider: Provider, endpoint: &str, region: &str, key: AccessKey<'_>, addressing: AddressingStyle) -> Self {
-        let config = Builder::from(&compatible_config(endpoint, region, key).build()).force_path_style(addressing == AddressingStyle::Path);
-        Self::new(Client::from_conf(config.build()), provider)
+    #[must_use]
+    pub fn compatible(endpoint: &Endpoint, key: AccessKey<'_>) -> Self { Self::from_endpoint(Provider::S3Compatible, Capabilities { .. }, endpoint, key) }
+
+    #[must_use]
+    pub fn from_url(url: &str, region: &str, key: AccessKey<'_>) -> Self {
+        let endpoint = |supplier: Endpoint| Endpoint { url: url.to_owned(), ..supplier };
+        match host(url) {
+            Some(host) if host.ends_with(cloudflare::HOST) => Self::cloudflare(url, key),
+            Some(host) if host.ends_with(".digitaloceanspaces.com") => Self::from_endpoint(Provider::Digitalocean, Self::SPACES, &endpoint(Endpoint::digitalocean(region)), key),
+            Some(host) if [".amazonaws.com", ".amazonaws.com.cn", ".amazonaws.eu"].iter().any(|domain| host.ends_with(domain)) =>
+                Self::from_endpoint(Provider::Aws, Self::AWS, &endpoint(Endpoint::aws(region)), key),
+            _ => Self::compatible(&Endpoint::compatible(url, region), key),
+        }
+    }
+
+    pub(crate) fn from_endpoint(provider: Provider, capabilities: Capabilities, endpoint: &Endpoint, key: AccessKey<'_>) -> Self {
+        let config = Builder::from(&endpoint.config(key).build()).force_path_style(endpoint.addressing == AddressingStyle::Path);
+        Self::new(Client::from_conf(config.build()), provider, capabilities)
     }
 
     #[must_use]
@@ -84,9 +96,9 @@ impl ObjectStorage {
         Self {
             s3: Client::from_conf(change(self.s3.config().to_builder()).build()),
             provider: self.provider,
+            capabilities: self.capabilities,
             location: self.location.clone(),
-            #[cfg(feature = "transfers")]
-            store: self.store,
+            account: self.account.clone(),
             #[cfg(feature = "transfers")]
             transfers: Arc::default(),
         }
@@ -176,16 +188,24 @@ impl ObjectStorage {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn compatible_config(endpoint: &str, region: &str, key: AccessKey<'_>) -> aws_types::sdk_config::Builder {
-    SdkConfig::builder()
-        .behavior_version(BehaviorVersion::latest())
-        .http_client(aws_sdk::http_client())
-        .endpoint_url(endpoint)
-        .region(Region::new(region.to_owned()))
-        .credentials_provider(SharedCredentialsProvider::new(key.credentials()))
-        .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
-        .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
+impl Endpoint {
+    pub(crate) fn config(&self, key: AccessKey<'_>) -> aws_types::sdk_config::Builder {
+        let (calculation, validation) = match self.checksums {
+            ChecksumMode::WhenSupported => (RequestChecksumCalculation::WhenSupported, ResponseChecksumValidation::WhenSupported),
+            ChecksumMode::WhenRequired => (RequestChecksumCalculation::WhenRequired, ResponseChecksumValidation::WhenRequired),
+        };
+        SdkConfig::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .http_client(aws_sdk::http_client())
+            .endpoint_url(&self.url)
+            .region(Region::new(self.region.clone()))
+            .credentials_provider(SharedCredentialsProvider::new(key.credentials()))
+            .request_checksum_calculation(calculation)
+            .response_checksum_validation(validation)
+    }
 }
+
+fn host(url: &str) -> Option<String> { Url::parse(url).ok()?.host_str().map(str::to_owned) }
 
 pub(crate) fn with_subject<E: ProvideErrorMetadata>(subject: impl fmt::Display, error: SdkError<E>) -> SdkError<ErrorMetadata> {
     error.map_service_error(|error| {

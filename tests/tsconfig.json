@@ -5,6 +5,6 @@
     "checkJs": true,
     "lib": ["esnext"]
   },
-  "include": ["crates/definition", "host/fixtures", "sdks"],
-  "exclude": ["host/fixtures/queries"]
+  "include": ["crates/containers/build/host/fixtures", "crates/definition", "host/fixtures", "sdks"],
+  "exclude": ["crates/definition/configuration/queries"]
 }

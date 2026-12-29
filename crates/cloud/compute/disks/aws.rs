@@ -15,7 +15,7 @@ use zirbana_accounts::aws::{Account, write_error};
 use zirbana_accounts::ec2::{Regional, made, owner_tags};
 use zirbana_accounts::{Kind, Location, Observation, Operation, Owner, ProviderError, Refusal, Replay, Scope, Submission};
 
-use super::{Attachment, Change, Disk, DiskKind, Image, Request, Snapshot, bytes, require_stopped_machine};
+use super::{Attachment, Change, Disk, DiskKind, GuestDevice, Image, Request, Snapshot, bytes, require_stopped_machine};
 use crate::machines::aws::{PROVIDER, TOKEN, performance, zone};
 use crate::{hardware::architecture, machines::Machine};
 
@@ -31,16 +31,20 @@ impl Kind<Account> for Disk {
     async fn observe(account: &Account, native: Regional<types::Volume>) -> Result<Observation<Self>, ProviderError> {
         let held = native.attachments().iter().filter(|held| held.state() != Some(&VolumeAttachmentState::Detached));
         let is_settled = held.clone().all(|held| held.state() == Some(&VolumeAttachmentState::Attached));
+        let volume = native.volume_id().unwrap_or("an EBS attachment");
         let attached = held
             .map(|held| {
-                let machine = held.instance_id().or_else(|| held.associated_resource()).ok_or_else(|| ProviderError::incomplete(PROVIDER, native.volume_id().unwrap_or("an EBS attachment")))?;
-                Ok(Attachment { machine: machine.to_owned(), interface: held.device().map(str::to_owned) })
+                let machine = held.instance_id().or_else(|| held.associated_resource()).ok_or_else(|| ProviderError::incomplete(PROVIDER, volume))?;
+                let slot = held.device().and_then(|device| device.strip_prefix("/dev/sd").or_else(|| device.strip_prefix("/dev/xvd")));
+                let links = slot.into_iter().flat_map(|slot| ["/dev/xvd", "/dev/sd"].map(|prefix| format!("{prefix}{slot}").into())).collect();
+                let device = GuestDevice { links, serials: vec![volume.replace('-', ""), volume.to_owned()] };
+                Ok(Attachment { machine: machine.to_owned(), interface: held.device().map(str::to_owned), device: Some(device) })
             })
             .collect::<Result<_, ProviderError>>()?;
         let count = |value: Option<i32>| value?.try_into().ok().and_then(NonZero::new);
         let kind = native.volume_type().map(|kind| DiskKind { name: kind.as_str().to_owned(), iops: count(native.iops()), throughput: count(native.throughput()) });
         let ready = is_settled && matches!(native.state(), Some(VolumeState::Available | VolumeState::InUse));
-        let observed = native.observation(ready, Self { bytes: bytes(native.size()), kind, attached })?;
+        let observed = native.observation(ready, Self { bytes: bytes(native.size()), kind, attached, .. })?;
         Ok(Observation {
             location: Location { zone: account.zone([native.availability_zone_id(), native.availability_zone()]), ..observed.location },
             failure: (native.state() == Some(&VolumeState::Error)).then(|| "the EBS volume failed".to_owned()),

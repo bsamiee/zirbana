@@ -1,10 +1,12 @@
-use std::os::unix::fs::FileTypeExt;
+use core::{pin::pin, time::Duration};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use zirbana_filesystem::existing;
+use futures::StreamExt;
+use tokio::time::timeout;
 
-use crate::{client::Docker, errors::DockerError};
+use crate::client::{Docker, pauses};
+use crate::errors::DockerError;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -42,10 +44,33 @@ impl Host {
         }
     }
 
-    pub async fn answer(self) -> Result<Docker, DockerError> {
+    pub async fn ping(self) -> Result<Docker, DockerError> {
         let docker = Docker::connect(self)?;
-        let unanswered = docker.api().ping().await.map_err(DockerError::from).err().filter(|failure| failure.status().is_none());
-        unanswered.map_or(Ok(docker), Err)
+        docker.ping().await.map(|()| docker)
+    }
+
+    pub async fn wait(self, limit: Duration) -> Result<Docker, DockerError> {
+        let docker = Docker::connect(self)?;
+        let mut last = None;
+        let answering = async {
+            let mut pauses = pin!(pauses(Duration::from_secs(1)));
+            loop {
+                match docker.ping().await {
+                    Err(failure) if failure.is_disconnected() => last = Some(failure),
+                    answered => break answered,
+                }
+                pauses.next().await;
+            }
+        };
+        let answered = timeout(limit, answering).await;
+        answered.unwrap_or_else(|source| Err(last.unwrap_or_else(|| DockerError::TimedOut { subject: "ping".to_owned(), source }))).map(|()| docker)
+    }
+
+    pub async fn answer(self, within: Duration) -> Result<Docker, DockerError> {
+        match within {
+            Duration::ZERO => self.ping().await,
+            limit => self.wait(limit).await,
+        }
     }
 }
 
@@ -69,14 +94,16 @@ pub fn configured() -> Result<Option<PathBuf>, DockerError> {
     }
 }
 
-pub fn desktop(home: &Path) -> Result<Option<PathBuf>, DockerError> { find_socket([home.join(".docker/run/docker.sock"), PathBuf::from(SYSTEM_SOCKET)]) }
-
-pub fn rootless() -> Result<Option<PathBuf>, DockerError> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|path| path.is_absolute());
-    find_socket([runtime.unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", rustix::process::getuid().as_raw()))).join("docker.sock")])
+#[must_use]
+pub fn desktop(home: &Path) -> PathBuf {
+    home.join(cfg_select! {
+        target_os = "macos" => ".docker/run/docker.sock",
+        _ => ".docker/desktop/docker.sock",
+    })
 }
 
-fn find_socket(sockets: impl IntoIterator<Item = PathBuf>) -> Result<Option<PathBuf>, DockerError> {
-    let mut held = sockets.into_iter().map(|path| Ok(existing(fs_err::metadata(&path))?.filter(|file| file.file_type().is_socket()).map(|_| path)));
-    held.find_map(Result::transpose).transpose()
+#[must_use]
+pub fn rootless() -> PathBuf {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|path| path.is_absolute());
+    runtime.unwrap_or_else(|| PathBuf::from(format!("/run/user/{}", rustix::process::getuid().as_raw()))).join("docker.sock")
 }

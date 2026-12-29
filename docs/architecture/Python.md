@@ -1,134 +1,132 @@
 # [PYTHON]
 
-Each [Python SDK][sdk] wheel includes the native engine and the Python modules that call it. Backend definitions import builders from `zirbana`. Apps import their generated readers and open connections with their own drivers.
+Where Python code goes: the distribution, its modules and exports, and the Python that Rust writes, into the SDK and into the apps of other people.
 
-Use [Python](../python/Python.md) for language and runtime behavior and [functional Python](../functional/Python.md) for decisions, results and effects.
+Use [API design](../quality/API.md) for what callers need, [file organization](../quality/FileOrganization.md) for the order inside a file, [Python](../python/Python.md) for the language and [functional Python](../functional/Python.md) for the shape of code.
 
 ## [01]-[DISTRIBUTION]
 
-As a member of the [uv workspace](../../pyproject.toml), the SDK uses the workspace lockfile for development. Declare the Python requirement, runtime dependencies, optional extras, development group and Maturin build settings in the [SDK manifest][manifest].
+One [distribution](../../sdks/python/zirbana/) holds the SDK: hand-written modules, generated modules and the native engine, in a wheel for each platform. Its `pyproject.toml` states the Python requirement, the extras and the build, and the root `pyproject.toml` the workspace and the checks.
 
-- Maturin takes Python sources from `python/zirbana/` and the `zirbana` executable from the [CLI target][cli]
-- Maturin reads the version from Cargo. Changes to Rust sources can change the wheel even when the Python files stay the same
-- Keep the package's `py.typed` marker with the modules so type checkers can use their annotations
-- Install the `postgres` extra for sends, signals and worker transactions. Keep Psycopg imports lazy in [jobs.py][jobs]
-- Development installs include the binary distribution of Psycopg. The SDK itself requires no database driver
+- Require no third-party package. An app that declares a backend, reads its resources or runs the engine installs the SDK alone
+- Put a package some callers need behind an extra and import it with `lazy`, clear of what [loads with a module](../python/Python.md#01-imports)
+- Accept what an app brings by its members (`Protocol`), as a generated connection. A driver whose transactions and codecs we use needs its extra
+- Put what tests need into the `dev` group, such as the binary build of a driver that the extra leaves to the app
+- List each new input of the build in `tool.uv.cache-keys`, Rust sources included. uv builds the engine again when one of them changes
+- Take the version from Cargo
 
-When adding build inputs, include them in the manifest's `tool.uv.cache-keys`. An editable install exposes Python edits directly. An edit to the engine needs a new executable.
+## [02]-[MODULES]
 
-See the [distribution guide](../ARCHITECTURE.md#041-distributions) for wheel targets and the [build design](../design/builds.md) for the contents of an app image.
+Decide who imports the code, and put it where that reader looks.
 
-## [02]-[IMPORTS]
+| [INDEX] | [CODE]                                | [PLACE]                                                        |
+| :-----: | :------------------------------------ | :------------------------------------------------------------- |
+|  [01]   | What a definition writes              | `zirbana` or `zirbana.<supplier>`, by the tag in the schema    |
+|  [02]   | Operation a program or test calls     | Public module of its capability (`zirbana.<capability>`)       |
+|  [03]   | Step that sibling modules share       | `_<concept>.py` with `__all__ = ()`                            |
+|  [04]   | Program the engine starts by its name | Module with a `__main__` block whose operation can be imported |
 
-Give each operation one public module. Clients import the names they use from its installed path.
+- Python runs `zirbana/__init__.py` before every other module of the package. Keep it to builders and `lazy` names
+- Names defined in a private module reach callers through one public module, by `lazy from` and `__all__`. No second module exports them
+- Import by full path (`from zirbana.<module> import <Name>`), siblings included. On a clash, import the module and read the name through it
+- Module bodies declare. Processes, connections and environment variables wait for a call
+- List in `__all__` each operation, and each type of its signature that a caller constructs, matches, implements or annotates with
+- One underscore covers what is beneath it, so names in a private module take no second one
+- Objects that builders return show the author's own choices. Their storage keeps `_names`, so completion in an editor offers what the author may use
+- When more than one module needs such a name from outside its class, the class lacks a method
 
-| [INDEX] | [MODULE]             | [CALLER]                                                   |
-| :-----: | :------------------- | :--------------------------------------------------------- |
-|  [01]   | `zirbana`            | Definition using `app`, `backend` and other builders       |
-|  [02]   | `zirbana.aws`        | Definition selecting AWS resources with `ec2` or `s3`      |
-|  [03]   | `zirbana.evaluation` | Engine loading a definition, fixture serializing a request |
-|  [04]   | `zirbana.operations` | Program selecting an operation and naming its types        |
-|  [05]   | `zirbana.engine`     | Program running commands or invoking typed operations      |
-|  [06]   | `zirbana.jobs`       | App sending messages or running a handler                  |
-|  [07]   | `zirbana.testing`    | Caller leasing a PostgreSQL database                       |
+## [03]-[GENERATED_PYTHON]
 
-Python runs the generated [package initializer][builders] before importing a submodule. The initializer defines builders and exports the record types their arguments use. Keep engine discovery, database access and worker startup out of the initializer.
+Rust types own every shape that crosses into Python. `cargo xtask generate` writes the generated modules of the SDK, and `zirbana generate` the module of an app.
 
-Provider modules such as [aws.py][aws] define builders for one supplier. The schema tag determines the qualified name of each builder, such as `aws.ec2`.
+| [INDEX] | [OUTPUT]                                   | [SOURCE]                                   | [WRITER]                                      |
+| :-----: | :----------------------------------------- | :----------------------------------------- | :-------------------------------------------- |
+|  [01]   | Builders of a definition and their records | Document schema with its annotations       | [Bindings](../../crates/definition/bindings/) |
+|  [02]   | Inputs, results and progress of operations | Rust types under each operation's name     | [Bindings](../../crates/definition/bindings/) |
+|  [03]   | Connection types and their decoder         | Interfaces of the [project model][project] | [Configuration][configuration]                |
+|  [04]   | Resources, messages and queries of an app  | Its definition and SQL files               | [Configuration][configuration]                |
+|  [05]   | Identity of the worker protocol            | [Messages of the worker][worker]           | `cargo xtask generate`                        |
 
-- Use absolute imports within the distribution. On a name collision, qualify the name with its module
-- Keep internal modules private by [name](../quality/Naming.md). Use the public import path for record types exported from `_records.py`
-- List [public names](../quality/FileOrganization.md) in `__all__`. Python still allows explicit imports of unlisted names
-- Keep errors with the operation that raises them. Publish the fields callers need for [recovery](../quality/API.md#02-outcomes)
+Name the source and the command in the first line of each output. Writers recognize by it a file they may replace or delete.
 
-## [03]-[SDK_GENERATION]
+### [03.1]-[WRITERS]
 
-Rust contracts supply the fields and operations that the [SDK generator][generator] writes to Python modules. Change a field or operation in its Rust definition. For a Python naming or representation error that affects a whole class of inputs, correct the rule in the renderer.
+Writers know names, types and values. Behavior belongs in Python that people edit, run and check.
 
-### [03.1]-[DEFINITIONS]
+- Keep shared behavior in a template that is a whole module. It runs, `ty` checks it, and tests import it as it stands
+- Copy a template as a file of its own beside the generated one. Cutting it up by blank lines or import text ties the writer to its layout
+- Emit one call per operation, with everything that varies as arguments (`_read(<form>, values, "<PREFIX>")`)
+- Lower a schema once into named declarations, and let each language render those. Names, order and conflicts are then the same in every language
+- Build Python from tokens, with imports registered where a name is used. Text joined by hand forgets the import or keeps one without a use
+- Write a JSON object or array as one `loads(r"""...""")`. The last quote of a lone text would close the literal
+- JSON is no Python literal, as `true`, `null` and `"\ud83d\ude00"` mean something else there
+- Order declarations so that each stands after what it needs. Sort what has no order of its own, so a second run writes the same bytes
+- Return all refusals of a run together, each with the app, resource and field it is about
 
-Start with the [project model][project] for the document structure. [Builder annotations][annotations] specify a declaration's positional parameters, references and addressable children. The [Python renderer][python] uses both sources to generate the initializer, provider modules and record definitions.
+### [03.2]-[NAMES]
 
-- Builders map Python parameters to document keys. For example, `aws.rds` writes `security_groups` as `securityGroups`
-- Nested `TypedDict` records keep their wire keys. Use `securityGroups` directly in `aws.Launch`
-- [Sequence arguments][lists] require indexing and membership tests for arbitrary objects. This lets a type checker reject a lone string
-- [Declaration construction][values] keeps the supplied fields, references, children and call site. It omits options whose value is `None`
+Keys come from a definition in any language. Turn a key into an identifier in one function, `python_identifier`, for definitions, readers and queries alike, and decide each clash below before you write a file.
 
-After [selecting the definition][definition], the engine starts `python3 -m zirbana.evaluation`. The [evaluator][evaluation] runs the chosen file as a module and reads `project`. Keep its output files separate from any text the definition prints.
+| [INDEX] | [KEY]                                         | [IN_PYTHON]                             | [OUTPUT]                                 |
+| :-----: | :-------------------------------------------- | :-------------------------------------- | :--------------------------------------- |
+|  [01]   | Keyword (`class`, `import`)                   | Syntax error                            | `class_` for a name                      |
+|  [02]   | Digit first (`2fa`)                           | Syntax error                            | `_2fa`                                   |
+|  [03]   | Key of a record (`order-id`, `None`, `__v`)   | No identifier, or renamed by the class  | `TypedDict("Record", {"order-id": str})` |
+|  [04]   | Builtin or type (`str`, `list`, `date`)       | Later annotations then mean the field   | Type under a name no key can have        |
+|  [05]   | Decorator (`staticmethod`)                    | Later methods use the method            | Decorator under such a name              |
+|  [06]   | Keys that differ in case or `_` (`x1`, `x_1`) | One name, and the later definition wins | Refusal that names both keys             |
+|  [07]   | Name of the module's own (`resources`)        | Definition replaced                     | `get_` before it, or a number after it   |
+|  [08]   | File `app_resources.py` in the app            | Package beside it hides the file        | Refusal                                  |
 
-- `document.json` holds the serialized backend. An owned declaration expands in place and a reference names its target
-- `positions.json` relates document paths to files and lines. The evaluator combines the caller's instruction position with the syntax of the call
-- When a computed value lacks a source position, use the nearest enclosing position for diagnostics
+`mypy` and Pyright refuse a type that a field hides, also in a `TypedDict`. Keys become snake case, so an import such as `Date` for `date` cannot meet one. Soft keywords (`match`, `lazy`) and `self` need no change. Wire keys keep their spelling in records, as a `TypedDict` is the document itself. Parameters and functions take Python's.
 
-Wrapping a builder can make diagnostics point to the wrapper instead of the definition. Preserve the author's call site when changing how builders record positions. [Definition evaluation](../design/definition.md#01-evaluation) explains what the engine decodes and compiles.
+### [03.3]-[TEXT]
 
-### [03.2]-[OPERATIONS]
+- Escape `\` and `"` in a docstring. An author's `\d` is an invalid escape, which some projects turn into an error
+- Escape `\`, `\r` and `"""` in SQL. Python reads `\r\n` in source as `\n`, and the server would get another statement than it described
+- Write other characters as they are, in UTF-8. Escapes that JSON uses for them are different text in Python
 
-Each entry in the [operation registry][requests] specifies a request name, argument type and result type. The [renderer][operations] uses the input and output schemas to generate [operations.py][models]. Given an `Operation[Input, Output]`, [`Engine.invoke`][engine] accepts an `Input` and returns an `OperationResult[Output]` when awaited. Keep progress events and failures in the same generated contract.
+## [04]-[APP_MODULES]
 
-Worker messages follow a separate [protocol][protocol]. The generator writes its identifier to `_protocol.py`. Update the Rust protocol and the Python exchange together when message shapes change. Definition compatibility and worker compatibility have separate rules.
+Generated modules stand among files their team wrote, under tools the team chose. Without the SDK, plain readers import the standard library alone. [Functional Python](../functional/Python.md) lists the interpreters they run on and the syntax those accept.
 
-## [04]-[APP_READERS]
+- Put the module into the package that the app installs, under the app's import path. If a build lists its packages, refuse and name the entry
+- Import between generated files relatively. Their absolute name depends on the app, and moves with it
+- Import the SDK's connection types in an app that depends on the SDK, and write a copy for any other app
+- Checkers refuse a copied `Queue` where a library takes the one of `zirbana.connections`, even with equal fields
+- Count only a dependency that every installation has, so none in a group, an extra or behind a marker
+- Each call reads the variables of that moment, or the mapping it is given
+- One function per resource reads that resource, and one reads all of them. Both go through the same decoder and report all faults of a call together
+- Name the variable in a fault, with what was expected and found. Leave out the value of a secret
+- Import a driver or the SDK only in the module whose functions need it. Keep types apart from connections, for libraries that need them alone
 
-[App generation](../design/definition.md#06-app_access) writes `app_resources/__init__.py` for one app. [Discovery][location] uses the app's packaging settings and source layout. A package named `shop` can use `from shop.app_resources import get_db`. A script beside `app_resources` can use `from app_resources import get_db`. An installed app that lists packages explicitly in `tool.setuptools.packages` must include the generated subpackage.
+### [04.1]-[SECRETS]
 
-For each app, the [reader generator][readers] combines its variables with the [Python decoder][decoder]. It uses a fixture app to generate the SDK's [database.py][database] the same way. Changes to connection decoding belong in the shared decoder.
+Credentials are a subclass of `str`, as drivers and `urllib` want text. `__repr__` hides the value, and Python prints much through it and some things past it:
 
-- Readers take a mapping by position or read the environment at the call
-- `get_db()` reads one resource. `resources()` reads the whole app. Each call reports its missing and malformed values together in a `LookupError`
-- [Named queries][queries] return SQL and parameters for a Psycopg `RawCursor`. The app chooses the connection and transaction
-- Fixture descriptors give `fixture` both a request and the reader that converts the lease's values to the app's connection type
+| [INDEX] | [SHOWS_HIDDEN]                                   | [SHOWS_THE_VALUE]                                       |
+| :-----: | :----------------------------------------------- | :------------------------------------------------------ |
+|  [01]   | `repr(secret)`, `f"{secret!r}"`, `"%r" % secret` | `print(secret)`, `f"{secret}"`, `"%s" % secret`         |
+|  [02]   | Printed dataclass, dictionary, list or `pprint`  | `json.dumps(secret)`                                    |
+|  [03]   | `ValueError("...", secret)`, `KeyError(secret)`  | `ValueError(secret)` as text                            |
+|  [04]   | `copy`, `asdict`, `pickle`, which keep the class | `strip()`, `+`, a slice and `quote`, which return `str` |
 
-### [04.1]-[MESSAGES]
+- Give the field the secret type, so each record, error and log that prints the record hides it
+- Hide the whole URL when it has a password, and offer host, user and database as public fields beside it
+- Keep secrets out of exceptions. One whose only argument is a secret prints it
+- Rewriting a credential makes ordinary text. Wrap the result in the secret type again
 
-Queue and stream readers use only the standard library. For a server app, the generator writes a generic dataclass for each connection role. The [message schema][messages] supplies the payload type, which defaults to `object` when the declaration omits it. A [static site](../design/definition.md#061-static_files) gets only the public fields.
+### [04.2]-[CHECKERS]
 
-Apps import [`zirbana.jobs`][jobs] to send or handle messages. Its protocols accept generated records by structure. Pass a sender to `send`, a receiver to `work` or a private queue to either operation. Streams support `send` and `subscribe`.
+Teams run their linter and type checker over the module, and cannot correct what it reports.
 
-For example, when `inbox` receives the named queue `receipts`, both `get_inbox()` and `resources().inbox` return a [`QueueReceiver[ReceiptsMessage]`](../python/Python.md#034-annotations). The app can read connection fields such as `tls` and pass the same record to `work` with a handler taking `Job[ReceiptsMessage]`. Stored messages can still differ from the current schema.
+- State `# flake8: noqa` and `# fmt: off` below the docstring. Ruff honors them too, and reports only the first one itself under `blanket-noqa`
+- Nothing silences all type checkers at once, so the output has to pass `mypy --strict`, Pyright and `ty`
+- State every type argument, mark overrides, and give constants of a class `ClassVar` with a `Literal`
+- Keep `Any` inside the decoder. Its result leaves through the type parameter of one function
+- Use each type parameter in a member. Without one it is [covariant](../python/Python.md#032-relations), and `send(queue, payload)` takes any payload
+- Write the docstrings of the definition's author on the fields, where an editor shows them
 
-## [05]-[PROCESS_OWNERS]
-
-[`Engine`][engine] resolves the executable from the installed distribution unless the caller supplies one. It passes the working directory and environment to each child and puts the current Python executable's directory first on the child's search path.
-
-| [INDEX] | [ENTRY]                | [OWNER]                                                 |
-| :-----: | :--------------------- | :------------------------------------------------------ |
-|  [01]   | `start`, `start_async` | Caller takes the child and its streams                  |
-|  [02]   | `run`                  | SDK collects bytes and status for a single command      |
-|  [03]   | `invoke`               | SDK sends one request and reads a result and progress   |
-|  [04]   | [`fixture`][fixture]   | Context manager leases and releases one database        |
-|  [05]   | `work`, `subscribe`    | Worker owns the engine process and active handler tasks |
-
-[`fixture`][fixture] runs synchronously. It can reuse a session after release. An exception that escapes the scope ends the session. Keep driver connections inside the lease. [Fixture lifetime](../design/development.md#05-fixtures) describes what the engine shares and reclaims.
-
-[`work` and `subscribe`][jobs] dispatch deliveries to Python handlers. The Rust worker manages leases, attempts and recorded steps. Keep [shutdown handling][termination] at the process boundary and [replay decisions](../design/jobs-and-streams.md#05-workflows) with the workflow.
-
-For an `ask` request, the SDK sends `decoded` only after it decodes the final result. Opening a step leaves the operation pending. If decoding fails while the attempt is active, the SDK sends `failed`. Both messages include the delivery ID and the original request number.
-
-[sdk]: ../../sdks/python/zirbana/README.md
-[manifest]: ../../sdks/python/zirbana/pyproject.toml
-[cli]: ../../cli/Cargo.toml
-[builders]: ../../sdks/python/zirbana/python/zirbana/__init__.py
-[aws]: ../../sdks/python/zirbana/python/zirbana/aws.py
-[lists]: ../../sdks/python/zirbana/python/zirbana/_lists.py
-[values]: ../../sdks/python/zirbana/python/zirbana/_values.py
-[evaluation]: ../../sdks/python/zirbana/python/zirbana/evaluation.py
-[models]: ../../sdks/python/zirbana/python/zirbana/operations.py
-[engine]: ../../sdks/python/zirbana/python/zirbana/engine.py
-[database]: ../../sdks/python/zirbana/python/zirbana/database.py
-[fixture]: ../../sdks/python/zirbana/python/zirbana/testing.py
-[jobs]: ../../sdks/python/zirbana/python/zirbana/jobs.py
-[termination]: ../../sdks/python/zirbana/python/zirbana/_termination.py
-[generator]: ../../xtask/sdks.rs
-[project]: ../../crates/definition/project/README.md
-[annotations]: ../../crates/definition/bindings/README.md#02-annotations
-[python]: ../../crates/definition/bindings/python.rs
-[definition]: ../../crates/infrastructure/deployment/definition.rs
-[requests]: ../../crates/infrastructure/deployment/requests.rs
-[operations]: ../../crates/definition/bindings/operations/scripting.rs
-[protocol]: ../../crates/messaging/jobs/bindings.rs
-[location]: ../../crates/definition/configuration/discovery/python.rs
-[readers]: ../../crates/definition/configuration/python.rs
-[decoder]: ../../crates/definition/configuration/python/reading.py
-[messages]: ../../crates/definition/configuration/README.md#04-messages
-[queries]: ../../crates/definition/configuration/python/queries.rs
+[configuration]: ../../crates/definition/configuration/
+[project]: ../../crates/definition/project/
+[worker]: ../../crates/messaging/jobs/

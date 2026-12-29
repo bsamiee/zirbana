@@ -13,14 +13,15 @@ use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_accounts::cloudflare::{Account, Client};
 use zirbana_accounts::{Discovery, Location, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier, http::pages, present};
 
-use super::{Bucket, BucketChange, CONCURRENT_READS, ObjectLock, RetentionState, access::Access, apply_in_order, replace_managed};
+use super::{Bucket, BucketChange, CONCURRENT_READS, Capabilities, Enforcement, ObjectLock, RetentionState, Versioning, access::Access, apply_in_order, replace_managed};
+use crate::objects::ObjectProperty;
 use crate::s3::ObjectStorage;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const PROVIDER: Provider = Provider::Cloudflare;
 
-const HOST: &str = ".r2.cloudflarestorage.com";
+pub(crate) const HOST: &str = ".r2.cloudflarestorage.com";
 
 const RULE: &str = "retention";
 
@@ -53,6 +54,14 @@ pub struct Buckets {
 }
 
 impl Buckets {
+    pub const CAPABILITIES: Capabilities = Capabilities {
+        versioning: Versioning::Never,
+        conditional_writes: Enforcement::Supported,
+        conditional_deletes: Enforcement::Unsupported,
+        missing_properties: &[ObjectProperty::Tags, ObjectProperty::WebsiteRedirect, ObjectProperty::EventHold],
+        ..
+    };
+
     pub async fn open(account: Account, jurisdiction: Jurisdiction, key: AccessKey<'_>) -> Result<Self, ProviderError> {
         let id = account.id().await?;
         let host = match jurisdiction {
@@ -198,6 +207,8 @@ impl Scope for Buckets {
 
 #[async_trait]
 impl Supplier<Bucket> for Buckets {
+    fn capabilities(&self) -> Capabilities { Self::CAPABILITIES }
+
     fn list(&self) -> Discovery<'_, Bucket> {
         #[derive(Deserialize)]
         struct Page {
@@ -228,7 +239,7 @@ impl Supplier<Bucket> for Buckets {
         }
     }
 
-    async fn recover(&self, (name, _): &<Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
+    async fn find_order(&self, (name, _): &<Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
 
     async fn create(&self, (name, spec): <Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Submission, ProviderError> {
         spec.versioned.is_none().ok_or_else(|| PROVIDER.refuse(name, Refusal::Unsupported("R2 keeps one version of each object")))?;
@@ -239,7 +250,7 @@ impl Supplier<Bucket> for Buckets {
 
     async fn apply(&self, found: &Observation<Bucket>, spec: &<Bucket as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let name = &found.identity.id;
-        apply_in_order(&found.observed.required(name, spec, PROVIDER)?, |change| self.change_bucket(name, change)).await.map(|()| None)
+        apply_in_order(&found.observed.required(name, spec, PROVIDER, Self::CAPABILITIES)?, |change| self.change_bucket(name, change)).await.map(|()| None)
     }
 
     async fn delete(&self, found: &Observation<Bucket>, _: Uuid) -> Result<Option<Operation>, ProviderError> {

@@ -18,6 +18,7 @@ mod assignments;
 mod connections;
 mod names;
 mod network;
+mod reach;
 mod selection;
 mod services;
 mod supervision;
@@ -40,6 +41,8 @@ enum Failure {
     Document(#[from] DocumentError),
     #[error(transparent)]
     Plan(#[from] PlanError),
+    #[error(transparent)]
+    Url(#[from] url::ParseError),
     #[error("app connections refused: {0:?}")]
     Bindings(NEVec<PlanError>),
     #[error("the case holds no {0}")]

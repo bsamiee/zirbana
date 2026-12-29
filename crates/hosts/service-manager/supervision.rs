@@ -52,7 +52,7 @@ impl Manager {
             (self, scope, field),
             (_, Scope::User, Field::User)
                 | (Self::Systemd, _, Field::Logs)
-                | (Self::Launchd, _, Field::Memory | Field::Cpus | Field::After | Field::Attempts | Field::Notify | Field::StopSignal | Field::TimeZone)
+                | (Self::Launchd, _, Field::EnvironmentFile | Field::Memory | Field::Cpus | Field::After | Field::Attempts | Field::Notify | Field::NotifyReload | Field::StopSignal | Field::TimeZone)
                 | (Self::Launchd, Scope::System, Field::OpenFiles)
         )
     }
@@ -63,6 +63,8 @@ impl Manager {
 pub enum Field {
     Text,
     Environment,
+    EnvironmentFile,
+    Files,
     User,
     WorkingDirectory,
     Memory,
@@ -73,6 +75,8 @@ pub enum Field {
     Readiness,
     #[display("readiness")]
     Notify,
+    #[display("reload")]
+    NotifyReload,
     StopSignal,
     Restart,
     Schedule,
@@ -80,7 +84,8 @@ pub enum Field {
     Logs,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(try_from = "u16", into = "u16")]
 pub struct Period {
     minutes: u16,
 }
@@ -100,6 +105,16 @@ impl Period {
 
     #[must_use]
     pub const fn minutes(self) -> u16 { self.minutes }
+}
+
+impl TryFrom<u16> for Period {
+    type Error = &'static str;
+
+    fn try_from(minutes: u16) -> Result<Self, Self::Error> { Self::from_mins(minutes).ok_or("expected minutes that divide a day, or whole hours that divide a week") }
+}
+
+impl From<Period> for u16 {
+    fn from(Period { minutes }: Period) -> Self { minutes }
 }
 
 impl From<Period> for Duration {
@@ -180,6 +195,46 @@ impl Stop {
 impl<Time: TryFrom<Duration, Error: Debug>> Default for Stop<Time> {
     #[expect(clippy::expect_used, reason = "Every type that states a grace period holds ten seconds")]
     fn default() -> Self { Self { signal: None, within: Time::try_from(<Stop>::GRACE).expect("ten seconds") } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "How a program takes up a changed file while it runs."))]
+#[serde(rename_all = "lowercase")]
+pub enum Reload {
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Signal for its main process. Nothing reports when the program has handled it, so a readiness check right after it can still see the old state.")
+    )]
+    Signal(Signal),
+    #[cfg_attr(feature = "schema", schemars(description = "Command that reloads it and fails when it cannot."))]
+    Command(#[cfg_attr(feature = "schema", schemars(with = "Vec<String>", length(min = 1)))] NEVec<String>),
+}
+
+impl Default for Reload {
+    fn default() -> Self { Self::Signal(Signal::Hup) }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "How a daemon takes up a changed file while it runs."))]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceReload {
+    #[cfg_attr(feature = "schema", schemars(description = "Reload protocol of systemd 253 or later: `HUP`, answered by `RELOADING=1` and `READY=1`."))]
+    Notify,
+    #[serde(untagged)]
+    Program(Reload),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(description = "What a program needs when this file alone changes."))]
+#[serde(rename_all = "lowercase")]
+pub enum OnChange {
+    #[cfg_attr(feature = "schema", schemars(description = "Restart it."))]
+    #[default]
+    Restart,
+    #[cfg_attr(feature = "schema", schemars(description = "Reload it and leave it running."))]
+    Reload,
+    #[cfg_attr(feature = "schema", schemars(description = "Leave it running, as it watches the file."))]
+    None,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]

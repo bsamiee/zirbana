@@ -1,63 +1,74 @@
-use core::iter;
+use core::{cell::RefCell, iter};
+use std::collections::BTreeSet;
 
 use itertools::{Either, Itertools};
 use serde_json::{Map, Value, json};
 use zirbana::project::{Document, Version};
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const GRANTED: &str = "studio/production/app:app/database:db@0198c0de-0000-7000-8000-000000000001";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 struct Sampler<'schema, 'path> {
     schema: &'schema Value,
-    references: &'path [&'schema Value],
     together: bool,
+    expanded: &'path RefCell<BTreeSet<&'schema str>>,
+    within: Option<&'path [&'schema str]>,
 }
 
 impl<'schema> Sampler<'schema, '_> {
+    fn limit(&self) -> usize { self.within.map_or(usize::MAX, |_| 1) }
+
     fn samples(&self, node: &'schema Value, name: &str) -> Vec<Value> {
         let examples = |item| self.samples(item, name);
         match node.get("type").and_then(Value::as_str) {
-            _ if let Some((reference, target)) = definition(self.schema, node) => match reference {
-                "Message" => messages(),
-                _ if self.references.iter().any(|&source| core::ptr::eq(source, node)) => Vec::new(),
-                _ => Sampler { schema: self.schema, references: &[self.references, &[node]].concat(), together: self.together }.samples(target, reference),
+            _ if let Some((reference, target)) = definition(self.schema, node) => match self.within {
+                Some(names) if names.contains(&reference) => Vec::new(),
+                None if !self.expanded.borrow_mut().insert(reference) => Sampler { within: Some(&[]), ..*self }.samples(node, name),
+                _ if reference == "Message" => messages().into_iter().take(self.limit()).collect(),
+                within => Sampler { within: within.map(|names| [names, &[reference]].concat()).as_deref(), ..*self }.samples(target, reference),
             },
-            _ if let Some(variants) = forms(node) => variants.iter().flat_map(examples).collect(),
+            _ if let Some(variants) = forms(node) => variants.iter().map(examples).filter(|samples| !samples.is_empty()).take(self.limit()).flatten().collect(),
             _ if let Some(constant) = node.get("const") => vec![constant.clone()],
-            _ if let Some(Value::Array(choices)) = node.get("enum") => choices.clone(),
+            _ if let Some(Value::Array(choices)) = node.get("enum") => choices.iter().take(self.limit()).cloned().collect(),
             Some("object") if let Some(Value::Object(fields)) = node.get("properties") => self.records(node, fields),
             Some("object") => {
                 let pattern = node.get("patternProperties").and_then(|patterns| patterns.as_object()?.values().next());
-                let values = pattern.or_else(|| node.get("additionalProperties").filter(|item| item.is_object())).map_or_default(examples);
-                let grouped = self.together || values.is_empty();
-                let entries = values.into_iter().enumerate().map(|(index, value)| {
+                let Some(item) = pattern.or_else(|| node.get("additionalProperties").filter(|item| item.is_object())) else { return vec![json!({})] };
+                let entries = examples(item).into_iter().enumerate().map(|(index, value)| {
                     let key = match name {
                         "files" | "mounts" => format!("/k{index}"),
                         "registries" => format!("k{index}:5000"),
+                        "fields" => ["url", "host", "port"].iter().cycle().nth(index).map_or_default(ToString::to_string),
                         _ => format!("k{index}"),
                     };
                     (key, value)
                 });
-                if grouped { vec![Value::from_iter(entries)] } else { entries.map(|entry| Value::from_iter([entry])).collect() }
+                let entries = entries.collect_vec();
+                if self.together && !entries.is_empty() { vec![Value::from_iter(entries)] } else { entries.into_iter().map(|entry| Value::from_iter([entry])).collect() }
             }
             Some("array") => node.get("items").into_iter().flat_map(examples).map(|item| Value::Array(vec![item])).collect(),
             Some("integer") => vec![json!(7)],
             Some("number") => vec![json!(0.5)],
             Some("boolean") => vec![json!(true)],
+            Some("null") => vec![Value::Null],
             _ => vec![Value::String(text(node, name))],
         }
     }
 
     fn records(&self, node: &'schema Value, fields: &'schema Map<String, Value>) -> Vec<Value> {
-        let required = node.get("required").and_then(Value::as_array);
-        let columns = fields.iter().map(|(key, field)| (key.as_str(), self.samples(field, key))).collect_vec();
-        let mandatory = columns.iter().filter(|(key, _)| required.is_some_and(|names| names.iter().any(|field| field == *key)));
+        let is_required = |key: &str| node.get("required").and_then(Value::as_array).is_some_and(|names| names.iter().any(|field| field == key));
+        let columns = fields.iter().filter(|(key, _)| self.within.is_none() || is_required(key)).map(|(key, field)| (key.as_str(), self.samples(field, key))).collect_vec();
+        let mandatory = columns.iter().filter(|(key, _)| is_required(key));
         let base = mandatory.map(|(key, samples)| Some(((*key).to_owned(), samples.first()?.clone()))).collect::<Option<Map<_, _>>>();
         base.map_or_else(Vec::new, |base| {
             let variants = if self.together {
                 let rows = columns.iter().map(|(_, samples)| samples.len()).max().unwrap_or_default().max(2);
                 Either::Left((0..rows).map(|index| {
                     let excluded: &[&str] = if index.is_multiple_of(2) { &["existing"] } else { &["adopt", "mark"] };
-                    let selected = columns.iter().filter(|(key, _)| !excluded.contains(key));
+                    let selected = columns.iter().filter(|(key, _)| is_required(key) || !excluded.contains(key));
                     selected.filter_map(|(key, samples)| Some(((*key).to_owned(), samples.iter().cycle().nth(index)?.clone()))).collect::<Value>()
                 }))
             } else {
@@ -67,7 +78,7 @@ impl<'schema> Sampler<'schema, '_> {
                 };
                 Either::Right(columns.iter().flat_map(move |(key, samples)| samples.iter().map(move |sample| record(key, sample))))
             };
-            iter::once(Value::Object(base.clone())).chain(variants).collect()
+            iter::once(Value::Object(base.clone())).chain(variants).take(self.limit()).collect()
         })
     }
 }
@@ -77,7 +88,7 @@ impl<'schema> Sampler<'schema, '_> {
 #[must_use]
 pub fn documents(together: bool) -> Vec<Value> {
     let schema = Document::schema();
-    Sampler { schema: schema.as_value(), references: &[], together }.samples(schema.as_value(), "document")
+    Sampler { schema: schema.as_value(), together, expanded: &RefCell::default(), within: None }.samples(schema.as_value(), "document")
 }
 
 #[must_use]
@@ -97,7 +108,10 @@ fn messages() -> Vec<Value> {
     let state = json!({ "enum": ["open", 7, true] });
     let whole =
         json!({ "type": "object", "properties": { "k0": { "type": "integer" }, "k1": { "type": "array", "items": line }, "k2": state, "k3": { "type": "boolean" } }, "required": ["k0", "k1"] });
-    vec![whole, json!({ "anyOf": [{ "type": "string" }, { "type": "null" }] })]
+    let node = json!({ "type": "object", "properties": { "k0": { "type": "string" }, "k1": { "type": "array", "items": { "$ref": "#/$defs/k0" } } }, "additionalProperties": false });
+    let counts = json!({ "type": "object", "additionalProperties": { "anyOf": [{ "type": "integer" }, { "$ref": "#" }] } });
+    let tree = json!({ "$defs": { "k0": node, "k1": counts }, "anyOf": [{ "$ref": "#/$defs/k0" }, { "$ref": "#/$defs/k1" }] });
+    vec![whole, tree, json!({ "oneOf": [{ "type": "string" }, { "type": "null" }] })]
 }
 
 fn text(node: &Value, name: &str) -> String {
@@ -105,7 +119,9 @@ fn text(node: &Value, name: &str) -> String {
         _ if let Some(kind) = name.strip_prefix("Id_") => return format!("{kind}:{kind}"),
         "schema" | "version" => Version::VERSION,
         "ZoneId" => "zone:example.com",
-        "Address" | "target" | "workload" | "ProcessReference" => "app:app/process:web",
+        "Address" | "Producer" | "target" | "workload" | "ProcessReference" => "app:app/process:web",
+        "RecordedAddress" => GRANTED,
+        "EnvironmentAddress" => "studio/production",
         "Duration" => "1h 30m",
         "Days" => "30d",
         "Interval" => "6h",
@@ -122,7 +138,7 @@ fn text(node: &Value, name: &str) -> String {
         "listen" | "SocketAddr" => "192.0.2.7:4318",
         "DatabaseUrl" => "postgresql://zirbana@state.internal/deployments",
         "native" => "com.example.shop:/callback",
-        "cwd" => "/srv/shop",
+        "MountPath" | "cwd" => "/srv/shop",
         "endpoint" => "https://endpoint.example.com/v1",
         "billingExports" => "shop.billing.gcp_billing_export_v1_0A1B2C",
         "unix" => "/run/incus.socket",

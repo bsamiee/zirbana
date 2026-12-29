@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Buckets, access, lifecycle, retention and transfers on S3 and compatible stores, with users of SeaweedFS and RustFS"
+description = "Run SeaweedFS and RustFS servers, manage buckets, users, transfers and archives on S3 and compatible stores"
 keywords = ["s3", "storage", "buckets", "seaweedfs", "rustfs"]
 categories = ["filesystem", "asynchronous"]
 
@@ -15,38 +15,36 @@ doctest = false
 bench = false
 
 [[test]]
-name = "host"
-path = "../../../tests/crates/storage/object-storage/host/main.rs"
-test = false
-required-features = ["tenants"]
-
-[[test]]
-name = "object_storage"
+name = "object-storage"
 path = "../../../tests/crates/storage/object-storage/main.rs"
-required-features = ["tenants"]
+required-features = ["docker", "tenants", "transfers"]
 
 [features]
-tenants = ["dep:aws-sdk-iam", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api", "uuid/v4"]
-transfers = ["dep:aws-s3-transfer", "dep:fs-err", "dep:schemars", "dep:serde_path_to_error", "dep:sha2", "dep:strum", "dep:tar", "dep:tempfile", "dep:thiserror", "dep:zirbana-filesystem", "tokio/rt", "tokio/sync"]
+default = ["client"]
+client = ["dep:async-trait", "dep:aws-sdk-s3", "dep:aws-types", "dep:futures", "dep:http", "dep:itertools", "dep:nonempty-collections", "dep:reqwest", "dep:schemars", "dep:secrecy", "dep:serde", "dep:serde_json", "dep:strum", "dep:url", "dep:uuid", "dep:validated", "dep:zirbana-accounts"]
+docker = ["tenants", "dep:bollard", "dep:serde_path_to_error", "dep:thiserror", "dep:zirbana-docker", "dep:zirbana-registry", "tokio/time"]
+tenants = ["client", "dep:aws-sdk-iam", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api", "uuid/v4"]
+transfers = ["client", "dep:aws-s3-transfer", "dep:fs-err", "dep:serde_path_to_error", "dep:sha2", "dep:tar", "dep:tempfile", "dep:thiserror", "dep:zirbana-filesystem", "tokio/rt", "tokio/sync"]
 
 [dependencies]
-async-trait.workspace = true
+async-trait = { workspace = true, optional = true }
 aws-s3-transfer = { workspace = true, optional = true }
 aws-sdk-iam = { workspace = true, optional = true }
-aws-sdk-s3 = { workspace = true, features = ["default-https-client"] }
+aws-sdk-s3 = { workspace = true, features = ["default-https-client"], optional = true }
 aws-smithy-http-client = { workspace = true, features = ["rustls-aws-lc"], optional = true }
 aws-smithy-runtime-api = { workspace = true, optional = true }
-aws-types.workspace = true
+aws-types = { workspace = true, optional = true }
+bollard = { workspace = true, optional = true }
 fs-err = { workspace = true, optional = true }
-futures = { workspace = true, features = ["alloc", "async-await"] }
-http.workspace = true
-itertools = { workspace = true, features = ["use_alloc"] }
-nonempty-collections.workspace = true
-reqwest = { workspace = true, features = ["json", "query"] }
+futures = { workspace = true, features = ["alloc", "async-await"], optional = true }
+http = { workspace = true, optional = true }
+itertools = { workspace = true, features = ["use_alloc"], optional = true }
+nonempty-collections = { workspace = true, optional = true }
+reqwest = { workspace = true, features = ["json", "query"], optional = true }
 schemars = { workspace = true, features = ["derive", "std"], optional = true }
-secrecy = { workspace = true, features = ["serde"] }
-serde.workspace = true
-serde_json.workspace = true
+secrecy = { workspace = true, features = ["serde"], optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 serde_path_to_error = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 strum = { workspace = true, optional = true }
@@ -54,18 +52,20 @@ tar = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
-url = { workspace = true, features = ["serde"] }
-uuid = { workspace = true, features = ["serde"] }
-validated.workspace = true
+url = { workspace = true, features = ["serde"], optional = true }
+uuid = { workspace = true, features = ["serde"], optional = true }
+validated = { workspace = true, optional = true }
 
-zirbana-accounts = { workspace = true, features = ["aws-sdk", "cloudflare"] }
+zirbana-accounts = { workspace = true, features = ["aws-sdk", "cloudflare"], optional = true }
+zirbana-docker = { workspace = true, optional = true }
 zirbana-filesystem = { workspace = true, features = ["digests"], optional = true }
+zirbana-registry = { workspace = true, optional = true }
 
 [dev-dependencies]
 aws-smithy-runtime-api.workspace = true
 proptest = { workspace = true, features = ["attr-macro"] }
 rstest.workspace = true
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 uuid = { workspace = true, features = ["v4"] }
 zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true

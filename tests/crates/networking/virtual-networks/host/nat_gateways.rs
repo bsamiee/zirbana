@@ -7,12 +7,12 @@ use ipnet::IpNet;
 use itertools::Itertools;
 use uuid::Uuid;
 use zirbana_accounts_tests::{Moto, Outcome, converges, keeps_the_contract, online};
-use zirbana_docker_tests::cloud;
+use zirbana_docker_tests::Service;
 use zirbana_virtual_networks::resources::{IngressRule, NatGateway, NatGatewayRequest, NextHop, Protocol, TimeoutSeconds};
 use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Observed, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
-use crate::{RECONCILE_TIMEOUT, ec2::account_at};
+use super::{RECONCILE_TIMEOUT, ec2::account_at};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -25,7 +25,7 @@ async fn reserved(client: &Client) -> Outcome<(String, Ipv4Addr)> {
 
 #[test]
 fn a_nat_gateway_keeps_the_contract_and_leaves_with_the_elastic_ip_reserved_for_it_alone() -> Outcome {
-    online(Moto::ec2(cloud()?), async |internet| {
+    online(Moto::ec2(Service::moto()?.url()), async |internet| {
         let account = account_at(&internet.address).await;
         let client = Client::new(account.config());
         let beside_another = async || {
@@ -52,7 +52,7 @@ fn a_nat_gateway_keeps_the_contract_and_leaves_with_the_elastic_ip_reserved_for_
 
 #[test]
 fn private_subnets_reach_out_through_their_uplink_and_take_ipv6_ranges_across_a_cut_at_any_write() -> Outcome {
-    online(Moto::ec2(cloud()?), async |internet| {
+    online(Moto::ec2(Service::moto()?.url()), async |internet| {
         let account = account_at(&internet.address).await;
         let (client, networks) = (Client::new(account.config()), Arc::new(account) as Arc<dyn Networks>);
         let (uplink, private) = ("10.20.0.0/24".parse::<IpNet>()?, "10.20.1.0/24".parse::<IpNet>()?);

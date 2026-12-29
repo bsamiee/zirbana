@@ -9,7 +9,7 @@ use hickory_resolver::proto::rr::{Name, RData, RecordType};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zirbana_accounts::{Discovery, Fixed, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Resource, Standing, Submission, Supplier};
+use zirbana_accounts::{Comparison, Discovery, Fixed, Lookup, Observation, Operation, Provider, ProviderError, Refusal, Resource, Submission, Supplier};
 
 use crate::changes::{Capabilities, Record, RecordChange};
 use crate::delegation::{addresses, delegation, name_servers, resolver};
@@ -37,13 +37,13 @@ pub mod route53;
 
 #[async_trait]
 pub trait ZoneProvider: Supplier<Zone> {
-    fn capabilities(&self) -> Capabilities;
+    fn record_capabilities(&self, _: &Zone) -> Capabilities { Capabilities::default() }
 
     fn serving<'zones>(&'zones self, apex: &'zones Name) -> Discovery<'zones, Zone>;
 
     async fn records(&self, zone: &Observation<Zone>, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError>;
 
-    async fn change(&self, zone: &Observation<Zone>, changes: &[RecordChange], held: &[Observation<Record>], owner: Uuid) -> Result<Vec<Operation>, DnsError>;
+    async fn change(&self, zone: &Observation<Zone>, changes: &[RecordChange], previous: &[Observation<Record>], owner: Uuid) -> Result<Vec<Operation>, DnsError>;
 }
 
 // --- [ZONES]
@@ -63,6 +63,7 @@ pub struct Zone {
     pub provider: Option<Provider>,
     pub account: Option<String>,
     pub status: Option<String>,
+    pub plan: Option<String>,
     pub visibility: Option<Visibility>,
     pub name_servers: BTreeSet<String>,
 }
@@ -73,14 +74,14 @@ impl Resource for Zone {
 
     fn native_account(&self) -> Option<&str> { self.account.as_deref() }
 
-    fn compare(_: &Observation<Self>, _: &Fixed, _: Provider) -> Standing { Standing::Settled }
+    fn compare(_: &Observation<Self>, _: &Fixed, _: Provider, (): ()) -> Comparison { Comparison::default() }
 }
 
 impl Zone {
     pub(crate) fn new(domain: &str, provider: Option<Provider>, name_servers: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
         let without_root = |name: &str| name.trim_end_matches('.').to_ascii_lowercase();
         let name_servers = name_servers.into_iter().map(|name| without_root(name.as_ref())).filter(|name| !name.is_empty()).collect();
-        Self { domain: without_root(domain), provider, account: None, status: None, visibility: Some(Visibility::Public), name_servers }
+        Self { domain: without_root(domain), provider, account: None, status: None, plan: None, visibility: Some(Visibility::Public), name_servers }
     }
 
     #[must_use]
@@ -105,7 +106,7 @@ impl Zone {
         self.name_servers.iter().map(|server| PresentationFormat::ZONE.absolute(server)).collect()
     }
 
-    pub(crate) fn require_public(&self) -> Result<(), DnsError> {
+    pub fn require_public(&self) -> Result<(), DnsError> {
         (self.visibility != Some(Visibility::Private)).ok_or_else(|| DnsError::refused(&self.domain, "public name servers do not serve a private zone"))
     }
 
@@ -149,7 +150,7 @@ impl ZoneClient {
             }
         };
         match found {
-            Some(zone) if zone.observed.serves(domain) => Ok(Self { zone: zone.without_released_mark(), provider: Some(provider) }),
+            Some(zone) if zone.observed.serves(domain) => Ok(Self { zone, provider: Some(provider) }),
             Some(zone) => Err(DnsError::refused(format_args!("zone {} of {}", zone.identity.id, zone.observed.domain), "it does not serve the selected domain")),
             None => Err(supplier.refuse(id.unwrap_or(domain), id.map_or(Refusal::State("the account has no public zone for it"), |_| Refusal::Absent)).into()),
         }
@@ -178,15 +179,21 @@ impl ZoneClient {
         self.zone.identity == zone.identity && (own.provider, &own.account) == (other.provider, &other.account)
     }
 
+    #[must_use]
+    pub fn record_capabilities(&self) -> Capabilities { self.provider.as_ref().map_or_default(|provider| provider.record_capabilities(&self.zone.observed)) }
+
     pub fn check_ttl(&self, ttl: Ttl) -> Result<(), DnsError> {
         let domain = &self.zone.observed.domain;
         ttl.check(domain)?;
-        self.provider.as_ref().map_or(Ok(()), |provider| provider.capabilities().check_ttl(domain, ttl))
+        self.provider.as_ref().map_or(Ok(()), |provider| provider.record_capabilities(&self.zone.observed).check_ttl(domain, ttl))
     }
 
     pub async fn records(&self, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
-        let shares_name = |key: &RecordKey, wanted: &RecordKey| key.name == wanted.name && (key == wanted || [key.kind, wanted.kind].contains(&RecordType::CNAME));
-        let is_relevant = |row: &Observation<Record>| keys.is_none_or(|keys| keys.iter().any(|wanted| shares_name(&row.observed.key, wanted)));
+        let capabilities = self.record_capabilities();
+        let shares_name = |key: &RecordKey, requested: &RecordKey| {
+            key.name == requested.name && (key == requested || [key.kind, requested.kind].contains(&RecordType::CNAME) || capabilities.proxies && key.kind.is_ip_addr() && requested.kind.is_ip_addr())
+        };
+        let is_relevant = |row: &Observation<Record>| keys.is_none_or(|keys| keys.iter().any(|requested| shares_name(&row.observed.key, requested)));
         match keys {
             Some(keys) if keys.is_empty() => Ok(Vec::new()),
             _ => Ok(self.managed()?.records(&self.zone, keys).await?.into_iter().filter(is_relevant).collect()),

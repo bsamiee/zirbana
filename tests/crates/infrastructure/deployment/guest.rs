@@ -1,65 +1,61 @@
 use core::assert_matches;
-use core::num::{NonZero, ParseIntError};
+use core::num::NonZero;
+use core::time::Duration;
 use std::ffi::OsStr;
+use std::io;
 use std::path::Path;
 
 use rstest::rstest;
-use zirbana::local::{Docker, DockerStart};
+use tempfile::TempDir;
+use tokio::net::UnixListener;
+use tokio::time::timeout;
+use zirbana::local::Docker;
 use zirbana::quantities::Size;
-use zirbana_deployment::development::guest::{configuration, largest};
-use zirbana_deployment::host::paths::{Directory, EngineHome, LIMA_INSTANCE, Location};
+use zirbana_deployment::DeploymentError;
+use zirbana_deployment::development::docker::LocalEngine;
+use zirbana_deployment::development::docker::guest::largest;
+use zirbana_deployment::host::paths::{EngineHome, LIMA_INSTANCE, Location};
+use zirbana_lima::configuration::Allocation;
 use zirbana_lima::{Lima, LimaError};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn sized(cpus: u16, gibibytes: u64) -> Docker { Docker { cpus: NonZero::new(cpus), memory: NonZero::new(gibibytes << 30).map(Size), start: None } }
+fn request(cpus: u16, gibibytes: u64) -> Docker { Docker { cpus: NonZero::new(cpus), memory: NonZero::new(gibibytes << 30).map(Size), .. } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [SIZING]
+// --- [SIZES]
 
 #[rstest]
-#[case::one_checkout_gets_what_it_asks(&[sized(1, 2)], sized(1, 2))]
-#[case::each_size_comes_from_whoever_asks_for_most(&[sized(2, 12), sized(8, 3), sized(6, 6)], sized(8, 12))]
-#[case::a_checkout_without_a_size_keeps_the_default_beside_smaller_ones(&[sized(2, 2), sized(0, 0), sized(3, 4)], sized(0, 0))]
-#[case::more_than_the_default_serves_a_checkout_without_a_size(&[sized(2, 12), sized(0, 0)], sized(0, 12))]
-#[case::one_that_starts_at_sign_in_is_enough(&[sized(6, 6), Docker { start: Some(DockerStart::Login), ..sized(6, 6) }], Docker { start: Some(DockerStart::Login), ..sized(6, 6) })]
-fn the_guest_holds_the_most_any_checkout_asks_for_whichever_ran_last(#[case] asked: &[Docker], #[case] want: Docker) {
-    let ran = [largest(asked, 8, 16 << 30), largest(asked.iter().rev(), 8, 16 << 30)];
-    assert_eq!(ran, [want, want], "{asked:?}");
-}
-
-#[rstest]
-#[case::both(2, 4, sized(3, 3))]
-#[case::cpu_only(2, 8, sized(3, 0))]
-#[case::memory_only(8, 4, sized(0, 3))]
-#[case::equal_to_both_defaults(3, 6, sized(0, 0))]
-fn an_explicit_request_overrides_only_the_defaults_it_exceeds(#[case] cpus: u32, #[case] gibibytes: u64, #[case] want: Docker) {
-    assert_eq!(largest(&[sized(0, 0), sized(3, 3)], cpus, gibibytes << 30), want);
-}
-
-#[rstest]
-#[case::both_explicit(2, 6_000_000_000, NonZero::new(3), Some(6_001_000_448))]
-#[case::default_cpu(8, 6_000_000_000, None, Some(6_001_000_448))]
-#[case::default_memory(2, 1 << 30, NonZero::new(3), None)]
-fn shared_sizes_reach_lima_in_whole_mebibytes(#[case] cpus: u32, #[case] requested: u64, #[case] expected: Option<NonZero<u16>>, #[case] bytes: Option<u64>) -> Result<(), ParseIntError> {
-    let cpu = Docker { start: Some(DockerStart::Login), ..sized(3, 0) };
-    let ram = Docker { memory: NonZero::new(requested).map(Size), ..Docker::default() };
-    let shared = largest(&[ram, cpu], cpus, 16 << 30);
-    let template = configuration(&shared).template();
-    let allocated = template.get("memory").and_then(serde_json::Value::as_str).map(str::parse::<u64>).transpose()?;
-    assert_eq!((shared.cpus, allocated, shared.start), (expected, bytes, cpu.start), "{cpus} host CPUs and {requested} requested bytes");
-    Ok(())
+#[case::nobody_asks(&[], (4, 4))]
+#[case::one_checkout_gets_less_than_the_default(&[request(1, 2)], (1, 2))]
+#[case::each_size_comes_from_whoever_asks_for_most(&[request(2, 12), request(8, 3), request(6, 6)], (8, 12))]
+#[case::a_checkout_without_a_size_keeps_the_default_beside_smaller_ones(&[request(2, 2), request(0, 0), request(3, 3)], (4, 4))]
+#[case::more_than_the_default_serves_a_checkout_without_a_size(&[request(2, 12), request(0, 0)], (4, 12))]
+fn the_guest_holds_the_most_any_checkout_asks_for_whichever_ran_last(#[case] requests: &[Docker], #[case] (cpus, gibibytes): (u16, u64)) {
+    let default = Allocation { cpus: const { NonZero::new(4).unwrap() }, memory: const { NonZero::new(4 << 30).unwrap() } };
+    let sizes = [largest(requests, default), largest(requests.iter().rev(), default)].map(|size| (size.cpus.get(), size.memory.get()));
+    assert_eq!(sizes, [(cpus, gibibytes << 30); 2], "{requests:?}");
 }
 
 // --- [SOCKETS]
+
+#[tokio::test(start_paused = true)]
+async fn a_docker_that_accepts_and_never_answers_is_given_up() -> io::Result<()> {
+    let home = TempDir::new_in("/tmp")?;
+    let socket = home.path().join("docker.sock");
+    let _silent = UnixListener::bind(&socket)?;
+    let answered = timeout(Duration::from_mins(1), LocalEngine::at(EngineHome::User(home.path()), socket).connect()).await;
+    assert_matches!(answered, Ok(Err(DeploymentError::Foreign(_))));
+    Ok(())
+}
 
 #[tokio::test]
 async fn a_home_too_deep_for_a_socket_is_refused_where_the_guest_is_read() -> Result<(), LimaError> {
     let read = async |home: &Path| {
         let home = EngineHome::User(home);
-        let lima = Lima::new(home.path(Location::Limactl), home.path(Location::Directory(Directory::Lima)), OsStr::new(""))?;
-        lima.instance(LIMA_INSTANCE).await
+        let lima = Lima::new(home.path(Location::Limactl), home.path(Location::Lima), OsStr::new(""))?;
+        lima.instance(LIMA_INSTANCE, Duration::ZERO).await
     };
     let short = Path::new("/Users").join("é".repeat(24));
     let long = short.join("é".repeat(24));

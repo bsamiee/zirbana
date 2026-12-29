@@ -16,9 +16,11 @@ use crate::decoding::read;
 use crate::environment::{Environment, Scope};
 use crate::errors::{InvalidValue, Refusal, Site, Subject, grouped, repeated};
 use crate::reference::{Address, Kind, Origin, ResourceOptions, Segment};
+use crate::resource::Request;
 use crate::schema::{Annotation, builder, omit_null, record};
 use crate::secrets::Sources;
-use crate::{app, environment, hosting, local, telemetry::Telemetry};
+use crate::values::{Evaluation, View};
+use crate::{app, environment, hosting, local, program, telemetry::Telemetry};
 use crate::{hosting::HostedService, local::Local, names::Name, network::Mesh, provider::Store, provider::github::Delivery, quantities::Duration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -70,6 +72,8 @@ pub struct Document {
     pub network: Option<Mesh> = None,
     #[schemars(description = "Existing dedicated store for remote state. A bucket must support conditional object writes and be separate from the backup bucket.")]
     pub state: Option<Store> = None,
+    #[schemars(description = "Store through which environments of other backends read what this one grants. Defaults to `state`. State the same one in each backend that grants or uses.")]
+    pub exchange: Option<Store> = None,
     #[schemars(description = "Default sources for application values, supplier credentials and state credentials. Each unspecified scope uses the process environment.")]
     pub secrets: Sources = Sources { .. },
     #[schemars(description = "Repository that receives images built from this definition and the source of each, such as `ghcr.io/acme/shop`. An environment can name its own.")]
@@ -134,21 +138,42 @@ impl Document {
         let apps = &DeclarationIndex::new(&self.apps, |app| &app.id);
         let own = self.environments.iter().map(|environment| (Some(environment), environment.declarations()));
         let declared = iter::chain([(None, self.shared(None).collect()), (None, self.local.declarations().collect())], own).collect::<Vec<(_, Vec<_>)>>();
-        let scopes = declared.iter().filter_map(|(environment, declarations)| Some(Scope::new(self, (*environment)?, apps, declarations))).collect_vec();
+        let (every, faults) = Evaluation::declared(self);
+        let (here, unread) = Evaluation::of(View { document: self, environment: None });
+        let (named, unreadable): (Vec<_>, Vec<_>) = self.environments.iter().map(|environment| Evaluation::of(View { document: self, environment: Some(environment) })).unzip();
+        let values = iter::chain(faults, unread).chain(unreadable.concat());
+        let placed = declared.iter().filter_map(|(environment, declarations)| Some(((*environment)?, declarations)));
+        let scopes = iter::zip(&named, placed).map(|(evaluation, (environment, declarations))| Scope::new(evaluation, environment, apps, declarations)).collect_vec();
 
-        let unconditional = self.state.as_ref().is_some_and(|state| !state.supports_conditional_writes());
+        let stores = [("state", &self.state), ("exchange", &self.exchange)];
+        let unconditional = stores.into_iter().filter(|(_, store)| store.as_ref().is_some_and(|store| !store.supports_conditional_writes()));
+        let unconditional = unconditional.map(|(field, _)| root.key(field).refuse("Backblaze B2 lacks the conditional `PutObject` that shared state needs. It can hold backups"));
         let environments = DeclarationIndex::new(&self.environments, |environment| &environment.id);
         let targets = self.delivery.iter().flat_map(Delivery::targets);
         let undeclared = targets.filter_map(|(target, path)| Some(root.key("delivery").keys(path).refuse(environments.find(target).err()?)));
-        local::check(self, apps)
+        let unsaved = self.delivery.iter().filter_map(Delivery::preview_data).filter_map(|(source, path)| {
+            let environment = environments.find(source).ok()??;
+            let is_copied = self.apps.iter().filter(|app| environment.runs(&app.id)).flat_map(|app| app.resources.values()).any(Request::is_copied);
+            let missing = match (&environment.backup, is_copied) {
+                (Some(_), true) => return None,
+                (None, _) => "has no `backup`",
+                (Some(_), false) => "has no database, key-value store or bucket that states `copies`",
+            };
+            Some(root.key("delivery").keys(path).refuse(format!("`{source}` {missing}, so it has no sanitized archive to start a preview from")))
+        });
+        local::check(&here, &every, apps)
             .into_iter()
             .chain(hosting::check_hosted(&root, &self.hosted))
-            .chain(app::check(self, apps))
-            .chain(unconditional.then(|| root.key("state").refuse("Backblaze B2 lacks the conditional `PutObject` that remote state needs. It can hold backups")))
+            .chain(app::check(self, apps, &named.iter().map(|evaluation| evaluation.view).collect_vec()))
+            .chain(values)
+            .chain(program::check(iter::once(&here).chain(&named)))
+            .chain(unconditional)
             .chain(undeclared)
-            .chain(environment::check(&scopes))
+            .chain(unsaved)
+            .chain(environment::check(&scopes, &every))
             .chain(check_names(&declared))
             .chain(declared.iter().flat_map(|(_, declarations)| check_aliases(declarations)))
+            .unique()
             .collect()
     }
 

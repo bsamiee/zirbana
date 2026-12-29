@@ -5,7 +5,7 @@ use futures::StreamExt;
 use tokio::time::Instant;
 use zirbana_docker::{DockerError, statistics::ContainerUsage};
 
-use crate::{ENDING, Outcome, echoing, engine, project, shown};
+use super::{ENDING, Outcome, echoing, engine, project, shown};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -22,10 +22,16 @@ async fn statistics_report_usage_while_running_and_exit_state_until_removal() ->
     let limit = container?.memory_limit_bytes;
     assert!(later.time > first.time && later.cores.is_some_and(|cores| cores.since == first.time && cores.total >= 0.0), "cores between {first:?} and {later:?}");
     assert!(later.memory_bytes.is_some_and(|used| used > 0 && Some(used) < limit) && later.tasks == Some(1) && later.networks.is_some_and(|held| held.len() == 1), "{limit:?}");
+    let memory = engine.memory(&id).await?.ok_or("Docker measured no memory")?;
+    assert!(memory.limit == limit && memory.working_set.is_some_and(|used| used > 0 && Some(used) < limit), "{memory:?}");
+    let is_running = async || Outcome::Ok(engine.running_containers().await?.iter().any(|held| held.id.as_ref() == Some(&id)));
+    assert!(is_running().await?, "{id} runs");
     engine.stop(&id).await?;
+    assert!(!is_running().await?, "{id} was stopped");
     let ended = engine.statistics(&id, Some(&first), Instant::now() + ENDING).await;
     assert_matches!((ended.sample, ended.container), (Ok(None), Ok(held)) if held.exit_code.is_some() && held.finished.is_some());
     engine.remove(&id).await?;
+    assert_eq!(engine.memory(&id).await?, None, "{id} was removed");
     let gone = engine.statistics(&id, None, Instant::now() + ENDING).await;
     assert_matches!(
         (gone.sample, gone.container),

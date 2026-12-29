@@ -4,126 +4,244 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Telemetry</title>
 <style>
-  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
-  body { max-width: 70rem; margin: 2rem auto; padding: 0 1rem; }
-  form { display: flex; flex-wrap: wrap; align-items: end; gap: .7rem; }
-  label:not([hidden]) { display: grid; gap: .2rem; }
+  :root { color-scheme: light dark; font: 15px/1.5 system-ui, sans-serif; --span: light-dark(#2a6fdb, #6ea8ff); --failed: light-dark(#b3261e, #ff8a80); --quiet: light-dark(#5f6368, #a5abb3); --line: light-dark(#d9dce1, #3a3f46); }
+  body { max-width: 80rem; margin: 1.5rem auto; padding: 0 1rem; }
+  nav, form { display: flex; flex-wrap: wrap; align-items: end; gap: .7rem; margin-block: .8rem; }
+  nav a { padding: .2rem .6rem; border-radius: .4rem; text-decoration: none; color: inherit; }
+  nav a[aria-current] { background: var(--span); color: Canvas; }
+  label:not([hidden]) { display: grid; gap: .2rem; font-size: .85rem; }
   input, select, button { font: inherit; }
-  section { margin-block: 1rem; }
-  details { border-block-end: 1px solid GrayText; padding-block: .55rem; }
+  h2 { font-size: .95rem; margin-block: 1.2rem .3rem; color: var(--quiet); }
+  details { border-block-end: 1px solid var(--line); padding-block: .4rem; }
   summary { cursor: pointer; overflow-wrap: anywhere; }
-  pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: .85rem; margin-block: .4rem; }
+  [role="status"], small { color: var(--quiet); }
+  strong { font-weight: 600; }
+  .failed { color: var(--failed); }
+  .fresh { border-inline-start: 3px solid var(--failed); padding-inline-start: .5rem; }
+  .span { display: grid; grid-template-columns: minmax(12rem, 2fr) 3fr 6rem; gap: .8rem; align-items: center; }
+  summary:has(> .span) { list-style: none; }
+  .span > :first-child { padding-inline-start: calc(var(--depth) * .9rem); }
+  .span > :last-child { text-align: end; font-variant-numeric: tabular-nums; }
+  .track { position: relative; height: .6rem; border-inline: 1px solid var(--line); }
+  .track i { position: absolute; inset-block: 0; inset-inline-start: var(--from); width: max(2px, var(--share)); border-radius: 3px; background: var(--span); }
+  .track i.failed { background: var(--failed); }
+  .event { margin-inline-start: calc(var(--depth) * .9rem + 1.8rem); padding-block: .15rem; }
 </style>
 <h1>Telemetry</h1>
+<nav></nav>
 <form>
-  <label>View <select name="view">
-    <option value="services" data-report="services">Service timings</option>
-    <option value="compare" data-report="services">Compare service spans</option>
-    <option value="routes" data-report="routes">Ingress timings</option>
-    <option value="compare-routes" data-report="routes">Compare ingress by release</option>
-    <option value="errors" data-report="errors">Errors</option>
-    <option value="traces" data-report="batches" data-signal="traces">Traces</option>
-    <option value="logs" data-report="batches" data-signal="logs">Logs</option>
-    <option value="series" data-report="series">Metric series</option>
-    <option value="metrics" data-report="batches" data-signal="metrics">Metrics</option>
-    <option value="all" data-report="batches">All signals</option>
-    <option value="exports" data-report="exports">Export queues</option>
-  </select></label>
   <label>From <input name="since" type="datetime-local" step="1"></label>
   <label>Through <input name="until" type="datetime-local" step="1"></label>
+  <label>Checkout <input name="checkout"></label>
+  <label>Session <input name="session"></label>
+  <label>Service <input name="service"></label>
+  <label>Process <input name="process"></label>
+  <label>Container <input name="container"></label>
   <label>Namespace <input name="namespace"></label>
   <label>Environment <input name="environment"></label>
-  <label>Service <input name="service"></label>
   <label>Instance <input name="instance"></label>
-  <label data-views="services compare routes compare-routes errors traces logs series metrics all">Route <input name="route"></label>
   <label>Host <input name="host"></label>
-  <label>Deployment <input name="deployment"></label>
-  <label data-views="compare compare-routes">Baseline deployment <input name="baseline" required></label>
-  <label data-views="services compare errors traces logs metrics all">Trace <input name="trace"></label>
-  <label data-views="errors logs all">Severity from <select name="severity">
+  <label>Revision <input name="deployment"></label>
+  <label>Compare with revision <input name="baseline"></label>
+  <label>Trace <input name="trace"></label>
+  <label>Route <input name="route"></label>
+  <label>Severity from <select name="severity">
     <option value="">any</option><option>debug</option><option>info</option><option>warn</option><option>error</option><option>fatal</option>
   </select></label>
-  <label data-views="errors logs all">Log text <input name="contains"></label>
-  <label data-views="series metrics all">Metric <input name="metric"></label>
-  <label data-views="series">Step <input name="step" placeholder="5m"></label>
+  <label>Log text <input name="contains"></label>
+  <label>Metric <input name="metric"></label>
+  <label>Step <input name="step" placeholder="5m"></label>
   <button>Apply filters</button>
 </form>
 <p role="status">Loading…</p>
 <section aria-label="Results"></section>
 <button type="button" hidden>Earlier batches</button>
 <script type="module">
-  const [form] = document.forms;
-  const [status, results, earlier] = ['[role="status"]', 'section', 'button[hidden]'].map(name => document.querySelector(name));
-  const { view, since, until, deployment } = form.elements;
-
-  const ms = nanos => `${(nanos / 1e6).toLocaleString(undefined, { maximumFractionDigits: 3 })} ms`;
-  const signed = (value, text) => `${value > 0 ? '+' : ''}${text}`;
-  const timing = side => side ? `${side.failed} of ${side.requests} requests failed, p50 ${ms(side.p50_ns)}, p95 ${ms(side.p95_ns)}, p99 ${ms(side.p99_ns)}` : 'no measured requests';
-  const titles = {
-    batches: ({ sequence, batch, received }) => [`#${sequence}`, batch.signal, received],
-    errors: ({ service, kind, name, message, last }) => [service, kind ?? name, message, last],
-    exports: ({ destination, signal, pending, bytes, dropped, refused, failure }) => [
-      destination, signal, `${pending} pending (${bytes} bytes)`, `${dropped} dropped`, `${refused} refused`, failure,
-    ],
-    series: ({ name, unit, resource, attributes, samples }) => {
-      const { at, age, value, rate } = samples.at(-1);
-      const labels = Object.entries(attributes).map(([key, held]) => `${key}=${held}`);
-      return [resource['service.name'], name, ...labels, `${value ?? 'no value'} ${unit}`, rate != null && `${rate.toPrecision(4)} per second`, at, age];
-    },
-    routes: ({ namespace, environment, service, kind, method, route, deployment, version, latency, baseline, change }) => [
-      [namespace, environment, service ?? 'Unknown service', method, route ?? kind].filter(Boolean).join(' '), deployment, version, timing(latency),
-      query.has('baseline') && `baseline ${timing(baseline)}`,
-      change && `p95 ${signed(change.p95_ns, ms(change.p95_ns))}, error rate ${signed(change.error_rate, (100 * change.error_rate).toFixed(2))} points`,
-    ],
+  const ORIGIN = ['checkout', 'session', 'service', 'process', 'container', 'namespace', 'environment', 'instance', 'host', 'deployment'];
+  const PERIOD = ['since', 'until'];
+  const batches = (title, signal, ...filters) => ({ title, report: 'batches', fixed: signal && { signal }, filters: [...PERIOD, ...ORIGIN, 'trace', 'route', ...filters], rows: signal === 'logs' ? logLines : rawBatches });
+  const VIEWS = {
+    errors: { title: 'Failures', report: 'errors', filters: [...PERIOD, ...ORIGIN, 'baseline', 'trace', 'route', 'severity', 'contains'], rows: failures },
+    traces: { title: 'Traces', report: 'traces', filters: [...PERIOD, ...ORIGIN, 'trace', 'route'], rows: traces },
+    logs: batches('Logs', 'logs', 'severity', 'contains'),
+    services: { title: 'Requests', report: 'services', filters: [...PERIOD, ...ORIGIN, 'baseline', 'trace', 'route'], rows: timings },
+    routes: { title: 'Ingress', report: 'routes', filters: [...PERIOD, ...ORIGIN, 'baseline', 'route'], rows: timings },
+    series: { title: 'Metric series', report: 'series', filters: [...PERIOD, ...ORIGIN, 'route', 'metric', 'step'], rows: series },
+    metrics: batches('Metrics', 'metrics', 'metric'),
+    all: batches('All signals', '', 'severity', 'contains', 'metric'),
+    exports: { title: 'Export queues', report: 'exports', filters: [], rows: queues },
   };
 
-  function element(tag, content, ...children) {
-    const node = document.createElement(tag);
-    node.append(content, ...children);
+  const [form] = document.forms;
+  const [nav, status, results, earlier] = ['nav', '[role="status"]', 'section', 'button[hidden]'].map(name => document.querySelector(name));
+  const address = new URLSearchParams(location.search);
+  const name = Object.hasOwn(VIEWS, address.get('view')) ? address.get('view') : address.has('trace') ? 'traces' : 'errors';
+  const view = VIEWS[name];
+  const query = new URLSearchParams(view.fixed);
+  let known;
+
+  // --- [VALUES]
+
+  const nanos = text => Number(BigInt(text ?? 0) / 1000n) / 1000;
+  const millis = duration => `${(duration / 1e6).toLocaleString(undefined, { maximumFractionDigits: 3 })} ms`;
+  const signed = (value, text) => `${value > 0 ? '+' : ''}${text}`;
+  const clock = at => new Date(at).toLocaleString();
+  const said = parts => parts.filter(part => part != null && part !== false && part !== '').join(' · ');
+  const plain = value => value && (value.stringValue ?? value.boolValue ?? value.intValue ?? value.doubleValue ?? value.bytesValue ?? value.arrayValue?.values?.map(plain) ?? members(value.kvlistValue?.values));
+  const members = pairs => Object.fromEntries((pairs ?? []).map(({ key, value }) => [key, plain(value)]));
+  const origin = labels => ({ checkout: labels['zirbana.checkout'], session: labels['session.id'], service: labels['service.name'], process: labels['zirbana.process'] });
+  const scope = ({ checkout, session, service, process }) => said([checkout, session && `session ${session}`, [service ?? 'Unknown service', process].filter(Boolean).join(' ')]);
+  const level = ({ severityText: name, severityNumber: number }) => name || (number > 0 ? ['TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL'][Math.ceil(number / 4) - 1] : '');
+  const place = ({ function: called, file, frame }) => [called, file, frame].filter(Boolean).join(' ');
+  const timing = side => side ? `${side.failed} of ${side.requests} requests failed, p50 ${millis(side.p50_ns)}, p95 ${millis(side.p95_ns)}, p99 ${millis(side.p99_ns)}` : 'no measured requests';
+
+  // --- [ELEMENTS]
+
+  function element(tag, { class: names, style, ...properties } = {}, ...children) {
+    const node = Object.assign(document.createElement(tag), properties);
+    if (names) node.className = names;
+    for (const [property, value] of Object.entries(style ?? {})) node.style.setProperty(property, value);
+    node.append(...children.filter(child => child != null && child !== ''));
     return node;
   }
 
-  function row(record) {
-    const traces = record.traces ?? [record.latest_trace].filter(Boolean);
-    return element('details', element('summary', titles[report === 'services' ? 'routes' : report](record).filter(Boolean).join(' · ')), element('pre', JSON.stringify(record.batch?.data ?? record, null, 2)), ...traces.map(trace => {
-      const open = element('a', `Open trace ${trace.slice(0, 8)} `);
-      const scope = new URLSearchParams({ view: 'all', since: since.value, until: until.value, trace });
-      for (const name of ['namespace', 'environment']) {
-        const value = record[name] ?? query.get(name);
-        if (value) scope.set(name, value);
-      }
-      open.href = `?${scope}`;
-      return open;
-    }));
+  const link = trace => trace && element('a', { href: `?${new URLSearchParams({ view: 'traces', trace })}` }, 'Open trace');
+  const json = value => element('pre', {}, JSON.stringify(value, null, 2));
+
+  function row(key, summary, ...content) {
+    const node = element('details', {}, element('summary', {}, ...summary), ...content);
+    node.dataset.key = key;
+    return node;
   }
 
-  function arrange() {
-    for (const label of form.querySelectorAll('label')) {
-      const views = label.dataset.views?.split(' ');
-      label.hidden = label.control.disabled = label.control !== view && (views ? !views.includes(view.value) : view.value === 'exports');
+  function event({ at, name, severity, body, exception, attributes }, depth) {
+    const { 'exception.stacktrace': stack, ...labels } = attributes;
+    const text = said([clock(at), !exception && name, body, exception && said([exception.kind, exception.message, place(exception)])]);
+    const has = Object.keys(labels).length > 0;
+    return element('div', { class: 'event', style: { '--depth': depth } }, element('span', { class: exception || severity >= 17 ? 'failed' : '' }, exception ? element('strong', {}, 'Exception ') : '', text),
+      stack && element('pre', {}, stack), has && !exception ? element('small', {}, ` ${Object.entries(labels).map(([key, value]) => `${key}=${typeof value === 'object' ? JSON.stringify(value) : value}`).join(' ')}`) : null);
+  }
+
+  // --- [REPORTS]
+
+  function failures(records) {
+    return records.map(record => [scope(record), row(`${scope(record)} ${record.kind} ${record.function} ${record.file} ${record.frame} ${record.kind ? '' : record.last}`, [
+      element('strong', { class: 'failed' }, record.kind ?? record.name ?? 'Failure'), ` ${said([record.message, place(record), record.kind && record.name])} `,
+      element('small', {}, said([clock(record.last), record.span_events + record.log_records > 1 && `${record.span_events + record.log_records} times`, record.baseline === 0 ? 'new' : record.baseline && `${record.baseline} before`])), ' ', link(record.latest_trace) ?? '',
+    ], json(record))]);
+  }
+
+  function traces(records) {
+    return records.map(trace => {
+      const failed = trace.spans.filter(span => span.failed).length;
+      const root = trace.spans[0];
+      const summary = [element('strong', { class: failed ? 'failed' : '' }, root?.name ?? 'Records without a span'), ` ${said([clock(trace.start), millis(trace.duration_ns), `${trace.spans.length} spans`, failed && `${failed} failed`])} `, records.length > 1 ? link(trace.id) : ''];
+      const node = row(trace.id, summary, element('small', {}, `Trace ${trace.id}`), ...trace.spans.map(span => timeline(trace, span)), ...trace.events.map(entry => event(entry, 0)));
+      node.open = records.length === 1;
+      return [scope(root ?? trace.events[0] ?? {}), node];
+    });
+  }
+
+  function timeline(trace, span) {
+    const [start, whole] = [Date.parse(trace.start), Math.max(trace.duration_ns / 1e6, 0.001)];
+    const share = value => `${Math.min(100, Math.max(0, 100 * value / whole))}%`;
+    const bar = element('span', { class: 'track', title: `${span.name}, ${millis(span.duration_ns)} from ${millis((Date.parse(span.start) - start) * 1e6)}` },
+      element('i', { class: span.failed ? 'failed' : '', style: { '--from': `min(calc(100% - 2px), ${share(Date.parse(span.start) - start)})`, '--share': share(span.duration_ns / 1e6) } }));
+    const label = element('span', { style: { '--depth': span.depth } }, element('strong', {}, span.name), ' ', element('small', {}, [span.service, span.process].filter(Boolean).join(' ')), span.failed ? element('span', { class: 'failed' }, ` failed ${span.message ?? ''}`) : '');
+    const { events, ...facts } = span;
+    return element('div', {}, row(`${trace.id} ${span.id}`, [element('span', { class: 'span', style: { '--depth': span.depth } }, label, bar, element('span', {}, millis(span.duration_ns)))], json(facts)), ...events.map(entry => event(entry, span.depth)));
+  }
+
+  function logLines(records) {
+    const lines = records.flatMap(({ sequence, batch }) => (batch.data.resourceLogs ?? []).flatMap(({ resource, scopeLogs }) => {
+      const labels = members(resource?.attributes);
+      return (scopeLogs ?? []).flatMap(({ logRecords }) => logRecords ?? []).map((record, index) => ({ record, labels, key: `${sequence} ${index}`, at: nanos(record.timeUnixNano ?? record.observedTimeUnixNano) }));
+    }));
+    return lines.sort((first, second) => second.at - first.at).map(({ record, labels, key, at }) => [scope(origin(labels)), row(key, [
+      element('small', {}, `${clock(at)} `), element('strong', { class: record.severityNumber >= 17 ? 'failed' : '' }, level(record)), ` ${said([record.eventName, typeof plain(record.body) === 'object' ? JSON.stringify(plain(record.body)) : plain(record.body)])} `, link(record.traceId) ?? '',
+    ], json({ attributes: members(record.attributes), resource: labels }))]);
+  }
+
+  function rawBatches(records) {
+    return records.map(({ sequence, batch, received, traces: ids }) => ['', row(sequence, [said([`#${sequence}`, batch.signal, clock(received)])], json(batch.data), ...ids.flatMap(id => [link(id), ' ']))]);
+  }
+
+  function timings(records) {
+    return records.map(record => [scope(record), row(JSON.stringify([scope(record), record.kind, record.method, record.route, record.deployment, record.version]), [
+      element('strong', {}, [record.method, record.route ?? record.kind].filter(Boolean).join(' ')), ` ${said([record.deployment, timing(record.latency), query.has('baseline') && `baseline ${timing(record.baseline)}`,
+        record.change && `p95 ${signed(record.change.p95_ns, millis(record.change.p95_ns))}, error rate ${signed(record.change.error_rate, (100 * record.change.error_rate).toFixed(2))} points`])}`,
+    ], json(record))]);
+  }
+
+  function series(records) {
+    return records.map(record => {
+      const { at, age, value, rate } = record.samples.at(-1);
+      const labels = Object.entries(record.attributes).map(([key, held]) => `${key}=${held}`);
+      return [scope(origin(record.resource)), row(JSON.stringify([record.name, record.resource, record.attributes]), [element('strong', {}, record.name), ` ${said([...labels, `${value ?? 'no value'} ${record.unit}`, rate != null && `${rate.toPrecision(4)} per second`, clock(at), age])}`], json(record))];
+    });
+  }
+
+  function queues(records) {
+    return records.map(({ destination, signal, pending, bytes, dropped, refused, failure }) => [destination, row(`${destination} ${signal}`, [
+      element('strong', {}, signal), ` ${said([`${pending} pending (${bytes} bytes)`, `${dropped} dropped`, `${refused} refused`, failure])}`,
+    ])]);
+  }
+
+  // --- [LOADING]
+
+  function show(records) {
+    const open = new Set([...results.querySelectorAll('details[open]')].map(node => node.dataset.key));
+    const closed = new Set([...results.querySelectorAll('details:not([open])')].map(node => node.dataset.key));
+    const groups = Map.groupBy(view.rows(records), ([group]) => group);
+    results.replaceChildren(...[...groups].flatMap(([group, rows]) => [group && element('h2', {}, group), ...rows.map(([, node]) => node)].filter(Boolean)));
+    if (records.length === 0) results.replaceChildren(element('p', {}, 'No records matched.'));
+    const nodes = [...results.querySelectorAll('details')];
+    for (const node of nodes) {
+      node.open = open.has(node.dataset.key) || node.open && !closed.has(node.dataset.key);
+      if (known && !known.has(node.dataset.key)) node.classList.add('fresh');
     }
-    deployment.required = form.elements.baseline.required && !form.elements.baseline.disabled;
+    known = new Set([...known ?? [], ...nodes.map(node => node.dataset.key)]);
   }
 
   async function load() {
     earlier.hidden = true;
-    const response = await fetch(`query/${report}?${query}`).catch(error => new Response(error.message, { status: 503 }));
-    if (!response.ok) return status.textContent = await response.text();
-    const { records, before, omitted, ...period } = await response.json();
-    status.textContent = `${period.since} · ${period.until}${omitted ? ` · ${omitted} further records omitted` : ''}`;
-    results.replaceChildren(...(records.length ? records.map(row) : [element('p', 'No records matched.')]));
-    earlier.hidden = before == null;
+    const response = await fetch(`query/${view.report}?${query}`).catch(error => new Response(error.message, { status: 503 }));
+    if (!response.ok) return void (status.textContent = await response.text());
+    const page = await response.json();
+    const { records = page, after, omitted, since, until } = page;
+    const isLive = after != null && !query.has('until') && !query.has('before');
+    status.textContent = said([since && `${clock(since)} to ${clock(until)}`, omitted?.kind === 'records' && `${omitted.value} further records omitted`, isLive && 'following new records']);
+    show(records);
+    earlier.hidden = omitted?.kind !== 'before';
     earlier.onclick = () => {
-      for (const [name, value] of Object.entries({ ...period, before })) query.set(name, value);
+      for (const [field, value] of Object.entries({ since, until, before: omitted.value })) query.set(field, value);
       load();
     };
+    return isLive ? after : undefined;
   }
 
-  for (const [name, value] of new URLSearchParams(location.search)) if (form.elements[name]) form.elements[name].value = value;
-  arrange();
-  view.onchange = () => { arrange(); form.requestSubmit(); };
-  const { report, signal = '' } = view.selectedOptions[0].dataset;
-  const stated = [...new FormData(form), ['signal', signal]].filter(([key, value]) => key !== 'view' && value.trim());
-  const query = new URLSearchParams(stated.map(([name, value]) => [name, name === 'since' || name === 'until' ? new Date(value).toISOString() : value.trim()]));
-  load();
+  // --- [COMPOSITION]
+
+  nav.append(...Object.entries(VIEWS).map(([key, { title, filters }]) => {
+    const kept = [...address].filter(([field, value]) => value && field !== 'trace' && filters.includes(field));
+    const node = element('a', { href: `?${new URLSearchParams([['view', key], ...kept])}` }, title);
+    if (key === name) node.ariaCurrent = 'page';
+    return node;
+  }));
+  form.append(element('input', { type: 'hidden', name: 'view', value: name }));
+  for (const label of form.querySelectorAll('label')) {
+    const { control } = label;
+    label.hidden = control.disabled = !view.filters.includes(control.name);
+    control.value = address.get(control.name) ?? '';
+    const value = control.value.trim();
+    if (!control.disabled && value) query.set(control.name, control.type === 'datetime-local' ? new Date(value).toISOString() : value);
+  }
+  form.elements.baseline.oninput = () => { form.elements.deployment.required = form.elements.baseline.value !== ''; };
+
+  const after = await load();
+  if (after != null) {
+    const pages = new EventSource(`query/${view.report}?${new URLSearchParams([...query, ['after', after]])}`);
+    pages.onmessage = () => { if (!query.has('before')) load(); };
+  }
 </script>

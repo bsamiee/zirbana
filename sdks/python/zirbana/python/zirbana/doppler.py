@@ -16,11 +16,10 @@ class Project(Declaration):
     __slots__ = ()
 
 
-
 def project(project: str, config: str, /, *, token: str | None = None) -> Project:
     """Secret values of an existing Doppler project and config.
 
     Args:
-        token: Variable holding the Doppler token. Omit to read DOPPLER_TOKEN.
+        token: Variable holding the Doppler token. Omit to read `DOPPLER_TOKEN`.
     """
     return build(Project, {"project": project, "config": config, "token": token}, tag="doppler.project")

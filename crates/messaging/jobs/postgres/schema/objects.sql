@@ -1,12 +1,15 @@
-create type jobs.job_outcome as enum ('done', 'cancelled', 'failed', 'attempts', 'diverged');
+create type jobs.job_outcome as enum ('done', 'cancelled', 'failed', 'attempts', 'diverged', 'invalid');
 create type jobs.lease_status as enum ('applied', 'busy', 'lost', 'diverged');
-create type jobs.operation_kind as enum ('step', 'sleep', 'wait');
+create type jobs.operation_kind as enum ('step', 'effect', 'sleep', 'wait');
 create type jobs.conflict_resolution as enum ('requeue', 'discard');
+create type jobs.history as enum ('keep', 'discard');
 create domain jobs.headers as jsonb check (jsonb_typeof(value) = 'object' and not value @? '$.* ? (@.type() != "string")');
 
 create table jobs.installation (
     one              boolean primary key default true check (one),
     origin           uuid not null default uuidv7(),
+    forked_at        timestamptz not null default '-infinity',
+    schedules_from   timestamptz not null default '-infinity',
     clock_offset     interval not null default '0',
     clock_read_at    timestamptz not null default clock_timestamp(),
     floor_sampled_at timestamptz,
@@ -25,7 +28,7 @@ create table jobs.queue (
     senders                 text[] not null default '{}',
     pruned_through          bigint not null default 0,
     receipts_pruned_through bigint not null default 0,
-    pruned_accepted_position bigint,
+    pruned_accepted_position bigint not null default 0,
     paused                  boolean not null default false,
     retired                 boolean not null default false,
     check (remote_app is not null or retention is not null)
@@ -59,10 +62,12 @@ create table jobs.job (
     stream_position bigint,
     ordering_key    text,
     failure         text,
+    has_pending_effects     boolean not null default false,
     dead_letter_released_at timestamptz,
     check ((stream_group = '') = (stream_position is null)),
     check (finished_at is null or delivery is null),
-    check ((finished_at is null) = (outcome is null))
+    check ((finished_at is null) = (outcome is null)),
+    check (finished_at is not null or not has_pending_effects)
 );
 
 create table jobs.key_claim (
@@ -91,7 +96,6 @@ create table jobs.draining_worker (
     handling        uuid[] not null,
     settling        uuid[] not null,
     leasing         boolean not null,
-    cancellations    bigint not null,
     handling_until   timestamptz not null,
     shutdown_until   timestamptz not null
 );
@@ -105,10 +109,10 @@ create table jobs.workflow_step (
     delivery      uuid not null,
     deadline      timestamptz,
     result        jsonb,
-    external      boolean not null default false,
     receipt       text,
     primary key (job, step),
-    check (kind = 'step' or deadline is not null)
+    check ((kind in ('sleep', 'wait')) = (deadline is not null)),
+    check (kind = 'effect' or receipt is null)
 );
 
 create table jobs.signal (
@@ -137,7 +141,8 @@ create table jobs.outbox (
     retention         interval,
     conflicted_at     timestamptz,
     refusal           text,
-    check (acknowledged_at is null or conflicted_at is null)
+    check (acknowledged_at is null or conflicted_at is null),
+    check ((conflicted_at is null) = (refusal is null))
 );
 
 create table jobs.inbox_position (
@@ -202,14 +207,14 @@ create table jobs.consumer_group (
 
 create index job_ready on jobs.job (queue, stream_group, visible_at, id) where finished_at is null;
 create index job_ordered on jobs.job (queue, stream_group, ordering_key, stream_position) where finished_at is null and ordering_key is not null;
+create unique index job_ordered_delivery on jobs.job (queue, stream_group, ordering_key) where delivery is not null and ordering_key is not null;
 create index job_position on jobs.job (queue, stream_group, stream_position) where finished_at is null and stream_group <> '';
 create index key_claim_expiry on jobs.key_claim (expires_at) where expires_at is not null;
-create index job_finished on jobs.job (queue, finished_at) where outcome < 'failed';
-create index job_dead on jobs.job (queue, finished_at, id) include (stream_group) where outcome >= 'cancelled';
-create index job_dead_key on jobs.job (queue, (coalesce(key, ordering_key)), finished_at, id) where outcome >= 'cancelled' and coalesce(key, ordering_key) is not null;
-create index job_dead_released on jobs.job (queue, finished_at, id) where outcome >= 'failed' and dead_letter_released_at is not null;
+create index job_expiring on jobs.job (queue, finished_at) where finished_at is not null and not (has_pending_effects or outcome >= 'failed' and dead_letter_released_at is null);
+create index job_dead on jobs.job (queue, finished_at, id) include (stream_group) where has_pending_effects or outcome >= 'failed';
+create index job_dead_key on jobs.job (queue, (coalesce(key, ordering_key)), finished_at, id) where (has_pending_effects or outcome >= 'failed') and coalesce(key, ordering_key) is not null;
 create index workflow_step_waiting on jobs.workflow_step (name) where kind = 'wait' and result is null;
-create index workflow_step_pending on jobs.workflow_step (job) where external and result is null;
+create index workflow_step_pending on jobs.workflow_step (job) where kind = 'effect' and result is null;
 create index workflow_step_parent on jobs.workflow_step (job, (coalesce(parent, job)));
 create index signal_expiry on jobs.signal (expires_at);
 create index outbox_open on jobs.outbox (queue, position) where acknowledged_at is null and conflicted_at is null;

@@ -4,6 +4,7 @@ use itertools::Itertools;
 use nonempty_collections::nev;
 use rstest::rstest;
 use serde_json::{Value, json};
+use zirbana::decoding;
 use zirbana::errors::Site;
 use zirbana::machine::ProviderLocation::{Aws, Azure, Digitalocean, Google, Incus};
 use zirbana::machine::{ProviderLocation, ProviderScope, Reach, ServerConnection};
@@ -153,12 +154,13 @@ fn file_servers_receive_only_public_identity_urls() -> Result<(), DocumentError>
 #[test]
 fn renames_rewrite_recorded_app_and_resource_addresses() -> Result<(), Box<dyn Error>> {
     let document = backend(
-        r#""apps":[{"id":"app:shop","source":{"node":{"path":"shop"}},"aliases":["app:store"],"settings":{"label":"app:store"},
-        "resources":{"db":{"postgres":{"aliases":["app:shop/database:main"]}},"views":{"cache":{"aliases":["app:store/cache:pages"]}}}}]"#,
+        r#""apps":[{"id":"app:shop","source":{"node":{"path":"shop","env":{"LABEL":{"output":{"from":"app:shop/setting:label","field":"value"}}}}},
+        "aliases":["app:store"],"settings":{"label":"app:store"},"resources":{"db":{"postgres":{"aliases":["app:shop/database:main"]}},"views":{"cache":{"aliases":["app:store/cache:pages"]}}}}]"#,
     )?;
     let renames = document.renames(None);
     let current = document.apps.into_iter().next().ok_or("shop")?;
-    let recorded = App { id: "app:store".parse()?, ..current.clone() };
+    let source = br#"{"node":{"path":"shop","env":{"LABEL":{"output":{"from":"app:store/setting:label","field":"value"}}}}}"#;
+    let recorded = App { id: "app:store".parse()?, source: decoding::read(source)?, ..current.clone() };
     assert_eq!(recorded.renamed(&renames), current);
     let addresses = ["app:store/database:main", "app:store/cache:pages", "app:store-2/database:main"].into_iter().map(str::parse::<Address>).collect::<Result<Vec<_>, _>>()?;
     assert_eq!(addresses.renamed(&renames), ["app:shop/database:db".parse()?, "app:shop/cache:views".parse()?, "app:store-2/database:main".parse()?]);

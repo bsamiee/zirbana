@@ -1,6 +1,6 @@
 """Two apps whose queues are homed in different databases."""
 
-from zirbana import app, aws, azure, backend, cloudflare, environment, ingress, instance, local, machine, node, place, postgres, queue, receive, route
+from zirbana import app, aws, azure, backend, cloudflare, container, environment, ingress, instance, local, machine, node, place, postgres, queue, receive, route, secret, setting
 
 orders = postgres()
 invoices = queue("invoices", database=orders)
@@ -12,15 +12,18 @@ billing = app(
     resources={"ledger": ledger, "warehouse": warehouse, "invoices": receive(invoices, database=ledger), "imports": queue(database=warehouse)},
     processes={"work": {"entry": ["work.js"], "port": 4000}},
 )
+region = setting("eu")
 shop = app(
     "shop",
     node("./apps/shop", env={"MODE": "standard"}),
     resources={"db": orders, "invoices": invoices, "billing": billing},
-    settings={"region": "eu", "retries": 3, "beta": False},
+    settings={"region": region, "retries": 3, "beta": False},
+    env={"DATABASE_URL": orders.pool_url, "TITLE": t"{region} at {billing.processes['work'].host}:{billing.processes['work'].port}"},
     processes={"web": {"port": 3000}, "fill": {"run": {"seed": orders}}},
 )
+search = container("search", image="busybox:1.37.0", env={"SOURCE": shop.resource(orders).url, "TOKEN": secret("SEARCH_TOKEN"), "REGION": shop.setting(region)})
 letters = queue("letters")
-mail = app("mail", node("./apps/mail"), resources={"letters": receive(letters)})
+mail = app("mail", node("./apps/mail"), resources={"letters": receive(letters)}, settings={"region": shop.setting(region)})
 primary = machine("primary", aws.ec2(instance_type="c8g.large", region="us-east-1", zone="us-east-1a"))
 
 production = environment(
@@ -30,6 +33,7 @@ production = environment(
     place(billing, on=primary),
     route(shop.processes["web"]),
     ingress(primary),
+    search,
     zone=cloudflare.zone("example.com"),
     apps=[billing, shop, mail],
 )

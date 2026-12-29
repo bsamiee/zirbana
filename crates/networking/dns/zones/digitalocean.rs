@@ -12,7 +12,7 @@ use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Endpoint, Team};
 use zirbana_accounts::{Discovery, Kind, Lookup, Observation, Operation, Provider, ProviderError, Replay, Submission, Supplier};
 
-use super::record_requests::{batch_by_name, individual_record_changes, record_names, submit_changes};
+use super::record_requests::{by_name, individual_record_changes, record_names, submit_changes};
 use super::{Zone, ZoneProvider, apex, bare_name, unused};
 use crate::changes::{Capabilities, Record, RecordChange};
 use crate::errors::DnsError;
@@ -69,7 +69,7 @@ impl Kind<Team> for Zone {
         Ok(Observation::new(&name, &name, None, true, Self { account: team.client.team().await?, ..zone }))
     }
 
-    async fn recover(_: &Team, _: &&str, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { Ok(None) }
+    async fn find_order(_: &Team, _: &&str, _: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { Ok(None) }
 
     async fn create(team: &Team, domain: &str, _: Uuid) -> Result<Submission, ProviderError> { team.post(&["domains"], json!({ "name": bare_name(&apex(PROVIDER, domain)?) })).await }
 
@@ -78,7 +78,7 @@ impl Kind<Team> for Zone {
 
 #[async_trait]
 impl ZoneProvider for Team {
-    fn capabilities(&self) -> Capabilities { Capabilities { minimum_ttl: 30, unsupported: &[RecordType::HTTPS, RecordType::PTR, RecordType::SVCB], ..Capabilities::default() } }
+    fn record_capabilities(&self, _: &Zone) -> Capabilities { Capabilities { minimum_ttl: 30, unsupported: &[RecordType::HTTPS, RecordType::PTR, RecordType::SVCB], ..Capabilities::default() } }
 
     fn serving<'zones>(&'zones self, apex: &'zones Name) -> Discovery<'zones, Zone> {
         stream::once(async move { Supplier::<Zone>::find(self, Lookup::Id(&bare_name(apex))).await }).try_filter_map(|found| ready(Ok(found))).boxed()
@@ -108,7 +108,7 @@ impl ZoneProvider for Team {
             let method = row.map_or(Method::POST, |_| Method::PUT);
             if body.is_some() { self.client.submit(method, path, body.as_ref()).await } else { self.client.delete(path).await }.map(|()| None)
         };
-        submit_changes(batch_by_name(rows.collect::<Result<Vec<_>, DnsError>>()?, |_, _| false).map(|requests| requests.into_iter().map(send))).await
+        submit_changes(by_name(rows.collect::<Result<Vec<_>, DnsError>>()?).map(|(_, requests)| requests.into_iter().map(send))).await
     }
 }
 

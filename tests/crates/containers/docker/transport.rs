@@ -2,10 +2,12 @@ use core::{assert_matches, error::Error, future::ready, time::Duration};
 use std::io;
 
 use bollard::errors::Error::DockerResponseServerError;
+use bollard::models::ContainerState;
+use rstest::rstest;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::{net::UnixListener, time::timeout};
-use zirbana_docker::{ConnectionError, Docker, DockerError, Host};
+use zirbana_docker::{ConnectionError, Docker, DockerError, Host, StartFailure};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -57,19 +59,44 @@ async fn a_closed_fence_blocks_writes_and_allows_reads() -> Result<(), Box<dyn E
     Ok(())
 }
 
+#[rstest]
+#[case::asked_once(async |host: Host| host.ping().await)]
+#[case::awaited(async |host: Host| host.wait(Duration::from_secs(20)).await)]
+#[tokio::test(start_paused = true)]
+async fn an_engine_that_accepts_and_never_answers_holds_nobody_for_ever(#[case] reach: impl AsyncFnOnce(Host) -> Result<Docker, DockerError>) -> Result<(), Box<dyn Error>> {
+    let (home, _listener, _) = listen()?;
+    let reaching = reach(Host::socket(&home.path().join("docker.sock")));
+    assert_matches!(timeout(Duration::from_mins(1), reaching).await?, Err(DockerError::TimedOut { .. }));
+    Ok(())
+}
+
 #[tokio::test]
 async fn stopped_engines_report_the_missing_or_stale_socket() -> Result<(), Box<dyn Error>> {
     let home = TempDir::new_in("/tmp")?;
     let [stale, missing] = ["stale.sock", "missing.sock"].map(|name| home.path().join(name));
     drop(UnixListener::bind(&stale)?);
     for socket in [&stale, &missing] {
-        assert_matches!(Host::socket(socket).answer().await, Err(refused) if refused.is_stopped() && refused.to_string().contains(&socket.display().to_string()));
+        for answer in [Host::socket(socket).ping().await, Host::socket(socket).wait(Duration::from_millis(50)).await] {
+            assert_matches!(answer, Err(refused) if refused.is_stopped() && refused.to_string().contains(&socket.display().to_string()));
+        }
         assert_matches!(
             Docker::connect(Host::socket(socket))?.container("any").await,
             Err(DockerError::Unreachable(ConnectionError::Socket { socket: reported, .. })) if reported == *socket
         );
     }
     Ok(())
+}
+
+#[rstest]
+#[case::volume(
+    "error while mounting volume '/volumes/orders/_data': failed to mount local volume: mount /srv/disks/orders:/volumes/orders/_data, flags: 0x1000: no such file or directory",
+    Some(StartFailure::Volume { device: "/srv/disks/orders".into() })
+)]
+#[case::network("failed to set up container networking: network 8f2c0d not found", Some(StartFailure::Network))]
+#[case::command("failed to create task for container: exec: \"serve\": executable file not found in $PATH", None)]
+#[case::none("", None)]
+fn a_failed_start_names_what_docker_could_not_provide(#[case] error: &str, #[case] expected: Option<StartFailure>) {
+    assert_eq!(StartFailure::read(&ContainerState { error: Some(error.to_owned()), ..ContainerState::default() }), expected, "{error}");
 }
 
 #[test]

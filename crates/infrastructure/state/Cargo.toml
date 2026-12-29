@@ -21,6 +21,7 @@ postgres = ["dep:jiff-sqlx", "dep:sqlx", "dep:sqlx-core", "dep:sqlx-postgres"]
 schemars = { workspace = true, features = ["derive", "std", "uuid1"] }
 age.workspace = true
 async-trait.workspace = true
+backon.workspace = true
 bytes.workspace = true
 chacha20poly1305.workspace = true
 derive_more = { workspace = true, features = ["debug", "deref", "display"] }

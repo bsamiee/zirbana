@@ -69,8 +69,11 @@ instance:main on machine:web (1)
 |  [09]   | `addresses`, `overlay_addresses` | Private addresses of each machine         | Servers serve their own machine alone          |
 |  [10]   | `allocating`, `quotas`           | Machines to order, limits and orders      | Machine exists, order has no limit             |
 |  [11]   | `reviewed`                       | Machines and copies of an earlier review  | Every allowed machine is considered            |
+|  [12]   | `released`                       | Machines of the release under repair      | Every allowed machine is considered            |
 
 `placed` lists the machines that the definition allows for each workload, so you know which ones to observe. Leave an amount of `Limits` at `None` when you could not read it. Workloads that need a stated amount are then refused there.
+
+Both `reviewed` and `released` fix where a workload runs. If one workload of a review cannot stay, the solver refuses all of them. In a release under repair it refuses that app or service alone.
 
 Use `Limits::available` to mark a machine suitable for consideration. An absent entry means its availability is unknown. Deployment can estimate placement and price for an offering, and requires launch settings or an existing server ID to act on it.
 
@@ -94,7 +97,24 @@ With `removed`, an app loses its processes, tasks, routes and caches and keeps i
 
 When a queue changes its database, each sender outside the change has to stay on the machine of the new one. `PlacementConflict::Parted` names queue, sender, old and new database.
 
-`Dependencies::readers` returns pairs of owner and reader addresses for the same database or bucket on one instance. Each `existing` request counts as a reader, even before deployment. Use these pairs to pause consumers during recovery. Readers can write data without owning it.
+`Placement::dependencies` holds a `Link` for each use, and its `Relation` says what follows from it:
+
+| [INDEX] | [RELATION]   | [EXAMPLE]                                    | [WAITS] | [KEEPS] | [PRIVATE_PATH] |
+| :-----: | :----------- | :------------------------------------------- | :-----: | :-----: | :------------: |
+|  [01]   | `Needs`      | App and its database, process and its volume |   Yes   |   Yes   |      Yes       |
+|  [02]   | `Uses`       | Login of another request, called process     |   Yes   |   Yes   |      Yes       |
+|  [03]   | `Calls`      | `host`, `port` or `url` of a program         |   No    |   Yes   |      Yes       |
+|  [04]   | `References` | `publicUrl` of a program, `url` of a route   |   No    |   Yes   |       No       |
+|  [05]   | `Follows`    | `after`, and release tasks before a process  |   Yes   |   No    |       No       |
+|  [06]   | `Configures` | Bucket server and the proxy in front of it   |   No    |   Yes   |       No       |
+|  [07]   | `Serves`     | Process and the route that leads to it       |   No    |   No    |       No       |
+
+- `Dependencies::awaited` returns what must be ready before a program starts, and `references` what it names without waiting
+- `Dependencies::consumers` answers who still needs an object. Pass it the uses you recorded, so a running app that left the definition counts
+- `Consumers::of` returns the direct consumers of an object, and `reached` everything behind them
+- `Dependencies::readers` returns the owner and each reader of a database or bucket. Each `existing` request is a reader, also before it is deployed
+
+Readers can write data without owning it. Use these pairs to pause consumers during recovery.
 
 Read `Placement::selection` before you act. It gives each address one role, with the reasons:
 - `Included` is created, changed or removed
@@ -114,6 +134,7 @@ Chosen workloads get a machine by the [rules of placement](../../../docs/design/
 |  [05]   | `PlanError::Interrupted`         | Limit ended the search before every workload had a machine             |
 
 - Set `SolveOptions::time_limit`, as the search blocks its thread and has no limit of its own
+- Capacities count to the byte. `microlp` calculates in floating point, so the solver splits a limit it cannot represent exactly into smaller ones
 - Releases count one set of copies, although old and new ones run side by side. Leave memory free for the second set
 - Prices decide only among machines on which nothing else runs, and only when all of them have one in the same currency
 - Bucket servers share one proxy reservation per machine. PostgreSQL divides spare memory after reservations for other programs
@@ -138,9 +159,14 @@ Machines change between observing and acting. Read them again and call `Placemen
 
 ## [05]-[CONNECTIONS]
 
-Each request of an app for a database, cache or bucket gets a server of its own, unless a declared `instance` or a hosted service takes it. `connection::Bindings` finds the server behind each request. `Bindings::connect` returns the environment variables of an app, once you pass ports, endpoints and passwords.
+Each request of an app for a database, cache or bucket gets a server of its own, unless a declared `instance` or a hosted service takes it. `connection::Bindings` finds the server behind each request. `Bindings::connect` returns the environment variables of an app from what you know of the servers, one `Serving` each. A server you run is described by its published ports, a hosted one by its `Endpoint`.
 
-`Bindings::field` resolves one field for a process, container or daemon. Select `Access` for the network of that program and pass the servers it uses to `Access::authorities` for their certificates. `Placement::connections` lists the private links that carry these requests between machines.
+- `Bindings::field` resolves one field for a process, container or daemon. `None` is a field without a value, such as an unused certificate path
+- `Bindings::get` answers `Binding::Endpoint` or `Binding::Granted` for a request that an environment binds to a server elsewhere. It gets no server and no variables from here
+- `PlanError::Unissued` names the server and what it has yet to issue, its endpoint or a login. What a name decides resolves before that
+- `Access` says which network the program is in, and `Access::authorities` returns the certificates it needs, by path
+- `connection::outputs` returns the fields you name of one endpoint for a login, without a definition
+- `Placement::connections` lists the private links that carry these requests between machines
 
 `ServiceBinding::credential_owner` and `credential_name` identify the login to rotate. A direct queue sender has its own login on the receiving database. A sender using an outbox keeps the login of its publishing database.
 
@@ -150,4 +176,43 @@ Self-hosted servers run the images pinned in [`images.toml`](images.toml). `Inst
 
 Set `memory`, `cpus`, `volume` and `settings` on the instance. A declared volume places all its users on one machine. CPU limits start at `0.01` and accept thousandths. Use PostgreSQL parameter names, Redis and Valkey option names without `--`, SeaweedFS `mini` flags without `-`, or RustFS environment variable names beginning with `RUSTFS_`. Redis and Valkey receive booleans as `yes` or `no`. The pinned engine determines which native options apply. The deployment owns credentials, ports and data paths.
 
-For a definition that runs on one computer, `resources::resolved` returns the servers, containers and daemons, and `resources::runs` the processes. Neither takes evidence.
+### [05.1]-[OTHER_ENVIRONMENTS]
+
+Two environments know each other's machines by what each reports as a `reach::Host`: its SSH host key and its private interfaces. `Host::reached` returns the `Endpoint`s of a service that a program on the other machine can use.
+
+- `Host::links` pairs the private interfaces that reach each other, by the native ID of their network, a declared peering, or ranges that contain both addresses
+- `Path` says who can use an endpoint: programs of the same host, containers on a shared bridge, or sources a firewall accepts
+- `Gap::Closed` means a path exists that the service has not opened yet. `Gap::Apart` means none exists
+
+## [06]-[ONE_COMPUTER]
+
+`Intent::local` returns what a definition runs on a development computer: servers, containers, daemons, processes and their dependencies. It takes no evidence. `Intent::select` reduces it to what some targets need, and leaves the whole as it is.
+
+```rust
+use std::collections::BTreeSet;
+use std::error::Error;
+use std::fs;
+
+use zirbana::project::Project;
+use zirbana_placement::PlanError;
+use zirbana_placement::placement::Intent;
+use zirbana_placement::resources::Os;
+use zirbana_placement::selection::Target;
+use zirbana_placement::services::NativeNames;
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let project = Project::from_json(&fs::read("shop.json")?)?;
+    let whole = Intent::local(project.document(), Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?;
+    let selected = whole.select(&BTreeSet::from([Target::Component("app:shop/process:web".parse()?)]))?;
+
+    selected.processes.iter().for_each(|run| println!("{}", run.process));
+    selected.resources.instances.iter().for_each(|instance| println!("{}", instance.name));
+    Ok(())
+}
+```
+
+- `Target::Component` starts an app, a process, a container, a daemon or a resource
+- One process brings the servers and called processes of its app, with the release tasks and seeds before it
+- `Target::Command` is a program you start yourself, beside an app or in place of one of its processes. It brings servers and volumes alone
+- Servers come with all their databases, so their startup settings stay the same. `selected.dependencies.declares` tells which ones are used
+- `after` orders what is selected and brings nothing

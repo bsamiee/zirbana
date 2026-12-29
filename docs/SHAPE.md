@@ -1,6 +1,6 @@
 # [SHAPE]
 
-Declare a backend once in `backend.ts` or `backend.py`. Each app names the resources it uses. Environments choose where to run them. App code opens connections with its own drivers.
+Declare a backend once in `backend.ts`, `backend.py`, `backend.cs` or `backend.rs`. Each app names the resources it uses. Environments choose where to run them. App code opens connections with its own drivers.
 
 Use the [private installation bundle](../README.md#01-start) to start with an existing app. [Initialization](design/development.md#031-initialization) discovers project files and writes a definition. Project commands use the nearest [definition](design/definition.md#01-evaluation) in the current folder or a parent.
 
@@ -49,6 +49,48 @@ web = machine("web", ssh(host="203.0.113.7"))
 project = backend("guestbook", api, environment("production", web))
 ```
 
+In C#, `backend.cs` is a single-file program with the package [Zirbana.Definition](../sdks/dotnet/Zirbana.Definition/README.md). It names each option and list, and ends by handing the backend to the engine. This file declares the same guestbook.
+
+```csharp
+#:package Zirbana.Definition@<version>
+
+using Zirbana.Definition;
+using static Zirbana.Definition.Builders;
+
+var api = App("api", Node("./api"),
+    resources: new() { ["db"] = Postgres(structure: "./sql", queries: "./queries", extensions: ["pg_trgm"]) },
+    processes: new() { ["web"] = new() { Entry = ["node", "server.ts"], Port = 8080 } });
+var web = Machine("web", Ssh(host: "203.0.113.7"));
+
+return Backend("guestbook", apps: [api], environments: [Environment("production", machines: [web])]).Write(args);
+```
+
+[`examples/orders`](../examples/orders) is a C# app with such a definition. It sends a typed job, handles it and tests both against a real database.
+
+In Rust, `backend.rs` is a single file that Cargo runs, with the crate [zirbana-declarations](../crates/definition/declarations/README.md). Functions take what names a declaration and methods take the rest. `main` returns the backend.
+
+```rust
+---
+[package]
+edition = "2024"
+
+[dependencies]
+zirbana-declarations = "<version>"
+---
+
+use zirbana_declarations::{Backend, Process, app, backend, environment, machine, node, postgres, ssh};
+
+fn main() -> Backend {
+    let db = postgres().structure("./sql").queries("./queries").extensions(["pg_trgm"]);
+    let api = app("api", node("./api")).resource("db", db).process("web", Process::new().entry(["node", "server.ts"]).port(8080));
+    let web = machine("web", ssh().host("203.0.113.7"));
+
+    backend("guestbook").apps([api]).environments([environment("production").machines([web])])
+}
+```
+
+[`examples/receipts`](../examples/receipts) is a Rust app that sends, handles and tests a typed job in the same way.
+
 ### [01.1]-[APPS]
 
 Source paths start at the definition folder. PostgreSQL paths for `structure` and `queries` start at the app folder.
@@ -69,9 +111,9 @@ Each key in `resources` names a connection. `postgres()`, `cache()`, `kv()`, `st
 
 Settings accept strings, integers, booleans and secret references. With the default [secret source](design/security.md#011-sources), `paymentKey: secret()` on `app:api` reads `ZIRBANA_APP_API__PAYMENT_KEY` and supplies `ZIRBANA_PAYMENT_KEY`.
 
-To give a program its usual variable, import `connectionField` from `zirbana` and add `env: { DATABASE_URL: connectionField('db', 'poolUrl') }` to the app or process. For a standalone container or daemon, name the app with `connectionField('db', 'poolUrl', { app: api })`. See [program values](design/definition.md#041-program_values) for settings, secrets and addresses.
+To give a program its usual variable, name the request and read a field of it. With `const db = postgres()` and `resources: { db }`, add `env: { DATABASE_URL: db.poolUrl }` to the app or process. In a standalone container or daemon, `api.resource(db).poolUrl` selects the login of `api`. See [program values](design/definition.md#041-program_values) for settings, secrets and addresses.
 
-On a source, `env` supplies public build inputs and `secrets: ['NPM_TOKEN']` mounts a value from the [application secret source](design/security.md#011-sources). In a pnpm workspace, `includeWorkspaceRoot: true` installs root tools for the [build](design/builds.md).
+On a source, `env: { PUBLIC_API: api.processes.web.publicUrl }` supplies a public build argument and `secrets: { NPM_TOKEN: secret() }` mounts a value from the [application secret source](design/security.md#011-sources). In a pnpm workspace, `includeWorkspaceRoot: true` installs root tools for the [build](design/builds.md).
 
 ### [01.2]-[ENVIRONMENTS]
 
@@ -85,6 +127,7 @@ Instances without `serves` take the remaining requests of their kind. Each unass
 
 - `place(archive, { on: web, replicas: 2 })` runs 2 workers on `web`. `replicas: 'each'` runs one per eligible machine
 - `override(api, { settings: { title: 'Visitor book' } })` changes a plain setting in one environment and keeps its type
+- `grant(api.resource(db), { to: ['shop/production'] })` lends a database to an environment of [another backend](design/definition.md#034-grants). That environment binds a request of its app to it with `{ granted: 'studio/production/app:api/database:db@<revision>' }` in an `override`
 - `hosted` selects a [supplier](design/providers.md) for a service on the backend, an environment or a named instance
 - `selfHosted: ['redis', 'rustfs']` selects Redis for cache and key-value requests and RustFS for buckets. Defaults are Valkey and SeaweedFS
 - Backend `state` holds deployment records. Each environment's `backups(...)` sends data to a separate [store](design/definition.md#05-stores)
@@ -93,13 +136,13 @@ Instances without `serves` take the remaining requests of their kind. Each unass
 
 `local(...)` configures this checkout's services, volumes, containers, daemons and PostgreSQL settings. Local commands use that configuration independently of `production`.
 
-- `zirbana up` starts services, applies schemas and runs all apps. It publishes the example API at `http://127.0.0.1:8080` and follows edits
+- `zirbana up` starts services, applies schemas and runs all apps, prints the URL of each process with a `port` and follows edits
 - `zirbana exec app:api -- node sign.ts` starts dependencies and runs a host command in `api` with its settings and connections
 - `zirbana apply` keeps services, containers and daemons running beyond a [session](design/development.md). Use `up` for apps and queue relays
 
 ### [01.4]-[REFERENCES]
 
-Pass declarations to `place`, `route`, `instance` and `receive`. For a process, pass its app when it has one process or select `api.processes.web` in TypeScript and `api.processes["web"]` in Python. Another app with `resources: { guestbook: api }` reads `getGuestbook().url` in TypeScript. Placement keeps these apps on one machine.
+Pass declarations to `place`, `route`, `instance` and `receive`. For a process, pass its app when it has one process or select `api.processes.web` in TypeScript, `api.processes["web"]` in Python, `api.Processes["web"]` in C# and `api.select("web")` in Rust. Another app with `resources: { guestbook: api }` reads `getGuestbook().url` in TypeScript. Placement keeps these apps on one machine.
 
 Deployment addresses derive from declaration names and resource keys. Renaming a variable leaves the address alone. Commands take addresses directly, as in `zirbana logs app:api/process:web production`. To keep an object under a new name, list its former address in [`aliases`](design/definition.md#021-aliases).
 
@@ -123,6 +166,7 @@ Definition errors stop evaluation before planning. A valid definition can ask fo
 |  [12]   | Cloud machine with no launch, `order` or native ID    | Pricing only                    | Its workloads    |
 |  [13]   | `staticRoute` in a `vpc` without `provider`           | Requires a cloud network        | Network          |
 |  [14]   | Private route with no subnet or mesh at ingress       | Requires a private path         | Its app          |
+|  [15]   | `grant` of anything but a database on a machine       | Engine issues logins there only | Environment      |
 
 Local runs refuse `existing` or `adopt` on a container or daemon. On macOS, `up` refuses the settings [`launchd` lacks](design/processes.md#05-host_supervisors). [Backup coverage](design/backup-and-movement.md) depends on the resource and supplier.
 
@@ -130,17 +174,17 @@ Local runs refuse `existing` or `adopt` on a container or daemon. On macOS, `up`
 
 `zirbana generate` writes [readers](design/definition.md#06-app_access) in each app's language. The [guestbook API](../README.md#02-definition) imports `getDb` and passes its Postgres.js client to the function generated from [search.sql](../examples/guestbook/api/queries/search.sql).
 
-For Node and Python, `queries: './queries'` turns each `<name>.sql` into a function. Generation prepares statements as the app login in an isolated Docker database with the declared schema and extensions. Pass a Postgres.js client or transaction and give duplicate result columns distinct aliases. In a Python app with the same `db` request, a Psycopg raw cursor accepts PostgreSQL's `$1`, `$2` parameters.
+`queries: './queries'` turns each `<name>.sql` into a typed function for Postgres.js, Psycopg, Npgsql or `sqlx`. Generation prepares statements as the app login in an isolated Docker database with the declared schema and extensions, and [reports every wrong file](design/postgresql.md#07-named_queries) in one run. Pass the function a connection of the driver, or the transaction that is open. In a Python app with the same `db` request:
 
 ```python
 import psycopg
 from app_resources import get_db, queries
 
-with psycopg.connect(get_db().pool_url) as db, psycopg.RawCursor(db) as cursor:
-    entries = cursor.execute(*queries.db.search("guestbook")).fetchall()
+with psycopg.connect(get_db().pool_url) as connection:
+    entries = queries.db.search(connection, "guestbook").fetchall()
 ```
 
-In C# app `api`, import `Zirbana.ApiApp` and pass `Resources.Db.Read().PoolConnectionString` to Npgsql. In Rust, declare `mod resources;` in the binary's root module and use `resources::DB.read()?.pool_url`. Other programs can read `ZIRBANA_DB_POOL_URL` directly. See [Zirbana](../sdks/dotnet/Zirbana/README.md) and [zirbana-resources](../crates/definition/resources/README.md) for shared connection types.
+In C# app `api`, import `Zirbana.ApiApp` and pass `(string)Resources.Db.Read().PoolConnectionString` to Npgsql, and its data source or connection to `Queries.Db.SearchAsync`. In Rust, declare `mod resources;` in the binary's root module and use `resources::DB.read()?.pool_url` and `resources::queries::db::search`. Other programs can read `ZIRBANA_DB_POOL_URL` directly. See [Zirbana](../sdks/dotnet/Zirbana/README.md) and [zirbana-resources](../crates/definition/resources/README.md) for shared connection types.
 
 Use `poolUrl` for queries and short transactions. On a hosted server without a pool, this URL points to the server itself. Use `url` for `LISTEN`, advisory locks and other session state. `readUrl` selects a read-only role. See [PostgreSQL](design/postgresql.md) for logins and TLS.
 
@@ -180,23 +224,24 @@ await work(getSigned(), job => job.completeInTransaction(sql.begin, async (trans
 
 Run `zirbana up` and, in another terminal, `zirbana exec app:api -- node sign.ts`. The command commits an entry and an outbox record. A relay forwards the job to the archive database. Delivery can repeat with the same `job.id`. Running `sign.ts` again creates another entry and job.
 
-`message` on a queue or stream gives generated TypeScript, Python and C# readers a payload type. Stored messages can differ from that type. See [jobs and streams](design/jobs-and-streams.md) for retries, workflows and external effects.
+`message` on a queue or stream declares the payload. `zirbana generate` writes [its types](design/definition.md#06-app_access) beside the reader in every language, in a file that browser code can import. Stored messages can differ from that type. See [jobs and streams](design/jobs-and-streams.md) for retries, workflows and external effects.
 
 ## [04]-[TESTS]
 
-Run `zirbana generate` in the checkout. From `api`, lease a fresh PostgreSQL database with the declared schema, extensions and settings. The same generated query works with this connection.
+Run `zirbana generate` in the checkout. From `api`, lease a fresh database with the declared schema, extensions and settings. The same generated query works with this connection.
 
 ```ts
 import postgres from 'postgres';
 import { fixture } from 'zirbana/testing';
-import { fixtures, queries } from './zirbana/resources.ts';
+import { queries } from './zirbana/queries.ts';
+import { fixtures } from './zirbana/resources.ts';
 
 await using db = await fixture(fixtures.db);
 await using sql = postgres(db.poolUrl);
 const entries = await queries.db.search(sql, 'guestbook');
 ```
 
-Closing the scope drops the database and its roles. [Fixtures](design/development.md#05-fixtures) omit rows, seeds, queues and streams. Use `zirbana exec app:api -- <command>` for tests against local services.
+Leaving the scope drops the database and its roles. `fixture({ db: fixtures.db, signed: fixtures.signed })` adds the queue in that database, and `fixture(fixtures.app)` runs the app with everything it uses. [Fixtures](design/development.md#05-fixtures) contain no rows. Use `zirbana exec app:api -- <command>` for tests against the data of the checkout.
 
 In [Python](../sdks/python/zirbana/README.md#03-test), keep the driver connection inside the fixture scope.
 
@@ -205,11 +250,11 @@ import psycopg
 from app_resources import fixtures, queries
 from zirbana.testing import fixture
 
-with fixture(fixtures.db) as db, psycopg.connect(db.pool_url) as conn, psycopg.RawCursor(conn) as cursor:
-    entries = cursor.execute(*queries.db.search("guestbook")).fetchall()
+with fixture(fixtures.db) as db, psycopg.connect(db.pool_url) as connection:
+    entries = queries.db.search(connection, "guestbook").fetchall()
 ```
 
-C# uses `await engine.FixtureAsync(Resources.Db)` from [Zirbana.Engine](../sdks/dotnet/Zirbana.Engine/README.md). Rust leases a database through [zirbana-postgres](../crates/databases/postgres/README.md#05-test_databases).
+C# uses `await engine.FixtureAsync([Resources.Db])` from [Zirbana.Engine](../sdks/dotnet/Zirbana.Engine/README.md). Rust uses `fixture(resources::DB).await?` from [zirbana-fixtures](../crates/definition/fixtures/README.md).
 
 ## [05]-[OPERATIONS]
 

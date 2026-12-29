@@ -1,16 +1,13 @@
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use core::num::NonZero;
-use core::{convert::identity, iter};
-use std::{
-    collections::{BTreeSet, HashMap},
-    io,
-    net::TcpListener,
-};
+use core::{num::NonZero, ops::Range};
+use std::collections::{BTreeSet, HashMap};
+use std::{io, net::TcpListener};
 
 use bollard::models::{ContainerInspectResponse, HostConfig, PortBinding, PortMap, PortSummaryTypeEnum};
 use itertools::Itertools;
+use rand::rand_core::UnwrapErr;
+use rand::{rngs::SysRng, seq::IteratorRandom};
 use rustix::io::Errno;
-use tokio::net::TcpSocket;
 
 use crate::{Docker, DockerError};
 
@@ -55,6 +52,36 @@ impl PublishedPort {
     fn overlaps(&self, other: &Self) -> bool {
         let shares_address = |(left, right): (IpAddr, IpAddr)| left == right || left.is_ipv4() == right.is_ipv4() && (left.is_unspecified() || right.is_unspecified());
         self.port.is_some() && self.port == other.port && self.container.protocol == other.container.protocol && self.address.zip(other.address).is_none_or(shares_address)
+    }
+}
+
+#[derive(Debug)]
+pub struct Reservation {
+    pub port: NonZero<u16>,
+    pub ipv4: TcpListener,
+    pub ipv6: Option<TcpListener>,
+}
+
+impl Reservation {
+    fn new(port: NonZero<u16>) -> io::Result<Self> {
+        let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, port.get()))?;
+        let ipv6 = match TcpListener::bind((Ipv6Addr::LOCALHOST, port.get())) {
+            Err(error) if matches!(Errno::from_io_error(&error), Some(Errno::AFNOSUPPORT | Errno::ADDRNOTAVAIL)) => None,
+            bound => Some(bound?),
+        };
+        cfg_select! {
+            target_vendor = "apple" => {
+                let bind_wildcard = |socket: io::Result<tokio::net::TcpSocket>, address: IpAddr| {
+                    let socket = socket?;
+                    socket.set_reuseaddr(true)?;
+                    socket.bind((address, port.get()).into())
+                };
+                bind_wildcard(tokio::net::TcpSocket::new_v4(), Ipv4Addr::UNSPECIFIED.into())?;
+                ipv6.as_ref().map_or(Ok(()), |_| bind_wildcard(tokio::net::TcpSocket::new_v6(), Ipv6Addr::UNSPECIFIED.into()))?;
+            }
+            _ => {}
+        }
+        Ok(Self { port, ipv4, ipv6 })
     }
 }
 
@@ -110,78 +137,44 @@ pub(crate) fn allocated(message: &str) -> Option<NonZero<u16>> {
 // --- [RESERVATION]
 
 impl Docker {
-    pub(crate) async fn fix_ports(&self, host: Option<&mut HostConfig>) -> Result<(), DockerError> {
-        let mut occupied = requested(host.as_deref()).filter_map(|binding| binding.port).collect::<BTreeSet<_>>();
-        let ports = host.into_iter().flat_map(|host| host.port_bindings.iter_mut().flat_map(HashMap::values_mut)).flat_map(|bindings| {
+    pub(crate) async fn assign_ports(&self, host: Option<&mut HostConfig>) -> Result<(), DockerError> {
+        let stated = requested(host.as_deref()).filter_map(|binding| binding.port).collect::<Vec<_>>();
+        let bindings = host.into_iter().flat_map(|host| host.port_bindings.iter_mut().flat_map(HashMap::values_mut)).flat_map(|bindings| {
             let bindings = bindings.get_or_insert_default();
-            if bindings.is_empty() {
-                bindings.push(PortBinding::default());
-            }
+            bindings.resize_with(bindings.len().max(1), PortBinding::default);
             bindings
         });
-        let ports = ports.filter(|binding| matches!(binding.host_port.as_deref(), None | Some("" | "0"))).collect::<Vec<_>>();
-        if !ports.is_empty() {
-            let listed = self.containers(HashMap::new()).await?;
-            occupied.extend(listed.into_iter().flat_map(|held| held.ports.into_iter().flatten()).filter_map(|port| NonZero::new(port.public_port?)));
-            for binding in ports {
-                let port = self.free_port(&occupied).await?;
-                binding.host_port = Some(port.to_string());
-                _ = occupied.insert(port);
-            }
+        let open = bindings.filter(|binding| matches!(binding.host_port.as_deref(), None | Some("" | "0"))).collect::<Vec<_>>();
+        if open.is_empty() {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    async fn free_port(&self, occupied: &BTreeSet<NonZero<u16>>) -> Result<NonZero<u16>, DockerError> {
-        #[cfg(feature = "ssh")]
-        if let crate::Host::Ssh(connection) = self.host() {
-            use crate::errors::ConnectionError;
-            let forward = |source| DockerError::from(ConnectionError::from(source));
-            let address = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
-            loop {
-                let reservation = connection.forward_remote(address.into(), None).await.map_err(forward)?;
-                let port = reservation.address().port().ok_or_else(|| DockerError::missing("reserved TCP port"))?;
-                reservation.close().await.map_err(forward)?;
-                if !occupied.contains(&port) {
-                    return Ok(port);
-                }
-            }
-        }
-        unused(occupied).next().transpose()?.map(|(port, _)| port).ok_or_else(|| DockerError::missing("available TCP port"))
+        let listed = self.containers(HashMap::new()).await?;
+        let published = listed.iter().flat_map(|held| held.ports.iter().flatten()).filter_map(|port| NonZero::new(port.public_port?));
+        let mut candidates = lasting(&published.chain(stated).collect());
+        let is_local = self.host().local_socket().is_some();
+        open.into_iter().try_for_each(|binding| {
+            let port = if is_local { reserve(&mut candidates)?.map(|reservation| reservation.port) } else { candidates.next() };
+            binding.host_port = Some(port.ok_or_else(|| DockerError::missing("available TCP port"))?.to_string());
+            Ok(())
+        })
     }
 }
 
-pub fn reserve(port: NonZero<u16>) -> io::Result<Option<TcpListener>> {
-    match TcpListener::bind((Ipv4Addr::LOCALHOST, port.get())) {
-        Err(source) if source.kind() == io::ErrorKind::AddrInUse => Ok(None),
-        bound => bound.and_then(|listener| Ok(is_exclusive(port)?.then_some(listener))),
-    }
+pub fn reserve(candidates: impl IntoIterator<Item = NonZero<u16>>) -> io::Result<Option<Reservation>> {
+    let is_taken = |refused: &io::Error| matches!(refused.kind(), io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied);
+    candidates.into_iter().map(Reservation::new).find(|attempt| !attempt.as_ref().is_err_and(is_taken)).transpose()
 }
 
-pub fn unused(unavailable: &BTreeSet<NonZero<u16>>) -> impl Iterator<Item = io::Result<(NonZero<u16>, TcpListener)>> {
-    let candidates = iter::repeat_with(|| {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-        match NonZero::new(listener.local_addr()?.port()) {
-            Some(port) if !unavailable.contains(&port) => Ok(is_exclusive(port)?.then_some((port, listener))),
-            _ => Ok(None),
-        }
-    });
-    candidates.filter_map(Result::transpose)
-}
-
-fn is_exclusive(port: NonZero<u16>) -> io::Result<bool> {
-    let addresses = cfg_select! {
-        target_vendor = "apple" => [IpAddr::V6(Ipv6Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::UNSPECIFIED), IpAddr::V4(Ipv4Addr::UNSPECIFIED)],
-        _ => [IpAddr::V6(Ipv6Addr::LOCALHOST)],
+pub fn lasting(unavailable: &BTreeSet<NonZero<u16>>) -> impl Iterator<Item = NonZero<u16>> + use<> {
+    const BELOW_EPHEMERAL: Range<u16> = 10_000..32_768;
+    let configured = fs_err::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").unwrap_or_default();
+    let outgoing = configured.split_whitespace().filter_map(|bound| bound.parse::<u16>().ok()).collect_array().map(|[first, last]| first..=last);
+    let is_outgoing = |port: &NonZero<u16>| outgoing.as_ref().is_some_and(|range| range.contains(&port.get()));
+    let (contested, lasting) = BELOW_EPHEMERAL.filter_map(NonZero::new).filter(|port| !unavailable.contains(port)).partition::<Vec<_>, _>(is_outgoing);
+    let from_anywhere = |mut ports: Vec<NonZero<u16>>| {
+        let first = (0..ports.len()).choose(&mut UnwrapErr(SysRng)).unwrap_or_default();
+        ports.rotate_left(first);
+        ports
     };
-    let is_free = |address: IpAddr| {
-        let opened = if address.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() };
-        let bound = opened.and_then(|socket| socket.set_reuseaddr(true).and_then(|()| socket.bind(SocketAddr::new(address, port.get()))));
-        match bound.as_ref().map_err(Errno::from_io_error) {
-            Err(Some(Errno::ADDRINUSE)) => Ok(false),
-            Err(Some(Errno::AFNOSUPPORT | Errno::ADDRNOTAVAIL)) => Ok(true),
-            _ => bound.map(|()| true),
-        }
-    };
-    addresses.into_iter().map(is_free).process_results(|mut answers| answers.all(identity))
+    from_anywhere(lasting).into_iter().chain(from_anywhere(contested))
 }

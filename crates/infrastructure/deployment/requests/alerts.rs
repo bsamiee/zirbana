@@ -6,15 +6,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use zirbana::names::Name;
 use zirbana::quantities::Duration;
-use zirbana_monitoring::storage::lifecycle::{Occurrence, Silence};
+use zirbana_monitoring::alerts::AlertState;
+use zirbana_monitoring::storage::{History, Occurrence, Silence};
 
 use super::telemetry::Attribute;
 use super::{Moment, declared};
 use crate::DeploymentError;
 use crate::host::{Host, Run};
-use crate::monitoring::{self, History, Message};
+use crate::observation::monitoring::{self, Message};
 use crate::operator::Operator;
-use crate::plan;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -92,35 +92,28 @@ pub struct AlertAcknowledgeReport {
 impl fmt::Display for AlertListReport {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.machines.iter().try_for_each(|(machine, History { alerts, deliveries, silences })| {
-            alerts.iter().try_for_each(|held| {
-                write!(out, "{machine}  {}  {}  {}  {}  opened {}  ", held.id, held.severity, held.alert.definition, held.alert.rule, held.opened)?;
-                match (held.recovered, held.firing) {
-                    (Some(at), _) => write!(out, "recovered {at}"),
-                    (None, None) => out.write_str("open, latest reading undetermined"),
-                    (None, Some(_)) => out.write_str("firing"),
+            alerts.iter().try_for_each(|Occurrence { id, alert, severity, state, opened, through, acknowledged, evidence }| {
+                write!(out, "{machine}  {id}  {severity}  {}  {}  opened {opened}  ", alert.definition, alert.rule)?;
+                match state {
+                    AlertState::Clear => write!(out, "recovered {through}"),
+                    AlertState::Undetermined => out.write_str("open, latest reading undetermined"),
+                    AlertState::Firing => out.write_str("firing"),
                 }?;
-                held.acknowledged.iter().try_for_each(|at| write!(out, "  acknowledged {at}"))?;
-                let subject = held.alert.subject.iter().format_with(" ", |(key, value), output| output(&format_args!("{key}={value}")));
+                acknowledged.iter().try_for_each(|at| write!(out, "  acknowledged {at}"))?;
+                let subject = alert.subject.iter().format_with(" ", |(key, value), output| output(&format_args!("{key}={value}")));
                 writeln!(out, "  {subject}")?;
-                match crate::drift::Difference::deserialize(&held.evidence) {
+                match crate::changes::comparison::Difference::deserialize(evidence) {
                     Ok(difference) => difference.fields.iter().try_for_each(|field| writeln!(out, "  {field}")),
-                    Err(_) => writeln!(out, "  {}", held.evidence),
+                    Err(_) => writeln!(out, "  {evidence}"),
                 }
             })?;
-            deliveries.iter().try_for_each(|held| {
-                let phase = if held.firing { "firing" } else { "recovery" };
-                write!(out, "{machine}  {}  {}  {phase}  ", held.occurrence, held.receiver)?;
-                match (held.accepted, held.suppressed, held.retry_at) {
-                    (Some(at), ..) => write!(out, "accepted {at}"),
-                    (_, Some(at), _) => write!(out, "suppressed {at}"),
-                    (_, _, Some(at)) => write!(out, "pending {at}"),
-                    _ => out.write_str("refused"),
-                }?;
-                write!(out, "{}", held.slack_progress())?;
-                held.failure.iter().try_for_each(|failure| write!(out, "  {failure}"))?;
+            deliveries.iter().try_for_each(|delivery| {
+                let transition = if delivery.firing { "firing" } else { "recovery" };
+                write!(out, "{machine}  {}  {}  {transition}  {}{}", delivery.occurrence, delivery.receiver, delivery.state, delivery.progress())?;
+                delivery.failure.iter().try_for_each(|failure| write!(out, "  {failure}"))?;
                 writeln!(out)
             })?;
-            silences.iter().try_for_each(|held| silence_line(out, machine, held))
+            silences.iter().try_for_each(|silence| silence_line(out, machine, silence))
         })?;
         self.unread.iter().try_for_each(|unread| writeln!(out, "{}  {}", unread.machine, unread.reason))
     }
@@ -163,7 +156,7 @@ pub(super) async fn acknowledge(asked: AlertAcknowledge, lifetime: &Run, host: &
     let missing = || DeploymentError::Destination { name: occurrence.clone(), reason: format!("no firing alert with this occurrence ID on {machine}") };
     let message = Message::Acknowledge { occurrence: occurrence.clone() };
     declared(lifetime, host, Some(&environment), async |run, document| {
-        let named = plan::environment(document, &environment)?;
+        let named = crate::definition::target::environment(document, &environment)?;
         let operator = Operator::connecting(run, document, Some(named), host);
         let (_, answered) = monitoring::on_machines::<Option<Occurrence>>(run, &operator, named, Some(&machine), &message).await?.into_iter().next().ok_or_else(missing)?;
         Ok(AlertAcknowledgeReport { machine: machine.clone(), alert: answered?.ok_or_else(missing)? })
@@ -180,7 +173,7 @@ async fn answer<T: serde::de::DeserializeOwned, A>(
     build: impl FnOnce(Vec<(Name, T)>, Vec<Unread>) -> A,
 ) -> Result<(A, Vec<DeploymentError>), DeploymentError> {
     declared(lifetime, host, Some(environment), async |run, document| {
-        let named = plan::environment(document, environment)?;
+        let named = crate::definition::target::environment(document, environment)?;
         let operator = Operator::connecting(run, document, Some(named), host);
         let reports = monitoring::on_machines(run, &operator, named, machine, message).await?;
         let (machines, failed): (_, Vec<_>) = reports.into_iter().partition_map(|(name, answer)| match answer {

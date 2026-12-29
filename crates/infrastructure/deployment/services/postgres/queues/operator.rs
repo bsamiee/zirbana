@@ -20,8 +20,8 @@ use crate::continuity::Database;
 use crate::host::Run;
 use crate::operator::Operator;
 use crate::services::ServiceTarget;
+use crate::services::postgres::queues::relays::{historical, is_gone};
 use crate::state::Snapshot;
-use crate::worker::{historical, is_gone};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -124,7 +124,7 @@ impl Queues<'_, '_> {
         };
         let receiver = match (selection, selected, machine) {
             (Selection::Receiver, None, None) => {
-                let owning = self.state.record(&logical).and_then(|record| record.standing.as_ref()?.work.get("in")).map(serde_path_to_error::deserialize).transpose()?;
+                let owning = self.state.record(&logical).and_then(|record| record.current.as_ref()?.work.get("in")).map(serde_path_to_error::deserialize).transpose()?;
                 self.home(owning.as_ref().unwrap_or(&logical))
             }
             _ => None,
@@ -227,28 +227,11 @@ impl Queues<'_, '_> {
         let reading = stream::iter(self.databases()).map(async |database| {
             let progress = Notify::new();
             let mut scan = pin!(self.database(run, &database, async |connection, schema| {
-                let mut transaction = connection.begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ").await?;
-                let mut page: Vec<DeadLetterEvent> = Vec::new();
-                loop {
-                    page = schema.dead_letter_events(&mut *transaction, limit, page.last()).await?;
-                    if page.is_empty() {
-                        break;
-                    }
+                let accept = async |events: &[DeadLetterEvent]| {
                     progress.notify_one();
-                    let accepted = match observe(&database, &page).await {
-                        Ok(accepted) => accepted,
-                        Err(error) => return Ok(Err(error)),
-                    };
-                    progress.notify_one();
-                    if !accepted.is_empty() {
-                        schema.release_dead_batch(&mut *transaction, page.iter().filter(|event| accepted.contains(&event.id))).await?;
-                    }
-                    if page.len() < usize::from(limit.get()) {
-                        break;
-                    }
-                }
-                transaction.commit().await?;
-                Ok(Ok(()))
+                    observe(&database, events).await.inspect(|_| progress.notify_one())
+                };
+                schema.release_dead_letters(connection, limit, accept).await
             }));
             loop {
                 let current = run.renewed();

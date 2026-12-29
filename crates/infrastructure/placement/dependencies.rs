@@ -2,8 +2,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use itertools::Itertools;
 use serde::Serialize;
+use zirbana::program::ProgramKind;
 use zirbana::reference::{Address, Id, Kind, ProcessReference};
-use zirbana::values::{ProgramValue, app_name};
+use zirbana::resource::connection::Property;
+use zirbana::values::{Field, Supplier, View};
 use zirbana::{app::App, errors::grouped, hosting::ServiceKind};
 use zirbana::{resource::Request, resource::queue::Role};
 
@@ -13,10 +15,12 @@ use crate::{
     resources::Resources,
     scheduling::Evidence,
     selection::Change,
-    services::{DeliveryMode, MessageBinding, Share},
+    services::{DeliveryMode, Instance, MessageBinding, Share},
 };
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [LINKS]
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "kebab-case")]
@@ -25,9 +29,46 @@ pub enum Relation {
     Runs,
     Needs,
     Configures,
+    Serves,
     Uses,
+    Calls,
+    References,
+    #[display("starts after")]
+    Follows,
     #[display("runs on")]
     RunsOn,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Effect {
+    Owns,
+    Brings,
+    Keeps,
+    Notifies,
+    Waits,
+    Connects,
+}
+
+impl Relation {
+    const fn effects(self) -> &'static [Effect] {
+        use Effect::{Brings, Connects, Keeps, Notifies, Owns, Waits};
+
+        match self {
+            Self::Runs => &[Owns],
+            Self::Needs => &[Owns, Brings, Keeps, Notifies, Waits, Connects],
+            Self::Configures => &[Owns, Brings, Keeps, Notifies],
+            Self::Serves => &[Owns, Notifies],
+            Self::Uses => &[Brings, Keeps, Notifies, Waits, Connects],
+            Self::Calls => &[Brings, Keeps, Notifies, Connects],
+            Self::References => &[Keeps, Notifies],
+            Self::Follows => &[Waits],
+            Self::RunsOn => &[Brings, Keeps],
+        }
+    }
+
+    pub(crate) fn has(self, effect: Effect) -> bool { self.effects().contains(&effect) }
+
+    pub(crate) const fn is_use(self) -> bool { matches!(self, Self::Uses | Self::Calls | Self::References) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, derive_more::Display, schemars::JsonSchema)]
@@ -48,111 +89,121 @@ impl Link {
         })
     }
 
-    pub(crate) const fn holds(&self) -> bool { matches!(self.relation, Relation::Runs | Relation::Needs | Relation::Configures) }
-
-    pub(crate) const fn consumes(&self) -> bool { matches!(self.relation, Relation::Needs | Relation::Configures | Relation::Uses) }
-
-    pub(crate) fn requires(&self) -> bool { self.relation != Relation::Runs && self.to.kind() != Kind::Route }
+    fn field(view: View<'_>, program: &Address, Field { output, supplier, .. }: Field<'_>) -> Option<Self> {
+        let (relation, producer) = match supplier {
+            Supplier::Connection { app, key, request } => view.origin(app, key).is_some().then(|| (Relation::Uses, source(app, key, request)))?,
+            Supplier::Machine(address) => view.environment.map(|_| (Relation::Uses, address.clone()))?,
+            Supplier::Container(address) if program.kind() == Kind::Daemon && view.environment.is_none() => (Relation::Uses, address.clone()),
+            Supplier::Process(address) | Supplier::Container(address) if output.field != Property::PublicUrl => (Relation::Calls, address.clone()),
+            Supplier::Process(address) | Supplier::Container(address) | Supplier::Route(address) => (Relation::References, address.clone()),
+            Supplier::Granted(_) => return None,
+        };
+        (*program != producer).then(|| Self::new(program.clone(), relation, producer))
+    }
 }
+
+pub(crate) struct LinkIndex<'link>(BTreeMap<&'link Address, Vec<&'link Link>>);
+
+impl<'link> LinkIndex<'link> {
+    pub(crate) fn of(&self, address: &Address) -> impl Iterator<Item = &'link Link> { self.0.get(address).into_iter().flatten().copied() }
+}
+
+// --- [CONSUMERS]
+
+#[derive(Debug)]
+pub struct Consumers<'link>(BTreeMap<&'link Address, BTreeMap<&'link Address, Relation>>);
+
+impl<'link> FromIterator<(&'link Address, Relation, &'link Address)> for Consumers<'link> {
+    fn from_iter<T: IntoIterator<Item = (&'link Address, Relation, &'link Address)>>(uses: T) -> Self {
+        let strongest = uses.into_iter().map(|(object, relation, consumer)| ((object, consumer), relation)).into_grouping_map().min();
+        Self(grouped(strongest.into_iter().map(|((object, consumer), relation)| (object, [(consumer, relation)]))))
+    }
+}
+
+impl<'link> Consumers<'link> {
+    pub fn of(&self, object: &Address) -> impl Iterator<Item = (&'link Address, Relation)> { self.0.get(object).into_iter().flatten().map(|(&consumer, &relation)| (consumer, relation)) }
+
+    #[must_use]
+    pub fn reached(&self, objects: impl IntoIterator<Item = &'link Address>) -> BTreeSet<&'link Address> { reachable(objects, |_, object| self.of(object).map(|(consumer, _)| consumer).collect()) }
+}
+
+// --- [DEPENDENCIES]
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dependencies {
     pub(crate) roots: BTreeSet<Address>,
     pub(crate) links: BTreeSet<Link>,
+    pub(crate) commands: BTreeSet<Link>,
     pub(crate) retained: BTreeSet<Address>,
-    readers: Box<[(Address, Address)]>,
+    readers: BTreeSet<(Address, Address)>,
 }
 
 impl Dependencies {
-    pub(crate) fn new<'app, M, P>(apps: impl IntoIterator<Item = &'app App> + Clone, resources: &Resources<M, P>, local: bool) -> Self {
-        let Resources { containers, daemons, instances, volumes } = resources;
-        let available = apps.clone().into_iter().map(|app| (app.id.name(), app)).collect::<BTreeMap<_, _>>();
-        let target = |owner: &Address, value: &ProgramValue| match value {
-            ProgramValue::ConnectionField { app, key, .. } => {
-                let app = available.get(app_name(owner, app.as_ref())?)?;
-                Some(source(app, key, app.resources.get(key)?))
-            }
-            ProgramValue::MachineAddress { machine, .. } if !local => Some(Address::from(machine)),
-            _ => None,
-        };
-        let stated = apps.clone().into_iter().flat_map(|app| {
-            let runs = app.processes().flat_map(|(name, process)| {
-                let run = Address::from(&ProcessReference { app: app.id.clone(), process: name.clone() });
-                let mounts = process.mounts.values().map(|volume| Link::new(run.clone(), Relation::Needs, volume));
-                mounts.chain([Link::new(&app.id, Relation::Runs, run.clone())]).collect_vec()
-            });
-            let requests = app.resources.iter().map(|(key, request)| {
+    pub(crate) fn new<M, P>(view: View<'_>, resources: &Resources<M, P>) -> Self {
+        let Resources { instances, volumes, .. } = resources;
+
+        // --- [PROGRAMS]
+
+        let programs = view.programs();
+        let processes = programs.iter().filter_map(|program| if let ProgramKind::Process(app, ..) = program.kind { Some((app, program)) } else { None });
+        let services = programs.iter().filter(|program| matches!(program.kind, ProgramKind::Container(_) | ProgramKind::Daemon(_)));
+        let running = || programs.iter().filter(|program| program.is_run());
+        let run = processes.map(|(app, program)| Link::new(&app.id, Relation::Runs, program.address.clone()));
+        let mounted = running().flat_map(|program| program.mounts().map(|(_, volume)| Link::new(program.address.clone(), Relation::Needs, volume)));
+        let requested = view.apps().flat_map(|app| {
+            app.resources.iter().filter(|(key, _)| view.origin(app, key).is_some()).map(|(key, request)| {
                 let to = source(app, key, request);
                 let relation = match (request, request.queue_role()) {
                     (Request::Process(_), _) | (_, Some(Role::Sender)) if to.kind() != Kind::Database => Relation::Uses,
                     _ => Relation::Needs,
                 };
                 Link::new(&app.id, relation, to)
-            });
-            runs.chain(requests)
-        });
-        let app_values = available.values().copied().flat_map(|app| {
-            app.processes().flat_map(|(name, process)| {
-                let source = Address::from(&ProcessReference { app: app.id.clone(), process: name.clone() });
-                app.environment(Some(process)).map(move |(_, value)| (source.clone(), value))
             })
         });
-        let container_values = containers.iter().flat_map(|container| container.env.values().map(move |value| (Address::from(&container.id), value)));
-        let daemon_values = daemons.iter().flat_map(|daemon| daemon.env.values().map(move |value| (Address::from(&daemon.id), value)));
-        let supplied = app_values.chain(container_values).chain(daemon_values).flat_map(|(source, value)| {
-            let target = &target;
-            value.parts().filter_map(move |value| {
-                let to = target(&source, value)?;
-                (source != to).then(|| Link::new(source.clone(), Relation::Uses, to))
-            })
-        });
-        let ordered = daemons.iter().flat_map(|daemon| daemon.after.iter().map(|prior| Link::new(&daemon.id, Relation::Uses, prior)));
+        let fields = running().flat_map(|program| program.fields().filter_map(|field| Link::field(view, &program.address, field)));
+        let ordered = view.waits().into_iter().map(|(program, earlier)| Link::new(program, Relation::Follows, earlier));
+        let commands = programs.iter().filter(|program| matches!(program.kind, ProgramKind::Command(_)));
+        let commands = commands.flat_map(|program| program.fields().filter_map(|field| Link::field(view, &program.address, field)));
+
+        // --- [SERVERS]
+
         let served = instances.iter().flat_map(|instance| {
             instance.shares.iter().flat_map(|share| {
                 let messages = share.kind.messages().filter_map(|message| Link::message(&share.owner, message));
                 messages.chain([Link::new(share.owner.clone(), Relation::Needs, instance.address())])
             })
         });
+        let data = instances.iter().filter_map(|instance| Some(Link::new(instance.address(), Relation::Needs, instance.volume.as_ref()?)));
+        let fronted = instances.iter().filter(|instance| interface(instance.category).routing == Routing::Proxied);
+        let proxies = instances.iter().filter(|instance| instance.category == ServiceKind::ReverseProxy);
+        let routed = fronted.cartesian_product(proxies).map(|(instance, proxy)| Link::new(instance.address(), Relation::Configures, proxy.address()));
         let readers = instances.iter().filter(|instance| instance.shares.iter().any(Share::is_read)).flat_map(|instance| {
             let owners = instance.shares.iter().filter(|share| !share.is_read()).map(|share| (share.object(), share)).collect::<HashMap<_, _>>();
             instance.shares.iter().filter(|share| share.is_read()).filter_map(move |reader| Some((owners.get(reader.object())?.owner.clone(), reader.owner.clone())))
         });
-        let fronted = instances.iter().filter(|instance| interface(instance.category).routing == Routing::Proxied);
-        let proxies = instances.iter().filter(|instance| instance.category == ServiceKind::ReverseProxy);
-        let routed = fronted.cartesian_product(proxies).map(|(instance, proxy)| Link::new(instance.address(), Relation::Configures, proxy.address()));
 
+        // --- [ROOTS]
+
+        let standing = |instance: &Instance<P>| (instance.declared.is_some() || instance.shares.is_empty() && instance.category != ServiceKind::ReverseProxy).then(|| instance.address());
         let stored = instances.iter().filter(|instance| instance.volume.is_some() || interface(instance.category).keeps_data).flat_map(|instance| {
             let shares = instance.shares.iter().flat_map(|share| share.kind.messages().map(|message| &message.name).chain([&share.owner]));
-            shares.cloned().chain(instance.declared.as_ref().map(Address::from))
+            shares.cloned().chain(standing(instance))
         });
-        let programs = containers.iter().map(|container| Address::from(&container.id)).chain(daemons.iter().map(|daemon| Address::from(&daemon.id)));
-        let servers = instances.iter().filter_map(|instance| instance.declared.as_ref()).map(Address::from);
-        let mounted = containers.iter().flat_map(|container| container.mounts.values().map(|volume| Link::new(&container.id, Relation::Needs, volume)));
-        let data = instances.iter().filter_map(|instance| Some(Link::new(instance.address(), Relation::Needs, instance.volume.as_ref()?)));
+        let servers = instances.iter().filter_map(standing);
         let volumes = volumes.iter().map(|volume| Address::from(&volume.id));
         Self {
-            roots: apps.into_iter().map(|app| Address::from(&app.id)).chain(programs).chain(servers).chain(volumes.clone()).collect(),
-            links: stated.chain(supplied).chain(ordered).chain(served).chain(routed).chain(mounted).chain(data).collect(),
+            roots: view.apps().map(|app| Address::from(&app.id)).chain(services.map(|program| program.address.clone())).chain(servers).chain(volumes.clone()).collect(),
+            links: run.chain(mounted).chain(requested).chain(fields).chain(ordered).chain(served).chain(data).chain(routed).collect(),
+            commands: commands.collect(),
             retained: stored.chain(volumes).collect(),
             readers: readers.collect(),
         }
     }
 
+    // --- [ADDRESSES]
+
     #[must_use]
     pub const fn links(&self) -> &BTreeSet<Link> { &self.links }
-
-    pub fn readers(&self) -> impl Iterator<Item = (&Address, &Address)> { self.readers.iter().map(|(owner, reader)| (owner, reader)) }
-
-    pub fn inputs<'held>(&'held self, program: &'held Address) -> impl Iterator<Item = &'held Address> {
-        self.links.iter().filter(|link| link.from == *program && link.relation == Relation::Uses).map(|link| &link.to)
-    }
-
-    pub fn connections(&self) -> impl Iterator<Item = (&Address, &Address)> {
-        self.links
-            .iter()
-            .filter(|link| matches!(link.relation, Relation::Needs | Relation::Uses) && matches!(link.from.kind(), Kind::App | Kind::Process | Kind::Container | Kind::Daemon))
-            .map(|link| (&link.from, &link.to))
-    }
 
     pub(crate) fn indexed(&self, end: fn(&Link) -> &Address) -> LinkIndex<'_> { LinkIndex(grouped(self.links.iter().map(|link| (end(link), [link])))) }
 
@@ -162,6 +213,63 @@ impl Dependencies {
 
     #[must_use]
     pub fn declares(&self, address: &Address) -> bool { self.declared().any(|declared| declared == address) }
+
+    pub(crate) fn within(&self, includes: impl Fn(&Address) -> bool) -> Self {
+        let joins = |link: &&Link| includes(&link.from) && includes(&link.to);
+        Self {
+            roots: self.roots.iter().filter(|root| includes(root)).cloned().collect(),
+            links: self.links.iter().filter(joins).cloned().collect(),
+            commands: self.commands.iter().filter(joins).cloned().collect(),
+            retained: self.retained.iter().filter(|address| includes(address)).cloned().collect(),
+            readers: self.readers.iter().filter(|(owner, reader)| includes(owner) && includes(reader)).cloned().collect(),
+        }
+    }
+
+    // --- [PRODUCERS]
+
+    pub fn connections(&self) -> impl Iterator<Item = (&Address, &Address)> {
+        let connected = self.links.iter().filter(|link| link.relation.has(Effect::Connects) && link.to.kind() != Kind::Machine);
+        connected.filter(|link| matches!(link.from.kind(), Kind::App | Kind::Process | Kind::Container | Kind::Daemon)).map(|link| (&link.from, &link.to))
+    }
+
+    fn of_program(&self, program: &Address) -> impl Iterator<Item = &Link> {
+        let app = program.parent().filter(|_| program.kind() == Kind::Process);
+        let own = self.links.iter().filter(move |link| link.from == *program || Some(&link.from) == app.as_ref());
+        own.chain(self.commands.iter().filter(move |link| link.from == *program)).filter(move |link| link.to != *program)
+    }
+
+    pub fn awaited(&self, program: &Address) -> impl Iterator<Item = &Address> {
+        let is_call = |link: &Link| link.from.kind() == Kind::App && link.to.kind() == Kind::Process;
+        self.of_program(program).filter(move |link| link.relation.has(Effect::Waits) && !is_call(link)).map(|link| &link.to)
+    }
+
+    pub fn references(&self, program: &Address) -> impl Iterator<Item = &Address> {
+        self.of_program(program).filter(|link| matches!(link.relation, Relation::Calls | Relation::References)).map(|link| &link.to)
+    }
+
+    #[must_use]
+    pub fn command_resources(&self, app: &App) -> BTreeSet<&Address> {
+        let (owner, links) = (Address::from(&app.id), self.indexed(|link| &link.from));
+        let read = self.commands.iter().filter(|link| link.from == owner).chain(links.of(&owner)).filter(|link| link.relation.has(Effect::Brings));
+        reachable(read.map(|link| &link.to).collect_vec(), |_, address| match address.kind() {
+            Kind::Process => Vec::new(),
+            _ => links.of(address).filter(|link| link.relation.has(Effect::Brings)).map(|link| &link.to).collect(),
+        })
+    }
+
+    // --- [CONSUMERS]
+
+    pub fn readers(&self) -> impl Iterator<Item = (&Address, &Address)> { self.readers.iter().map(|(owner, reader)| (owner, reader)) }
+
+    #[must_use]
+    pub fn consumers<'link>(&'link self, recorded: impl IntoIterator<Item = (&'link Address, Relation, &'link Address)>) -> Consumers<'link> {
+        let declared = self.links.iter().filter(|link| link.relation.has(Effect::Notifies)).map(|link| (&link.to, link.relation, &link.from));
+        let processes = self.links.iter().filter(|link| link.relation == Relation::Runs).flat_map(|link| [(&link.to, link.relation, &link.from), (&link.from, link.relation, &link.to)]);
+        let readers = self.readers().map(|(owner, reader)| (owner, Relation::Uses, reader));
+        declared.chain(processes).chain(readers).chain(recorded).collect()
+    }
+
+    // --- [EVIDENCE]
 
     pub(crate) fn units(&self, change: &Change) -> BTreeSet<Address> {
         let everything = || self.roots.iter().filter(|root| !change.removed || !self.retained.contains(*root)).cloned().collect();
@@ -174,6 +282,8 @@ impl Dependencies {
         let listed = self.addresses().filter(|&address| evidence.lists(address) || runs(address));
         reachable(listed, |_, address| links.of(address).filter(|link| link.relation == Relation::Needs && !matches!(link.to.kind(), Kind::Instance | Kind::Volume)).map(|link| &link.to).collect())
     }
+
+    // --- [ORDER]
 
     #[must_use]
     pub fn producers(&self, app: &Id<{ Kind::App }>) -> Vec<ProcessReference> {
@@ -195,28 +305,6 @@ impl Dependencies {
         let last = ranked.iter().filter(|&&(app, wave)| !ranked.contains(&(app, wave + 1)));
         grouped::<_, _, Vec<_>>(last.filter_map(|&(app, wave)| Some((wave, [app.try_into().ok()?])))).into_values().collect()
     }
-
-    #[must_use]
-    pub fn command_resources(&self, app: &App, apps: &[App]) -> BTreeSet<&Address> {
-        let owner = Address::from(&app.id);
-        let specified = app.env.values().flat_map(ProgramValue::connections).filter_map(|(stated, key, _)| {
-            let name = app_name(&owner, stated)?;
-            let referenced = apps.iter().find(|candidate| candidate.id.name() == name)?;
-            Some(source(referenced, key, referenced.resources.get(key)?))
-        });
-        let choices = app.resources.iter().map(|(key, request)| source(app, key, request)).chain(specified).collect::<BTreeSet<_>>();
-        let links = self.indexed(|link| &link.from);
-        reachable(self.addresses().filter(|address| choices.contains(*address)), |_, address| match address.kind() {
-            Kind::Process => Vec::new(),
-            _ => links.of(address).map(|link| &link.to).collect(),
-        })
-    }
-}
-
-pub(crate) struct LinkIndex<'link>(BTreeMap<&'link Address, Vec<&'link Link>>);
-
-impl<'link> LinkIndex<'link> {
-    pub(crate) fn of(&self, address: &Address) -> impl Iterator<Item = &'link Link> { self.0.get(address).into_iter().flatten().copied() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------

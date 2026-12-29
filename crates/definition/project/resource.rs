@@ -1,9 +1,10 @@
 use core::num::NonZero;
+use std::collections::BTreeSet;
 
 use itertools::Either;
 
 use crate::hosting::{ResourceKind, ServiceKind};
-use crate::names::{Key, Label, Name};
+use crate::names::{Key, text};
 use crate::quantities::Duration;
 use crate::reference::{Address, Id, Kind, ProcessReference, ResourceOptions, Segment};
 use crate::resource::bucket::Bucket;
@@ -12,7 +13,7 @@ use crate::resource::postgres::Postgres;
 use crate::resource::queue::{Queue, Receive, Received, Role};
 use crate::resource::stream::Stream;
 use crate::route::RoutePath;
-use crate::schema::{Annotation, builder, record};
+use crate::schema::{builder, record};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -29,8 +30,44 @@ pub mod stream;
 #[schemars(description = "Identity provider registration for an app.")]
 pub struct Identity {
     #[schemars(description = "Sign-in callback path. Apps with a process register a confidential client. Static file apps register a public client using PKCE.")]
-    #[schemars(transform = Annotation::Inferred)]
     pub callback: Option<RoutePath> = None,
+}
+
+#[record(Default)]
+#[schemars(description = "Durable key-value storage with isolated keys and pub/sub channels.")]
+pub struct Kv {
+    #[schemars(description = "What a sanitized copy of these keys leaves out. State `{}` to copy all of them. Omit to keep them where they are, so a copy starts empty.")]
+    pub copies: Option<Copies> = None,
+    #[serde(flatten)]
+    pub options: ResourceOptions = ResourceOptions { .. },
+}
+
+#[record(Default)]
+#[schemars(description = "What a sanitized copy of an environment's data, from which a checkout or preview starts, leaves out.")]
+pub struct Copies {
+    #[schemars(description = "Keys or object names that stay behind, such as `session:*`, as the app writes them.")]
+    pub omit: BTreeSet<KeyPattern> = BTreeSet::new(),
+}
+
+impl Copies {
+    #[must_use]
+    pub fn omits(&self, name: &[u8]) -> bool { self.omit.iter().any(|KeyPattern(pattern)| matches(pattern.as_bytes(), name)) }
+}
+
+fn matches(pattern: &[u8], name: &[u8]) -> bool {
+    let mut parts = pattern.split(|&byte| byte == b'*');
+    match (parts.next(), parts.next_back()) {
+        (Some(first), Some(last)) => {
+            let inner = name.strip_prefix(first).and_then(|rest| rest.strip_suffix(last));
+            let mut between = parts.filter(|part| !part.is_empty());
+            inner.and_then(|inner| between.try_fold(inner, |rest, part| rest.get(rest.windows(part.len()).position(|window| window == part)? + part.len()..))).is_some()
+        }
+        (whole, _) => whole == Some(name),
+    }
+}
+
+text! {
+    KeyPattern(named "a key or object name such as `session:*`, where `*` stands for any characters", r"[^\x00]+") like "session:*";
 }
 
 #[record(strum::EnumTryAs, strum::IntoStaticStr, derive_more::From)]
@@ -45,8 +82,7 @@ pub enum Request {
     #[from(skip)]
     Cache(ResourceOptions),
     #[schemars(description = "Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired.", transform = builder(&[]))]
-    #[from(skip)]
-    Kv(ResourceOptions),
+    Kv(Kv),
     #[schemars(description = "Append-only event stream with configurable retention.", transform = builder(&[]))]
     Stream(Stream),
     #[schemars(description = "Job queue. A named queue is for sending jobs. An unnamed queue belongs to the app, which can send and receive jobs.", transform = builder(&["name"]))]
@@ -65,7 +101,7 @@ macro_rules! options {
             Self::Postgres(Postgres { options, .. })
             | Self::Bucket(Bucket { options, .. })
             | Self::Cache(options)
-            | Self::Kv(options)
+            | Self::Kv(Kv { options, .. })
             | Self::Stream(Stream { options, .. })
             | Self::Queue(Queue { options, .. })
             | Self::Receive(Receive { queue: Received { options, .. }, .. }) => Some(options),
@@ -76,19 +112,26 @@ macro_rules! options {
 
 impl Request {
     #[must_use]
-    pub fn address(&self, app: &Id<{ Kind::App }>, key: &Key) -> Address {
-        let own = |segment| Address::from(app).child(segment);
-        let shared = |name: Option<&Name>, segment: fn(Label) -> Segment| name.map_or_else(|| own(segment(key.into())), |name| segment(name.into()).into());
+    pub fn segment(&self, key: &Key) -> Option<Segment> {
         match self {
-            Self::Postgres(_) => own(Segment::Database(key.clone())),
-            Self::Cache(_) => own(Segment::Cache(key.clone())),
-            Self::Kv(_) => own(Segment::Kv(key.clone())),
-            Self::Stream(_) => own(Segment::Stream(key.clone())),
-            Self::Identity(_) => own(Segment::Identity(key.clone())),
-            Self::Bucket(bucket) => shared(bucket.name.as_ref(), Segment::Bucket),
-            Self::Queue(queue) => shared(queue.name.as_ref(), Segment::Queue),
-            Self::Receive(receive) => shared(Some(&receive.queue.name), Segment::Queue),
+            Self::Postgres(_) => Some(Segment::Database(key.clone())),
+            Self::Cache(_) => Some(Segment::Cache(key.clone())),
+            Self::Kv(_) => Some(Segment::Kv(key.clone())),
+            Self::Stream(_) => Some(Segment::Stream(key.clone())),
+            Self::Identity(_) => Some(Segment::Identity(key.clone())),
+            Self::Bucket(_) => Some(Segment::Bucket(key.into())),
+            Self::Queue(_) | Self::Receive(_) => Some(Segment::Queue(key.into())),
+            Self::Process(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn address(&self, app: &Id<{ Kind::App }>, key: &Key) -> Address {
+        match self {
+            Self::Bucket(Bucket { name: Some(name), .. }) => Segment::Bucket(name.into()).into(),
+            Self::Queue(Queue { name: Some(name), .. }) | Self::Receive(Receive { queue: Received { name, .. }, .. }) => Segment::Queue(name.into()).into(),
             Self::Process(reference) => reference.into(),
+            request => Address::from(app).join(request.segment(key)),
         }
     }
 
@@ -118,6 +161,15 @@ impl Request {
         match self {
             Self::Queue(Queue { message, .. }) | Self::Receive(Receive { queue: Received { message, .. }, .. }) | Self::Stream(Stream { message, .. }) => message.as_ref(),
             _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_copied(&self) -> bool {
+        match self {
+            Self::Postgres(Postgres { copies, .. }) => copies.is_some(),
+            Self::Bucket(Bucket { copies, .. }) | Self::Kv(Kv { copies, .. }) => copies.is_some(),
+            Self::Cache(_) | Self::Stream(_) | Self::Queue(_) | Self::Receive(_) | Self::Identity(_) | Self::Process(_) => false,
         }
     }
 

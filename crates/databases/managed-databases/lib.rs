@@ -3,6 +3,9 @@
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+pub mod admission;
+pub mod copies;
+pub mod endpoints;
 pub mod offers;
 #[cfg(feature = "digitalocean")]
 pub mod pools;

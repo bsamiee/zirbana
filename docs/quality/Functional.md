@@ -25,7 +25,7 @@ Derive each decision where its inputs first meet. Pass the result to later steps
 
 ## [03]-[TRAVERSAL]
 
-Use [Functional Rust](../functional/Rust.md) for selection, traversal and error propagation.
+Use [Functional Rust](../functional/Rust.md) for states, stored values, transitions, concurrency and failure.
 
 - Use the collection operation that produces the result. Reserve a fold for a recurrence that needs the previous result
 - Compute a plan in dependency order. Use a worklist for graphs of unbounded depth
@@ -39,4 +39,4 @@ Use [Functional Rust](../functional/Rust.md) for selection, traversal and error 
 - Partition independent results by outcome when the caller needs every failure. Keep the original input position for diagnostics
 - Choose checked, saturating or wrapping arithmetic by what an overflow of the quantity means
 
-[Outcomes](API.md#02-outcomes) says when to stop at the first failure and when to continue.
+[Outcomes](API.md#03-outcomes) says when to stop at the first failure and when to continue.

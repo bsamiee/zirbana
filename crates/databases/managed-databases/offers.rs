@@ -7,7 +7,7 @@ use itertools::Itertools;
 use jiff::Timestamp;
 use serde::Serialize;
 use zirbana_accounts::{ProviderError, Refusal, Scope};
-use zirbana_costs::prices::Price;
+use zirbana_costs::prices::Estimate;
 
 use crate::servers::{Engine, major_version};
 
@@ -72,12 +72,10 @@ pub struct Offer {
     pub vcpus: Option<u32> = None,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extensions: Option<BTreeSet<String>> = None,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub prices: Vec<Price> = Vec::new(),
+    #[serde(flatten)]
+    pub estimate: Estimate,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String> = Vec::new(),
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub price_warnings: Vec<String> = Vec::new(),
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub restrictions: Vec<Restriction> = Vec::new(),
 }
@@ -110,9 +108,8 @@ impl fmt::Display for Offer {
         self.high_availability.iter().try_for_each(|enabled| write!(formatter, ", high availability {enabled}"))?;
         self.replicas.iter().try_for_each(|enabled| write!(formatter, ", read replicas {enabled}"))?;
         self.extensions.iter().try_for_each(|extensions| write!(formatter, ", {} extensions", extensions.len()))?;
-        self.prices.iter().try_for_each(|price| write!(formatter, ", {price}"))?;
+        write!(formatter, ", {}", self.estimate)?;
         self.notes.iter().try_for_each(|note| write!(formatter, "\n  note: {note}"))?;
-        self.price_warnings.iter().try_for_each(|warning| write!(formatter, "\n  pricing: {warning}"))?;
         self.restrictions.iter().try_for_each(|restriction| write!(formatter, "\n  restriction: {restriction}"))
     }
 }

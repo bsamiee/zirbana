@@ -15,29 +15,21 @@ doctest = false
 bench = false
 
 [[test]]
-name = "servers"
-path = "../../../tests/crates/databases/managed-databases/servers.rs"
+name = "managed-databases"
+path = "../../../tests/crates/databases/managed-databases/main.rs"
 required-features = ["aws", "azure", "digitalocean", "google"]
-
-[[test]]
-name = "host"
-path = "../../../tests/crates/databases/managed-databases/host.rs"
-test = false
-required-features = ["aws"]
 
 [features]
 aws = [
     "dep:aws-sdk-rds",
     "dep:aws-sdk-secretsmanager",
     "dep:aws-smithy-types-convert",
-    "dep:futures",
-    "dep:reqwest",
     "zirbana-accounts/aws-compute",
     "zirbana-costs/aws-prices",
 ]
-azure = ["dep:azure_core", "dep:futures", "dep:serde_json", "zirbana-accounts/azure", "zirbana-costs/azure"]
-digitalocean = ["dep:base64", "dep:futures", "dep:reqwest", "dep:rust_decimal", "dep:serde_json", "zirbana-accounts/digitalocean", "zirbana-costs/digitalocean"]
-google = ["dep:futures", "dep:google-cloud-gax", "dep:google-cloud-sql-v1", "dep:google-cloud-wkt", "uuid/v5", "zirbana-accounts/google-sql"]
+azure = ["dep:azure_core", "dep:serde_json", "zirbana-accounts/azure", "zirbana-costs/azure"]
+digitalocean = ["dep:base64", "dep:rust_decimal", "dep:serde_json", "uuid/v5", "zirbana-accounts/digitalocean", "zirbana-costs/digitalocean"]
+google = ["dep:google-cloud-gax", "dep:google-cloud-sql-v1", "dep:google-cloud-wkt", "dep:rust_decimal", "uuid/v5", "zirbana-accounts/google-sql", "zirbana-costs/google"]
 
 [dependencies]
 schemars = { workspace = true, features = ["derive", "std", "uuid1"] }
@@ -49,19 +41,20 @@ azure_core = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 bytesize.workspace = true
 derive_more = { workspace = true, features = ["display", "from"] }
-futures = { workspace = true, features = ["alloc", "async-await"], optional = true }
+futures = { workspace = true, features = ["alloc", "async-await"] }
 google-cloud-gax = { workspace = true, optional = true }
 google-cloud-sql-v1 = { workspace = true, optional = true }
 google-cloud-wkt = { workspace = true, optional = true }
 ipnet = { workspace = true, features = ["serde", "schemars1"] }
 itertools = { workspace = true, features = ["use_std"] }
 jiff = { workspace = true, features = ["serde", "std"] }
-reqwest = { workspace = true, optional = true }
+reqwest.workspace = true
 rust_decimal = { workspace = true, optional = true }
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }
-strum.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+tokio-util.workspace = true
 uuid = { workspace = true, features = ["serde"] }
 zirbana-accounts.workspace = true
 zirbana-costs.workspace = true

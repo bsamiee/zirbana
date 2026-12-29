@@ -1,4 +1,5 @@
-use core::{assert_matches, net::Ipv6Addr, num::NonZero};
+use core::net::{Ipv4Addr, Ipv6Addr};
+use core::{assert_matches, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::{ProptestConfig, prop_assert, prop_assert_eq};
@@ -10,12 +11,15 @@ use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana::names::{Key, Name};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
+use zirbana::values::View;
 use zirbana::{resource::Request, resource::queue::Role};
 use zirbana_placement::PlanError;
-use zirbana_placement::connection::{Access, Binding, Bindings, Credential, HostedEndpoint, NamedPool, PostgresPool, ServiceEndpoint, Serving, Tls};
+use zirbana_placement::connection::{Access, Binding, Bindings, BucketEndpoint, Credential, DatabaseEndpoint, Endpoint, ServiceEndpoint, Serving};
+use zirbana_placement::errors::IssuedValue;
 use zirbana_placement::resources::{Os, resolved};
 use zirbana_placement::services::{Instance, NativeNames, ServicePlacement, resource_name};
 use zirbana_placement_tests::{Backend, backends, observed, solved};
+use zirbana_postgres::connection::{NamedPool, Pool, Tls};
 use zirbana_project_tests::decode;
 
 use crate::{DB, Failure, app, names::recorded_names, production, sending_database, target, web_app};
@@ -32,22 +36,25 @@ struct Login {
 struct ServiceRecords {
     secrets: BTreeMap<Name, Vec<(String, SecretString)>>,
     ports: BTreeMap<NonZero<u16>, NonZero<u16>>,
-    objects: HostedEndpoint,
+    objects: Endpoint,
+    databases: Endpoint,
 }
 
 impl ServiceRecords {
-    fn new<P>(instances: &[Instance<P>]) -> Self {
+    fn new<P>(instances: &[Instance<P>]) -> Result<Self, Failure> {
         let secret = |instance: &Name, login: String| (login.clone(), SecretString::from(format!("{instance}/{login}")));
         let secrets = instances.iter().map(|instance| (instance.name.clone(), logins(instance).map(|(login, _)| secret(&instance.name, login)).collect()));
         let ports = [(5432, 40_001), (6432, 40_002), (6379, 40_003), (8333, 40_004)].into_iter().filter_map(|(inside, published)| Some((NonZero::new(inside)?, NonZero::new(published)?)));
-        Self { secrets: secrets.collect(), ports: ports.collect(), objects: hosted("objects.example", 443) }
+        let objects = Endpoint::Bucket(BucketEndpoint { url: Url::parse("https://objects.example")?, region: "auto".to_owned(), .. });
+        Ok(Self { secrets: secrets.collect(), ports: ports.collect(), objects, databases: Endpoint::Database(hosted("databases.example", 5432)) })
     }
 
     fn serving<P: ServicePlacement>(&self, instances: &[Instance<P>]) -> BTreeMap<Name, Serving<'_>> {
         let serving = instances.iter().filter_map(|instance| {
-            let credential = |secret| if instance.category == ServiceKind::Resource(ResourceKind::Bucket) { Credential::Key { id: secret, secret } } else { Credential::Password(secret) };
+            let is_bucket = instance.category == ServiceKind::Resource(ResourceKind::Bucket);
+            let credential = |secret| if is_bucket { Credential::Key { id: secret, secret } } else { Credential::Password(secret) };
             let credentials = self.secrets.get(&instance.name)?.iter().map(|(login, secret)| (login.as_str(), credential(secret))).collect();
-            let endpoint = if instance.placed.engine().is_some() { ServiceEndpoint::Machine(&self.ports) } else { ServiceEndpoint::Hosted(&self.objects) };
+            let endpoint = if instance.placed.engine().is_some() { ServiceEndpoint::Machine(&self.ports) } else { ServiceEndpoint::from(if is_bucket { &self.objects } else { &self.databases }) };
             Some((instance.name.clone(), Serving { endpoint, credentials }))
         });
         serving.collect()
@@ -58,13 +65,19 @@ impl ServiceRecords {
 
 fn listening(host: &str, port: u16) -> (Host<String>, NonZero<u16>) { (Host::Domain(host.to_owned()), NonZero::new(port).unwrap_or(NonZero::<u16>::MIN)) }
 
-fn hosted(host: &str, port: u16) -> HostedEndpoint {
+fn hosted(host: &str, port: u16) -> DatabaseEndpoint {
     let (host, port) = listening(host, port);
-    HostedEndpoint { host, port, pool: None, reader: None, region: Some("auto".to_owned()), tls: Tls::Require }
+    DatabaseEndpoint { host, port, tls: Tls::Require, pool: None }
 }
 
 fn read(document: &Document, app: &App, instances: &[Instance<impl ServicePlacement>], records: &BTreeMap<Name, Serving<'_>>, access: Access<'_>) -> Result<BTreeMap<String, String>, Failure> {
-    let values = Bindings::new(instances).connect(document, app, records, access, &BTreeMap::new()).map_err(Failure::Bindings)?;
+    let served = document.apps.iter().filter(|_| matches!(access, Access::Loopback)).flat_map(|app| {
+        app.processes().filter_map(move |(name, process)| {
+            let address = Address::from(&app.id).child(Segment::Process(name.clone()));
+            Some((address, (Host::Ipv4(Ipv4Addr::LOCALHOST), app.serving_port(process)?)))
+        })
+    });
+    let values = Bindings::new(instances).connect(View { document, environment: None }, app, records, access, &served.collect()).map_err(Failure::Bindings)?;
     Ok(values.into_iter().map(|(variable, value)| (variable.to_string(), value.expose_secret().to_owned())).collect())
 }
 
@@ -103,7 +116,7 @@ fn studio() -> Result<(Document, Vec<Instance>, ServiceRecords), Failure> {
     ];
     let document = decode(&format!(r#"{{"schema":"<version>","backend":"studio","apps":[{}]}}"#, apps.join(",")))?;
     let instances = resolved(&document, Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?.instances;
-    let records = ServiceRecords::new(&instances);
+    let records = ServiceRecords::new(&instances)?;
     Ok((document, instances, records))
 }
 
@@ -119,7 +132,7 @@ fn a_database_without_the_requested_outbox_cannot_supply_a_sender() -> Result<()
     let shop = document.apps.first().ok_or(Failure::Missing("shop"))?;
     let (key, request) = shop.resources.iter().find(|(_, request)| request.queue_role() == Some(Role::Sender)).ok_or(Failure::Missing("queue"))?;
     let queue = request.address(&shop.id, key);
-    assert_matches!(Bindings::new(&held.instances).get(shop, key), Err(PlanError::Unbound { owner }) if owner == queue);
+    assert_matches!(Bindings::new(&held.instances).get(View { document: &document, environment: None }, shop, key), Err(PlanError::Unbound { owner }) if owner == queue);
     Ok(())
 }
 
@@ -143,9 +156,26 @@ fn renamed_direct_sender_keeps_its_rotated_login() -> Result<(), Failure> {
     let after = resolved(&document, Os::Linux, &native).map_err(PlanError::Refused)?;
     let journal = document.apps.last().ok_or(Failure::Missing("journal"))?;
     let owner = Address::from(&journal.id).child(Segment::Queue((&key).into()));
-    let binding = Bindings::new(&after.instances).get(journal, &key)?;
+    let binding = Bindings::new(&after.instances).get(View { document: &document, environment: None }, journal, &key)?;
     assert_matches!(binding, Some(Binding::Service(bound)) if bound.credential_owner() == &owner && bound.credential_name() == role);
     assert_eq!(read(&document, journal, &after.instances, &serving, Access::Loopback)?, before);
+    Ok(())
+}
+
+#[test]
+fn a_request_bound_to_an_endpoint_starts_no_server_and_leaves_its_variables_to_the_program() -> Result<(), Failure> {
+    let binding = r#"{"app":"app:shop","resources":{"db":{"endpoint":{"owner":"studio/staging","fields":{"url":{"secret":{"name":"STAGING_DB"}}}}}}}"#;
+    let shop = web_app("shop", r#""db":{"postgres":{"structure":"sql"}},"sessions":{"cache":{}}"#, "{}");
+    let document = decode(&format!(r#"{{"schema":"<version>","backend":"studio","apps":[{shop}],"local":{{"overrides":[{binding}]}}}}"#))?;
+    let instances = resolved(&document, Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?.instances;
+    let shop = document.apps.first().ok_or(Failure::Missing("shop"))?;
+    let records = ServiceRecords::new(&instances)?;
+    let connected = read(&document, shop, &instances, &records.serving(&instances), Access::Loopback)?;
+    let connected = connected.keys().map(|variable| variable.split('_').take(2).collect::<Vec<_>>().join("_")).collect::<BTreeSet<_>>();
+    let served = instances.iter().map(|instance| instance.category).collect::<Vec<_>>();
+    assert_eq!((served, connected), (vec![ServiceKind::Resource(ResourceKind::Cache)], BTreeSet::from(["ZIRBANA_SESSIONS".to_owned()])));
+    let db = shop.resources.keys().next().ok_or(Failure::Missing("db"))?;
+    assert_matches!(Bindings::new(&instances).get(View { document: &document, environment: None }, shop, db)?, Some(Binding::Endpoint(endpoint)) if endpoint.owner.to_string() == "studio/staging");
     Ok(())
 }
 
@@ -153,7 +183,7 @@ fn renamed_direct_sender_keeps_its_rotated_login() -> Result<(), Failure> {
 fn app_credentials_identify_the_expected_resource_and_principal(#[strategy = backends()] backend: Backend) {
     let Backend { document, environment } = &backend;
     let instances = solved(document, environment, observed(environment))?.resources.instances;
-    let records = ServiceRecords::new(&instances);
+    let records = ServiceRecords::new(&instances)?;
     let (serving, proxy) = (records.serving(&instances), "proxy".parse::<Name>()?);
     let secrets = instances.iter().flat_map(|instance| logins(instance).map(move |(login, reached)| (format!("{}/{login}", instance.name), reached)));
     let called = document.apps.iter().flat_map(|app| app.resources.values()).filter_map(Request::try_as_process_ref);
@@ -163,12 +193,13 @@ fn app_credentials_identify_the_expected_resource_and_principal(#[strategy = bac
     let bindings = Bindings::new(&instances);
     for app in &document.apps {
         let values = read(document, app, &instances, &serving, Access::Bridge { proxy: Some(&proxy) })?;
-        for (key, need, binding) in bindings.resolve(app) {
+        for (key, need, binding) in bindings.resolve(View { document, environment: Some(environment) }, app) {
             let got = need.fields.iter().filter_map(|field| holder(values.get(&field.variable.to_string())?)).collect::<BTreeSet<_>>();
             let want = expected_login(&backend, app, key, need.request)?;
             let principal = match binding? {
                 Binding::Service(bound) => bound.credential_owner(),
                 Binding::Process(process) => &Address::from(process),
+                Binding::Endpoint(_) | Binding::Granted(_) => return Err(Failure::Missing("server of this backend").into()),
             };
             prop_assert_eq!((got, principal), (BTreeSet::from([&want]), &want.principal), "whose credentials {} of {} holds", key, app.id);
         }
@@ -253,16 +284,16 @@ fn database_urls_and_certificates_follow_the_endpoint() -> Result<(), Failure> {
     let (server, proxy) = ("main-app-shop-db".parse::<Name>()?, "proxy".parse::<Name>()?);
     let (host, port) = listening("pool.example", 25_061);
     let named = NamedPool { host, port, database: "shop-pool".to_owned() };
-    let pool = PostgresPool::Named(BTreeMap::from([("shop_db".to_owned(), BTreeMap::from([("shop_db".to_owned(), named)]))]));
-    let encrypted = HostedEndpoint { pool: Some(pool), reader: Some(listening("read.example", 25_062)), ..hosted("write.example", 25_060) };
-    let verified = HostedEndpoint { tls: Tls::Verified { authority: "its certificate".to_owned() }, ..encrypted.clone() };
+    let pool = Pool::Named(BTreeMap::from([("shop_db".to_owned(), BTreeMap::from([("shop_db".to_owned(), named)]))]));
+    let encrypted = DatabaseEndpoint { pool: Some(pool), ..hosted("write.example", 25_060) };
+    let verified = DatabaseEndpoint { tls: Tls::Verified { authority: "its certificate".to_owned() }, ..encrypted.clone() };
     let (address, (_, plain)) = (Host::<String>::Ipv4([203, 0, 113, 5].into()), listening("sql.example", 5_432));
-    let addressed = HostedEndpoint { host: address.clone(), port: plain, pool: Some(PostgresPool::Shared { host: address, port: plain }), reader: None, ..verified.clone() };
+    let addressed = DatabaseEndpoint { host: address, port: plain, pool: None, ..verified.clone() };
     let trusted = BTreeMap::from([("/etc/ssl/main-app-shop-db.pem".to_owned(), "its certificate".to_owned())]);
     let hosts = BTreeMap::from([(server.clone(), Ipv6Addr::new(0xFD00, 0x30, 0, 0, 0, 0, 0, 8).into())]);
     let bridge = ["main-app-shop-db", "5432", "main-app-shop-db:5432/shop_db", "main-app-shop-db-pgbouncer:6432/shop_db", "main-app-shop-db:5432/shop_db", "disable", "false"];
     let private = ["fd00:30::8", "40001", "[fd00:30::8]:40001/shop_db", "[fd00:30::8]:40002/shop_db", "[fd00:30::8]:40001/shop_db", "disable", "false"];
-    let supplier = |sslmode| ["write.example", "25060", "write.example:25060/shop_db", "pool.example:25061/shop-pool", "read.example:25062/shop_db", sslmode, "true"];
+    let supplier = |sslmode| ["write.example", "25060", "write.example:25060/shop_db", "pool.example:25061/shop-pool", "write.example:25060/shop_db", sslmode, "true"];
     let unnamed = ["203.0.113.5", "5432", "203.0.113.5:5432/shop_db", "203.0.113.5:5432/shop_db", "203.0.113.5:5432/shop_db", "verify-ca&sslrootcert=/etc/ssl/main-app-shop-db.pem", "true"];
     let cases = [
         (None, Access::Bridge { proxy: Some(&proxy) }, bridge, BTreeMap::new()),
@@ -273,12 +304,13 @@ fn database_urls_and_certificates_follow_the_endpoint() -> Result<(), Failure> {
     ];
     for (managed, access, [at, listens, direct, pooled, reading, sslmode, tls], files) in cases {
         let mut serving = records.serving(&instances);
-        managed.into_iter().zip(serving.get_mut(&server)).for_each(|(managed, serving)| serving.endpoint = ServiceEndpoint::Hosted(managed));
+        managed.into_iter().zip(serving.get_mut(&server)).for_each(|(managed, serving)| serving.endpoint = ServiceEndpoint::Database(managed));
         let values = read(&document, shop, &instances, &serving, access)?;
         let got = ["HOST", "PORT", "URL", "POOL_URL", "READ_URL", "TLS"].map(|property| values.get(&format!("ZIRBANA_DB_{property}")).map(String::as_str));
         let url = |login: &str, reached: &str| format!("postgresql://{login}:main-app-shop-db%2F{login}@{reached}?sslmode={sslmode}");
         let want = [at.to_owned(), listens.to_owned(), url("shop_db", direct), url("shop_db", pooled), url("shop_db_read", reading), tls.to_owned()];
         assert_eq!(got, want.each_ref().map(|value| Some(value.as_str())), "{access:?}");
+        assert_eq!(values.get("ZIRBANA_DB_AUTHORITY"), files.keys().next(), "file of the authority beside {sslmode}");
         assert_eq!(access.authorities(&serving), files, "certificates beside {sslmode}");
     }
     Ok(())
@@ -291,26 +323,30 @@ fn database_urls_preserve_adopted_names() -> Result<(), Failure> {
     let environment = target(&document)?;
     let instances = solved(&document, environment, observed(environment))?.resources.instances;
     let shop = document.apps.first().ok_or(Failure::Missing("app"))?;
-    let values = read(&document, shop, &instances, &ServiceRecords::new(&instances).serving(&instances), Access::Bridge { proxy: None })?;
+    let values = read(&document, shop, &instances, &ServiceRecords::new(&instances)?.serving(&instances), Access::Bridge { proxy: None })?;
     let want = "postgresql://sales%2520eu:main-app-shop-db%2Fsales%2520eu@main-app-shop-db:5432/sales%2520eu?sslmode=disable";
     assert_eq!(values.get("ZIRBANA_DB_URL").map(String::as_str), Some(want));
     Ok(())
 }
 
 #[test]
-fn missing_logins_and_servers_report_the_requested_instance() -> Result<(), Failure> {
+fn a_connection_names_the_values_its_server_has_yet_to_issue() -> Result<(), Failure> {
     let (document, instances, records) = studio()?;
     let blog = document.apps.last().ok_or(Failure::Missing("blog"))?;
     let server = "main-app-desk-db".parse::<Name>()?;
-    let refused = |serving: &BTreeMap<Name, Serving<'_>>| match read(&document, blog, &instances, serving, Access::Loopback) {
-        Err(Failure::Bindings(refusals)) => Ok(refusals.iter().map(|refusal| if let PlanError::Unconnected { subject, .. } = refusal { Some(subject.to_string()) } else { None }).collect::<Vec<_>>()),
+    let instance = Address::from(Segment::Instance(server.clone()));
+    let unissued = |serving: &BTreeMap<Name, Serving<'_>>, access| match read(&document, blog, &instances, serving, access) {
+        Err(Failure::Bindings(refusals)) =>
+            Ok(refusals.iter().filter_map(|refusal| if let PlanError::Unissued { producer, values } = refusal { Some((producer.clone(), values.clone())) } else { None }).collect::<Vec<_>>()),
         read => read.map(|_| Vec::new()),
     };
     let mut serving = records.serving(&instances);
     serving.get_mut(&server).into_iter().for_each(|held| _ = held.credentials.remove("blog_mail"));
-    let without_login = refused(&serving)?;
+    let without_login = unissued(&serving, Access::Loopback)?;
     serving.remove(&server);
-    let named = vec![Some(format!("`instance:{server}`"))];
-    assert_eq!((without_login, refused(&serving)?), (named.clone(), named), "the server of the queue the blog sends to");
+    let (login, both) = (BTreeSet::from([IssuedValue::Login]), BTreeSet::from([IssuedValue::Endpoint, IssuedValue::Login]));
+    let on_bridge = unissued(&serving, Access::Bridge { proxy: None })?;
+    let expected = [login.clone(), both, login].map(|values| vec![(instance.clone(), values)]);
+    assert_eq!([without_login, unissued(&serving, Access::Loopback)?, on_bridge], expected, "a container knows the endpoint of its server by name");
     Ok(())
 }

@@ -3,21 +3,24 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod client;
+mod connection;
+mod content;
 pub mod credentials;
 mod errors;
 #[cfg(feature = "layout")]
 pub mod layout;
 mod manifest;
 pub mod platforms;
+mod reference;
 mod repository;
-mod transfer;
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use client::{Client, Connection, PinnedImage};
-pub use credentials::{AuthConfig, Credential, Host};
-pub use errors::RegistryError;
+pub use client::Client;
+pub use connection::Connection;
+pub use credentials::{AuthConfig, Credential, Credentials, Host};
+pub use errors::{Refusal, RegistryError};
 #[cfg(feature = "layout")]
 pub use layout::Layout;
-pub use manifest::{Variant, canonical_digest, decode, sha256};
-pub use repository::tagged;
+pub use manifest::{Variant, sha256};
+pub use reference::{PinnedImage, tagged};

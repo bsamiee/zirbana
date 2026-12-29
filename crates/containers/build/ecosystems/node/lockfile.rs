@@ -1,8 +1,10 @@
-use std::{collections::BTreeMap, io, path::Path};
+use std::collections::{BTreeMap, BTreeSet};
+use std::{io, path::Path};
 
 use itertools::{Either, Itertools};
 use jsonc_parser::ParseOptions;
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
+use serde_with::{Map, serde_as};
 
 use crate::ecosystems::{EcosystemError, Marker, decode, uncontested};
 
@@ -46,11 +48,14 @@ struct Package {
     link: bool,
 }
 
+#[serde_as]
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct PnpmLockfile {
     #[serde(alias = "importers")]
     projects: BTreeMap<String, Importer>,
+    #[serde_as(as = "Map<_, _>")]
+    packages: Vec<(String, IgnoredAny)>,
     snapshots: BTreeMap<String, Importer>,
     overrides: BTreeMap<String, String>,
 }
@@ -122,9 +127,9 @@ impl Locations {
         snapshots.get(version).or_else(|| snapshots.get(&format!("{name}@{version}")))
     }
 
-    pub(super) fn named(&self, at: &str, owner: &str, name: &str, specifier: &str) -> Option<&Target> {
+    pub(super) fn resolve(&self, at: &str, owner: &str, name: &str, specifier: &str) -> Option<&Target> {
         match self {
-            Self::Pnpm { .. } => None,
+            Self::Pnpm { importers, .. } => importers.get(at)?.contains_key(name).then_some(&Target::External),
             Self::Bun(packages) if at == "." => packages.get(name),
             Self::Bun(packages) => packages.get(&format!("{owner}/{name}")).or_else(|| packages.get(name)),
             Self::Yarn(packages) => packages.get(&format!("{name}@npm:{specifier}")),
@@ -135,6 +140,7 @@ impl Locations {
 
 pub(super) struct Lockfile {
     pub(super) members: Vec<String>,
+    pub(super) copied: BTreeSet<String> = BTreeSet::new(),
     pub(super) names: BTreeMap<String, String> = BTreeMap::new(),
     pub(super) overrides: BTreeMap<String, String> = BTreeMap::new(),
     pub(super) manager_version: Option<String> = None,
@@ -146,18 +152,19 @@ impl Lockfile {
         Ok(match lock.tool {
             PackageManager::Pnpm => {
                 let mut documents = lock.read(|text| serde_saphyr::from_multiple_with_options::<PnpmLockfile>(text, serde_saphyr::options! { budget: None }))?;
-                let PnpmLockfile { projects, snapshots, overrides } = documents.pop().unwrap_or_default();
+                let PnpmLockfile { projects, packages, snapshots, overrides } = documents.pop().unwrap_or_default();
                 let root = documents.first().and_then(|first| first.projects.get(".")).or_else(|| projects.get("."));
                 let manager_version = root.and_then(|importer| importer.package_manager_dependencies.get("pnpm")?.clone().resolution());
                 let names = projects.iter().filter_map(|(path, importer)| Some((path.clone(), importer.name.clone()?))).collect();
                 let members = projects.keys().cloned().collect();
+                let copied = packages.iter().filter_map(|(package, _)| package.split_once("@file:")).map(|(_, path)| path.split_once('(').map_or(path, |(path, _)| path).to_owned()).collect();
                 let resolved = |(key, package): (String, Importer)| {
                     let dependencies = package.resolutions();
                     (!dependencies.is_empty()).then_some((key, dependencies))
                 };
                 let importers = projects.into_iter().filter_map(resolved).collect();
                 let snapshots = snapshots.into_iter().filter_map(resolved).collect();
-                Self { members, names, overrides, manager_version, locations: Locations::Pnpm { importers, snapshots } }
+                Self { members, copied, names, overrides, manager_version, locations: Locations::Pnpm { importers, snapshots } }
             }
             PackageManager::Bun => {
                 let BunLockfile { workspaces, packages } = lock.read(|text| jsonc_parser::parse_to_serde_value(text, &ParseOptions::default()))?;

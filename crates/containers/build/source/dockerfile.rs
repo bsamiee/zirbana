@@ -3,10 +3,12 @@ use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gix::object::tree::EntryKind;
 use gix::{ObjectId, Repository};
 use nonempty_collections::NEVec;
 use regex::Regex;
 
+use super::snapshot::{File, find};
 use super::{Descendant, Refusal, Snapshot, SourceError, WorkingTree, entries, path_bytes, path_from_bytes, refusals_matching, refuse};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -60,9 +62,8 @@ impl WorkingTree {
                         })
                 });
                 refuse(faults.collect())?;
-                let root = match repository.find_tree(tree)?.lookup_entry_by_path(&context)? {
-                    _ if context.as_os_str().is_empty() => tree,
-                    Some(entry) if entry.mode().is_tree() => entry.object_id(),
+                let root = match find(&repository, tree, &context)? {
+                    Some(File { kind: EntryKind::Tree, id }) => id,
                     Some(_) => return Err(refused(&context, Refusal::NotDirectory)),
                     None if refusals.keys().any(|name| path_from_bytes(name).starts_with(&context)) => ObjectId::empty_tree(repository.object_hash()),
                     None => return Err(refused(&context, Refusal::Absent)),
@@ -81,14 +82,11 @@ impl WorkingTree {
 }
 
 fn file(repository: &Repository, tree: ObjectId, path: &Path) -> Result<Option<Vec<u8>>, SourceError> {
-    repository
-        .find_tree(tree)?
-        .lookup_entry_by_path(path)?
-        .map(|entry| {
-            entry.mode().is_blob().ok_or_else(|| refused(path, Refusal::NotFile))?;
-            repository.try_find_object(entry.object_id())?.map(|object| object.detach().data).ok_or_else(|| refused(path, Refusal::Unfetched))
-        })
-        .transpose()
+    let read = |File { kind, id }| {
+        matches!(kind, EntryKind::Blob | EntryKind::BlobExecutable).ok_or_else(|| refused(path, Refusal::NotFile))?;
+        repository.try_find_object(id)?.map(|object| object.detach().data).ok_or_else(|| refused(path, Refusal::Unfetched))
+    };
+    find(repository, tree, path)?.map(read).transpose()
 }
 
 fn refused(path: &Path, reason: Refusal) -> SourceError { SourceError::Refused { paths: NEVec::new((path_bytes(path), reason)) } }

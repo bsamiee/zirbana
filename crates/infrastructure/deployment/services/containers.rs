@@ -1,9 +1,9 @@
 use core::iter;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
-use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
+use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType, RestartPolicy, RestartPolicyNameEnum};
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator, nev};
 use secrecy::{ExposeSecret, SecretString};
@@ -11,22 +11,22 @@ use zirbana::app::process::{Lifecycle, Ready};
 use zirbana::container::Container;
 use zirbana::errors::{Site, repeated};
 use zirbana::hosting::ServiceKind;
-use zirbana::names::Name;
 use zirbana::reference::{Id, Segment};
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::ports::{PublishedPort, publish, requested};
 use zirbana_docker::projects::Owner;
-use zirbana_docker::{ContainerSpec, Gateway, Project};
+use zirbana_docker::{ContainerSpec, DockerError, Gateway, Project};
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Routing, ServiceEngine, interface};
+use zirbana_postgres::docker::Storage;
 use zirbana_registry::PinnedImage;
 use zirbana_service_manager::supervision::{Logs, Stop};
 
-use super::traefik::listeners;
+use super::traefik::{Front, Overwrites, listeners};
 use crate::DeploymentError;
 use crate::containers::spec;
-use crate::ownership::{NAMESPACE, WorkloadLabel};
-use crate::record::InstanceRecord;
+use crate::host::ownership::{Component, NAMESPACE, ServiceRole, WorkloadLabel};
+use crate::state::record::InstanceRecord;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -53,12 +53,50 @@ pub(crate) struct ServiceInstance<'record> {
     pub(super) category: ServiceKind,
     pub(super) engine: ServiceEngine,
     pub(super) containers: Definition,
+    pub(super) overwrites: Overwrites,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ServiceLifetime<'owner> {
     Session { owner: &'owner Owner, durable: &'owner BTreeSet<String> },
     Durable,
+    Disposable { owner: &'owner Owner },
+    Restartable { owner: &'owner Owner },
+}
+
+struct Hosting {
+    project: Project,
+    auto_remove: Option<bool> = None,
+    restart_policy: Option<RestartPolicy> = None,
+    volume: Option<String> = None,
+}
+
+impl ServiceLifetime<'_> {
+    pub(super) const fn storage(self) -> Storage {
+        match self {
+            Self::Session { .. } | Self::Durable => Storage::Durable,
+            Self::Disposable { .. } => Storage::Memory,
+            Self::Restartable { .. } => Storage::Unsynced,
+        }
+    }
+
+    const fn stop_timeout(self, role: ServiceRole) -> Option<i64> {
+        match (self, role) {
+            (Self::Disposable { .. }, _) | (Self::Restartable { .. }, ServiceRole::Pooler) => Some(1),
+            (Self::Restartable { .. }, ServiceRole::Server) | (Self::Session { .. } | Self::Durable, _) => None,
+        }
+    }
+
+    fn hosting(self, project: &Project, category: ServiceKind, unit: &str) -> Hosting {
+        let owned = |owner: &Owner| project.clone().owned_by(owner.clone());
+        let volume = interface(category).keeps_data.then(|| unit.to_owned());
+        match self {
+            Self::Session { owner, durable } if !durable.contains(unit) => Hosting { project: owned(owner), auto_remove: Some(true), volume, .. },
+            Self::Session { .. } | Self::Durable => Hosting { project: project.clone(), volume, .. },
+            Self::Disposable { owner } => Hosting { project: owned(owner), auto_remove: Some(true), .. },
+            Self::Restartable { owner } => Hosting { project: owned(owner), restart_policy: Some(RestartPolicy { name: Some(RestartPolicyNameEnum::NO), ..RestartPolicy::default() }), .. },
+        }
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -79,15 +117,16 @@ impl<'record> ServiceInstance<'record> {
         }
     }
 
-    fn front(&self) -> Result<Option<(&'record Name, NonZero<u16>, NonZero<u16>)>, PlanError> {
+    fn front(&self) -> Result<Option<Front<'record>>, PlanError> {
         match &self.containers {
-            Definition::Described(container) if self.is_proxied() => Ok(Some((self.stored.name, self.listen(container.port)?, container.port))),
-            _ => Ok(None),
+            Definition::Described(container) if self.is_proxied() =>
+                Ok(Some(Front { name: self.stored.name, listen: self.listen(container.port)?, upstream: container.port, overwrites: self.overwrites })),
+            Definition::Described(_) | Definition::Specified(_) => Ok(None),
         }
     }
 }
 
-pub(super) fn specs(
+pub(crate) fn specs(
     project: &Project,
     instances: Vec<ServiceInstance<'_>>,
     declared: &[Container<Lifecycle<NonZero<u16>>>],
@@ -106,28 +145,24 @@ pub(super) fn specs(
     let shared = project.network().name;
     let assembled = instances.into_iter().map(|instance| {
         let is_proxied = instance.is_proxied();
-        let ServiceInstance { stored: InstanceRecord { name, instance }, image, category, engine, containers } = instance;
+        let ServiceInstance { stored: InstanceRecord { name, instance }, image, category, engine, containers, .. } = instance;
         let unit = project.container_name(name);
-        let (auto_remove, owned) = match lifetime {
-            ServiceLifetime::Session { owner, durable } if !durable.contains(&unit) => (Some(true), project.clone().owned_by(owner.clone())),
-            ServiceLifetime::Session { .. } | ServiceLifetime::Durable => (None, project.clone()),
-        };
-        let label = (NAMESPACE.key(WorkloadLabel::ServiceEngine), engine.to_string());
-        let made = |alias: Name, ready, command, body: ContainerCreateBody, networks: &NEVec<String>| {
-            let primary = alias == *name;
+        let Hosting { project: owned, auto_remove, restart_policy, volume: data } = lifetime.hosting(project, category, &unit);
+        let made = |role: ServiceRole, ready, command, body: ContainerCreateBody, networks: &NEVec<String>| {
+            let is_server = role == ServiceRole::Server;
             let row = Container {
-                id: Id::try_from(alias)?,
+                id: Id::parse_name(&role.alias(name))?,
                 image: (),
                 command,
-                keep: Lifecycle { ready, stop: Stop::default() },
+                keep: Lifecycle { ready, stop: Stop::default(), .. },
                 logs: Logs::default(),
                 on: (),
-                memory: instance.memory.filter(|_| primary),
-                cpus: instance.cpus.filter(|_| primary),
+                memory: instance.memory.filter(|_| is_server),
+                cpus: instance.cpus.filter(|_| is_server),
                 ..
             };
             let host = body.host_config.unwrap_or_default();
-            let placed = instance.volume.as_ref().filter(|_| primary);
+            let placed = instance.volume.as_ref().filter(|_| is_server);
             let mounts = host.mounts.map(|mounts| {
                 mounts
                     .into_iter()
@@ -137,41 +172,44 @@ pub(super) fn specs(
                     })
                     .collect()
             });
-            let host_config = Some(HostConfig { auto_remove, restart_policy: None, mounts, ..host });
-            let made = spec(&owned, &row, ContainerCreateBody { host_config, ..body }, gateway, &image, networks)?;
+            let host_config = Some(HostConfig { auto_remove, restart_policy: restart_policy.clone(), mounts, ..host });
+            let labels = Some(is_server.then(|| (NAMESPACE.key(WorkloadLabel::ServiceEngine), engine.to_string())).into_iter().collect());
+            let component = Component::Service { instance: name.clone(), role };
+            let stop_timeout = lifetime.stop_timeout(role).or(body.stop_timeout);
+            let made = spec(&owned, &component, &row, ContainerCreateBody { labels, host_config, stop_timeout, ..body }, gateway, &image, networks)?;
             Ok::<_, DeploymentError>(ContainerSpec { existing_volumes: placed.into_iter().cloned().collect(), ..made })
         };
         let container = match containers {
             Definition::Described(container) => *container,
             Definition::Specified(specs) => {
-                let labelled = specs.into_nonempty_iter().map(|ContainerSpec { identity, body, probe, uploads, .. }| {
-                    let labels = Some((identity == name.as_ref()).then(|| label.clone()).into_iter().collect());
-                    Ok(ContainerSpec { probe, uploads, ..made(identity.parse()?, None, None, ContainerCreateBody { labels, ..body }, &nev![shared.clone()])? })
+                let placed = specs.into_nonempty_iter().map(|ContainerSpec { identity, body, probe, uploads, .. }| {
+                    let role = ServiceRole::of(engine).iter().find(|role| role.alias(name) == identity);
+                    let role = role.ok_or_else(|| DockerError::Missing { subject: format!("role of {identity} in {name}") })?;
+                    Ok(ContainerSpec { probe, uploads, ..made(*role, None, None, body, &nev![shared.clone()])? })
                 });
-                return labelled.collect::<Result<NEVec<_>, DeploymentError>>();
+                return placed.collect::<Result<NEVec<_>, DeploymentError>>();
             }
         };
         let ServiceContainer { command, env, uploads, volume, port, ready } = container;
         let is_proxy = category == ServiceKind::ReverseProxy;
         let networks = match (is_proxy, is_proxied) {
-            (true, _) => NEVec::from((shared.clone(), fronts.iter().map(|(front, ..)| project.container_name(front)).unique().collect())),
-            (false, true) => nev![unit.clone()],
+            (true, _) => NEVec::from((shared.clone(), fronts.iter().map(|front| project.container_name(front.name)).unique().collect())),
+            (false, true) => nev![unit],
             (false, false) => nev![shared.clone()],
         };
         let direct = instance.ports.get(&port).filter(|_| !is_proxy && !is_proxied).map(|&listen| (port, listen));
-        let bound = direct.into_iter().chain(fronts.iter().filter(|_| is_proxy).map(|&(_, listen, _)| (listen, listen)));
+        let bound = direct.into_iter().chain(fronts.iter().filter(|_| is_proxy).map(|front| (front.listen, front.listen)));
         let bindings = publish(bound.map(|(inside, listen)| PublishedPort::tcp(inside, Ipv4Addr::LOCALHOST.into(), Some(listen))));
-        let mount = volume.map(|target| vec![Mount { target: Some(target.to_owned()), typ: Some(MountType::VOLUME), source: interface(category).keeps_data.then_some(unit), ..Mount::default() }]);
+        let mount = volume.map(|target| vec![Mount { target: Some(target.to_owned()), typ: Some(MountType::VOLUME), source: data, ..Mount::default() }]);
         let body = ContainerCreateBody {
             env: Some(env.iter().map(|(variable, value)| format!("{variable}={}", value.expose_secret())).collect()),
             exposed_ports: (!bindings.is_empty()).then(|| bindings.keys().cloned().sorted().collect()),
-            labels: Some(HashMap::from([label])),
             host_config: Some(HostConfig { mounts: mount, port_bindings: (!bindings.is_empty()).then_some(bindings), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
         let command = command.into_nonempty_iter().chain(flags.iter().filter(|_| is_proxy).cloned()).collect();
         let uploads = uploads.into_iter().chain(is_proxy.then(|| upload.clone())).collect();
-        Ok(nev![ContainerSpec { uploads, ..made(name.clone(), Some(ready), Some(command), body, &networks)? }])
+        Ok(nev![ContainerSpec { uploads, ..made(ServiceRole::Server, Some(ready), Some(command), body, &networks)? }])
     });
     assembled.collect()
 }

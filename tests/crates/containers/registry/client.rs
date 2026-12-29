@@ -4,11 +4,12 @@ use std::io::{self, Read};
 use std::{path::PathBuf, sync::Arc, sync::nonpoison::Mutex};
 
 use axum::extract::{Path, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION, WWW_AUTHENTICATE};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get, serve::Listener};
-use futures::TryStreamExt;
+use futures::future::BoxFuture;
+use futures::{FutureExt, TryStreamExt};
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Arch, ConfigBuilder, Digest, MediaType, Os, Platform};
 use rcgen::generate_simple_self_signed;
@@ -18,8 +19,9 @@ use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig, rustls::crypto::aws_lc_rs, rustls::pki_types::PrivateKeyDer, server::TlsStream};
 use tokio_util::task::AbortOnDropHandle;
+use zirbana_registry::credentials::CredentialError;
 use zirbana_registry::layout::{Kind, Layer};
-use zirbana_registry::{AuthConfig, Client, Connection, Credential, Host, Layout, PinnedImage, RegistryError, platforms, sha256};
+use zirbana_registry::{AuthConfig, Client, Connection, Credential, Credentials, Host, Layout, PinnedImage, RegistryError, platforms, sha256};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -40,7 +42,25 @@ struct Peer {
 }
 
 impl Peer {
-    fn image(&self, digest: &Digest) -> Result<PinnedImage, RegistryError> { PinnedImage::parse(&format!("{}/apps@{digest}", self.host)) }
+    fn image(&self, digest: &Digest) -> Result<PinnedImage, RegistryError> { format!("{}/apps@{digest}", self.host).parse() }
+}
+
+#[derive(Debug)]
+struct Unreadable;
+
+impl Credentials for Unreadable {
+    fn find<'lookup>(&'lookup self, host: &'lookup Host) -> BoxFuture<'lookup, Result<Option<Credential>, CredentialError>> {
+        async { Err(CredentialError::Provider { host: host.clone(), source: Arc::new(io::Error::other("the store is closed")) }) }.boxed()
+    }
+}
+
+#[derive(Debug)]
+struct Issued(Mutex<Vec<&'static str>>);
+
+impl Credentials for Issued {
+    fn find<'lookup>(&'lookup self, _: &'lookup Host) -> BoxFuture<'lookup, Result<Option<Credential>, CredentialError>> {
+        async { Ok(self.0.lock().pop().map(|password| Credential::Password("ann".to_owned(), password.into()))) }.boxed()
+    }
 }
 
 struct Encrypted {
@@ -69,7 +89,7 @@ async fn token(headers: HeaderMap) -> Json<Value> {
     Json(json!({ "token": signed.unwrap_or("anonymous") }))
 }
 
-async fn answer(State(peer): State<Arc<Peer>>, Path((_, _, id)): Path<(String, String, String)>, headers: HeaderMap) -> Response {
+async fn answer(State(peer): State<Arc<Peer>>, Path((_, _, id)): Path<(String, String, String)>, method: Method, headers: HeaderMap) -> Response {
     let Some(reader) = headers.get(AUTHORIZATION).and_then(|value| value.to_str().ok()?.strip_prefix("Bearer ")) else {
         return (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, format!("Bearer realm=\"http://{}/token\",service=\"apps\"", peer.host))]).into_response();
     };
@@ -80,8 +100,9 @@ async fn answer(State(peer): State<Arc<Peer>>, Path((_, _, id)): Path<(String, S
         count
     };
     let refuses = *peer.refusal.lock();
-    match (refuses(reader, earlier), peer.held.get(&address(&id))) {
+    match (refuses(reader, earlier), peer.held.get(&blob_path(&id))) {
         (Some(status), _) => status.into_response(),
+        (None, None) if method == Method::PUT => (StatusCode::CREATED, [(LOCATION, id)]).into_response(),
         (None, Some(bytes)) => ([(CONTENT_TYPE, MediaType::ImageManifest.to_string())], bytes.clone()).into_response(),
         (None, None) => StatusCode::NOT_FOUND.into_response(),
     }
@@ -90,11 +111,11 @@ async fn answer(State(peer): State<Arc<Peer>>, Path((_, _, id)): Path<(String, S
 async fn serving(held: Entries, refusal: Refusal) -> io::Result<(Arc<Peer>, AbortOnDropHandle<io::Result<()>>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let peer = Arc::new(Peer { host: listener.local_addr()?.to_string(), held, refusal: Mutex::new(refusal), readers: Mutex::default() });
-    let routes = Router::new().route("/token", get(token)).route("/v2/{repository}/{kind}/{id}", get(answer)).with_state(Arc::clone(&peer));
+    let routes = Router::new().route("/token", get(token)).route("/v2/{repository}/{kind}/{id}", get(answer).put(answer)).with_state(Arc::clone(&peer));
     Ok((peer, AbortOnDropHandle::new(tokio::spawn(async move { axum::serve(listener, routes).await }))))
 }
 
-fn address(id: &str) -> PathBuf { PathBuf::from("blobs").join(id.replace(':', "/")) }
+fn blob_path(id: &str) -> PathBuf { PathBuf::from("blobs").join(id.replace(':', "/")) }
 
 fn login(host: &str, account: &str) -> String { json!({ "auths": { host: { "auth": account } } }).to_string() }
 
@@ -156,7 +177,20 @@ async fn rate_limited_pull_reports_an_unreadable_login() -> Outcome<()> {
     let (peer, _serving) = serving(Entries::new(), |_, _| Some(StatusCode::TOO_MANY_REQUESTS)).await?;
     let client = Client::new(AuthConfig { document: Some(login(&peer.host, "!").into()), ..AuthConfig::default() });
     let host = peer.host.parse::<Host>()?;
-    assert_matches!(pulled(&client, &peer.image(&sha256(b""))?).await, Err(RegistryError::Credential(error)) if error.host == host);
+    assert_matches!(pulled(&client, &peer.image(&sha256(b""))?).await, Err(RegistryError::Credential(CredentialError::DockerConfig { host: named, .. })) if named == host);
+    Ok(())
+}
+
+#[rstest]
+#[case::open(|_: &str, _: usize| None, false)]
+#[case::refused(|_: &str, _: usize| Some(StatusCode::UNAUTHORIZED), true)]
+#[tokio::test]
+async fn a_closed_store_of_logins_fails_the_images_that_need_one_alone(#[case] refusal: Refusal, #[case] needs_login: bool) -> Outcome<()> {
+    let (digest, held) = image(&["linux/arm64"]).await?;
+    let (peer, _serving) = serving(held, refusal).await?;
+    let read = pulled(&Client::new(Unreadable), &peer.image(&digest)?).await;
+    assert_eq!(matches!(read, Err(RegistryError::Credential(CredentialError::Provider { .. }))), needs_login, "{read:?}");
+    assert_eq!(read.is_ok(), !needs_login, "{read:?}");
     Ok(())
 }
 
@@ -178,56 +212,112 @@ async fn pull_reloads_a_changed_password_after_refusal() -> Outcome<()> {
 }
 
 #[rstest]
-#[case::docker_hub("docker.io/library/debian:13", Some("mirror.gcr.io/library/debian"))]
-#[case::another_registry("ghcr.io/library/debian:13", None)]
-fn a_mirror_is_named_for_the_registry_that_limits_requests_and_by_digest_alone(#[case] image: &str, #[case] mirror: Option<&str>) -> Result<(), RegistryError> {
-    let digest = sha256(b"");
-    let image = PinnedImage::parse(&format!("{image}@{digest}"))?;
-    assert_eq!(image.mirror(), mirror.map(|mirror| format!("{mirror}@{digest}")), "a mirror may hold an older image under the tag");
-    Ok(())
-}
-
+#[case::before_the_first_answer(|reader: &str, _: usize| matches!(reader, "anonymous" | ANN).then_some(StatusCode::UNAUTHORIZED))]
+#[case::between_two_requests(|reader: &str, earlier: usize| (reader == "anonymous" || (reader == ANN && earlier > 1)).then_some(StatusCode::UNAUTHORIZED))]
 #[tokio::test]
-async fn a_reference_that_cannot_be_read_leaves_the_answers_of_the_others() -> Outcome<()> {
+async fn a_login_that_ends_is_looked_up_again(#[case] refusal: Refusal, #[values(true, false)] writes: bool) -> Outcome<()> {
     let (digest, held) = image(&["linux/arm64"]).await?;
-    let (open, _open) = serving(held, |_, _| None).await?;
-    let (closed, _closed) = serving(Entries::new(), |_, _| Some(StatusCode::UNAUTHORIZED)).await?;
-    let stated = [format!("{}/apps@{digest}", open.host), format!("{}/apps:absent", open.host), format!("{}/apps:current", closed.host), "registry.invalid/apps:current".to_owned()];
-    let references = stated.iter().map(|image| image.parse()).collect::<Result<Vec<Reference>, _>>()?;
-    let answers = Client::new(AuthConfig::default()).resolve_all(&references).await;
-    let answers = references.iter().filter_map(|reference| answers.get(reference)).collect::<Vec<_>>();
-    assert_matches!(
-        answers.as_slice(),
-        [Ok((found, _)), Err(absent), Err(RegistryError::Unauthorized { host, .. }), Err(RegistryError::Request { reference: unreachable, .. })]
-            if found.digest == digest && absent.status() == Some(StatusCode::NOT_FOUND) && host.to_string() == closed.host && unreachable.starts_with("registry.invalid/"),
-        "{answers:?}"
-    );
+    let (peer, _serving) = serving(held, refusal).await?;
+    let (client, image) = (Client::new(Issued(Mutex::new(vec!["two", "one"]))), peer.image(&digest)?);
+    if writes { client.join(&format!("{}/apps", peer.host).parse()?, &[digest]).await.map(drop) } else { pulled(&client, &image).await.map(drop) }?;
+    assert_eq!(peer.readers.lock().last().map(String::as_str), Some(ANN_LATER));
     Ok(())
 }
 
 #[rstest]
-#[case::http_as_stated(false, |_| Some(Connection::Http), true)]
-#[case::http_unstated(false, |_| None, false)]
-#[case::certificate_of_the_stated_authority(true, |own| Some(Connection::Authority(own)), true)]
-#[case::certificate_of_an_unstated_authority(true, |_| None, false)]
-#[case::certificate_where_http_is_stated(true, |_| Some(Connection::Http), false)]
+#[case::unknown_manifest(json!([{ "code": "MANIFEST_UNKNOWN" }]), true)]
+#[case::unknown_repository(json!([{ "code": "NAME_UNKNOWN" }]), true)]
+#[case::denied(json!([{ "code": "DENIED" }]), false)]
+#[case::no_reason(json!([]), false)]
 #[tokio::test]
-async fn a_registry_off_loopback_answers_over_the_connection_stated_for_it_alone(#[case] is_encrypted: bool, #[case] stated: fn(String) -> Option<Connection>, #[case] answers: bool) -> Outcome<()> {
-    const ADDRESS: &str = "0.0.0.0";
+async fn a_tag_is_free_only_when_the_registry_says_that_nothing_has_its_name(#[case] errors: Value, #[case] is_free: bool) -> Outcome<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let tag = format!("{}/apps:current", listener.local_addr()?).parse::<Reference>()?;
+    let routes = Router::new().route("/v2/apps/manifests/current", get(async move || (StatusCode::NOT_FOUND, Json(json!({ "errors": errors })))));
+    let _serving = AbortOnDropHandle::new(tokio::spawn(async move { axum::serve(listener, routes).await }));
+    let found = Client::new(AuthConfig::default()).find(&tag).await;
+    assert_eq!(found.as_ref().is_ok_and(Option::is_none), is_free, "{found:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_image_named_by_digest_is_read_once_and_keeps_the_login_that_read_it() -> Outcome<()> {
     let (digest, held) = image(&["linux/arm64"]).await?;
-    let blob = async move |Path((_, id)): Path<(String, String)>| ([(CONTENT_TYPE, MediaType::ImageManifest.to_string())], held.get(&address(&id)).cloned().unwrap_or_default());
+    let (peer, _serving) = serving(held, |reader, _| (reader == "anonymous").then_some(StatusCode::UNAUTHORIZED)).await?;
+    let client = Client::new(AuthConfig { document: Some(login(&peer.host, ANN).into()), ..AuthConfig::default() });
+    let reference = peer.image(&digest)?.reference;
+    let first = client.resolve(&reference).await?;
+    let requests = peer.readers.lock().len();
+    assert_eq!((client.resolve(&reference).await?, peer.readers.lock().len()), (first.clone(), requests), "the second time");
+    assert_eq!(first.0.credential, Some(Credential::Password("ann".to_owned(), "one".into())));
+    Ok(())
+}
+
+#[rstest]
+#[case::docker_hub("docker.io/library/debian:13", Some("mirror.gcr.io/library/debian"))]
+#[case::another_registry("ghcr.io/library/debian:13", None)]
+fn a_mirror_is_named_for_the_registry_that_limits_requests_and_by_digest_alone(#[case] image: &str, #[case] mirror: Option<&str>) -> Result<(), RegistryError> {
+    let digest = sha256(b"");
+    let image = format!("{image}@{digest}").parse::<PinnedImage>()?;
+    assert_eq!(image.mirror().as_ref().map(Reference::whole), mirror.map(|mirror| format!("{mirror}@{digest}")), "a mirror may hold an older image under the tag");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unread_reference_tells_an_absent_image_a_missing_login_and_an_unreachable_registry_apart() -> Outcome<()> {
+    let (open, _open) = serving(Entries::new(), |_, _| None).await?;
+    let (closed, _closed) = serving(Entries::new(), |_, _| Some(StatusCode::UNAUTHORIZED)).await?;
+    let client = Client::new(AuthConfig::default());
+    let resolved = async |host: &str| Outcome::Ok(client.resolve(&format!("{host}/apps:current").parse()?).await);
+    assert_matches!(resolved(&open.host).await?, Err(absent) if absent.refusal() == Some(zirbana_registry::Refusal::MissingManifest));
+    assert_matches!(resolved(&closed.host).await?, Err(RegistryError::Unauthorized { host, .. }) if host.to_string() == closed.host);
+    assert_matches!(resolved("registry.invalid").await?, Err(RegistryError::Request { reference, .. }) if reference.starts_with("registry.invalid/"));
+    Ok(())
+}
+
+#[rstest]
+#[case::http_as_stated("0.0.0.0", false, |_| Some(Connection::Http), true)]
+#[case::http_unstated("0.0.0.0", false, |_| None, false)]
+#[case::http_unstated_on_ipv6_loopback("[::1]", false, |_| None, true)]
+#[case::certificate_of_the_stated_authority("0.0.0.0", true, |own| Some(Connection::Authority(own)), true)]
+#[case::certificate_of_an_unstated_authority("0.0.0.0", true, |_| None, false)]
+#[case::certificate_where_http_is_stated("0.0.0.0", true, |_| Some(Connection::Http), false)]
+#[tokio::test]
+async fn a_registry_answers_over_the_connection_stated_for_it_or_over_http_on_loopback(
+    #[case] address: &str,
+    #[case] is_encrypted: bool,
+    #[case] stated: fn(String) -> Option<Connection>,
+    #[case] answers: bool,
+) -> Outcome<()> {
+    let (digest, held) = image(&["linux/arm64"]).await?;
+    let blob = async move |Path((_, id)): Path<(String, String)>| ([(CONTENT_TYPE, MediaType::ImageManifest.to_string())], held.get(&blob_path(&id)).cloned().unwrap_or_default());
     let routes = Router::new().route("/v2/", get(async || StatusCode::OK)).route("/v2/apps/{kind}/{id}", get(blob));
-    let (listener, own) = (TcpListener::bind((ADDRESS, 0)).await?, generate_simple_self_signed([ADDRESS.to_owned()])?);
-    let host = format!("{ADDRESS}:{}", listener.local_addr()?.port());
+    let (listener, own) = (TcpListener::bind(format!("{address}:0")).await?, generate_simple_self_signed([address.to_owned()])?);
+    let host = format!("{address}:{}", listener.local_addr()?.port());
     let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider())).with_safe_default_protocol_versions()?.with_no_client_auth();
     let config = config.with_single_cert(vec![own.cert.der().clone()], PrivateKeyDer::try_from(own.signing_key.serialize_der())?)?;
     let encrypted = Encrypted { listener, acceptor: TlsAcceptor::from(Arc::new(config)) };
     let _serving = AbortOnDropHandle::new(tokio::spawn(async move { if is_encrypted { axum::serve(encrypted, routes).await } else { axum::serve(encrypted.listener, routes).await } }));
     let connections = stated(own.cert.pem()).map(|connection| Ok::<_, Box<dyn Error>>((host.parse()?, connection))).transpose()?;
     let client = Client::new(AuthConfig::default()).with_connections(connections.into_iter().collect());
-    let served = pulled(&client, &PinnedImage::parse(&format!("{host}/apps@{digest}"))?).await;
-    assert_eq!(served.is_ok(), answers, "{served:?}");
+    let served = pulled(&client, &PinnedImage::new(&Reference::with_digest(host, "apps".to_owned(), digest.to_string()), digest, None)).await;
+    let refusal = served.as_ref().err().and_then(RegistryError::refusal);
+    assert_eq!((served.is_ok(), refusal), (answers, (!answers).then_some(zirbana_registry::Refusal::Rejected)), "{served:?}");
     Ok(())
+}
+
+#[tokio::test]
+async fn a_registry_over_http_can_name_a_token_service_at_another_address() -> Outcome<()> {
+    let (registry, token_service) = (TcpListener::bind("127.0.0.1:0").await?, TcpListener::bind("127.0.0.1:0").await?);
+    let tag = format!("{}/apps:current", registry.local_addr()?).parse::<Reference>()?;
+    let challenge = format!("Bearer realm=\"https://{}/token\",service=\"apps\"", token_service.local_addr()?);
+    let routes = Router::new().fallback(async move || (StatusCode::UNAUTHORIZED, [(WWW_AUTHENTICATE, challenge)]));
+    let _serving = AbortOnDropHandle::new(tokio::spawn(async move { axum::serve(registry, routes).await }));
+    let client = Client::new(AuthConfig::default());
+    tokio::select! {
+        asked = token_service.accept() => Ok(asked.map(drop)?),
+        answered = client.find(&tag) => Err(format!("{answered:?} before the token service was asked").into()),
+    }
 }
 
 // --- [CONTENT]
@@ -257,7 +347,7 @@ async fn reads_reject_content_with_an_incorrect_digest() -> Outcome<()> {
 async fn image_indexes_sort_platforms_and_reject_duplicate_variants() -> Outcome<()> {
     assert_eq!(image(&["linux/amd64", "linux/arm64"]).await?.0, image(&["linux/arm64", "linux/amd64"]).await?.0);
     let repeated = image(&["linux/arm64", "linux/arm64/v8"]).await.map_err(<dyn Error>::downcast::<RegistryError>);
-    assert!(matches!(&repeated, Err(Ok(refused)) if matches!(**refused, RegistryError::Platform { .. })), "{repeated:?}");
+    assert!(matches!(&repeated, Err(Ok(refused)) if matches!(**refused, RegistryError::DuplicatePlatform { .. })), "{repeated:?}");
     let versions = ["10.0.20348.2700", "10.0.26100.1742"].map(|version| Some(version.to_owned()));
     let windows = versions.clone().map(|version| {
         let mut platform = platforms::new(Os::Windows, Arch::Amd64, None);
@@ -265,7 +355,7 @@ async fn image_indexes_sort_platforms_and_reject_duplicate_variants() -> Outcome
         platform
     });
     let (digest, entries) = packed(windows).await?;
-    let listed = entries.get(&address(digest.as_ref())).map(|index| (PathBuf::from("index.json"), index.clone()));
+    let listed = entries.get(&blob_path(digest.as_ref())).map(|index| (PathBuf::from("index.json"), index.clone()));
     let flat = entries.clone().into_iter().chain(listed).collect::<Entries>();
     for (archive, form) in [(&entries, "one image"), (&flat, "a list of images")] {
         let read = Layout::read(archived(archive)?).await?;
@@ -279,7 +369,7 @@ async fn image_indexes_sort_platforms_and_reject_duplicate_variants() -> Outcome
 #[tokio::test]
 async fn an_archive_names_its_image_by_digest_alone_beside_what_refers_to_it() -> Outcome<()> {
     let (digest, mut exported) = image(&["linux/arm64"]).await?;
-    let size = exported.get(&address(digest.as_ref())).map(Vec::len);
+    let size = exported.get(&blob_path(digest.as_ref())).map(Vec::len);
     let entry = json!({ "mediaType": MediaType::ImageManifest, "digest": digest, "size": size, "data": "e30=" });
     let statement = json!({ "mediaType": MediaType::ImageManifest, "digest": sha256(b"{}"), "size": 2, "annotations": { "io.containerd.manifest.subject": digest } });
     exported.insert("index.json".into(), json!({ "schemaVersion": 2, "manifests": [entry, statement] }).to_string().into_bytes());
@@ -290,6 +380,6 @@ async fn an_archive_names_its_image_by_digest_alone_beside_what_refers_to_it() -
 #[test]
 fn an_image_without_a_digest_that_can_be_verified_is_not_pinned() {
     for image in ["ghcr.io/apps:stable".to_owned(), format!("ghcr.io/apps@sha512:{}", "a".repeat(128))] {
-        assert_matches!(PinnedImage::parse(&image), Err(RegistryError::Digest { .. }), "{image}");
+        assert_matches!(image.parse::<PinnedImage>(), Err(RegistryError::Digest { .. }), "{image}");
     }
 }

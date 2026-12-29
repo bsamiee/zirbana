@@ -2,11 +2,14 @@ use core::net::SocketAddr;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 
+use serde_with::DisplayFromStr;
 use url::Position;
+use zirbana_monitoring::alerts::Rule;
 pub use zirbana_monitoring::alerts::Severity;
+use zirbana_monitoring::thresholds::Threshold;
 use zirbana_telemetry::Protocol;
 
-use crate::names::{Endpoint, HeaderName, Name, Threshold, VariableName};
+use crate::names::{Endpoint, HeaderName, Name, VariableName};
 use crate::quantities::{Duration, Size};
 use crate::reference::{Id, Kind};
 use crate::route::Email;
@@ -118,8 +121,13 @@ impl Scrape {
 #[record]
 #[schemars(description = "Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric.", transform = builder(&["rule", "metric"]))]
 pub struct Alert {
-    #[schemars(description = "Rule as name=above:limit:held:fresh-for, name=below:limit:held:fresh-for or name=absent:held. The name tells its alerts from those of the other rules.")]
-    pub rule: Threshold,
+    #[serde_as(as = "DisplayFromStr")]
+    #[schemars(
+        with = "String",
+        description = "Rule as name=above:limit:held:fresh-for, name=below:limit:held:fresh-for or name=absent:held. The name tells its alerts from those of the other rules.",
+        extend("examples" = ["disk=above:0.9:10m:3m"])
+    )]
+    pub rule: Rule<Threshold>,
     #[schemars(description = "Name of the metric whose series the rule judges.")]
     pub metric: String,
     #[schemars(description = "Service whose series the rule judges. Defaults to every service of the environment.")]

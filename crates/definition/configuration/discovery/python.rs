@@ -3,18 +3,22 @@ use std::path::{Path, PathBuf};
 use std::{collections::BTreeSet, fs::Metadata};
 
 use itertools::Itertools;
-use serde::de::DeserializeOwned;
+use petgraph::algo::has_path_connecting;
+use petgraph::graphmap::DiGraphMap;
+use serde::{Deserialize, de::DeserializeOwned};
 use tokio::task::spawn_blocking;
 use toml::Value;
 use zirbana_filesystem::existing;
 
-use super::{GeneratedFile, Target};
+use super::{Library, Reader, Target, Workspace, nearest};
 use crate::errors::{ProjectError, inaccessible, refused};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const MARKER: &str = "__init__.py";
-const RESOURCES: &str = "app_resources";
+const RESOURCES: &str = Target::Python.layout().folder;
+const LIBRARY: &str = "zirbana";
+const LOCKFILES: [&str; 2] = ["uv.lock", "poetry.lock"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -38,15 +42,32 @@ impl Pyproject {
             let path = Path::new(item.get("from").and_then(Value::as_str).unwrap_or_default()).join(item.get("include")?.as_str()?);
             (wheel && !path.as_os_str().as_encoded_bytes().contains(&b'*')).then_some(path)
         });
-        let distribution = self.read::<String>("project.name")?.or(self.read("tool.poetry.name")?).map(|name| name.split(['-', '_', '.']).filter(|word| !word.is_empty()).join("_").to_lowercase());
+        let module = self.read::<String>("project.name")?.or(self.read("tool.poetry.name")?).map(|name| distribution(&name).replace('-', "_"));
         let modules = match self.read::<Value>("tool.uv.build-backend.module-name")? {
             Some(Value::String(name)) => vec![name],
             Some(names) => names.try_into::<Vec<String>>().map_err(|error| refused(&self.file, format_args!("invalid `tool.uv.build-backend.module-name`: {error}")))?,
-            None => distribution.into_iter().collect(),
+            None => module.into_iter().collect(),
         };
         let roots = self.read("tool.uv.build-backend.module-root")?.map_or_else(|| vec![PathBuf::from("src"), PathBuf::new()], |root| vec![root]);
         let named = modules.iter().cartesian_product(&roots).map(|(name, root)| root.join(name.split('.').collect::<PathBuf>()));
         Ok(configured.into_iter().chain(included).chain(named).collect())
+    }
+
+    fn library(&self, folder: &Path, root: &Path) -> Result<Library, ProjectError> {
+        let requirements = folder.join("requirements.txt");
+        let declared = self.read::<Vec<String>>("project.dependencies")?.map_or_else(
+            || existing(fs_err::read_to_string(&requirements)).map_err(inaccessible(&requirements)).map(|text| text.map_or_default(|text| text.lines().map(str::to_owned).collect())),
+            Ok,
+        )?;
+        let poetry = self.read::<Value>("tool.poetry.dependencies")?;
+        let declared = declared.iter().filter_map(|requirement| certain_requirement(requirement)).chain(poetry.iter().flat_map(certain_dependencies));
+        let lock = nearest(folder, root, &LOCKFILES)?.map(|(file, text)| toml::from_str::<Lock>(&text).map_err(|error| refused(&file, format_args!("holds no packages: {error}")))).transpose()?;
+        let packages = lock.unwrap_or_default().package.into_iter().map(|Package { name, dependencies }| (distribution(&name), dependencies.as_ref().map_or_default(certain_dependencies)));
+        let packages = packages.collect_vec();
+        let edges = packages.iter().flat_map(|(package, dependencies)| dependencies.iter().map(move |dependency| (package.as_str(), dependency.as_str())));
+        let graph: DiGraphMap<&str, ()> = DiGraphMap::from_edges(edges);
+        let is_referenced = declared.collect_vec().iter().any(|name| has_path_connecting(&graph, name.as_str(), LIBRARY, None));
+        Ok(if is_referenced { Library::Referenced } else { Library::Embedded })
     }
 
     fn resource_parent(&self, folder: &Path, installed: bool) -> Result<PathBuf, ProjectError> {
@@ -69,14 +90,26 @@ impl Pyproject {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) async fn locate(folder: PathBuf) -> Result<GeneratedFile, ProjectError> {
-    let project = folder.clone();
-    spawn_blocking(move || locate_in_folder(&project)).await.map_err(|stopped| inaccessible(&folder)(stopped.into()))?
+#[derive(Default, Deserialize)]
+struct Lock {
+    #[serde(default)]
+    package: Vec<Package>,
 }
 
-fn locate_in_folder(folder: &Path) -> Result<GeneratedFile, ProjectError> {
+#[derive(Deserialize)]
+struct Package {
+    name: String,
+    dependencies: Option<Value>,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) async fn locate(workspace: &Workspace<'_>, folder: PathBuf) -> Result<Reader, ProjectError> {
+    let (project, root) = (folder.clone(), workspace.root.clone());
+    spawn_blocking(move || locate_in_folder(&project, &root)).await.map_err(|stopped| inaccessible(&folder)(stopped.into()))?
+}
+
+fn locate_in_folder(folder: &Path, root: &Path) -> Result<Reader, ProjectError> {
     let file = folder.join("pyproject.toml");
     let text = existing(fs_err::read_to_string(&file)).map_err(inaccessible(&file))?;
     let text = text.map_or_else(|| fs_err::read_dir(folder).map(|_| String::new()), Ok).map_err(inaccessible(folder))?;
@@ -94,7 +127,23 @@ fn locate_in_folder(folder: &Path) -> Result<GeneratedFile, ProjectError> {
     if exists_as(&module, Metadata::is_file)? {
         return Err(ProjectError::Taken { target: resources, holder: format!("the Python module `{}`", module.display()) });
     }
-    Ok(GeneratedFile { path: resources.join(MARKER), target: Target::Python })
+    Ok(Reader::within(&parent, Target::Python, project.library(folder, root)?))
+}
+
+fn distribution(name: &str) -> String { name.split(['-', '_', '.']).filter(|word| !word.is_empty()).join("-").to_lowercase() }
+
+fn certain_requirement(requirement: &str) -> Option<String> {
+    let name = requirement.trim_start().split(|character: char| !(character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.'))).next();
+    name.filter(|name| !name.is_empty() && !requirement.contains(';')).map(distribution)
+}
+
+fn certain_dependencies(declared: &Value) -> Vec<String> {
+    let is_certain = |terms: &Value| !terms.is_array() && ["marker", "markers", "optional", "platform", "python"].iter().all(|term| terms.get(*term).is_none());
+    match declared {
+        Value::Table(dependencies) => dependencies.iter().filter(|(_, terms)| is_certain(terms)).map(|(name, _)| distribution(name)).collect(),
+        Value::Array(dependencies) => dependencies.iter().filter(|dependency| is_certain(dependency)).filter_map(|dependency| dependency.get("name")?.as_str().map(distribution)).collect(),
+        Value::String(_) | Value::Integer(_) | Value::Float(_) | Value::Boolean(_) | Value::Datetime(_) => Vec::new(),
+    }
 }
 
 fn exists_as(path: &Path, is: fn(&Metadata) -> bool) -> Result<bool, ProjectError> { Ok(existing(fs_err::metadata(path)).map_err(inaccessible(path))?.is_some_and(|held| is(&held))) }

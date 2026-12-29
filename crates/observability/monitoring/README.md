@@ -1,6 +1,6 @@
 # [MONITORING]
 
-`zirbana-monitoring` checks whether addresses answer, compares the results with a service level objective, and tells a receiver when an alert starts and ends.
+`zirbana-monitoring` checks whether addresses answer, compares the results with a service level objective, judges stored metrics by limits, and tells receivers when an alert starts and ends.
 
 It needs a nightly Rust toolchain and a Tokio runtime. Call its operations on the cadence your program needs. [Observability](../../../docs/design/observability.md#04-probes_and_alerts) describes how the engine uses them.
 
@@ -9,6 +9,7 @@ It needs a nightly Rust toolchain and a Tokio runtime. Call its operations on th
 futures = "0.3"
 jiff = "1"
 reqwest = "0.13"
+tokio = { version = "1", features = ["macros"] }
 zirbana-monitoring = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["storage"] }
 ```
 
@@ -27,7 +28,6 @@ use jiff::Timestamp;
 use reqwest::Url;
 use zirbana_monitoring::alerts::Severity;
 use zirbana_monitoring::probes::{ProbeIdentity, Target};
-use zirbana_monitoring::storage::lifecycle::{Evaluation, Observation};
 use zirbana_monitoring::storage::{Destination, Receiver};
 use zirbana_monitoring::{MonitoringStore, Probe, ServiceLevelObjective};
 
@@ -37,28 +37,26 @@ pub async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Erro
     let probe = Probe::new(identity, Target::try_from(endpoint)?, &[], minute)?.timeout(limit);
     let objective = ServiceLevelObjective::new("pages".to_owned(), "0.999".parse()?, 30 * 24 * 60 * minute, minute, ["page=0.02:5m:1h".parse()?])?;
     let store = MonitoringStore::new(Path::new("observations.sqlite3"));
-    let destinations = [Destination {
-        name: "oncall",
-        receiver: Receiver::webhook(receiver, Default::default(), limit)?,
-        minimum: Severity::Error,
-        limit: const { std::num::NonZeroU32::new(32).unwrap() },
-        ..
-    }];
+    let destinations = [Destination { name: "oncall", receiver: Receiver::webhook(receiver, Default::default(), limit)?, minimum: Severity::Warning, .. }];
 
-    let mut checks = pin!(probe.checks());
-    while let Some(check) = checks.next().await {
-        store.record_check(&check).await?;
-        let now = Timestamp::now();
-        let report = store.evaluate(identity, &objective, now, now).await?;
-        let rules = report.rules().map(str::to_owned).collect();
-        let observations = report.alerts().map(|alert| Observation::from_alert(alert, Severity::Critical)).collect::<Result<_, _>>()?;
-        store.observe(&report.definition(), Evaluation { rules, observations, ..Evaluation::default() }, report.through, &destinations).await?;
-        let deliveries = store.deliver_to(&report.definition(), &destinations, Timestamp::now()).await?;
-        for failure in deliveries.failures {
-            eprintln!("{failure}");
+    let checking = async {
+        let mut checks = pin!(probe.checks());
+        while let Some(check) = checks.next().await {
+            store.record_check(&check).await?;
+            let now = Timestamp::now();
+            let report = store.evaluate(identity, &objective, now, now).await?;
+            store.observe(&report.definition(), &report.evaluation(), now, &destinations).await?;
         }
+        Ok::<_, Box<dyn Error>>(())
+    };
+    let delivering = store.deliver_when_due("shop", &destinations[0]).for_each(async |report| match report {
+        Ok(report) => report.failures.iter().for_each(|failure| eprintln!("{failure}")),
+        Err(error) => eprintln!("{error}"),
+    });
+    tokio::select! {
+        checked = checking => checked,
+        () = delivering => Ok(()),
     }
-    Ok(())
 }
 ```
 
@@ -66,12 +64,11 @@ pub async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Erro
 - `0.999` over 30 days with a check each minute allows 43 failed minutes, the error budget
 - Rule `page=0.02:5m:1h` fires when the last hour spent over 2% of the error budget and the last 5 minutes fail at that rate too
 
-| [INDEX] | [FEATURE]       | [ADDS]                                                                           |
-| :-----: | :-------------- | :------------------------------------------------------------------------------- |
-|  [01]   | `probes`        | Network probes and objectives, enabled by default                                |
-|  [02]   | `storage`       | SQLite observations, alert history and notification delivery                     |
-|  [03]   | `opentelemetry` | `Check::to_batch`, a check as log record for [telemetry](../telemetry/README.md) |
-|  [04]   | `schema`        | JSON schemas for alerts, objectives, probe results and delivery status           |
+| [INDEX] | [FEATURE] | [ADDS]                                                                          |
+| :-----: | :-------- | :------------------------------------------------------------------------------ |
+|  [01]   | `probes`  | Network probes and objectives, enabled by default                               |
+|  [02]   | `storage` | SQLite observations, limits on metrics, alert history and notification delivery |
+|  [03]   | `schema`  | JSON schemas for alerts, objectives, probe results and delivery status          |
 
 ## [01]-[PROBES]
 
@@ -87,85 +84,88 @@ Each check is one attempt over a new connection, without a retry. It passes when
 - Redirects are not followed and fail. Event streams pass on their status alone
 - Requests go through the proxy in `HTTP_PROXY` or `HTTPS_PROXY`, so the check fails when the proxy does. Loopback addresses skip it
 - No alert warns of a certificate that expires soon. `Check` holds the date
-- Stored checks keep the kind of a failure and not its message. Log the `Check` if you need it
+- Stored checks keep the `FailureKind` and not the message of a failure. Log the `Check` if you need it
 
 ## [02]-[OBJECTIVES]
 
-`ObjectiveReport::met` is `Some(true)` or `Some(false)` once the missing checks can no longer change the result, and `None` until then. New probes therefore have no result for most of their first window, unless they fail too often before that. Give the objective the interval of the probe, since a shorter one has intervals without a check.
+`ObjectiveReport::state` is `Firing` once failures have spent the whole error budget, `Clear` once the missing checks can no longer spend it, and `Undetermined` until then. New probes therefore have no result for most of their first window, unless they fail too often before that. Give the objective the interval of the probe, since a shorter one has intervals without a check.
 
-`MonitoringStore` deletes checks after 90 days, and `retain` changes that. `evaluate` refuses a longer window. The file can be the one of a `TelemetryStore`, by its [rules for sharing](../telemetry/README.md#02-store).
+`MonitoringStore` deletes checks after 90 days, and `retain_checks` changes that. `evaluate` refuses a longer window. The file can be the one of a `TelemetryStore`, by its [rules for sharing](../telemetry/README.md#04-store).
 
 ## [03]-[ALERTS]
 
-Call `observe` with the rules of a definition, the complete rules whose missing subjects have recovered, and the observations that were available. An undetermined observation keeps its current alert state. Each firing starts one occurrence that keeps its identity until it recovers.
+Each rule judges a subject and gives an `AlertState`. The states are ordered `Clear`, `Undetermined`, `Firing`, so `min` combines conditions that must all hold and `max` those of which one is enough.
 
-Use one definition name per group of rules. When an evaluation omits a rule, its active occurrences recover. A complete rule also recovers when its subject disappears. `end_observation_subject` recovers and forgets subjects that match a set of attributes. `occurrences` reads the history. `retain_alerts` removes older recoveries once their pending deliveries have settled.
+Call `observe` with an `Evaluation`: the rules of a definition, their alerts and how much of the subjects it covered. Each firing alert starts one occurrence, which keeps its ID until it recovers.
 
-For a large scan of one rule, call `observe_page` with `EvaluationPage::Observed` for each page. Give every source the same definition, rule and `through` timestamp. The first committed observation of each subject wins across pages. Send `EvaluationPage::Complete` after every source finishes. It closes missing subjects in batches and ignores later pages at that timestamp. Repeat `Complete` to resume interrupted cleanup. A newer evaluation supersedes the scan.
+| [INDEX] | [COVERAGE]  | [OPEN_ALERTS_THE_EVALUATION_LEAVES_OUT]                                                      |
+| :-----: | :---------- | :------------------------------------------------------------------------------------------- |
+|  [01]   | `Except`    | Recover, as their subject is gone. Those of the subjects it lists, unread, turn undetermined |
+|  [02]   | `Continued` | Stay, as more evaluations at this time follow                                                |
 
-Use `silence` to delay firing notifications for matching rules or subjects until a stated time. Use `acknowledge_alert` to record an operator's acknowledgement of one occurrence. Receiver acceptance has its own record.
-
-```rust
-use std::collections::BTreeMap;
-
-use jiff::Timestamp;
-use zirbana_monitoring::MonitoringStore;
-use zirbana_monitoring::storage::StoreError;
-
-pub async fn forget_location(store: &MonitoringStore, definition: &str, location: &str) -> Result<(), StoreError> {
-    let subject = BTreeMap::from([("location".to_owned(), location.to_owned())]);
-    store.end_observation_subject(definition, &subject, Timestamp::now()).await
-}
-```
+- Without a stated coverage, an evaluation read every subject: `Except` with an empty list
+- Use one definition name per group of rules. Open alerts of a rule that the evaluation no longer names recover
+- Send the pages of a large scan as `Continued` with one definition and time, then the last one as `Except`. The first alert per subject wins
+- Evaluations at a later time supersede a scan
+- `end_subject` recovers and forgets the subjects with a set of attributes, such as those of a removed machine
+- `retain_definitions` does the same for definitions below a parent that are no longer in use
+- `history` reads alerts with their deliveries and the active silences
+- Recovered alerts leave after 90 days once their deliveries have settled. `retain_alerts` changes that
+- `silence` delays firing notifications for matching rules or subjects until a stated time. `acknowledge_alert` ends them for one occurrence
 
 ### [03.1]-[THRESHOLDS]
 
-`ThresholdRule` compares measurements with a limit: `Bound::Above`, `Bound::Below`, or `Bound::Absent` for a series that stopped. This function alerts on a queue that a `TelemetryStore` measures. It needs `zirbana-telemetry` with the feature `storage`.
+`evaluate_metric` compares a metric of a `TelemetryStore` with a limit and returns one alert per series. This function alerts on a queue.
+
+```toml
+[dependencies]
+zirbana-telemetry = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>", features = ["storage"] }
+```
 
 ```rust
+#![feature(default_field_values)]
+
 use std::error::Error;
 use std::path::Path;
 
 use jiff::Timestamp;
 use zirbana_monitoring::MonitoringStore;
-use zirbana_monitoring::alerts::{Severity, ThresholdRule};
-use zirbana_monitoring::storage::lifecycle::{Evaluation, Observation};
-use zirbana_telemetry::TelemetryStore;
-use zirbana_telemetry::storage::Query;
+use zirbana_monitoring::alerts::{Coverage, Evaluation};
+use zirbana_monitoring::storage::MetricRule;
+use zirbana_telemetry::{ServiceIdentity, TelemetryStore};
 
 pub async fn judge_queue(file: &Path) -> Result<(), Box<dyn Error>> {
     let now = Timestamp::now();
-    let rule = "queue-depth=above:1000:10m:3m".parse::<ThresholdRule>()?;
-    let query = Query { metric: Some("queue.depth".to_owned()), since: Some(now.checked_sub(rule.period())?), step: Some("1m".parse()?), ..Query::default() };
-    let measured = TelemetryStore::new(file).series(&query, now).await?;
-    let store = MonitoringStore::new(file);
-    let alerts = store.thresholds("queue", &rule, &measured.records, |sample| sample.value, now).await?;
-    let observations = alerts.into_iter().map(|alert| Observation::from_alert(alert, Severity::Warning)).collect::<Result<_, _>>()?;
-    let evaluation = Evaluation { rules: [rule.name].into(), observations, ..Evaluation::default() };
-    store.observe("queue", evaluation, now, &[]).await?;
+    let (telemetry, store) = (TelemetryStore::new(file), MonitoringStore::new(file));
+    let metric = MetricRule { rule: "queue-depth=above:1000:10m:3m".parse()?, metric: "queue.depth".to_owned(), .. };
+    let alerts = store.evaluate_metric("queue", &metric, &telemetry, &ServiceIdentity::default(), now, now).await?;
+    store.observe("queue", &Evaluation { rules: [metric.rule.name].into(), alerts, coverage: Coverage::default() }, now, &[]).await?;
     Ok(())
 }
 ```
 
-Rules have a text form, which `Display` writes and `FromStr` reads:
+`ServiceIdentity` selects the services whose series are judged. `MetricRule::reading` judges a counter by its `Rate` per second or its `Increase` over a period in place of its value, and `except` leaves out series with a label.
+
+Rules have a text form, which `Display` writes and `FromStr` reads. It has no severity and reads as a warning.
 
 | [INDEX] | [TEXT]                                  | [FIRES_WHEN]                                                           |
 | :-----: | :-------------------------------------- | :--------------------------------------------------------------------- |
 |  [01]   | `name=above:<limit>:<held>:<fresh-for>` | Samples exceeded the limit for `held`, the last one within `fresh-for` |
 |  [02]   | `name=below:<limit>:<held>:<fresh-for>` | Samples were under the limit for `held`, in the same way               |
 |  [03]   | `name=absent:<held>`                    | Series had no sample for `held`                                        |
+|  [04]   | `name=<budget>:<short>:<long>`          | Both windows of an objective spend that share of its error budget      |
 
-Some settings leave a rule silent or an alert without end:
-- Read samples over `ThresholdRule::period`, which is `held` and `fresh_for` together, and with a `step`
-- Set `fresh_for` longer than the sample interval. Longer gaps restart the hold, and missing samples leave a firing limit undetermined
-- Set `Query::limit` above the number of series, since the others are not judged, and `Bound::Absent` fires for them
-- `Bound::Absent` knows the series that `observe` has stored
-- Call `end_observation_subject` for a retired series once its samples leave the time you query
+- Set `fresh-for` longer than the sample interval. Longer gaps restart the hold, and missing samples leave a firing limit undetermined
+- `absent` knows the series that `observe` has stored. Call `end_subject` for a series that was retired
 - Attributes identify a series, except `deployment.id`, `service.version` and `container.id`, so a new release continues its alert
 
 ### [03.2]-[DELIVERY]
 
-`observe` records each transition and queues a notification per destination that meets its minimum severity. Recovery goes to the destinations selected during firing. `deliver_to` sends due notifications for a definition and its slash-delimited descendants. Each pass starts up to `Destination::limit` attempts per receiver and stops starting attempts once its timeout elapses.
+`observe` records each transition and queues a notification for every destination whose minimum severity the alert meets. Recovery goes to the destinations selected during firing. Both ways to send take a definition and include its slash-delimited descendants:
+- `deliver_when_due` sends to one destination while you read its stream, a new notification within a second and a repeated one after its delay
+- `deliver_to` sends once what is due by now, and stops when the receiver's timeout has passed
+
+Requests that fail for now are repeated after a second, then after twice as long each time, up to 68 minutes. Receivers that send `Retry-After` get at least that long.
 
 Keep a receiver's name and endpoint to resume outstanding deliveries. An endpoint change starts a separate queue. Webhooks and Slack use their URLs, PagerDuty uses its URL and routing key, and mail uses sender and recipient. Restoring a previous endpoint resumes its queue.
 
@@ -176,23 +176,20 @@ Keep a receiver's name and endpoint to resume outstanding deliveries. An endpoin
 |  [03]   | Slack      | Summary, times, evidence and occurrence ID through an incoming webhook |
 |  [04]   | Mail       | Firing and recovery messages through SMTP with stable `Message-ID`     |
 
-Slack messages split at 4,000 characters, with the occurrence ID on every part. If the escaped ID leaves too little room for even one of the message's characters after escaping, `Receiver::send` returns `DeliveryError::Setting` before posting any part. Only acceptance of every part completes delivery. A receiver that saw a partial firing still gets recovery.
+Slack messages split at 4,000 characters, with the occurrence ID on every part. Each part is a request of its own, with its own timeout and delay. Only acceptance of every part completes delivery. A receiver that may have seen any part of a firing still gets its recovery.
 
 - `DeliveryReport::failures` names each failure. Permanent refusals have no retry time
-- Lost replies can cause repeats. Recovery follows an accepted or uncertain firing attempt
-- `delivery_status` lists deliveries by definition and `deliveries` lists them by occurrence. `endpoint_id` holds the endpoint fingerprint
-- `attempts` lists provider receipts, failures and unanswered attempts for one delivery
+- `History::deliveries` gives each delivery one `DeliveryStatus`, with its `state` and the requests sent in `attempts`
+- `endpoint_id` of a delivery holds the endpoint fingerprint
 - `accepted` returns alert identities with a firing receipt in retained history
 - Pending notifications retain their occurrences until acceptance, refusal or suppression
 
-### [03.3]-[SLACK_RETRIES]
+### [03.3]-[UNCONFIRMED_PARTS]
 
-`deliver_to` records the part it is about to send and how many preceding parts Slack confirmed. If the sender stops or loses the reply, reopen the same store and read `delivery_status`. For example, `completed_parts: 2` and `uncertain_part: Some(3)` mean that Slack may already have posted part 3. Part numbers start at 1.
+Senders record each part before they send it. When one stops or loses the reply, `uncertain_part` of the delivery names the part that may have arrived. With `completed_parts: 2` and `uncertain_part: Some(3)`, Slack may already have posted part 3. Part numbers start at 1, and other receivers take one part.
 
-On the next due attempt, the sender skips the confirmed parts and emits a `tracing` warning before repeating the unconfirmed part. Set `Destination.on_slack_retry` to `Some(&callback)` to receive a `SlackRetry` with the receiver, delivery, occurrence and part in place of the log message.
+At the next due attempt, the sender skips the confirmed parts and repeats the unconfirmed one. Notifications to webhooks, PagerDuty and mail carry a key by which the receiver can recognize the repeat. Slack takes none, so the sender emits a `tracing` warning first, or calls `Destination::on_resend` with a `Resend` in its place.
 
-If Slack refuses a retry, the earlier outcome remains unknown. Once Slack confirms the part, the delivery advances and `attempts` retains each attempt's `uncertain_part` and `resent_part`. If Slack refused the first attempt, the sender can retry that part without a duplicate warning.
-
-After the warning callback returns, the sender renews its claim. If another sender took over, `deliver_to` returns `StoreError::Displaced` before resending. If the claim changed while awaiting a reply, `DeliveryError::Record` keeps the receipt or refusal alongside `StoreError::Displaced`. Read `delivery_status` for the current sender's progress and retry time.
-
-`Receiver::send` sends directly without a store. Use `deliver_to` for progress that survives interruption.
+- Refusal of a repeat leaves the earlier outcome unknown. Confirmation clears it
+- After the callback returns, the sender renews its claim. If another sender took over, it returns `StoreError::Displaced` and sends nothing
+- When the outcome cannot be recorded, `DeliveryError::Record` holds the receipt or refusal. Read `history` for what the current sender knows

@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::time::{Instant, sleep};
 use uuid::Uuid;
-use zirbana_accounts::{Discovery, Observation, Operation, Owner, Progress, Provider, ProviderError, Recorded, Refusal, Replay, Resource, Scope, Standing, Submission, Supplier};
+use zirbana_accounts::{Comparison, Difference, Discovery, ObjectReference, Observation, Operation, Owner, Progress, Provider, ProviderError, Refusal, Replay, Resource, Scope, Submission, Supplier};
 use zirbana_faults::Line;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -44,12 +44,14 @@ impl Resource for Server {
     type Change<'input> = Update;
     type Request<'input> = u32;
 
-    fn compare(found: &Observation<Self>, update: &Update, _: Provider) -> Standing {
-        match update {
-            _ if found.observed.updated(*update) == found.observed => Standing::Settled,
-            Update::Resize(_) if found.observed.running => Standing::Refused(Refusal::State("stop the server before resizing")),
-            _ => Standing::Differs,
-        }
+    fn compare(found: &Observation<Self>, update: &Update, _: Provider, (): ()) -> Comparison {
+        let updated = found.observed.updated(*update);
+        let refusal = (matches!(update, Update::Resize(_)) && updated != found.observed && found.observed.running).then_some(Refusal::State("stop the server before resizing"));
+        let differences = [
+            (updated.size != found.observed.size).then(|| Difference::new("size", updated.size, found.observed.size)),
+            (updated.running != found.observed.running).then(|| Difference::new("running", updated.running, found.observed.running)),
+        ];
+        Comparison { refusal, differences: differences.into_iter().flatten().collect(), ..Comparison::default() }
     }
 }
 
@@ -70,10 +72,10 @@ impl Inventory {
         self.objects.values().map(|(found, ready_at)| Observation { ready: found.failure.is_none() && now >= *ready_at, ..found.clone() }).collect()
     }
 
-    fn insert(&mut self, server: Server, owner: Option<Owner>) -> Recorded {
+    fn insert(&mut self, server: Server, owner: Option<Owner>) -> ObjectReference {
         let id = format!("object-{}", self.objects.len() + 1);
         let found = Observation::new(id.clone(), format!("{id}-first"), owner, true, server);
-        let recorded = Recorded { identity: found.identity.clone(), owner: found.owning_request(), account: None, scope: None };
+        let recorded = ObjectReference { identity: found.identity.clone(), owner: found.owning_request(), account: None, scope: None };
         self.objects.insert(id, (found, Instant::now()));
         recorded
     }
@@ -120,7 +122,7 @@ impl Servers {
 
     pub(super) fn vanish_after(&self, reads: usize) { self.inventory.lock().remaining_reads = Some(reads); }
 
-    pub(super) fn insert(&self, server: Server, owner: Option<Owner>) -> Recorded { self.inventory.lock().insert(server, owner) }
+    pub(super) fn insert(&self, server: Server, owner: Option<Owner>) -> ObjectReference { self.inventory.lock().insert(server, owner) }
 
     pub(super) fn alter(&self, id: &str, change: impl FnOnce(&mut Observation<Server>)) {
         if let Some((found, _)) = self.inventory.lock().objects.get_mut(id) {
@@ -150,9 +152,9 @@ impl Scope for Servers {
 
     async fn account(&self) -> Result<Option<String>, ProviderError> { Ok(self.account.map(str::to_owned)) }
 
-    async fn status(&self, operation: &Operation) -> Result<Progress, ProviderError> {
+    async fn progress(&self, receipt: &zirbana_accounts::OperationReceipt) -> Result<Progress, ProviderError> {
         let poll = async {
-            let index = operation.receipt::<usize>(self.provider())?;
+            let index = receipt.decode::<usize>(self.provider())?;
             let inventory = self.inventory.lock();
             let remaining = inventory.sent.get(index).map_or(Duration::ZERO, |sent| (*sent + self.reply_delay + self.completion_delay).saturating_duration_since(Instant::now()));
             Ok(match &inventory.outcome {

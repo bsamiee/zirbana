@@ -1,5 +1,3 @@
-#![cfg(target_os = "linux")]
-
 use core::ops::Range;
 
 use jiff::Timestamp;
@@ -16,12 +14,29 @@ use zirbana_costs::charges::{Billing, Charge, ChargeCategory};
 
 const BILLING_PERIOD: Range<Date> = date(2026, 11, 1)..date(2026, 12, 5);
 
-const AWS_CHARGES: [(Date, ChargeCategory, &str); 6] = [
+const COMPUTE: &str = "Amazon Elastic Compute Cloud - Compute";
+
+const AWS_COSTS: [([&str; 5], &str); 9] = [
+    (["2026-11-01", COMPUTE, "eu-central-1", "i-1", "Usage"], "10.40"),
+    (["2026-11-01", COMPUTE, "eu-central-1", "NoResourceId", "Credit"], "-10.40"),
+    (["2026-11-01", "Tax", "NoRegion", "NoResourceId", "Tax"], "2.18"),
+    (["2026-11-02", "AWS Support (Business)", "NoRegion", "NoResourceId", "Support"], "29"),
+    (["2026-11-21", "Amazon Simple Storage Service", "eu-central-1", "shop", "Usage"], "0.05"),
+    (["2026-11-22", COMPUTE, "eu-central-1", "i-1", "SavingsPlanCoveredUsage"], "0.52"),
+    (["2026-11-23", COMPUTE, "NoRegion", "NoResourceId", "SavingsPlanNegation"], "-0.52"),
+    (["2026-11-24", COMPUTE, "eu-central-1", "NoResourceId", "EdpDiscount"], "-0.03"),
+    (["2026-12-01", "AWS Marketplace", "NoRegion", "NoResourceId", "Fee"], "100"),
+];
+
+const AWS_CHARGES: [(Date, ChargeCategory, &str); 9] = [
     (date(2026, 11, 1), Usage, "10.40"),
-    (date(2026, 11, 1), Tax, "2.18"),
     (date(2026, 11, 1), Credit, "-10.40"),
+    (date(2026, 11, 1), Tax, "2.18"),
+    (date(2026, 11, 2), Purchase, "29"),
     (date(2026, 11, 21), Usage, "0.05"),
     (date(2026, 11, 22), Usage, "0.52"),
+    (date(2026, 11, 23), Usage, "-0.52"),
+    (date(2026, 11, 24), Adjustment, "-0.03"),
     (date(2026, 12, 1), Purchase, "100"),
 ];
 
@@ -96,26 +111,26 @@ fn aws(request: &Request<Bytes>) -> Option<Value> {
     if request.body().starts_with(b"Action=GetCallerIdentity") {
         return Some(json!("<GetCallerIdentityResponse><GetCallerIdentityResult><Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>"));
     }
-    let target = request.headers().get("x-amz-target")?.to_str().ok()?.rsplit('.').next()?;
     let body = str::from_utf8(request.body()).ok()?.parse::<Value>().ok()?;
-    let stated = |pointer: &str| body.pointer(pointer).and_then(Value::as_str);
-    let day = |day: &str, groups: Value| json!({ "TimePeriod": { "Start": day, "End": "2026-12-05" }, "Groups": groups, "Estimated": false });
-    let metrics = |cost: &str| json!({ "UnblendedCost": { "Amount": cost, "Unit": "USD" }, "UsageQuantity": { "Amount": "1", "Unit": "N/A" } });
-    let group = |service: &str, detail: &str, cost: &str| json!({ "Keys": [service, detail], "Metrics": metrics(cost) });
-    let (compute, storage) = ("Amazon Elastic Compute Cloud - Compute", "Amazon Simple Storage Service");
-    let kinds = ["/Filter/And/1/Dimensions/Key", "/Filter/And/1/Not/Dimensions/Key"].map(|pointer| stated(pointer) == Some("RECORD_TYPE"));
-    let period = (stated("/TimePeriod/Start")?, stated("/TimePeriod/End")?);
-    let answer = match (target, stated("/GroupBy/1/Key")?, kinds, period, stated("/NextPageToken")) {
-        ("GetCostAndUsage", "REGION", [false, true], ("2026-11-01", "2026-11-22"), None) =>
-            json!({ "ResultsByTime": [day("2026-11-01", json!([group(compute, "eu-central-1", "10.40")]))], "NextPageToken": "2" }),
-        ("GetCostAndUsage", "REGION", [false, true], ("2026-11-01", "2026-11-22"), Some("2")) => json!({ "ResultsByTime": [day("2026-11-21", json!([group(storage, "eu-central-1", "0.05")]))] }),
-        ("GetCostAndUsage", "REGION", [false, true], ("2026-11-22", "2026-12-05"), None) => json!({ "ResultsByTime": [day("2026-11-22", json!([group(compute, "eu-central-1", "0.52")]))] }),
-        ("GetCostAndUsage", "RECORD_TYPE", [true, false], ("2026-11-01", "2026-12-05"), None) =>
-            json!({ "ResultsByTime": [day("2026-11-01", json!([group("Tax", "Tax", "2.18"), group(compute, "Credit", "-10.40")])), day("2026-12-01", json!([group("AWS Support", "Fee", "100")]))] }),
-        ("GetCostAndUsageWithResources", "RESOURCE_ID", [false, true], ("2026-11-22", "2026-12-05"), None) => json!({ "ResultsByTime": [day("2026-11-22", json!([group(compute, "i-1", "0.52")]))] }),
-        _ => return None,
+    let text = |pointer: &str| body.pointer(pointer).and_then(Value::as_str);
+    let record_types = |pointer: &str| Some(body.pointer(pointer)?.as_array()?.iter().filter_map(Value::as_str).collect::<Vec<_>>());
+    let [included, excluded] = ["/Filter/And/1/Dimensions/Values", "/Filter/And/1/Not/Dimensions/Values"].map(record_types);
+    let (period, dimension) = (text("/TimePeriod/Start")?..text("/TimePeriod/End")?, text("/GroupBy/1/Key")?);
+    let is_asked = |([day, .., record_type], _): &([&str; 5], &str)| {
+        period.contains(day) && included.as_ref().is_none_or(|kinds| kinds.contains(record_type)) && excluded.as_ref().is_none_or(|kinds| !kinds.contains(record_type))
     };
-    Some(answer)
+    let page = text("/NextPageToken").map_or(Some(0), |token| token.parse::<usize>().ok())?;
+    let mut rows = AWS_COSTS.into_iter().filter(is_asked).skip(page);
+    let days = rows.next().map(|([day, service, region, resource, record_type], cost)| {
+        let detail = match dimension {
+            "REGION" => region,
+            "RESOURCE_ID" => resource,
+            _ => record_type,
+        };
+        let metrics = json!({ "UnblendedCost": { "Amount": cost, "Unit": "USD" }, "UsageQuantity": { "Amount": "1", "Unit": "N/A" } });
+        json!({ "TimePeriod": { "Start": day, "End": "2026-12-05" }, "Groups": [{ "Keys": [service, detail], "Metrics": metrics }], "Estimated": false })
+    });
+    Some(json!({ "ResultsByTime": days.into_iter().collect::<Value>(), "NextPageToken": rows.next().map(|_| (page + 1).to_string()) }))
 }
 
 fn aws_without_resources(request: &Request<Bytes>) -> Option<Value> {

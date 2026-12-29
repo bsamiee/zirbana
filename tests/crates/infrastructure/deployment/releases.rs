@@ -20,25 +20,31 @@ use zirbana::reference::{Address, Segment};
 use zirbana::{app::App, app::source::Source, decoding::read, environment::Environment, literal, machine::upkeep::Maintenance};
 use zirbana_accounts::digitalocean::Client;
 use zirbana_accounts_tests::{Shelf, connected};
-use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::host::{Engine, Host, Run};
+use zirbana_deployment::definition::target::{Apps, Target};
+use zirbana_deployment::host::engine::Engine;
+use zirbana_deployment::host::paths::{EngineHome, Location};
+use zirbana_deployment::host::{Host, Run};
 use zirbana_deployment::observation::import_releases;
-use zirbana_deployment::plan::{Apps, Executable, Target, inspect};
-use zirbana_deployment::record::{MountPoint, Replica, Retained};
+use zirbana_deployment::plan::{Executable, inspect};
+use zirbana_deployment::releases::{Outcome, apply, rollback};
+use zirbana_deployment::requests::databases::Reindex;
 use zirbana_deployment::requests::invoke;
 use zirbana_deployment::requests::releases::{Destroy, Review};
 use zirbana_deployment::requests::workloads::{Status, WorkloadRun};
 use zirbana_deployment::retirement::{self, Difference, RemovalError, Selection, report};
-use zirbana_deployment::rollout::{Outcome, apply};
+use zirbana_deployment::state::record::{MountPoint, Replica, Retained};
 use zirbana_deployment::state::{DeploymentIdentity, ReviewedRelease, Snapshot};
-use zirbana_deployment::{DeploymentError, rollback};
+use zirbana_deployment::{DeploymentError, FailureClass};
 use zirbana_placement_tests::Backend;
-use zirbana_provisioning::execution::{self, ChangeError, Outputs};
+use zirbana_provisioning::errors::ChangeError;
+use zirbana_provisioning::execution;
 use zirbana_provisioning::graph::{Action, Graph};
+use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Fingerprint, Revision};
 use zirbana_state::{Scope, StateFailure};
-use zirbana_telemetry::{Batch, TelemetryStore, signals::text, storage::Query};
+use zirbana_telemetry::storage::{BatchFilter, Query};
+use zirbana_telemetry::{Batch, TelemetryStore, signals::text};
 
 use crate::Failure;
 use crate::environments::{Checkout, Past, Recorded, Step, holder, pasts, running, runtime};
@@ -219,12 +225,12 @@ fn a_rename_moves_records_open_requests_and_history_once(#[strategy = pasts()] p
         prop_assert_eq!(&planned.records, &moved.records, "the pending release keeps its command and input data");
         prop_assert_eq!(planned.history().collect::<Vec<_>>(), moved.history().collect::<Vec<_>>(), "the same requests run under the new name");
         prop_assert_eq!((&planned.declared, planned.pending()), (&moved.declared, moved.pending()));
-        let renamed_basis = planned.basis()?;
+        let renamed_basis = planned.fingerprint()?;
         let blog = renaming.open(at, Scope::write(["app:blog"]), &holder()).await?;
-        prop_assert_eq!(checkout.state().await?.basis()?, renamed_basis, "as the first run wrote it");
+        prop_assert_eq!(checkout.state().await?.fingerprint()?, renamed_basis, "as the first run wrote it");
         let beside = renaming.open(at, Scope::write(["app:store"]), &holder()).await?;
         beside.release().await.and(blog.release().await)?;
-        prop_assert_eq!(checkout.state().await?.basis()?, renamed_basis, "after two more runs");
+        prop_assert_eq!(checkout.state().await?.fingerprint()?, renamed_basis, "after two more runs");
         Ok::<_, TestCaseError>(())
     })?;
 }
@@ -281,7 +287,7 @@ async fn a_workload_rename_survives_either_commit(#[case] recorded: &str, #[case
     machine.id = "machine:edge".parse()?;
     let plan = document.renames(document.environments.first());
     document.environments = document.environments.renamed(&plan);
-    let folder = EngineHome::User(&checkout.host.home).path(Location::Directory(Directory::Store));
+    let folder = EngineHome::User(&checkout.host.home).path(Location::Store);
     let root = object_store::path::Path::from(document.backend.as_ref()).join(checkout.environment.as_ref());
     let deployment = zirbana_state::Environment { store: Arc::new(zirbana_state::Files::new(folder)), root, .. };
     let journal = deployment.partition(zirbana::daemon::WORKLOADS);
@@ -330,8 +336,8 @@ fn an_import_adds_to_what_earlier_ones_recorded_and_repeats_without_a_write(#[st
             let written = second.releases.iter().flat_map(|release| &release.signals).filter(|signal| signal.sequence.is_some()).count();
             prop_assert_eq!((first.releases.len(), written), (second.releases.len(), 0), "a second import after {:?}", step);
 
-            let query = Query { since: Some(Timestamp::UNIX_EPOCH), limit: NonZero::new(10_000), ..Query::default() };
-            let batches = history.batches(&query, Timestamp::now()).await?.records.into_iter().map(|stored| stored.batch).collect::<Vec<_>>();
+            let query = Query::<BatchFilter> { since: Some(Timestamp::UNIX_EPOCH), limit: NonZero::new(10_000), ..Query::default() };
+            let batches = history.read(&query, Timestamp::now()).await?.records.into_iter().map(|stored| stored.batch).collect::<Vec<_>>();
             let logs = batches.iter().flat_map(Batch::log_records).map(|(_, log)| (text(&log.attributes, "deployment.action.id").map(str::to_owned), log.event_name.clone(), log.time_unix_nano));
             let spans = batches.iter().flat_map(Batch::spans).map(|(_, span)| (text(&span.attributes, "deployment.action.id").map(str::to_owned), span.name.clone(), span.end_time_unix_nano));
             let held = iter::chain(logs, spans).collect::<Vec<_>>();
@@ -384,7 +390,7 @@ fn an_operation_repeated_on_the_same_state_writes_no_record(#[strategy = pasts()
     let recorded = past.recorded()?;
     let committed = recorded.committed();
     let mut state = recorded.state;
-    let before = state.basis()?;
+    let before = state.fingerprint()?;
     if let Some((identity, holders)) = committed {
         state.begin_release(&identity, &holders)?;
         prop_assert_eq!(state.commit_release(&holders)?, identity);
@@ -398,7 +404,7 @@ fn an_operation_repeated_on_the_same_state_writes_no_record(#[strategy = pasts()
             }
         }
     }
-    prop_assert_eq!(state.basis()?, before);
+    prop_assert_eq!(state.fingerprint()?, before);
 }
 
 #[property_test(config = ProptestConfig::with_cases(16))]
@@ -410,10 +416,10 @@ fn an_apply_of_the_same_definition_writes_no_record(#[strategy = pasts()] past: 
         let (run, target) = (Run::new("apply", checkout.host.started), Target::Named(checkout.environment.clone()));
         let first = Box::pin(apply(&run, &checkout.document, (&target, &Apps::new()), &checkout.host)).await?.outcome;
         prop_assert!(first.failures.is_empty() && first.withheld.is_empty(), "{:?}", first);
-        let settled = checkout.state().await?.basis()?;
+        let settled = checkout.state().await?.fingerprint()?;
         let second = Box::pin(apply(&run, &checkout.document, (&target, &Apps::new()), &checkout.host)).await?.outcome;
         prop_assert!(second.failures.is_empty() && second.withheld.is_empty(), "{:?}", second);
-        prop_assert_eq!((checkout.state().await?.basis()?, second.release), (settled, first.release), "a second apply after {:?}", edit);
+        prop_assert_eq!((checkout.state().await?.fingerprint()?, second.release), (settled, first.release), "a second apply after {:?}", edit);
         Ok::<_, TestCaseError>(())
     })?;
 }
@@ -428,6 +434,20 @@ async fn a_removal_cannot_apply_and_save_the_same_review() -> Result<(), Box<dyn
     let request = Destroy { environment: checkout.environment, workloads: true, delete: Vec::new(), review };
     let result = invoke(request, &Run::new("destroy", checkout.host.started), &checkout.host).await;
     assert_matches!(result, Err((error, None)) if matches!(error.as_ref(), DeploymentError::Destination { name, .. } if Path::new(name) == path));
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_index_is_rebuilt_beside_an_unfinished_rotation() -> Result<(), Box<dyn Error>> {
+    let production = Environment { id: "environment:production".parse()?, .. };
+    let mut checkout = Checkout::of(Document { environments: vec![production], ..Document::new(literal!(Name, "shop")) })?;
+    checkout.host.definition = zirbana_deployment::definition::Source::Document(serde_json::to_vec(&checkout.document)?.into());
+    let rotation = json!({ "id": Uuid::from_u128(1), "phase": "issuing", "requested": [], "addresses": [], "apps": [], "services": [], "machines": {}, "unsupported": {} });
+    let rotating = read::<Snapshot>(json!({ "rotation": rotation }).to_string().as_bytes())?;
+    checkout.update(|state| *state = rotating).await?;
+    let request = Reindex { environment: Target::Named(checkout.environment.clone()), database: None };
+    let result = invoke(request, &Run::new("postgres reindex", checkout.host.started), &checkout.host).await;
+    assert_matches!(result, Err((error, None)) if error.class() == FailureClass::Refused);
     Ok(())
 }
 
@@ -449,7 +469,7 @@ async fn a_saved_plan_releases_a_new_maintenance_window_without_machine_changes(
 
     let (unchanged, _) = planned(&checkout).await?;
     assert_eq!(applied(&unchanged, &checkout).await?.release.as_ref(), Some(&released));
-    assert_eq!(checkout.state().await?.basis()?, state.basis()?);
+    assert_eq!(checkout.state().await?.fingerprint()?, state.fingerprint()?);
     Ok(())
 }
 
@@ -466,10 +486,10 @@ fn a_saved_plan_holds_until_a_record_changes_and_then_names_it(#[strategy = past
 
         let before = checkout.state().await?;
         let changed = checkout.update(|state| edit.make(at, state)).await??;
-        let edited = checkout.state().await?.basis()?;
+        let edited = checkout.state().await?.fingerprint()?;
         let refused = applied(&saved, &checkout).await;
         prop_assert!(is_refused_at(&refused, &changed), "{:?} of {}: {:?}", edit, changed, refused);
-        prop_assert_eq!(checkout.state().await?.basis()?, edited, "a refusal after {:?} of {} writes nothing", edit, changed);
+        prop_assert_eq!(checkout.state().await?.fingerprint()?, edited, "a refusal after {:?} of {} writes nothing", edit, changed);
 
         checkout.update(|state| *state = before).await?;
         let Outcome { failures, withheld, .. } = applied(&saved, &checkout).await?;
@@ -510,10 +530,10 @@ fn a_saved_plan_finishes_its_own_run_repeats_without_a_write_and_names_a_later_c
 
         let finished = applied(&saved, &checkout).await?;
         prop_assert!(finished.failures.is_empty() && finished.withheld.is_empty(), "after {:?}: {:?}", begun, finished);
-        let settled = checkout.state().await?.basis()?;
+        let settled = checkout.state().await?.fingerprint()?;
         let repeated = applied(&saved, &checkout).await?;
         prop_assert!(repeated.failures.is_empty() && repeated.withheld.is_empty(), "replayed: {:?}", repeated);
-        prop_assert_eq!((checkout.state().await?.basis()?, finished.release, repeated.release), (settled, Some(identity.clone()), Some(identity)), "a completed plan repeats");
+        prop_assert_eq!((checkout.state().await?.fingerprint()?, finished.release, repeated.release), (settled, Some(identity.clone()), Some(identity)), "a completed plan repeats");
 
         let changed = checkout.update(|state| edit.make(stop, state)).await??;
         let refused = applied(&saved, &checkout).await;
@@ -543,10 +563,10 @@ fn a_saved_removal_holds_through_the_release_of_an_app_beside_it(#[strategy = pa
         checkout.update(|state| *state = beside.state).await?;
         let removed = Box::pin(saved.apply(&run, document, host)).await?;
         prop_assert!(!removed.is_partial(), "beside a release of {:?}: {}", chosen, removed);
-        let left = checkout.state().await?.basis()?;
+        let left = checkout.state().await?.fingerprint()?;
         let repeated = Box::pin(saved.apply(&run, document, host)).await?;
         prop_assert!(!repeated.is_partial(), "a finished removal repeats: {}", repeated);
-        prop_assert_eq!(checkout.state().await?.basis()?, left, "a finished removal repeats without a write");
+        prop_assert_eq!(checkout.state().await?.fingerprint()?, left, "a finished removal repeats without a write");
         Ok::<_, TestCaseError>(())
     })?;
 }
@@ -568,7 +588,7 @@ fn a_rollback_cannot_attribute_an_app_to_a_different_release() -> Result<(), Box
         let name = app.id.name();
         let restore = async |release: Revision| {
             let plan = rollback::Rollback::deserialize(json!({
-                "backend": document.backend, "environment": environment, "basis": state.basis()?, "moves": {},
+                "backend": document.backend, "environment": environment, "basis": state.fingerprint()?, "moves": {},
                 "release": release, "selected": [&app.id],
                 "apps": { (name.as_ref()): { "from": second.apps.get(name), "to": first.apps.get(name) } }
             }))?;
@@ -577,7 +597,7 @@ fn a_rollback_cannot_attribute_an_app_to_a_different_release() -> Result<(), Box
         let missing = Revision::new(first.release.revision.at);
         assert_matches!(restore(missing).await, Err(DeploymentError::Foreign(error)) if matches!(error.downcast_ref(), Some(rollback::RestoreError::Unknown(id)) if *id == missing.id));
         assert_matches!(restore(second.release.revision).await, Err(DeploymentError::Foreign(error)) if matches!(error.downcast_ref(), Some(rollback::RestoreError::Changed(named)) if named == environment));
-        assert_eq!(checkout.state().await?.basis()?, state.basis()?);
+        assert_eq!(checkout.state().await?.fingerprint()?, state.fingerprint()?);
         Ok(())
     })
 }

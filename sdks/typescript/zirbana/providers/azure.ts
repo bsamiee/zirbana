@@ -2,33 +2,7 @@
 
 // --- [DECLARATIONS] --------------------------------------------------------------------
 
-import { build } from "#values";
-
-/** Existing Azure Blob Storage container. A token stated in `AZURE_ACCESS_TOKEN` must be issued for `https://storage.azure.com`. */
-export type Blob = {
-    /** Storage account name. */
-    readonly account: string;
-    readonly container: string;
-    /** Credential variable prefix for Azure. */
-    readonly credential?: string;
-};
-
-/** Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams. */
-export type FlexibleServer = {
-    /** Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone. */
-    readonly admits?: ReadonlyArray<import("#definition").Admission>;
-    readonly credential?: string;
-    /** The Azure location name. */
-    readonly region: string;
-    /** Resource group of the server. */
-    readonly resourceGroup: string;
-    /** The Flexible Server SKU name. */
-    readonly size: string;
-    /** The Azure subscription ID. */
-    readonly subscription: string;
-    /** The Flexible Server SKU tier. */
-    readonly tier: string;
-};
+import { build, type Declared } from "#values";
 
 /** An Azure image resource ID or a version of a platform image. */
 export type Image = {
@@ -54,8 +28,7 @@ export type Launch = {
 /** `trusted-launch` starts with Secure Boot and a virtual TPM. `standard` has neither, for unsigned drivers and for machine images. */
 export type Security = "standard" | "trusted-launch";
 
-/** An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing. */
-export type VirtualMachine = {
+export type VirtualMachineOptions = {
     /** Credential variable prefix for Azure. */
     readonly credential?: string;
     /** Image and network of the virtual machine to create. */
@@ -72,7 +45,88 @@ export type VirtualMachine = {
     readonly zone?: string;
 };
 
-export type Zone = {
+/** An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing. */
+export interface VirtualMachine extends Declared<"azure.virtualMachine"> {}
+
+/** An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing. */
+function virtualMachine(options: VirtualMachineOptions): VirtualMachine;
+function virtualMachine(...stated: unknown[]): unknown {
+    return build({"builder":"azure.virtualMachine","kind":"Capacity","tag":"azure.virtualMachine"}, stated);
+}
+
+export type FlexibleServerOptions = {
+    /** Who connects to the server beside the machines of the apps it serves: IPv4 ranges, and `runner` for the computer that applies. Omit to admit those machines alone. */
+    readonly admits?: ReadonlyArray<import("#definition").Admission>;
+    readonly credential?: string;
+    /** The Azure location name. */
+    readonly region: string;
+    /** Resource group of the server. */
+    readonly resourceGroup: string;
+    /** The Flexible Server SKU name. */
+    readonly size: string;
+    /** The Azure subscription ID. */
+    readonly subscription: string;
+    /** The Flexible Server SKU tier. */
+    readonly tier: string;
+};
+
+/** Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams. */
+export interface FlexibleServer extends Declared<"azure.flexibleServer"> {}
+
+/** Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams. */
+function flexibleServer(options: FlexibleServerOptions): FlexibleServer;
+function flexibleServer(...stated: unknown[]): unknown {
+    return build({"builder":"azure.flexibleServer","kind":"HostedService","tag":"azure.flexibleServer"}, stated);
+}
+
+export type VirtualNetworkOptions = {
+    readonly credential?: string;
+};
+
+/** Azure virtual network in one region of a resource group. */
+export interface VirtualNetwork extends Declared<"azure.virtualNetwork"> {}
+
+/** Azure virtual network in one region of a resource group. */
+function virtualNetwork(subscription: string, resourceGroup: string, region: string, options?: VirtualNetworkOptions): VirtualNetwork;
+function virtualNetwork(...stated: unknown[]): unknown {
+    return build({"arguments":["subscription","resourceGroup","region"],"builder":"azure.virtualNetwork","kind":"NetworkProvider","tag":"azure.virtualNetwork"}, stated);
+}
+
+export type KeyVaultOptions = {
+    /** Credential variable prefix. Omit to allow the machine's Azure identity. */
+    readonly credential?: string;
+    /** Version identifier. Omit to read the current version. */
+    readonly version?: string;
+};
+
+/** An Azure Key Vault secret holding a JSON object of string values. */
+export interface KeyVault extends Declared<"azure.keyVault"> {}
+
+/** An Azure Key Vault secret holding a JSON object of string values. */
+function keyVault(vault: string, secret: string, options?: KeyVaultOptions): KeyVault;
+function keyVault(...stated: unknown[]): unknown {
+    return build({"arguments":["vault","secret"],"builder":"azure.keyVault","kind":"SecretSource","tag":"azure.keyVault"}, stated);
+}
+
+export type BlobOptions = {
+    /** Credential variable prefix for Azure. */
+    readonly credential?: string;
+};
+
+/** Existing Azure Blob Storage container. */
+export interface Blob extends Declared<"azure.blob"> {}
+
+/**
+ * Existing Azure Blob Storage container.
+ *
+ * @param account Storage account name.
+ */
+function blob(account: string, container: string, options?: BlobOptions): Blob;
+function blob(...stated: unknown[]): unknown {
+    return build({"arguments":["account","container"],"builder":"azure.blob","kind":"Store","tag":"azure.blob"}, stated);
+}
+
+export type DnsOptions = {
     /** Native ID of an existing object to take over. The engine then manages it as one it created. */
     readonly adopt?: string;
     /** Former addresses of this declaration, such as `app:shop/database:orders`. A rename keeps the recorded object and its data. */
@@ -80,8 +134,6 @@ export type Zone = {
     readonly credential?: string;
     /** Native ID of an object to read. The engine uses it and never changes or removes it. */
     readonly existing?: string;
-    /** Domain of the zone. The document writes it as `zone:<domain>`. */
-    readonly id: `zone:${string}`;
     /** UUID in the `owning-request` mark of the object under `adopt`, to take it back after the state that recorded it was lost. An object under another mark is refused. */
     readonly mark?: string;
     /** Refuse to dispose of the recorded object and everything it contains. Protection outlasts the declaration. Apply `false` to release it. */
@@ -90,86 +142,15 @@ export type Zone = {
     readonly subscription: string;
 };
 
-/** An Azure virtual machine in a subscription and location. Without `launch`, the plan prices the offering and creates nothing. */
-function virtualMachine(options: VirtualMachine): {
-    readonly "azure.virtualMachine": VirtualMachine;
-};
-function virtualMachine(...stated: unknown[]): unknown {
-    return build({"builder":"azure.virtualMachine","kind":"Capacity","tag":"azure.virtualMachine"}, stated);
-}
-
-/** Azure Database for PostgreSQL Flexible Server. New servers require databases without extensions, schema files, queues or streams. */
-function flexibleServer(options: FlexibleServer): {
-    readonly "azure.flexibleServer": FlexibleServer;
-};
-function flexibleServer(...stated: unknown[]): unknown {
-    return build({"builder":"azure.flexibleServer","kind":"HostedService","tag":"azure.flexibleServer"}, stated);
-}
-
-/** Azure virtual network in one region of a resource group. */
-function virtualNetwork(subscription: string, resourceGroup: string, region: string, options?: {
-    readonly credential?: string;
-}): {
-    readonly "azure.virtualNetwork": {
-        readonly credential?: string;
-        readonly region: string;
-        readonly resourceGroup: string;
-        readonly subscription: string;
-    };
-};
-function virtualNetwork(...stated: unknown[]): unknown {
-    return build({"arguments":["subscription","resourceGroup","region"],"builder":"azure.virtualNetwork","kind":"NetworkProvider","tag":"azure.virtualNetwork"}, stated);
-}
-
-/** An Azure Key Vault secret holding a JSON object of string values. */
-function keyVault(vault: string, secret: string, options?: {
-    /** Credential variable prefix. Omit to allow the machine's Azure identity. */
-    readonly credential?: string;
-    /** Version identifier. Omit to read the current version. */
-    readonly version?: string;
-}): {
-    readonly "azure.keyVault": {
-        /** Credential variable prefix. Omit to allow the machine's Azure identity. */
-        readonly credential?: string;
-        readonly secret: string;
-        readonly vault: string;
-        /** Version identifier. Omit to read the current version. */
-        readonly version?: string;
-    };
-};
-function keyVault(...stated: unknown[]): unknown {
-    return build({"arguments":["vault","secret"],"builder":"azure.keyVault","kind":"SecretSource","tag":"azure.keyVault"}, stated);
-}
-
-/**
- * Existing Azure Blob Storage container.
- *
- * @param account Storage account name.
- */
-function blob(account: string, container: string, options?: Pick<Blob, "credential">): {
-    readonly "azure.blob": Blob;
-};
-function blob(...stated: unknown[]): unknown {
-    return build({"arguments":["account","container"],"builder":"azure.blob","kind":"Store","tag":"azure.blob"}, stated);
-}
+/** A public Azure DNS zone in its subscription and resource group. */
+export interface Dns extends Declared<"azure.dns"> {}
 
 /**
  * A public Azure DNS zone in its subscription and resource group.
  *
  * @param domain Domain of the zone. The document writes it as `zone:<domain>`.
  */
-function dns(domain: string, options: Pick<Zone,
-    | "adopt"
-    | "aliases"
-    | "credential"
-    | "existing"
-    | "mark"
-    | "protect"
-    | "resourceGroup"
-    | "subscription"
->): {
-    readonly "azure.dns": Zone;
-};
+function dns(domain: string, options: DnsOptions): Dns;
 function dns(...stated: unknown[]): unknown {
     return build({"arguments":["id"],"builder":"azure.dns","identity":["id","zone"],"kind":"Zone","tag":"azure.dns"}, stated);
 }

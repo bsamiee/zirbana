@@ -3,7 +3,7 @@ create or replace function jobs.signal_lock(queue text, name text) returns bigin
 $$;
 
 create or replace function jobs.record_step(id uuid, delivery uuid, step_id uuid, kind jobs.operation_kind, name text, parent uuid,
-                                            result jsonb, delay interval, external boolean, receipt text)
+                                            result jsonb, delay interval, receipt text)
     returns table (recorded jsonb, was_pending boolean, known_receipt text) language plpgsql set lock_timeout = '1s' as $$
 declare
     got record;
@@ -11,22 +11,23 @@ declare
     clock timestamptz := jobs.now();
     due timestamptz;
     undecided boolean;
+    suspends constant boolean := record_step.kind in ('sleep', 'wait');
 begin
-    select j.queue, j.settled, j.visible_at, j.finished_at into got from jobs.job j where j.id = record_step.id for update;
-    if record_step.kind <> 'step' and got.settled = record_step.delivery and got.finished_at is null then
+    select j.queue, j.settled, j.visible_at, j.finished_at, j.ordering_key into got from jobs.job j where j.id = record_step.id for update;
+    if suspends and got.settled = record_step.delivery and got.finished_at is null then
         return next;
         return;
     end if;
     perform jobs.open_operation(record_step.id, record_step.delivery);
     if record_step.parent is not null and not exists (
         select from jobs.workflow_step p where p.job = record_step.id and p.step = record_step.parent and p.delivery = record_step.delivery
-            and p.kind = 'step' and not p.external and p.result is null
+            and p.kind = 'step' and p.result is null
     ) then
         raise exception 'job % has no open parent for step %', record_step.id, record_step.name using errcode = 'JB004';
     end if;
     select o.* into met from jobs.workflow_step o where o.job = record_step.id and o.step = record_step.step_id;
-    if met.external <> record_step.external
-        or met.job is null and record_step.kind = 'step' and exists (
+    if met.kind <> record_step.kind
+        or met.job is null and not suspends and exists (
             select from jobs.pending_effects(record_step.id) p where p.name = record_step.name and p.delivery <> record_step.delivery
         )
         or met.result is null and record_step.result is not null and jobs.unread_steps(record_step.id, record_step.delivery, record_step.step_id) then
@@ -35,24 +36,24 @@ begin
     due := coalesce(met.deadline, clock + record_step.delay);
     undecided := record_step.kind = 'wait' and not pg_try_advisory_xact_lock_shared(jobs.signal_lock(got.queue, record_step.name));
     recorded := coalesce(met.result, case record_step.kind
-        when 'step' then record_step.result
         when 'sleep' then case when due <= clock then 'true'::jsonb end
         when 'wait' then coalesce((select jsonb_build_object('signal', s.payload) from jobs.signal s where s.queue = got.queue and s.name = record_step.name and s.sent_at <= due),
-                                  case when due <= clock and not undecided then '"timeout"'::jsonb end) end);
-    was_pending := record_step.external and met.job is not null;
+                                  case when due <= clock and not undecided then '"timeout"'::jsonb end)
+        else record_step.result end);
+    was_pending := met.job is not null;
     known_receipt := coalesce(case when met.result is null then record_step.receipt end, met.receipt);
     if met.job is null then
-        insert into jobs.workflow_step (job, step, parent, kind, name, delivery, deadline, result, external, receipt)
-            values (record_step.id, record_step.step_id, record_step.parent, record_step.kind, record_step.name, record_step.delivery, due, recorded, record_step.external, known_receipt);
+        insert into jobs.workflow_step (job, step, parent, kind, name, delivery, deadline, result, receipt)
+            values (record_step.id, record_step.step_id, record_step.parent, record_step.kind, record_step.name, record_step.delivery, due, recorded, known_receipt);
         update jobs.job j set run_version = j.lease_version where j.id = record_step.id and not j.routed and j.run_version is distinct from j.lease_version;
     elsif met.delivery <> record_step.delivery or met.result is null and (recorded is not null or met.receipt is distinct from known_receipt) then
         update jobs.workflow_step o set delivery = record_step.delivery, result = recorded, receipt = known_receipt
             where o.job = record_step.id and o.step = record_step.step_id;
     end if;
-    if recorded is null and record_step.kind <> 'step' then
+    if recorded is null and suspends then
         update jobs.job j set attempt = j.attempt - 1, settled = j.delivery, delivery = null, visible_at = case when undecided then jobs.now() + interval '1 second' else greatest(due, jobs.now()) end
             where j.id = record_step.id returning j.visible_at into due;
-        perform jobs.notify_workers(got.queue) where due < got.visible_at;
+        perform jobs.notify_workers(got.queue) where due < got.visible_at or got.ordering_key is not null;
     end if;
     return next;
 end $$;
@@ -68,7 +69,7 @@ begin
     end if;
     update jobs.workflow_step o set result = recorded
         where o.job = finish_step.id and o.delivery = finish_step.delivery and o.step = finish_step.step_id
-          and o.kind = 'step' and not o.external and o.result is null;
+          and o.kind = 'step' and o.result is null;
     if not found then
         raise exception 'delivery % no longer owns unrecorded step %', finish_step.delivery, finish_step.step_id using errcode = 'JB004';
     end if;

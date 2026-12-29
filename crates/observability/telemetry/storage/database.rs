@@ -12,6 +12,10 @@ use uuid::Uuid;
 
 use super::StoreError;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const RETENTION: &str = "CREATE TABLE IF NOT EXISTS retention (subject TEXT PRIMARY KEY, age INTEGER NOT NULL) STRICT, WITHOUT ROWID;\n";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -125,7 +129,7 @@ impl Database {
 
     async fn schema_template(&self) -> sqlx::Result<(SqlitePool, Vec<SchemaObject>, Vec<SchemaObject>)> {
         let pool = SqlitePoolOptions::new().max_connections(1).connect_with(SqliteConnectOptions::new().in_memory(true)).await?;
-        pool.execute(AssertSqlSafe([include_str!("database.sql"), self.persistent_schema].concat())).await?;
+        pool.execute(AssertSqlSafe([RETENTION, self.persistent_schema].concat())).await?;
         let persistent = schema_objects(&pool).await?;
         pool.execute(self.derived_schema).await?;
         let derived = schema_objects(&pool).await?.into_iter().filter(|object| !persistent.contains(object)).collect();
@@ -139,11 +143,11 @@ impl Database {
         let mut transaction = file.begin_with("BEGIN IMMEDIATE").await?;
         let ((_, persistent, derived), stored) = (self.schema_template().await?, schema_objects(&mut *transaction).await?);
         let replaced =
-            persistent.iter().filter(|table| table.kind == "table" && stored.iter().any(|held| held.kind == "table" && held.name == table.name && held.sql != table.sql)).collect::<Vec<_>>();
+            persistent.iter().filter(|table| table.kind == "table" && stored.iter().any(|object| object.kind == "table" && object.name == table.name && object.sql != table.sql)).collect::<Vec<_>>();
         let is_reset = derived.iter().any(|object| matches!(&*object.kind, "table" | "trigger") && !stored.contains(object));
-        let changed = stored.iter().filter(|held| {
-            let owned = |declared: &SchemaObject| declared.kind == held.kind && declared.name == held.name && declared.owner == held.owner;
-            persistent.iter().any(owned) && held.kind != "table" && !persistent.contains(held) || derived.iter().any(owned) && (is_reset || !derived.contains(held))
+        let changed = stored.iter().filter(|object| {
+            let owned = |declared: &SchemaObject| declared.kind == object.kind && declared.name == object.name && declared.owner == object.owner;
+            persistent.iter().any(owned) && object.kind != "table" && !persistent.contains(object) || derived.iter().any(owned) && (is_reset || !derived.contains(object))
         });
         for object in changed {
             transaction.execute(AssertSqlSafe(format!("DROP {} IF EXISTS {}", object.kind, object.identifier()))).await?;
@@ -151,10 +155,11 @@ impl Database {
         for table in &replaced {
             table.replace(&mut transaction).await?;
         }
-        let declared = [include_str!("database.sql"), self.persistent_schema, self.derived_schema].concat();
-        transaction.execute(AssertSqlSafe(declared)).await?;
-        let attached =
-            stored.iter().filter(|held| held.kind != "table" && replaced.iter().any(|table| held.owner == table.name) && !persistent.iter().chain(&derived).any(|object| object.name == held.name));
+        let schema = [RETENTION, self.persistent_schema, self.derived_schema].concat();
+        transaction.execute(AssertSqlSafe(schema)).await?;
+        let attached = stored
+            .iter()
+            .filter(|object| object.kind != "table" && replaced.iter().any(|table| object.owner == table.name) && !persistent.iter().chain(&derived).any(|declared| declared.name == object.name));
         for object in attached {
             transaction.execute(AssertSqlSafe(object.sql.as_str())).await?;
         }

@@ -1,20 +1,20 @@
+use core::time::Duration;
 use std::{collections::BTreeSet, io, os::unix::net::UnixListener, path::PathBuf};
 
-use rstest::rstest;
 use sysexits::ExitCode;
 use zirbana::literal;
 use zirbana_deployment::development::cleanup::Removed;
-use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::ownership::checkout;
+use zirbana_deployment::host::ownership::checkout;
+use zirbana_deployment::host::paths::{EngineHome, Location};
 
-use super::{CommandOutput, Project};
+use super::{CommandOutput, Project, given_time};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 const UNUSED: &str = "1.4.2";
 
 fn unused_engine(project: &Project) -> io::Result<PathBuf> {
-    let folder = EngineHome::User(project.home.path()).path(Location::Directory(Directory::Engine)).join(UNUSED);
+    let folder = EngineHome::User(project.home.path()).path(Location::Engines).join(UNUSED);
     fs_err::create_dir_all(&folder)?;
     Ok(folder)
 }
@@ -36,16 +36,26 @@ fn prune_forgets_a_checkout_once_its_folder_is_gone() -> io::Result<()> {
     Ok(())
 }
 
-#[rstest]
-#[case::unreachable(|socket| fs_err::os::unix::fs::symlink(&socket, &socket).map(|()| None), ExitCode::Unavailable)]
-#[case::deadline(|socket| UnixListener::bind(socket).map(Some), ExitCode::TempFail)]
-fn prune_reports_completed_removals_when_docker_fails(#[case] docker: fn(PathBuf) -> io::Result<Option<UnixListener>>, #[case] status: ExitCode) -> io::Result<()> {
+#[test]
+fn prune_reports_what_it_removed_beside_a_docker_it_cannot_reach() -> io::Result<()> {
     let project = Project::new(&[])?;
     let unused = unused_engine(&project)?;
-    let _stalled = docker(project.docker())?;
-    let answer = CommandOutput::capture(&mut project.engine(&["--timeout", "3s", "prune", "--json"]))?;
-    let removed = answer.report::<Removed>(status)?;
+    fs_err::os::unix::fs::symlink(project.docker(), project.docker())?;
+    let removed = CommandOutput::capture(&mut project.engine(&["prune", "--json"]))?.report::<Removed>(ExitCode::Unavailable)?;
     assert_eq!((removed.engines, fs_err::exists(unused)?), (BTreeSet::from([UNUSED.to_owned()]), false));
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_reports_what_it_removed_before_its_time_ran_out_on_docker() -> io::Result<()> {
+    let project = Project::new(&[])?;
+    let _stalled = UnixListener::bind(project.docker())?;
+    let pruning = async |limit: Duration| {
+        let unused = unused_engine(&project)?;
+        let removed = CommandOutput::capture(&mut project.engine_within(limit, &["prune", "--json"]))?.report::<Removed>(ExitCode::TempFail)?;
+        Ok((removed.engines == BTreeSet::from([UNUSED.to_owned()])).then_some(unused))
+    };
+    assert!(!fs_err::exists(given_time(pruning).await?)?);
     Ok(())
 }
 

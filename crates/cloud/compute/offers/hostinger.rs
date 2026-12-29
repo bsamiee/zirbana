@@ -8,9 +8,9 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use serde_with::{DefaultOnError, serde_as};
-use zirbana_accounts::hostinger::{Client, cents};
+use zirbana_accounts::hostinger::cents;
 use zirbana_accounts::{ProviderError, Scope};
-use zirbana_costs::prices::{Charge, Listing, Period, Price, Product};
+use zirbana_costs::prices::{Charge, Estimate, Period, Price, Product};
 
 use super::{Availability, Catalog, Location, LocationKind, Offer, Storage, notes};
 use crate::machines::hostinger::{Account, PROVIDER};
@@ -49,11 +49,11 @@ struct DataCenter {
 }
 
 impl PlanPrice {
-    fn price(self) -> Option<Price> {
+    fn price(&self) -> Option<Price> {
         let period = self.period_unit?;
         Some(Price {
-            product: self.id?,
-            currency: self.currency?,
+            product: self.id.clone()?,
+            currency: self.currency.clone()?,
             amount: self.price?,
             charge: Charge::Prepaid,
             period,
@@ -67,10 +67,14 @@ impl PlanPrice {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Account {
+    pub(crate) async fn plans(&self) -> Result<&[Plan], ProviderError> {
+        self.catalog.get_or_try_init(async || self.client.get(["billing", "v1", "catalog"], &[("category", "VPS")]).await).await.map(Vec::as_slice)
+    }
+
     pub async fn quote(&self, plan: &str, price: &str) -> Result<Price, ProviderError> {
-        let sold = plans(&self.client).await?.into_iter().filter(|held| held.id.as_deref() == Some(plan)).flat_map(|held| held.prices.into_iter().flatten());
-        let listed = PROVIDER.unique(format_args!("price {price} for VPS plan {plan}"), sold.filter(|item| item.id.as_deref() == Some(price)))?;
-        listed.and_then(PlanPrice::price).ok_or_else(|| PROVIDER.refuse(price, "the VPS catalog lists no complete price of this plan under that name"))
+        let prices = self.plans().await?.iter().filter(|offer| offer.id.as_deref() == Some(plan)).flat_map(|offer| offer.prices.iter().flatten());
+        let selected = PROVIDER.unique(format_args!("price {price} for VPS plan {plan}"), prices.filter(|item| item.id.as_deref() == Some(price)))?;
+        selected.and_then(PlanPrice::price).ok_or_else(|| PROVIDER.refuse(price, "the VPS catalog lists no complete price of this plan under that name"))
     }
 }
 
@@ -80,20 +84,20 @@ impl Allowance for Account {}
 impl Catalog for Account {
     async fn offers(&self, size: Option<&Size>, _: Timestamp) -> Result<Vec<Offer>, ProviderError> {
         let name = size.map(|size| size.name(PROVIDER)).transpose()?;
-        let (plans, centers) = future::join(plans(&self.client), self.client.get::<Vec<DataCenter>>(["vps", "v1", "data-centers"], &[])).await;
+        let (plans, centers) = future::join(self.plans(), self.client.get::<Vec<DataCenter>>(["vps", "v1", "data-centers"], &[])).await;
         let notes = notes([centers.as_ref().err()]);
         let selected = self.location().region.as_ref();
         let place = |id: String, country: Option<String>, availability| Location { kind: LocationKind::DataCenter { country }, id, availability };
-        let listed = centers.as_deref().unwrap_or_default().iter().map(|center| place(center.id.to_string(), center.location.clone(), Availability::Unknown));
-        let mut listed = listed.filter(|center| selected.is_none_or(|id| center.id == *id)).peekable();
-        let unlisted = selected.filter(|_| listed.peek().is_none()).map(|id| place(id.clone(), None, if centers.is_ok() { Availability::Unavailable } else { Availability::Unknown }));
-        let locations = listed.chain(unlisted).collect::<std::collections::BTreeSet<_>>();
-        let offers = plans?.into_iter().filter_map(|plan| {
-            let id = plan.id.filter(|id| name.is_none_or(|name| id == name))?;
+        let locations = centers.as_deref().unwrap_or_default().iter().map(|center| place(center.id.to_string(), center.location.clone(), Availability::Unknown));
+        let mut locations = locations.filter(|center| selected.is_none_or(|id| center.id == *id)).peekable();
+        let unknown = selected.filter(|_| locations.peek().is_none()).map(|id| place(id.clone(), None, if centers.is_ok() { Availability::Unavailable } else { Availability::Unknown }));
+        let locations = locations.chain(unknown).collect::<std::collections::BTreeSet<_>>();
+        let offers = plans?.iter().filter_map(|plan| {
+            let id = plan.id.clone().filter(|id| name.is_none_or(|name| id == name))?;
             let incomplete = || ProviderError::sdk(PROVIDER, "read a price")(format!("the billing catalog holds an incomplete price for {id}. hPanel shows it before an order"));
-            let rates = plan.prices.into_iter().flatten().map(|price| price.price().ok_or_else(incomplete)).collect();
-            let (prices, warnings) = Listing { products: vec![Product { rates, ..Product::default() }], failure: None }.quote(&id, |_| true);
-            let untaxed = (!prices.is_empty()).then(|| "Hostinger adds VAT to each amount when it is ordered".to_owned());
+            let rates = plan.prices.iter().flatten().map(|price| price.price().ok_or_else(incomplete)).collect();
+            let estimate = Estimate::of(&id, [&Product { rates, ..Product::default() }]);
+            let untaxed = (!estimate.prices.is_empty()).then(|| "Hostinger adds VAT to each amount when it is ordered".to_owned());
             let count = |field: &str| plan.metadata.as_ref()?.get(field).and_then(|value| value.as_u64().or_else(|| value.as_str()?.trim().parse().ok())).filter(|count| *count > 0);
             Some(Offer {
                 provider: PROVIDER,
@@ -101,14 +105,11 @@ impl Catalog for Account {
                 hardware: Hardware::sized(count("cpus"), count("memory")),
                 storage: count("disk_space").and_then(|mib| mib.checked_mul(MIB)).map(Storage::Included),
                 locations: locations.clone(),
-                prices,
-                notes: notes.clone(),
-                price_warnings: warnings.into_iter().chain(untaxed).collect(),
+                estimate,
+                notes: notes.iter().cloned().chain(untaxed).collect(),
                 ..
             })
         });
         Ok(offers.collect())
     }
 }
-
-pub(crate) async fn plans(client: &Client) -> Result<Vec<Plan>, ProviderError> { client.get(["billing", "v1", "catalog"], &[("category", "VPS")]).await }

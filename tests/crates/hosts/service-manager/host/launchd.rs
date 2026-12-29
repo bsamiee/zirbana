@@ -3,6 +3,8 @@ use core::error::Error;
 use core::num::NonZero;
 use core::slice::from_ref;
 use core::time::Duration;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, id};
 
 use croner::Cron;
@@ -11,11 +13,11 @@ use nonempty_collections::nev;
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
 use zirbana_filesystem::existing;
-use zirbana_machine::Machine;
 use zirbana_machine::commands::Privilege;
+use zirbana_machine::{Machine, MachineError};
 use zirbana_service_manager::plan::Action;
-use zirbana_service_manager::supervision::{Check, Logs, Restart, Scope, Start, Stop};
-use zirbana_service_manager::{Control, Folders, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus, Timing};
+use zirbana_service_manager::supervision::{Check, Logs, OnChange, Reload, Restart, Scope, ServiceReload, Stop};
+use zirbana_service_manager::{Activation, Control, File, Folders, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus, Timing};
 use zirbana_terminal::process::ExitStatus;
 
 use super::fixtures::{PARALLEL, actions, first};
@@ -114,9 +116,18 @@ async fn a_job_is_left_alone_returns_after_a_failed_change_and_leaves_nothing() 
     assert!(String::from_utf8(words)?.trim().ends_with("sleep 600"), "the earlier program runs again");
     assert_eq!(session.planned(from_ref(&job)).await?, [Action::Unchanged]);
 
+    let prefix = format!("{}-beside.", session.prefix.trim_end_matches('.'));
+    let beside = Service { id: ServiceId::new(format!("{prefix}job"), Scope::User), ..session.script("exec sleep 600") };
+    let neighbor = async |services: &[Service]| session.services.reconcile(&prefix, services, PARALLEL).await.map_err(first);
+    neighbor(from_ref(&beside)).await?;
+    let serving = session.status(&beside).await?;
     fs_err::remove_file(session.services.unit_path(&job.id, job.start))?;
     session.reconcile(&[]).await?;
-    session.services.rotate_logs(&session.prefix, Scope::User).await.map_err(first)?;
+    assert_eq!(session.status(&beside).await?, serving, "a job under a longer name stays");
+    neighbor(&[]).await?;
+    for owned in [&session.prefix, &prefix] {
+        session.services.rotate_logs(owned, Scope::User).await.map_err(first)?;
+    }
     assert_eq!(session.status(&job).await?, ServiceStatus::default());
     let left = ["Library/LaunchAgents", "services", "programs", "logs"].map(|folder| fs_err::read_dir(session.home.path().join(folder)).into_iter().flatten().flatten().map(|file| file.path()));
     let left = left.into_iter().flatten().filter(|path| path.extension().is_none_or(|kind| kind != "lock")).collect::<Vec<_>>();
@@ -127,7 +138,7 @@ async fn a_job_is_left_alone_returns_after_a_failed_change_and_leaves_nothing() 
 #[tokio::test]
 async fn a_job_started_by_hand_stays_loaded_through_a_change_and_a_stop_outlasts_its_process() -> Result<(), Box<dyn Error>> {
     let session = Session::new()?;
-    let stubborn = |word: &str| Service { start: Start::Manual, ..session.script(&format!("trap '' TERM; echo {word}; while :; do sleep 1; done")) };
+    let stubborn = |word: &str| Service { start: Activation::OnRequest, ..session.script(&format!("trap '' TERM; echo {word}; while :; do sleep 1; done")) };
     let [job, changed] = ["first", "second"].map(stubborn);
     session.reconcile(from_ref(&job)).await?;
     assert_eq!(session.status(&job).await?, ServiceStatus::default());
@@ -137,6 +148,53 @@ async fn a_job_started_by_hand_stays_loaded_through_a_change_and_a_stop_outlasts
     assert_eq!(session.logged(&job, 2).await?, ["first", "second"]);
     session.services.control(&job.id, Control::Stop).await?;
     assert_eq!(session.status(&job).await?, ServiceStatus::default());
+    session.services.control(&job.id, Control::Start).await?;
+    session.logged(&job, 3).await?;
+    session.reconcile(&[]).await?;
+    assert_eq!(session.status(&job).await?, ServiceStatus::default(), "its removal ends the process somebody started");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_file_somebody_edited_returns_and_its_job_runs_again() -> Result<(), Box<dyn Error>> {
+    let session = Session::new()?;
+    let job = session.script("echo declared; exec sleep 600");
+    session.reconcile(from_ref(&job)).await?;
+    session.logged(&job, 1).await?;
+    let file = session.services.unit_path(&job.id, job.start);
+    let installed = fs_err::read_to_string(&file)?;
+    let edited = installed.replace("echo declared", "echo edited");
+    assert_ne!(edited, installed);
+    fs_err::write(&file, edited)?;
+    fs_err::set_permissions(&file, Permissions::from_mode(0o644))?;
+    session.reconcile(from_ref(&job)).await?;
+    assert_eq!(session.logged(&job, 2).await?, ["declared"; 2]);
+    assert_eq!((fs_err::read_to_string(&file)?, fs_err::metadata(&file)?.permissions().mode() & 0o777), (installed, 0o600));
+    assert_eq!(session.planned(from_ref(&job)).await?, [Action::Unchanged]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reload_command_runs_as_its_job_does_and_again_for_the_former_file_when_it_fails() -> Result<(), Box<dyn Error>> {
+    const SIDE: &str = r#"west "1" \2=3"#;
+    const RELOAD: &str = r#"printf '%s\n' "$SIDE|$PWD|$MAINPID|${CARGO_PKG_NAME-}|$(cat settings)" >> "$1/reloads"; ! grep -q broken settings"#;
+    let session = Session::new()?;
+    let folder = fs_err::canonicalize(session.home.path())?;
+    let reload = nev!["/bin/sh".to_owned(), "-c".to_owned(), RELOAD.to_owned(), "sh".to_owned(), folder.display().to_string()];
+    let job = |text: &str| Service {
+        environment: [("SIDE".to_owned(), SIDE.to_owned())].into(),
+        files: [(folder.join("settings"), File { bytes: text.into(), on_change: OnChange::Reload, .. })].into(),
+        reload: ServiceReload::Program(Reload::Command(reload.clone())),
+        ..session.script("exec sleep 600")
+    };
+    session.reconcile(&[job("first")]).await?;
+    let running = session.status(&job("first")).await?;
+    let ProcessState::Running { pid } = running.process else { return Err("the job did not start".into()) };
+    session.reconcile(&[job("second")]).await?;
+    assert_matches!(session.reconcile(&[job("broken")]).await, Err(ServiceError::Machine(MachineError::Command { .. })));
+    assert_eq!(session.status(&job("first")).await?, running, "a reload leaves the process alone");
+    let reloads = ["second", "broken", "second"].map(|text| format!("{SIDE}|{}|{pid}||{text}\n", folder.display())).concat();
+    assert_eq!(fs_err::read_to_string(folder.join("reloads"))?, reloads);
     Ok(())
 }
 

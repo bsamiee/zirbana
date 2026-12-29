@@ -1,85 +1,70 @@
-use core::{net::Ipv4Addr, str::FromStr, time::Duration};
+use core::error::Error;
+use core::hash::{Hash, Hasher};
+use core::net::{Ipv4Addr, Ipv6Addr};
+use core::{fmt, iter, num::NonZero, str::FromStr, time::Duration};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::{borrow::Cow, collections::BTreeMap};
 use std::{env, sync::Arc};
 
 use docker_credential::{CredentialRetrievalError, DockerCredential};
+use futures::{FutureExt, future::BoxFuture};
 use oci_client::secrets::RegistryAuth;
 use oci_spec::distribution::Reference;
 use secrecy::{ExposeSecret, SecretString};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_with::{DeserializeAs, SerializeAs};
 use tokio::{task, time::timeout};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Deserialize, Serialize)]
-struct Login {
-    auth: Option<String>,
-    identitytoken: Option<String>,
-    username: Option<String>,
-    password: Option<String>,
-}
+// --- [REGISTRIES]
 
-impl Login {
-    fn stated(self) -> Option<Self> {
-        let auth = self.auth.filter(|value| !value.is_empty());
-        let identitytoken = self.identitytoken.filter(|value| !value.is_empty());
-        (auth.is_some() || identitytoken.is_some() || (self.username.is_some() && self.password.is_some())).then_some(Self { auth, identitytoken, ..self })
-    }
-}
-
-#[derive(Default, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct LoginAddresses {
-    cred_helpers: Option<BTreeMap<String, String>>,
-    auths: Option<BTreeMap<String, Login>>,
-    creds_store: Option<String>,
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Host {
+    name: Name,
+    port: Option<NonZero<u16>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display)]
-pub struct Host(Cow<'static, str>);
+enum Name {
+    Domain(Cow<'static, str>),
+    Ipv4(Ipv4Addr),
+    #[display("[{_0}]")]
+    Ipv6(Ipv6Addr),
+}
 
 impl Host {
-    const HUB: &str = "docker.io";
-    const INDEX: &str = "https://index.docker.io/v1/";
-    const HUB_NAMES: [&str; 3] = [Self::HUB, "index.docker.io", "registry-1.docker.io"];
-    pub const DOCKER_HUB: Self = Self(Cow::Borrowed(Self::HUB));
+    pub const DOCKER_HUB: Self = Self { name: Name::Domain(Cow::Borrowed("docker.io")), port: None };
 
-    fn login(&self, document: &[u8]) -> Result<DockerCredential, CredentialRetrievalError> {
-        let Self::HUB = self.0.as_ref() else {
-            return docker_credential::get_credential_from_reader(document, &self.0);
+    fn read(text: &str) -> Option<Self> {
+        let lowercase = text.to_ascii_lowercase();
+        let address = match lowercase.as_str() {
+            "index.docker.io" | "registry-1.docker.io" => "docker.io",
+            address => address,
         };
-        let LoginAddresses { cred_helpers, auths, creds_store } = crate::decode(document).map_err(|_| CredentialRetrievalError::ConfigReadError)?;
-        let (server, selected) = Self::hub_entry(cred_helpers, |helper| (!helper.is_empty()).then_some(helper))
-            .map(|(server, helpers)| (server, LoginAddresses { cred_helpers: Some(helpers), ..LoginAddresses::default() }))
-            .or_else(|| Self::hub_entry(auths, Login::stated).map(|(server, logins)| (server, LoginAddresses { auths: Some(logins), ..LoginAddresses::default() })))
-            .or_else(|| creds_store.map(|store| (Self::INDEX, LoginAddresses { creds_store: Some(store), ..LoginAddresses::default() })))
-            .ok_or(CredentialRetrievalError::NoCredentialConfigured)?;
-        let config = serde_json::to_vec(&selected).map_err(|_| CredentialRetrievalError::ConfigReadError)?;
-        docker_credential::get_credential_from_reader(config.as_slice(), server)
-    }
-
-    fn hub_entry<T>(section: Option<BTreeMap<String, T>>, select: impl Fn(T) -> Option<T>) -> Option<(&'static str, BTreeMap<String, T>)> {
-        let mut entries = section?;
-        core::iter::once(Self::INDEX).chain(Self::HUB_NAMES).find_map(|address| {
-            let (key, value) = entries.remove_entry(address)?;
-            Some((address, BTreeMap::from([(key, select(value)?)])))
-        })
+        let (name, port) = match address.rsplit_once(':') {
+            Some((name, port)) if name.ends_with(']') || !name.contains(':') => (name, Some(port.parse::<NonZero<u16>>().ok().filter(|number| number.to_string() == port)?)),
+            Some(_) | None => (address, None),
+        };
+        let unbracketed = name.strip_prefix('[').and_then(|inner| inner.strip_suffix(']')).unwrap_or(name);
+        let name = unbracketed.parse().map(Name::Ipv6).or_else(|_| name.parse().map(Name::Ipv4)).unwrap_or_else(|_| Name::Domain(name.to_owned().into()));
+        Some(Self { name, port })
     }
 
     pub(crate) fn is_loopback(&self) -> bool {
-        let name = self.0.split(':').next().unwrap_or_default();
-        name == "localhost" || name.parse::<Ipv4Addr>().is_ok_and(|address| address.is_loopback())
+        match &self.name {
+            Name::Domain(name) => name == "localhost",
+            Name::Ipv4(address) => address.is_loopback(),
+            Name::Ipv6(address) => address.is_loopback(),
+        }
     }
 }
 
 impl From<&Reference> for Host {
     fn from(reference: &Reference) -> Self {
-        match reference.registry() {
-            host if Self::HUB_NAMES.iter().any(|name| name.eq_ignore_ascii_case(host)) => Self::DOCKER_HUB,
-            host => Self(host.to_ascii_lowercase().into()),
-        }
+        let registry = reference.registry();
+        Self::read(registry).unwrap_or_else(|| Self { name: Name::Domain(registry.to_ascii_lowercase().into()), port: None })
     }
 }
 
@@ -88,9 +73,19 @@ impl FromStr for Host {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         const REPOSITORY: &str = "library/image";
-        let has_valid_port = text.rsplit_once(':').is_none_or(|(_, port)| !port.starts_with('0') && port.parse::<u16>().is_ok());
-        let named = format!("{text}/{REPOSITORY}").parse::<Reference>().ok().filter(|reference| has_valid_port && reference.repository() == REPOSITORY);
-        named.map(|reference| Self::from(&reference)).ok_or_else(|| InvalidHost(text.to_owned()))
+        let names_registry = || format!("{text}/{REPOSITORY}").parse::<Reference>().is_ok_and(|reference| reference.repository() == REPOSITORY);
+        let host = Self::read(text).filter(|host| match host.name {
+            Name::Domain(_) => names_registry(),
+            Name::Ipv4(_) | Name::Ipv6(_) => true,
+        });
+        host.ok_or_else(|| InvalidHost(text.to_owned()))
+    }
+}
+
+impl fmt::Display for Host {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{}", self.name)?;
+        self.port.iter().try_for_each(|port| write!(out, ":{port}"))
     }
 }
 
@@ -98,10 +93,25 @@ impl FromStr for Host {
 #[error("`{0}` is no registry host")]
 pub struct InvalidHost(pub String);
 
-#[derive(derive_more::Debug, Clone)]
+// --- [LOGINS]
+
+pub trait Credentials: fmt::Debug + Send + Sync {
+    fn find<'lookup>(&'lookup self, host: &'lookup Host) -> BoxFuture<'lookup, Result<Option<Credential>, CredentialError>>;
+}
+
+#[derive(derive_more::Debug, Clone, Deserialize, Serialize)]
+#[serde(remote = "Self")]
 pub enum Credential {
-    Password(#[debug(skip)] String, SecretString),
-    Identity(SecretString),
+    Password(#[debug(skip)] String, #[serde(serialize_with = "expose")] SecretString),
+    Identity(#[serde(serialize_with = "expose")] SecretString),
+}
+
+impl SerializeAs<Self> for Credential {
+    fn serialize_as<S: Serializer>(credential: &Self, serializer: S) -> Result<S::Ok, S::Error> { Self::serialize(credential, serializer) }
+}
+
+impl<'de> DeserializeAs<'de, Self> for Credential {
+    fn deserialize_as<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> { Self::deserialize(deserializer) }
 }
 
 impl Credential {
@@ -119,6 +129,10 @@ impl PartialEq for Credential {
 
 impl Eq for Credential {}
 
+impl Hash for Credential {
+    fn hash<H: Hasher>(&self, state: &mut H) { self.basic().hash(state) }
+}
+
 impl From<&Credential> for RegistryAuth {
     fn from(credential: &Credential) -> Self {
         let (user, password) = credential.basic();
@@ -127,11 +141,15 @@ impl From<&Credential> for RegistryAuth {
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
-#[error("the credential for registry `{host}` cannot be read from `{}` or Docker's `config.json`. Correct its entry or the helper it names, or run `docker login {host}`", AuthConfig::VARIABLE)]
-pub struct CredentialError {
-    pub host: Host,
-    pub source: Arc<io::Error>,
+#[non_exhaustive]
+pub enum CredentialError {
+    #[error("the credential for registry `{host}` cannot be read from `{}` or Docker's `config.json`. Correct its entry or the helper it names, or run `docker login {host}`", AuthConfig::VARIABLE)]
+    DockerConfig { host: Host, source: Arc<io::Error> },
+    #[error("no credential for registry `{host}` could be obtained")]
+    Provider { host: Host, source: Arc<dyn Error + Send + Sync> },
 }
+
+// --- [DOCKER_CONFIG]
 
 #[derive(Debug, Clone, Default)]
 pub struct AuthConfig {
@@ -149,35 +167,43 @@ impl AuthConfig {
         Self { hosts: BTreeMap::new(), document: env::var(Self::VARIABLE).ok().map(SecretString::from), file: Some(folder.join("config.json")) }
     }
 
-    pub async fn find(&self, host: &Host) -> Result<Option<Credential>, CredentialError> {
-        const PATIENCE: Duration = Duration::from_mins(2);
-        match self.hosts.get(host) {
-            Some(held) => Ok(Some(held.clone())),
-            None if self.document.is_none() && self.file.is_none() => Ok(None),
-            None => {
-                let registry = host.clone();
-                let config = Self { document: self.document.clone(), file: self.file.clone(), ..Self::default() };
-                match timeout(PATIENCE, task::spawn_blocking(move || config.read_docker_config(&registry))).await {
-                    Ok(read) => read.map_err(io::Error::from).flatten(),
-                    Err(_) => Err(ErrorKind::TimedOut.into()),
-                }
-                .map_err(|source| CredentialError { host: host.clone(), source: Arc::new(source) })
-            }
-        }
-    }
-
-    fn read_docker_config(&self, host: &Host) -> io::Result<Option<Credential>> {
-        let stated = self.document.iter().map(|document| Ok(Cow::Borrowed(document.expose_secret().as_bytes())));
-        let saved = self.file.iter().map(|file| fs_err::read(file).map(Cow::Owned)).filter(|saved| !matches!(saved, Err(absent) if absent.kind() == ErrorKind::NotFound));
-        let read = |document: Cow<'_, [u8]>| match host.login(&document) {
+    fn read(&self, host: &Host) -> io::Result<Option<Credential>> {
+        let name = host.to_string();
+        let addresses = iter::once("https://index.docker.io/v1/").filter(|_| *host == Host::DOCKER_HUB).chain([name.as_str()]);
+        let document = self.document.iter().map(|document| Ok(Cow::Borrowed(document.expose_secret().as_bytes())));
+        let file = self.file.iter().map(|file| fs_err::read(file).map(Cow::Owned)).filter(|read| !matches!(read, Err(absent) if absent.kind() == ErrorKind::NotFound));
+        let login = |config: &[u8], address: &str| match docker_credential::get_credential_from_reader(config, address) {
             Ok(DockerCredential::UsernamePassword(user, password)) => Ok(Some(Credential::Password(user, password.into()))),
             Ok(DockerCredential::IdentityToken(token)) => Ok(Some(Credential::Identity(token.into()))),
             Err(CredentialRetrievalError::NoCredentialConfigured) => Ok(None),
-            Err(CredentialRetrievalError::ConfigReadError) if document.is_empty() => Ok(None),
+            Err(CredentialRetrievalError::ConfigReadError) if config.is_empty() => Ok(None),
             Err(CredentialRetrievalError::HelperFailure { stdout, .. }) if matches!(stdout.trim(), "credentials not found" | "credentials not found in native keychain") => Ok(None),
             Err(CredentialRetrievalError::HelperFailure { helper, .. }) => Err(io::Error::other(format!("credential helper `{helper}` exited with a nonzero status"))),
-            Err(unread) => Err(io::Error::other(unread)),
+            Err(unreadable) => Err(io::Error::other(unreadable)),
         };
-        stated.chain(saved).find_map(|document| document.and_then(read).transpose()).transpose()
+        let find = |config: Cow<'_, [u8]>| addresses.clone().find_map(|address| login(&config, address).transpose()).transpose();
+        document.chain(file).find_map(|config| config.and_then(find).transpose()).transpose()
     }
 }
+
+impl Credentials for AuthConfig {
+    fn find<'lookup>(&'lookup self, host: &'lookup Host) -> BoxFuture<'lookup, Result<Option<Credential>, CredentialError>> {
+        const HELPER_TIMEOUT: Duration = Duration::from_mins(2);
+        async move {
+            match (self.hosts.get(host), &self.document, &self.file) {
+                (Some(credential), ..) => Ok(Some(credential.clone())),
+                (None, None, None) => Ok(None),
+                (None, document, file) => {
+                    let (config, registry) = (Self { document: document.clone(), file: file.clone(), ..Self::default() }, host.clone());
+                    let read = async { timeout(HELPER_TIMEOUT, task::spawn_blocking(move || config.read(&registry))).await?? }.await;
+                    read.map_err(|source: io::Error| CredentialError::DockerConfig { host: host.clone(), source: Arc::new(source) })
+                }
+            }
+        }
+        .boxed()
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn expose<S: Serializer>(secret: &SecretString, serializer: S) -> Result<S::Ok, S::Error> { serializer.serialize_str(secret.expose_secret()) }

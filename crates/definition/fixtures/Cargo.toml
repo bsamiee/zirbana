@@ -1,0 +1,38 @@
+[package]
+name = "zirbana-fixtures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Databases, queues, buckets and caches of an app, leased to its tests"
+keywords = ["testing", "fixtures", "docker"]
+categories = ["development-tools::testing"]
+
+[lib]
+path    = "lib.rs"
+test    = false
+doctest = false
+bench   = false
+
+[[test]]
+name = "fixtures"
+path = "../../../tests/crates/definition/fixtures/main.rs"
+
+[dependencies]
+jsonrpsee-types.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+serde_path_to_error.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+zirbana-resources.workspace = true
+
+[dev-dependencies]
+fs-err.workspace = true
+rstest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt"] }
+zirbana-faults.workspace = true
+
+[lints]
+workspace = true

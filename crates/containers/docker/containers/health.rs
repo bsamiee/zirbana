@@ -3,10 +3,8 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::{num::NonZero, pin::pin, time::Duration};
 use std::{collections::BTreeSet, error::Report, io};
 
-use backon::{BackoffBuilder, ExponentialBuilder};
 use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, ExecConfig, HealthConfig, HealthStatusEnum, HealthcheckResult, PortSummaryTypeEnum};
-use futures::future::{self, OptionFuture};
-use futures::{Stream, StreamExt, stream};
+use futures::{StreamExt, future, future::OptionFuture};
 use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
@@ -15,7 +13,7 @@ use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout};
 use zirbana_terminal::process::line;
 
-use crate::client::{Docker, Host};
+use crate::client::{Docker, Host, pauses};
 use crate::containers::connections::{dial, seconds};
 use crate::containers::exec::{Attached, Exit, Limits, collect_logs, exit_code};
 use crate::containers::ports::{ContainerPort, served};
@@ -227,11 +225,6 @@ impl Docker {
         let malformed = |source| DockerError::malformed(format!("address of container {}", name_of(held).unwrap_or_default()), source);
         stated.map_or(Ok(Ipv4Addr::LOCALHOST.into()), |text| text.parse::<IpAddr>().map_err(malformed))
     }
-}
-
-pub(super) fn pauses(longest: Duration) -> impl Stream<Item = ()> {
-    let delays = ExponentialBuilder::default().with_min_delay(Duration::from_millis(10)).with_max_delay(longest).with_jitter().without_max_times().build();
-    stream::iter(delays).then(sleep)
 }
 
 pub(crate) fn unchecked() -> HealthConfig { HealthConfig { test: Some(vec!["NONE".to_owned()]), ..HealthConfig::default() } }

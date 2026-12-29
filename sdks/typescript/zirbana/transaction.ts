@@ -26,34 +26,32 @@ class CommitUnknownError extends Error {
 
 const commit = async <Connection extends Transaction>(
     begin: BeginTransaction<Connection>, signal: AbortSignal, write: (transaction: Connection, active: AbortSignal) => Promise<void>,
-): Promise<{ error: unknown } | null> => {
+): Promise<{ readonly error: unknown } | null> => {
     const scope = new AbortController();
-    let available: AbortSignal | undefined = AbortSignal.any([signal, scope.signal]);
-    const state = { committing: false };
-    try {
-        const running = begin(async (transaction) => {
-            const active = available;
-            if (!active) throw new TypeError('Retry the job instead of repeating its transaction callback', { cause: scope.signal.reason });
-            available = undefined;
-            active.throwIfAborted();
-            try {
-                await write(transaction, active);
-                active.throwIfAborted();
-                state.committing = true;
-            } catch (cause) {
-                scope.abort(cause);
-                throw cause;
-            }
-        });
+    const active = AbortSignal.any([signal, scope.signal]);
+    const written = Promise.withResolvers<true>();
+    let callbacks = 0;
+    const update = async (transaction: Connection): Promise<void> => {
+        callbacks += 1;
+        if (callbacks > 1) throw new TypeError('Retry the job instead of repeating its transaction callback', { cause: scope.signal.reason });
+        active.throwIfAborted();
+        await write(transaction, active);
+        active.throwIfAborted();
+        written.resolve(true);
+    };
+    const run = async (): Promise<void> => {
+        const running = begin((transaction) => update(transaction).catch((cause: unknown) => {
+            scope.abort(cause);
+            throw cause;
+        }));
         running.signal?.(signal);
         await running;
-        if (!state.committing) throw new Error('Transaction ended before its callback completed', { cause: scope.signal.reason });
-        return null;
-    } catch (error) {
-        if (state.committing) return { error };
-        scope.abort(error);
-        throw error;
-    }
+        scope.signal.throwIfAborted();
+    };
+    const lost = await run().then(() => null, (error: unknown) => ({ error }));
+    if (await Promise.race([written.promise, Promise.resolve(false)])) return lost;
+    scope.abort(lost?.error);
+    throw lost === null ? new Error('Transaction ended before its callback completed') : lost.error;
 };
 
 const selected = async (transaction: Transaction, text: string, parameters: (string | null)[], signal?: AbortSignal): Promise<unknown> => {

@@ -16,7 +16,6 @@ class Tailnet(Declaration):
     __slots__ = ()
 
 
-
 def tailnet(tailnet: str, /, *, credential: str | None = None) -> Tailnet:
     """Tailscale network that already connects the machines."""
     return build(Tailnet, {"tailnet": tailnet, "credential": credential}, tag="tailscale.tailnet")

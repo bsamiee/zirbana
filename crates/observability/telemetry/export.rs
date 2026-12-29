@@ -1,30 +1,35 @@
-use core::{cmp::Reverse, error::Error, fmt, net::IpAddr, num::NonZero, time::Duration};
+use core::{cmp::Reverse, error::Error, fmt, num::NonZero, time::Duration};
 use std::borrow::Cow;
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::{io, sync::Arc};
 
 use backon::{ExponentialBuilder, Retryable};
 use flate2::bufread::GzEncoder;
 use futures::stream;
 use http_body_util::{BodyExt, Full, Limited};
-use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
-use percent_encoding::{percent_decode_str, percent_encode};
+use jiff::Timestamp;
+use percent_encoding::percent_decode_str;
 use prost::{Message, bytes::Bytes};
-use reqwest::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER, TE, USER_AGENT};
-use reqwest::{Body, Certificate, Client, ClientBuilder, Identity, StatusCode, Url, redirect::Policy};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, RETRY_AFTER};
+use reqwest::{Body, Client, StatusCode, Url};
 use serde::Serialize;
 use tokio::time::{Instant, timeout};
 use tonic::codec::{CompressionEncoding, EncodeBody};
 use tonic::{Code, Status};
 use tonic_types::StatusExt;
 
-use crate::Protocol;
-use crate::otlp::{ExportResponse, GrpcBytesCodec, PartialSuccess, decode_grpc_message, read_json};
-use crate::signals::{Batch, RESERVED, Signal, excerpt, read};
+use self::configuration::Settings;
+use crate::protocol::encoding::{excerpt, read, read_json};
+use crate::protocol::messages::{ExportResponse, GrpcBytesCodec, PartialSuccess, decode_grpc_message};
+use crate::signals::retry_delay;
 #[cfg(feature = "storage")]
 use crate::storage::StoreError;
+use crate::{Batch, Protocol, Signal};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod configuration;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -53,20 +58,6 @@ pub struct Destination {
 
 impl From<Destination> for Destinations {
     fn from(base: Destination) -> Self { Self { base: Some(base), ..Self::default() } }
-}
-
-impl Destinations {
-    pub fn variables(&self) -> impl Iterator<Item = (String, String)> {
-        let headers = self.headers.iter().map(|(name, value)| format!("{name}={}", percent_encode(value.as_bytes(), RESERVED))).collect::<Vec<_>>().join(",");
-        self.addresses().chain((!headers.is_empty()).then(|| (variable(None, "HEADERS"), headers)))
-    }
-
-    fn addresses(&self) -> impl Iterator<Item = (String, String)> {
-        let base = self.base.iter().map(|base| (None, &base.endpoint, Some(base.protocol.unwrap_or_default())));
-        let targets = base.chain(self.signals.iter().map(|(&signal, target)| (Some(signal), &target.endpoint, target.protocol)));
-        let stated = targets.flat_map(|(signal, endpoint, protocol)| [(signal, "ENDPOINT", Some(endpoint.to_string())), (signal, "PROTOCOL", protocol.map(|held| held.to_string()))]);
-        stated.filter_map(|(signal, key, value)| Some((variable(signal, key), value?)))
-    }
 }
 
 #[derive(Clone)]
@@ -98,11 +89,6 @@ pub(crate) struct BatchReceipt<'batch> {
     pub(crate) identity: Option<&'batch str>,
     pub(crate) origin: Timestamp,
     pub(crate) history: Option<Timestamp>,
-}
-
-struct Settings<'stated> {
-    signal: Signal,
-    variables: &'stated HashMap<OsString, OsString>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,51 +148,10 @@ impl DeliveryError {
 // --- [DELIVERY]
 
 impl OtlpExporter {
-    pub fn new(destinations: &Destinations, variables: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Self, DeliveryError> {
-        let is_replaced = |name: &OsStr| destinations.base.is_some() && name.to_str().is_some_and(|text| text.ends_with("_ENDPOINT") || text.ends_with("_PROTOCOL"));
-        let declared = destinations.addresses().map(|(name, value)| (name.into(), value.into()));
-        let variables = variables.into_iter().filter(|(name, value)| !value.is_empty() && !is_replaced(name)).chain(declared).collect::<HashMap<_, _>>();
-        let mut clients = HashMap::<_, Client>::new();
-        let mut route = |signal| -> Result<Route, DeliveryError> {
-            let settings = Settings { signal, variables: &variables };
-            let (protocol, endpoint) = settings.address()?;
-            let files = ["CERTIFICATE", "CLIENT_CERTIFICATE", "CLIENT_KEY"].map(|key| settings.variable(key).1);
-            let client = match clients.entry((protocol == Protocol::Grpc, endpoint.origin(), files)) {
-                Entry::Occupied(shared) => shared.get().clone(),
-                Entry::Vacant(missing) => missing.insert(settings.client(protocol, &endpoint)?).clone(),
-            };
-            let is_compressed = settings.read("COMPRESSION", |text| match text.map(str::to_ascii_lowercase).as_deref() {
-                None | Some("none") => Ok(false),
-                Some("gzip") => Ok(true),
-                Some(other) => Err(unsupported(other)),
-            })?;
-            let timeout = settings.read("TIMEOUT", |text| Ok(text.map_or(Ok(destinations.timeout), |millis| millis.parse::<u64>().map(Duration::from_millis))?))?;
-            let mut headers = HeaderMap::from_iter([(USER_AGENT, HeaderValue::from_static(concat!(env!("CARGO_PKG_NAME"), "-rust/", env!("CARGO_PKG_VERSION"))))]);
-            headers.extend(settings.read("HEADERS", |text| header_list(text.unwrap_or_default()))?);
-            let mut stated = destinations.headers.clone();
-            stated.values_mut().for_each(|value| value.set_sensitive(true));
-            headers.extend(stated);
-            headers.insert(CONTENT_TYPE, HeaderValue::from_static(protocol.content_type()));
-            let encoding = if protocol == Protocol::Grpc {
-                headers.insert(TE, HeaderValue::from_static("trailers"));
-                headers.insert("grpc-accept-encoding", HeaderValue::from_static("gzip"));
-                HeaderName::from_static("grpc-encoding")
-            } else {
-                CONTENT_ENCODING
-            };
-            headers.extend(is_compressed.then(|| (encoding, HeaderValue::from_static("gzip"))));
-            Ok(Route {
-                client,
-                endpoint,
-                protocol,
-                headers,
-                timeout: if timeout.is_zero() { Duration::MAX } else { timeout },
-                request_bytes: destinations.request_bytes.get(),
-                response_bytes: destinations.response_bytes.get(),
-                is_compressed,
-                identify_batches: destinations.identify_batches,
-            })
-        };
+    pub fn new(destinations: &Destinations, environment: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Self, DeliveryError> {
+        let settings = Settings::new(environment);
+        let mut clients = HashMap::new();
+        let mut route = |signal| Route::new(signal, destinations, &settings, &mut clients);
         Ok(Self(Arc::new([route(Signal::Metrics)?, route(Signal::Logs)?, route(Signal::Traces)?])))
     }
 
@@ -218,15 +163,14 @@ impl OtlpExporter {
         route.export(batch.encode(route.protocol).map_err(io::Error::from)?.into(), None).await
     }
 
-    pub async fn forward(&self, signal: Signal, protobuf: Bytes) -> Result<Delivery, DeliveryError> { self.forward_batch(signal, protobuf, None).await }
-
-    pub(crate) async fn forward_batch(&self, signal: Signal, protobuf: Bytes, receipt: Option<BatchReceipt<'_>>) -> Result<Delivery, DeliveryError> {
+    #[cfg(feature = "storage")]
+    pub(crate) async fn forward(&self, signal: Signal, protobuf: Bytes, receipt: BatchReceipt<'_>) -> Result<Delivery, DeliveryError> {
         let route = self.route(signal);
         let payload = match route.protocol {
             Protocol::Grpc | Protocol::HttpProtobuf => protobuf,
             Protocol::HttpJson => Batch::decode(signal, Protocol::HttpProtobuf, &protobuf).map_err(io::Error::other)?.encode(Protocol::HttpJson).map_err(io::Error::from)?.into(),
         };
-        route.export(payload, receipt).await
+        route.export(payload, Some(receipt)).await
     }
 
     pub fn endpoints(&self) -> impl Iterator<Item = &Url> { self.0.iter().map(|route| &route.endpoint) }
@@ -243,93 +187,9 @@ impl OtlpExporter {
         }
     }
 }
-// --- [SETTINGS]
-impl<'stated> Settings<'stated> {
-    fn variable(&self, key: &str) -> (String, Option<&'stated OsString>) {
-        let scoped = variable(Some(self.signal), key);
-        match self.variables.get(OsStr::new(&scoped)) {
-            Some(value) => (scoped, Some(value)),
-            None => {
-                let shared = variable(None, key);
-                let value = self.variables.get(OsStr::new(&shared));
-                (shared, value)
-            }
-        }
-    }
 
-    fn read<T>(&self, key: &str, parse: impl FnOnce(Option<&str>) -> Result<T, Box<dyn Error + Send + Sync>>) -> Result<T, DeliveryError> {
-        let (name, value) = self.variable(key);
-        let text = value.map(|held| held.to_str().ok_or("the value is not Unicode")).transpose();
-        text.map_err(Into::into).and_then(parse).map_err(|source| DeliveryError::Setting { name, source })
-    }
-
-    fn address(&self) -> Result<(Protocol, Url), DeliveryError> {
-        let protocol = self.read("PROTOCOL", |stated| stated.map_or(Ok(Protocol::default()), |text| text.parse::<Protocol>().map_err(|_| unsupported(text))))?;
-        let is_insecure = self.read("INSECURE", |stated| Ok(stated.is_some_and(|text| text.eq_ignore_ascii_case("true"))))?;
-        let is_shared = self.variable("ENDPOINT").0 == variable(None, "ENDPOINT");
-        let (standard, scheme, path) = match protocol {
-            Protocol::Grpc => ("http://localhost:4317", if is_insecure { "http://" } else { "https://" }, Some(self.signal.grpc_path().to_owned())),
-            Protocol::HttpProtobuf | Protocol::HttpJson => ("http://localhost:4318", "", is_shared.then(|| format!("/v1/{}", self.signal))),
-        };
-        let endpoint = self.read("ENDPOINT", |stated| {
-            let text = stated.unwrap_or(standard);
-            let mut endpoint = if text.contains("://") { text.parse::<Url>() } else { format!("{scheme}{text}").parse() }?;
-            matches!(endpoint.scheme(), "http" | "https").ok_or_else(|| unsupported(endpoint.scheme()))?;
-            if let Some(path) = path {
-                endpoint.set_path(&format!("{}{path}", endpoint.path().trim_end_matches('/')));
-            }
-            Ok(endpoint)
-        })?;
-        Ok((protocol, endpoint))
-    }
-
-    fn client(&self, protocol: Protocol, endpoint: &Url) -> Result<Client, DeliveryError> {
-        let authority = self.read("CERTIFICATE", |stated| match stated.map(fs_err::read).transpose()? {
-            None => Ok(Vec::new()),
-            Some(pem) => Some(Certificate::from_pem_bundle(&pem)?).filter(|held| !held.is_empty()).ok_or_else(|| "the file holds no certificate".into()),
-        })?;
-        let key = self.read("CLIENT_KEY", |stated| Ok(stated.map(fs_err::read).transpose()?))?;
-        let identity = self.read("CLIENT_CERTIFICATE", |stated| match (stated, key) {
-            (None, None) => Ok(None),
-            (Some(certificate), Some(key)) => Ok(Some(Identity::from_pem(&[fs_err::read(certificate)?, key].join(&b'\n'))?)),
-            (Some(_), None) | (None, Some(_)) => Err("a client certificate and its key are stated together".into()),
-        })?;
-        let is_near = is_loopback(endpoint);
-        let client = || {
-            let client = identity.iter().cloned().fold(Client::builder().redirect(Policy::none()), ClientBuilder::identity);
-            let client = if protocol == Protocol::Grpc { client.http2_prior_knowledge() } else { client };
-            if is_near { client.no_proxy() } else { client }
-        };
-        let trusting = || client().tls_certs_merge(authority.iter().cloned()).build();
-        Ok(match (is_near, endpoint.scheme()) {
-            (true, "http") => client().tls_certs_only([]).build(),
-            (false, "http") => trusting().or_else(|_| client().tls_certs_only(authority.iter().cloned()).build()),
-            _ => trusting(),
-        }?)
-    }
-}
-
-fn variable(signal: Option<Signal>, key: &str) -> String {
-    let scope = signal.map_or_default(|signal| format!("{signal}_").to_ascii_uppercase());
-    format!("OTEL_EXPORTER_OTLP_{scope}{key}")
-}
-
-pub(crate) fn is_loopback(endpoint: &Url) -> bool {
-    endpoint.host_str().is_some_and(|host| host == "localhost" || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok_and(|address| address.is_loopback()))
-}
-
-fn unsupported(text: &str) -> Box<dyn Error + Send + Sync> { format!("unsupported value {text}").into() }
-
-fn header_list(text: &str) -> Result<HeaderMap, Box<dyn Error + Send + Sync>> {
-    let header = |(key, value): (&str, &str)| {
-        let mut value = HeaderValue::try_from(percent_decode_str(value.trim()).collect::<Vec<_>>()).ok()?;
-        value.set_sensitive(true);
-        Some((key.trim().parse::<HeaderName>().ok()?, value))
-    };
-    let pairs = text.split(',').filter(|pair| !pair.trim().is_empty());
-    pairs.map(|pair| pair.split_once('=').and_then(header).ok_or_else(|| "expected headers written as name=value".into())).collect()
-}
 // --- [REQUESTS]
+
 impl Route {
     async fn export(&self, plain: Bytes, receipt: Option<BatchReceipt<'_>>) -> Result<Delivery, DeliveryError> {
         (plain.len() <= self.request_bytes).ok_or(DeliveryError::RequestSize { limit: self.request_bytes })?;
@@ -370,7 +230,7 @@ impl Route {
         let reply = Limited::new(Body::from(answer), limit).collect().await;
         if !status.is_success() {
             let message = reply.ok().and_then(|reply| refusal(&reply.to_bytes(), |text| self.diagnostic(text)));
-            return Err(DeliveryError::Status { status, retry_after: headers.get(RETRY_AFTER).and_then(retry_delay), message });
+            return Err(DeliveryError::Status { status, retry_after: headers.get(RETRY_AFTER).and_then(|value| retry_delay(value.to_str().ok()?, Timestamp::now())), message });
         }
         let reply = reply.map_err(|error| error.downcast::<reqwest::Error>().map_or(DeliveryError::ResponseSize { limit }, |error| error.without_url().into()))?;
         let ended = reply.trailers().into_iter().chain([&headers]).find_map(Status::from_header_map);
@@ -426,11 +286,6 @@ impl Route {
 }
 
 fn outside(source: impl Into<Box<dyn Error + Send + Sync>>) -> DeliveryError { DeliveryError::Response(source.into()) }
-
-fn retry_delay(value: &HeaderValue) -> Option<Duration> {
-    let text = value.to_str().ok()?.trim();
-    text.parse().ok().map(Duration::from_secs).or_else(|| DateTimeParser::new().parse_timestamp(text).ok()?.duration_since(Timestamp::now()).try_into().ok())
-}
 
 fn refusal(body: &[u8], diagnostic: impl Fn(&str) -> Option<String>) -> Option<String> {
     let json = || diagnostic(read_json::<serde_json::Value>(body).ok()?.get("message")?.as_str()?);

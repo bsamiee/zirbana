@@ -8,11 +8,13 @@ use serde_json::json;
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use zirbana_accounts::{Observation, Owner, Progress, Recorded, Refusal, Replay, Supplier};
+use zirbana_accounts::{ObjectReference, Observation, Owner, Progress, Refusal, Replay, Supplier};
 use zirbana_faults::{Broken, Fault, Line, sweep};
-use zirbana_provisioning::execution::{self, Execution, Failure, Outputs, Run};
+use zirbana_provisioning::errors::{self, Failure};
+use zirbana_provisioning::execution::{Execution, Run};
 use zirbana_provisioning::graph::{Action, Change, Graph};
-use zirbana_provisioning::record::Record;
+use zirbana_provisioning::outputs::Outputs;
+use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::{Claim, Scope, StateFailure};
 use zirbana_state_tests::{Memory, holder, over};
 
@@ -28,6 +30,7 @@ enum Outcome {
     Open,
     Stale,
     Unfinished,
+    Underway,
     Unresolved,
     Rejected,
     Refused(Refusal),
@@ -53,7 +56,7 @@ enum PriorRequest {
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn owned_server(servers: &Servers) -> Recorded { servers.insert(Server::new(1), Some(Owner::Request(Uuid::from_u128(7)))) }
+fn owned_server(servers: &Servers) -> ObjectReference { servers.insert(Server::new(1), Some(Owner::Request(Uuid::from_u128(7)))) }
 
 fn plan(order: Order) -> Change<String, Order> { change("server".to_owned(), Action::Create, order) }
 
@@ -61,10 +64,10 @@ fn record(claim: &Claim<String, Record<String>>) -> Record<String> { claim.state
 
 async fn claim_state() -> Result<Claim<String, Record<String>>, StateFailure> { over(Memory::default()).claim(Scope::everything(), &holder("ann")).await }
 
-async fn execute(claim: &Claim<String, Record<String>>, servers: &Servers, plan: Change<String, Order>, held: Option<&Recorded>, settles: bool) -> Result<Outcome, TestError> {
+async fn execute(claim: &Claim<String, Record<String>>, servers: &Servers, plan: Change<String, Order>, held: Option<&ObjectReference>, settles: bool) -> Result<Outcome, TestError> {
     let supplier: &dyn Supplier<Server> = servers;
     let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(claim), settles, .. };
-    let needs = plan.dependencies.iter().cloned().map(|address| change(address, Action::Keep, plan.work));
+    let needs = plan.dependencies.keys().cloned().map(|address| change(address, Action::Keep, plan.work));
     let graph = Graph::new(needs.chain([plan.clone()]), claim.state().iter())?;
     let execution = graph.execute(&run, async |step, order| {
         match (order, held) {
@@ -101,12 +104,13 @@ async fn execute(claim: &Claim<String, Record<String>>, servers: &Servers, plan:
         None if withheld.contains_key(&plan.address) => Ok(Outcome::Withheld),
         None => completed.contains_key(&plan.address).then_some(Outcome::Completed).ok_or(TestError::Fixture),
         Some(TestError::Change(error) | TestError::Supplier(Failure::Change(error))) => match error.fault {
-            execution::Fault::Stale => Ok(Outcome::Stale),
-            execution::Fault::Open => Ok(Outcome::Open),
-            execution::Fault::Unfinished(_) => Ok(Outcome::Unfinished),
-            execution::Fault::Unresolved(_) => Ok(Outcome::Unresolved),
-            execution::Fault::Rejected(_) => Ok(Outcome::Rejected),
-            execution::Fault::Unrecorded(_) | execution::Fault::Unusable { .. } => Err(error.into()),
+            errors::Fault::Stale => Ok(Outcome::Stale),
+            errors::Fault::Open => Ok(Outcome::Open),
+            errors::Fault::Unfinished(errors::Pending::Underway) => Ok(Outcome::Underway),
+            errors::Fault::Unfinished(_) => Ok(Outcome::Unfinished),
+            errors::Fault::Unresolved(_) => Ok(Outcome::Unresolved),
+            errors::Fault::Rejected(_) => Ok(Outcome::Rejected),
+            errors::Fault::Unrecorded(_) | errors::Fault::Unusable { .. } => Err(error.into()),
         },
         Some(TestError::Supplier(Failure::Effect(error))) if !error.is_rejected() => Ok(Outcome::LostReply),
         Some(TestError::Supplier(Failure::Effect(error))) => error.refusal().map(Outcome::Refused).ok_or_else(|| Failure::Effect(error).into()),
@@ -121,8 +125,8 @@ async fn execute(claim: &Claim<String, Record<String>>, servers: &Servers, plan:
 #[case::current_basis(PriorRequest::Completed, |change, basis| Change { work: Order::Create(2), basis, ..change }, Outcome::Completed, &[1, 2])]
 #[case::lost_reply_different_size(PriorRequest::LostReply, |change, _| Change { work: Order::Create(2), ..change }, Outcome::Open, &[1])]
 #[case::lost_reply_different_account(PriorRequest::LostReply, |change, _| Change { scope: Some("other".to_owned()), ..change }, Outcome::Open, &[1])]
-#[case::lost_reply_new_dependency(PriorRequest::LostReply, |change, _| Change { dependencies: ["network".to_owned()].into(), ..change }, Outcome::Open, &[1])]
-#[case::completed_new_dependency(PriorRequest::Completed, |change, _| Change { dependencies: ["network".to_owned()].into(), ..change }, Outcome::Stale, &[1])]
+#[case::lost_reply_new_dependency(PriorRequest::LostReply, |change, _| Change { dependencies: [("network".to_owned(), BTreeSet::new())].into(), ..change }, Outcome::Open, &[1])]
+#[case::completed_new_dependency(PriorRequest::Completed, |change, _| Change { dependencies: [("network".to_owned(), BTreeSet::new())].into(), ..change }, Outcome::Stale, &[1])]
 #[case::keep_during_unanswered_order(PriorRequest::LostReply, |change, _| Change { action: Action::Keep, ..change }, Outcome::Open, &[1])]
 #[case::unsent_request(PriorRequest::ReadRefused, |change, _| Change { work: Order::Create(2), ..change }, Outcome::Completed, &[2])]
 #[tokio::test(start_paused = true)]
@@ -167,7 +171,7 @@ async fn a_new_plan_must_match_the_recorded_basis_and_any_open_request(
 #[tokio::test(start_paused = true)]
 async fn supplier_outcome_determines_the_recorded_object_and_open_request(
     #[case] order: Order,
-    #[case] prepared: fn(&Servers) -> Option<Recorded>,
+    #[case] prepared: fn(&Servers) -> Option<ObjectReference>,
     #[case] expected: Outcome,
     #[case] sent: usize,
     #[case] has_basis: bool,
@@ -191,7 +195,7 @@ async fn failed_adoption_stays_with_its_account_even_when_the_new_account_has_no
     let adoption = execute(&claim, &servers, plan(Order::AdoptThenResize), Some(&server), false).await?;
     assert_eq!(adoption, Outcome::Refused(Refusal::State("stop the server before resizing")));
     let recorded = record(&claim);
-    let held = recorded.standing.as_ref().ok_or(TestError::Fixture)?.object()?.ok_or(TestError::Fixture)?;
+    let held = recorded.current.as_ref().ok_or(TestError::Fixture)?.object()?.ok_or(TestError::Fixture)?;
     assert_eq!((&held.identity, held.account.as_deref(), held.owner), (&server.identity, servers.account, recorded.basis()));
     let mut other = Servers::new(Replay::Mark);
     other.account = Some("development");
@@ -244,7 +248,7 @@ async fn failed_replacements_remain_recorded_until_cleanup(
         assert_eq!(execute(&claim, &servers, replacing(Order::ReplaceAndRemoveAbandoned), None, false).await?, Outcome::Completed, "{line}");
         let remaining = servers.objects().iter().map(|found| found.observed.size).collect::<Vec<_>>();
         let current = record(&claim);
-        assert_eq!((current.left.len(), remaining.as_slice()), (0, sizes), "{line}: {current:?}");
+        assert_eq!((current.abandoned.len(), remaining.as_slice()), (0, sizes), "{line}: {current:?}");
         Ok(())
     })
     .await
@@ -280,7 +284,7 @@ async fn takeover_prevents_the_former_worker_from_restarting_the_server(#[case] 
         .await;
     assert_matches!(
         result.failed.get(&address),
-        Some(TestError::Supplier(Failure::Change(execution::ChangeError { fault: execution::Fault::Unrecorded(source), .. })))
+        Some(TestError::Supplier(Failure::Change(errors::ChangeError { fault: errors::Fault::Unrecorded(source), .. })))
             if matches!(source.downcast_ref(), Some(StateFailure::Ended { .. })),
         "{result:?}"
     );
@@ -328,7 +332,7 @@ async fn creation_fails_after_the_server_disappears_during_polling() -> Result<(
         let change = Change { within: Some(SignedDuration::from_hours(1)), ..plan(Order::Create(1)) };
         let outcome = execute(&claim, &servers.delayed(Duration::ZERO, Duration::from_mins(1)), change, None, false).await?;
         let (elapsed, sent, current) = (began.elapsed(), servers.sent().len(), record(&claim));
-        assert!((Duration::from_mins(2)..Duration::from_mins(7)).contains(&elapsed) || sent == 1 && current.standing.is_some(), "missing after {reads} reads, reported after {elapsed:?}");
+        assert!((Duration::from_mins(2)..Duration::from_mins(7)).contains(&elapsed) || sent == 1 && current.current.is_some(), "missing after {reads} reads, reported after {elapsed:?}");
         if outcome == Outcome::Completed {
             assert!(reads > 3, "the object was ready after {reads} reads");
             break;
@@ -339,17 +343,37 @@ async fn creation_fails_after_the_server_disappears_during_polling() -> Result<(
 }
 
 #[rstest]
-#[case::no_request(None, Outcome::Withheld, 0)]
-#[case::lost_reply(Some(Fault::Unanswered), Outcome::Completed, 1)]
-#[case::unsent_request(Some(Fault::Unsent), Outcome::Unfinished, 1)]
+#[case::no_request(None, Duration::ZERO, Outcome::Withheld, 0)]
+#[case::lost_reply(Some(Fault::Unanswered), Duration::ZERO, Outcome::Completed, 1)]
+#[case::lost_reply_during_creation(Some(Fault::Unanswered), Duration::from_mins(1), Outcome::Underway, 1)]
+#[case::unsent_request(Some(Fault::Unsent), Duration::ZERO, Outcome::Unfinished, 1)]
 #[tokio::test(start_paused = true)]
-async fn settlement_records_visible_servers_without_resubmitting(#[case] cut: Option<Fault>, #[case] expected: Outcome, #[case] sent: usize) -> Result<(), TestError> {
-    let (claim, servers) = (claim_state().await?, Servers::new(Replay::Name));
+async fn settlement_records_visible_servers_without_resubmitting(#[case] cut: Option<Fault>, #[case] creation: Duration, #[case] expected: Outcome, #[case] sent: usize) -> Result<(), TestError> {
+    let (claim, servers) = (claim_state().await?, Servers::new(Replay::Name).delayed(Duration::ZERO, creation));
     let create = plan(Order::Create(1));
     if let Some(cut) = cut {
         assert_eq!(execute(&claim, &servers.behind(&Arc::new(Line::new(cut, 1))), create.clone(), None, false).await?, Outcome::LostReply);
     }
     assert_eq!((execute(&claim, &servers, create, None, true).await?, servers.sent().len()), (expected, sent));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_abandoned_request_keeps_the_server_it_created_before_its_lost_change() -> Result<(), Box<dyn core::error::Error>> {
+    let (claim, servers) = (claim_state().await?, Servers::new(Replay::Mark));
+    let (supplier, unreachable): (&dyn Supplier<Server>, _) = (&servers, servers.behind(&Arc::new(Line::new(Fault::Unsent, 1))));
+    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), .. };
+    let creating = Graph::new([plan(Order::Create(1))], [])?.execute(&run, async |step, _| {
+        let created = supplier.record(&step.create(&servers, 1).await?, Some(step.request.id)).await.map_err(Failure::Effect)?;
+        step.change(&unreachable, &created, Update::Stop, None).await?;
+        Ok::<_, TestError>(Outputs::default())
+    });
+    assert_eq!(creating.await.failed.len(), 1);
+    let mut abandoned = record(&claim);
+    let request = abandoned.open().ok_or(TestError::Fixture)?.id;
+    abandoned.abandon(request, "nothing stopped the server".to_owned())?;
+    let kept = abandoned.current.as_ref().map(Request::object).transpose()?.flatten().map(|object| object.identity);
+    assert_eq!((abandoned.open(), abandoned.basis(), kept), (None, Some(request), servers.objects().pop().map(|found| found.identity)));
     Ok(())
 }
 

@@ -1,32 +1,61 @@
+use core::iter;
 use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 
-use itertools::Itertools;
-use nonempty_collections::NEVec;
+use http::Method;
 use zirbana::app::process::{Probe, Ready};
 use zirbana::names::Name;
-use zirbana_docker::containers::files::Upload;
-use zirbana_reverse_proxy::traefik::configuration::{Middleware, Router, Routes, Server, segment_rule};
+use zirbana_docker::containers::files::{FileOwner, Upload};
+use zirbana_reverse_proxy::traefik::docker::Container;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Startup};
-use zirbana_reverse_proxy::traefik::{Administration, Proxy, RouteError, configuration};
+use zirbana_reverse_proxy::traefik::{Administration, Backend, Endpoint, Proxy, Route, RouteError, Routes};
 
 use super::ServiceTarget;
 use super::containers::ServiceContainer;
 use crate::DeploymentError;
-use crate::ingress::ProxyContainer;
+use crate::host::ownership::NAMESPACE;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const DIRECTORY: &str = "/etc/traefik/dynamic";
 
-const BUCKETS: &str = "buckets";
+pub(super) const ADMINISTRATION: Administration = Administration { .. };
 
-pub(crate) const USER: (u32, u32) = (0, 0);
+const STARTUP: Startup<'static> = Startup { administration: ADMINISTRATION, routes: DIRECTORY, entry_points: &[], .. };
 
-pub(crate) const ADMINISTRATION: Administration = Administration { port: NonZero::new(8080).unwrap() };
+// --- [TYPES] ---------------------------------------------------------------------------
 
-const STARTUP: Startup<'static> = Startup { administration: ADMINISTRATION, routes: DIRECTORY, entry_points: &[], ping: None, resolver: None };
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Overwrites {
+    Refused,
+    Allowed,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Front<'front> {
+    pub(super) name: &'front Name,
+    pub(super) listen: NonZero<u16>,
+    pub(super) upstream: NonZero<u16>,
+    pub(super) overwrites: Overwrites,
+}
+
+impl<'front> Front<'front> {
+    fn entry_point(self) -> EntryPoint<'front> { EntryPoint { name: self.name.as_ref(), port: self.listen.get(), sanitizes_path: false, read_timeout: Some(Duration::ZERO), .. } }
+
+    fn route(self, path: Option<&'front str>) -> Route<'front> {
+        let endpoint = Endpoint::Name { host: self.name.to_string(), port: self.upstream };
+        Route { entry_point: self.entry_point(), path, backends: vec![Backend { endpoint, .. }], .. }
+    }
+
+    fn create_only(self) -> Option<Route<'front>> {
+        let request_headers = BTreeMap::from([("If-None-Match".to_owned(), "*".to_owned())]);
+        match self.overwrites {
+            Overwrites::Allowed => None,
+            Overwrites::Refused => Some(Route { methods: vec![Method::PUT, Method::POST], request_headers, ..self.route(None) }),
+        }
+    }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -34,70 +63,48 @@ pub(super) fn ready() -> (NonZero<u16>, Ready<NonZero<u16>>) { (ADMINISTRATION.p
 
 pub(super) fn container() -> ServiceContainer {
     let (port, ready) = ready();
-    ServiceContainer { command: NEVec::from(("traefik".to_owned(), STARTUP.arguments().collect())), port, ready, .. }
+    ServiceContainer { command: STARTUP.command(), port, ready, .. }
 }
 
-fn router(front: &Name, priority: usize, rule: String) -> Router { Router { entry_points: BTreeSet::from([front.to_string()]), rule, priority, service: front.to_string(), ..Router::default() } }
-
-// --- [LISTENERS]
-
-pub(super) fn listeners<'front>(fronts: impl IntoIterator<Item = (&'front Name, NonZero<u16>, NonZero<u16>)>) -> Result<(Vec<String>, Upload), RouteError> {
-    let parts = fronts.into_iter().map(|(name, listen, upstream)| {
-        let writes = format!("{name}_writes");
-        let flags = EntryPoint { name: name.as_ref(), port: listen.get(), sanitizes_path: false, read_timeout: Some(Duration::ZERO) }.arguments();
-        let every = router(name, 1, "PathPrefix(`/`)".to_owned());
-        let created = Router { middlewares: vec![writes.clone()], ..router(name, 2, "Method(`PUT`) || Method(`POST`)".to_owned()) };
-        let create_only = Middleware::Headers { custom_request_headers: BTreeMap::from([("If-None-Match".to_owned(), "*".to_owned())]) };
-        let service = configuration::Service::LoadBalancer { servers: vec![Server { url: format!("http://{name}:{upstream}") }], servers_transport: None, health_check: None };
-        (flags, [(name.to_string(), every), (writes.clone(), created)], (writes, create_only), (name.to_string(), service))
-    });
-    let (flags, routers, middlewares, services): (Vec<_>, Vec<_>, _, _) = parts.multiunzip();
-    let http = Routes { routers: routers.into_iter().flatten().collect(), middlewares, services, ..Routes::default() };
-    let (uid, gid) = USER;
-    Ok((flags.into_iter().flatten().collect(), Upload { path: format!("{DIRECTORY}/fronts.yml"), uid, gid, bytes: http.render()?.into(), .. }))
+pub(super) fn listeners<'front>(fronts: impl IntoIterator<Item = Front<'front>>) -> Result<(Vec<String>, Upload), RouteError> {
+    let fronts = fronts.into_iter().collect::<Vec<_>>();
+    let routes = Routes::new(fronts.iter().flat_map(|front| iter::once(front.route(None)).chain(front.create_only())))?;
+    let upload = Upload { path: format!("{DIRECTORY}/fronts.yml"), owner: FileOwner::Ids(0, 0), bytes: routes.render()?.into(), .. };
+    Ok((fronts.iter().flat_map(|front| front.entry_point().arguments()).collect(), upload))
 }
 
 // --- [BUCKETS]
 
-fn serving(target: ServiceTarget<'_>) -> Proxy<ProxyContainer<'_>> {
-    let host = ProxyContainer { docker: target.docker, container: target.container() };
+fn serving(target: ServiceTarget<'_>) -> Proxy<Container<'_>> {
+    let host = Container { docker: target.docker, namespace: NAMESPACE, id: target.container(), concurrency: target.bound };
     Proxy { host, administration: ADMINISTRATION, directory: DIRECTORY.to_owned() }
 }
 
-fn bucket(front: &Name, name: &str) -> Router { router(front, 3, segment_rule(&format!("/{name}"))) }
+fn bucket_file(front: &Name, bucket: &str) -> String { format!("{front}_{bucket}") }
 
-pub(super) async fn tighten_buckets<'front>(
-    target: ServiceTarget<'_>,
-    front: &Name,
-    selected: &BTreeMap<&str, bool>,
-    retires: bool,
-    fronts: impl IntoIterator<Item = &'front Name>,
-) -> Result<Routes, DeploymentError> {
-    let proxy = serving(target);
-    let (held, active) = tokio::join!(proxy.installed(BUCKETS), proxy.loaded());
-    let (mut held, active) = (held?.unwrap_or_default(), active?);
-    let present = retires.then(|| fronts.into_iter().map(AsRef::<str>::as_ref).collect::<BTreeSet<_>>());
-    let prefix = format!("{front}_bucket_");
-    let before = held.routers.len();
-    held.routers.retain(|name, route| match name.strip_prefix(&prefix).filter(|_| route.service.as_str() == front.as_ref()) {
-        Some(name) => match selected.get(name) {
-            Some(&locked) => !locked && *route == bucket(front, name),
-            None => !retires,
-        },
-        None => present.as_ref().is_none_or(|names| names.contains(route.service.as_str())),
-    });
-    if before != held.routers.len() || !active.serves(BUCKETS, &held) {
-        proxy.install(BUCKETS, &held, Ready::within().into()).await?;
-    }
-    Ok(held)
+async fn close(proxy: &Proxy<Container<'_>>, files: &BTreeSet<String>) -> Result<(), DeploymentError> {
+    let nothing = Routes::default();
+    proxy.install(files.iter().map(|file| (file.as_str(), &nothing)), Ready::within().into()).await?;
+    Ok(())
 }
 
-pub(super) async fn load_buckets(target: ServiceTarget<'_>, mut held: Routes, front: &Name, selected: &BTreeMap<&str, bool>) -> Result<(), DeploymentError> {
-    let before = held.routers.len();
-    let unlocked = selected.iter().filter(|(_, locked)| !**locked);
-    held.routers.extend(unlocked.map(|(name, _)| (format!("{front}_bucket_{name}"), bucket(front, name))));
-    if before != held.routers.len() {
-        serving(target).install(BUCKETS, &held, Ready::within().into()).await?;
-    }
+pub(super) async fn lock<'buckets>(target: ServiceTarget<'_>, front: &Name, buckets: impl IntoIterator<Item = &'buckets str>) -> Result<(), DeploymentError> {
+    close(&serving(target), &buckets.into_iter().map(|bucket| bucket_file(front, bucket)).collect()).await
+}
+
+pub(super) async fn unlock<'buckets>(target: ServiceTarget<'_>, front: Front<'_>, buckets: impl IntoIterator<Item = &'buckets str>) -> Result<(), DeploymentError> {
+    let opening = buckets.into_iter().map(|bucket| Ok((bucket_file(front.name, bucket), Routes::new([front.route(Some(&format!("/{bucket}")))])?)));
+    let opening = opening.collect::<Result<BTreeMap<_, _>, RouteError>>()?;
+    let proxy = serving(target);
+    let loaded = proxy.loaded().await?;
+    let missing = opening.iter().filter(|(file, routes)| !loaded.serves(file, routes)).map(|(file, routes)| (file.as_str(), routes));
+    proxy.install(missing, Ready::within().into()).await?;
     Ok(())
+}
+
+pub(super) async fn retire(target: ServiceTarget<'_>, front: &Name, buckets: &BTreeSet<&str>, fronts: &BTreeSet<&str>) -> Result<(), DeploymentError> {
+    let proxy = serving(target);
+    let loaded = proxy.loaded().await?;
+    let is_retired = |file: &str| file.split_once('_').is_some_and(|(owner, bucket)| !fronts.contains(owner) || owner == front.as_ref() && !buckets.contains(bucket));
+    close(&proxy, &loaded.files().filter(|file| is_retired(file)).map(str::to_owned).collect()).await
 }

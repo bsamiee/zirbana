@@ -33,6 +33,7 @@ secrecy.workspace = true
 serde_path_to_error.workspace = true
 thiserror.workspace = true
 url.workspace = true
+zirbana-postgres.workspace = true
 zirbana-project-tests.workspace = true
 
 [lints]

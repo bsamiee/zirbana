@@ -3,17 +3,19 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod alerts;
+pub mod captures;
 #[cfg(feature = "probes")]
 pub mod objectives;
 #[cfg(feature = "probes")]
 pub mod probes;
 #[cfg(feature = "storage")]
 pub mod storage;
+pub mod thresholds;
 mod timing;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{setting} {reason}")]
 pub struct InvalidSetting {
     pub setting: &'static str,

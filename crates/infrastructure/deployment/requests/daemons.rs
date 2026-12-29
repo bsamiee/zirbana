@@ -21,13 +21,13 @@ use zirbana_service_manager::{Control, Manager, ProcessState, ServiceId, Service
 
 use super::declared;
 use crate::DeploymentError;
+use crate::definition::target::Target;
 use crate::development::checkouts::locked;
+use crate::host::ownership::checkout;
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run};
 use crate::machines::daemons::{manager, service_prefix};
 use crate::operator::Operator;
-use crate::ownership::checkout;
-use crate::plan::Target;
 use crate::state::{Claim, ClaimStore, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -114,9 +114,8 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
                 held = claim.state();
                 let current = held.as_ref();
                 self.restartable(current)?;
-                crate::continuity::service_restore::ensure_idle(current)?;
-                crate::continuity::data::ensure_idle(current)?;
-                let dependencies = crate::plan::placement(operator.document, named, &current.native())?.dependencies;
+                crate::continuity::ensure_idle(current)?;
+                let dependencies = crate::definition::target::placement(operator.document, named, &current.native())?.dependencies;
                 let waiting = crate::continuity::replacement::writers(current, &dependencies)?;
                 let relay = self.name.name().as_ref() == zirbana::daemon::OUTBOX_RELAY
                     && crate::continuity::lost_machine::databases_awaiting(current)?
@@ -150,7 +149,7 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
     }
 
     fn restartable(&self, state: &Snapshot) -> Result<(), DeploymentError> {
-        (!crate::workloads::recorded(state, &Address::from(&self.name))).ok_or_else(|| self.refused("runs on a calendar. Use `workload runs` to see its occurrences"))
+        (!crate::application::workloads::recorded(state, &Address::from(&self.name))).ok_or_else(|| self.refused("runs on a calendar. Use `workload runs` to see its occurrences"))
     }
 
     async fn installed(&self, machine: Option<&Name>, services: &ServiceManager, project: &Project) -> Vec<Result<Unit, DeploymentError>> {

@@ -1,23 +1,21 @@
+use core::cmp::Ordering;
+use core::future::pending;
 use core::iter;
+use core::time::Duration;
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::MetadataExt;
+use std::io::{self, ErrorKind, SeekFrom};
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use base64::{display::Base64Display, engine::general_purpose::STANDARD};
-use rustix::io::Errno;
-use rustix::process::{Pid, test_kill_process};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use sysinfo::{ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
+use tokio::time::{Instant, sleep, timeout_at};
 use tokio::{net::UnixStream, process::Command};
-use zirbana_filesystem::{Download, DownloadError, downloads::Artifact, existing};
+use zirbana_filesystem::{Artifact, Download, DownloadError, existing};
 use zirbana_terminal::process::{CommandError, Process, line};
-
-use crate::configuration::Configuration;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -25,7 +23,6 @@ use crate::configuration::Configuration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    Uninitialized,
     Stopped,
     Running,
     Degraded,
@@ -33,54 +30,16 @@ pub enum Status {
 }
 
 #[derive(Deserialize)]
-struct Event {
-    status: Startup,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct Startup {
-    running: bool,
-    degraded: bool,
-    exiting: bool,
-}
-
-enum Agent {
-    Absent,
-    Live(SystemTime),
-    Uncertain,
-}
-
-impl Agent {
-    fn observe(path: PathBuf, listed: Option<Pid>) -> io::Result<Self> {
-        let mut file = match (existing(fs_err::File::open(path))?, listed) {
-            (None, None) => return Ok(Self::Absent),
-            (None, Some(_)) => return Ok(Self::Uncertain),
-            (Some(file), _) => file,
-        };
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
-        let recorded = i32::from_ascii_bytes(bytes.trim_ascii()).ok().filter(|&pid| pid > 0).and_then(Pid::from_raw);
-        let Some(pid) = recorded.filter(|&pid| listed.is_none_or(|held| held == pid)) else { return Ok(Self::Uncertain) };
-        match test_kill_process(pid) {
-            Err(Errno::SRCH) => return Ok(Self::Absent),
-            result => result?,
-        }
-        let metadata = file.metadata()?;
-        let seconds = u64::try_from(metadata.mtime()).unwrap_or_default();
-        let mut system = System::new().map_err(io::Error::other)?;
-        let process = sysinfo::Pid::from_u32(pid.as_raw_pid().cast_unsigned());
-        system.refresh_processes_specifics(ProcessesToUpdate::Some(&[process]), true, ProcessRefreshKind::nothing().without_tasks());
-        Ok(match system.process(process) {
-            Some(held) if matches!(held.status(), ProcessStatus::Dead | ProcessStatus::Zombie) || held.start_time() > seconds => Self::Absent,
-            Some(held) if held.start_time() > 0 => Self::Live(metadata.modified()?),
-            _ => Self::Uncertain,
-        })
-    }
+struct Listing {
+    status: ListedStatus,
+    #[serde(default, rename = "hostAgentPID")]
+    agent: u32,
+    #[serde(default)]
+    errors: Vec<String>,
 }
 
 #[derive(Deserialize)]
-enum Reported {
+enum ListedStatus {
     Running,
     Stopped,
     Broken,
@@ -88,38 +47,61 @@ enum Reported {
     Unknown,
 }
 
-impl Reported {
-    async fn status(self, folder: &Path, name: &str, listed: Option<Pid>) -> Result<Status, LimaError> {
-        let busy = || LimaError::Busy { instance: name.to_owned() };
-        let agent = async {
-            let path = folder.join("ha.pid");
-            tokio::task::spawn_blocking(move || Agent::observe(path, listed)).await?
+// --- [EVENTS]
+
+#[derive(Deserialize)]
+struct Event {
+    status: AgentStatus,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AgentStatus {
+    running: bool,
+    degraded: bool,
+    requirement_progress: Option<Requirement>,
+}
+
+#[derive(Deserialize)]
+struct WatchedEvent {
+    event: Event,
+}
+
+#[derive(Deserialize)]
+struct ReportedRequirement {
+    step: u32,
+    total: u32,
+    description: String,
+    #[serde(default)]
+    done: bool,
+    #[serde(default)]
+    failed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequirementState {
+    Pending,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "ReportedRequirement")]
+pub struct Requirement {
+    pub step: u32,
+    pub total: u32,
+    pub description: String,
+    pub state: RequirementState,
+}
+
+impl From<ReportedRequirement> for Requirement {
+    fn from(ReportedRequirement { step, total, description, done, failed }: ReportedRequirement) -> Self {
+        let state = match (failed, done) {
+            (true, _) => RequirementState::Failed,
+            (false, true) => RequirementState::Done,
+            (false, false) => RequirementState::Pending,
         };
-        match (self, listed) {
-            (Self::Running, Some(_)) => {
-                let log = existing(fs_err::tokio::read(folder.join("ha.stdout.log")).await)?.ok_or_else(busy)?;
-                let line = log.trim_ascii_end().rsplit(|&byte| byte == b'\n').next().ok_or_else(busy)?;
-                let Event { status } = decode(line).map_err(|_| busy())?;
-                (status.running && !status.exiting).ok_or_else(busy)?;
-                let edited = existing(fs_err::tokio::metadata(folder.join("lima.yaml")).await)?.ok_or_else(busy)?.modified()?;
-                match agent.await? {
-                    Agent::Live(_) if status.degraded => Ok(Status::Degraded),
-                    Agent::Live(started) if started < edited => Ok(Status::Outdated),
-                    Agent::Live(_) => Ok(Status::Running),
-                    Agent::Absent | Agent::Uncertain => Err(busy()),
-                }
-            }
-            (Self::Stopped | Self::Broken, _) => match UnixStream::connect(folder.join("ha.sock")).await {
-                Ok(_) => Err(busy()),
-                Err(error) if matches!(error.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => match agent.await? {
-                    Agent::Live(_) | Agent::Uncertain => Err(busy()),
-                    Agent::Absent if fs_err::tokio::try_exists(folder.join("disk")).await? || fs_err::tokio::try_exists(folder.join("image")).await? => Ok(Status::Stopped),
-                    Agent::Absent => Ok(Status::Uninitialized),
-                },
-                Err(error) => Err(error.into()),
-            },
-            (Self::Running, None) | (Self::Unknown, _) => Err(busy()),
-        }
+        Self { step, total, description, state }
     }
 }
 
@@ -133,7 +115,7 @@ pub struct Instance {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
-    Create,
+    Create(Map<String, Value>),
     Start,
     Edit(Map<String, Value>),
     Restart(Map<String, Value>),
@@ -147,8 +129,8 @@ pub enum LimaError {
     UnsupportedPlatform,
     #[error("Lima is not installed at `{}`", program.display())]
     NotInstalled { program: PathBuf },
-    #[error("Lima is starting or stopping instance `{instance}`, or its machine does not answer")]
-    Busy { instance: String },
+    #[error("Lima is starting or stopping instance `{instance}`, or its machine does not answer{}{}", if errors.is_empty() { "" } else { ": " }, errors.join(", "))]
+    Busy { instance: String, errors: Vec<String> },
     #[error("`{}` gives instance `{instance}` a socket path of {bytes} bytes", home.display())]
     SocketPath { home: PathBuf, instance: String, bytes: usize, source: io::Error },
     #[error("could not decode what Lima keeps for instance `{instance}`")]
@@ -175,6 +157,18 @@ pub struct Lima {
 impl Lima {
     pub const PROGRAM: &str = "bin/limactl";
 
+    pub const RELEASE: Option<Download<'static>> = cfg_select! {
+        all(target_os = "macos", target_arch = "aarch64") => Some(Download {
+            url: "https://github.com/lima-vm/lima/releases/download/v2.3.2/lima-2.3.2-Darwin-arm64.tar.gz",
+            sha256: hex_literal::hex!("40fcf4757d218735382c25ac69b82eb6cff87e85f55eb476352372080d92cf51"),
+        }),
+        all(target_os = "macos", target_arch = "x86_64") => Some(Download {
+            url: "https://github.com/lima-vm/lima/releases/download/v2.3.2/lima-2.3.2-Darwin-x86_64.tar.gz",
+            sha256: hex_literal::hex!("ee8fdd7001c04ae27056b212cef451a5453fa9533858a2d74773dc8a179f9f6f"),
+        }),
+        _ => None,
+    };
+
     pub fn new(program: PathBuf, home: PathBuf, path: &OsStr) -> Result<Self, LimaError> {
         let (program, home) = (std::path::absolute(program)?, std::path::absolute(home)?);
         let folder = program.parent().unwrap_or_else(|| Path::new("/"));
@@ -185,25 +179,14 @@ impl Lima {
 
     // --- [INSTALLATION]
 
-    fn release() -> Result<(String, [u8; 32]), LimaError> {
-        const VERSION: &str = "2.3.2";
-        const BUILD: Option<(&str, [u8; 32])> = cfg_select! {
-            all(target_os = "macos", target_arch = "aarch64") => Some(("arm64", hex_literal::hex!("40fcf4757d218735382c25ac69b82eb6cff87e85f55eb476352372080d92cf51"))),
-            all(target_os = "macos", target_arch = "x86_64") => Some(("x86_64", hex_literal::hex!("ee8fdd7001c04ae27056b212cef451a5453fa9533858a2d74773dc8a179f9f6f"))),
-            _ => None,
-        };
-        let (processor, sha256) = BUILD.ok_or(LimaError::UnsupportedPlatform)?;
-        Ok((format!("https://github.com/lima-vm/lima/releases/download/v{VERSION}/lima-{VERSION}-Darwin-{processor}.tar.gz"), sha256))
-    }
-
     pub async fn is_installed(root: &Path) -> Result<bool, LimaError> {
-        let (url, sha256) = Self::release()?;
-        Ok(Download { url: &url, sha256 }.is_installed(Artifact::Archive { root, executable: Path::new(Self::PROGRAM) }).await?)
+        let release = Self::RELEASE.ok_or(LimaError::UnsupportedPlatform)?;
+        Ok(release.is_installed(Artifact::Archive { root: root.into(), executable: Self::PROGRAM.into() }).await?)
     }
 
     pub async fn install(root: &Path) -> Result<(), LimaError> {
-        let (url, sha256) = Self::release()?;
-        Ok(Download { url: &url, sha256 }.install(Artifact::Archive { root, executable: Path::new(Self::PROGRAM) }).await?)
+        let release = Self::RELEASE.ok_or(LimaError::UnsupportedPlatform)?;
+        Ok(release.install(Artifact::Archive { root: root.into(), executable: Self::PROGRAM.into() }).await?)
     }
 
     // --- [COMMANDS]
@@ -218,7 +201,7 @@ impl Lima {
         command
     }
 
-    async fn run(&self, arguments: &[&str], input: &[u8]) -> Result<Vec<u8>, LimaError> {
+    pub(crate) async fn run(&self, arguments: &[&str], input: &[u8]) -> Result<Vec<u8>, LimaError> {
         let process = existing(Process::spawn(&mut self.command(arguments)))?.ok_or_else(|| LimaError::NotInstalled { program: self.program.clone() })?;
         process.output(input).await?.success(|| line(iter::chain([self.program.as_os_str()], arguments.first().map(OsStr::new)))).map_err(LimaError::Command)
     }
@@ -233,8 +216,17 @@ impl Lima {
         Ok(folder)
     }
 
-    pub async fn instance(&self, name: &str) -> Result<Option<Instance>, LimaError> {
-        const FORMAT: &str = "[{{json .Status}},{{.HostAgentPID}}]";
+    pub async fn instance(&self, name: &str, within: Duration) -> Result<Option<Instance>, LimaError> {
+        let deadline = Instant::now() + within;
+        loop {
+            match self.observe(name).await {
+                Err(busy @ LimaError::Busy { .. }) => timeout_at(deadline, sleep(Duration::from_millis(500))).await.map_err(|_| busy)?,
+                settled => break settled,
+            }
+        }
+    }
+
+    async fn observe(&self, name: &str) -> Result<Option<Instance>, LimaError> {
         let folder = self.folder(name)?;
         let template = match fs_err::tokio::read(folder.join("lima.yaml")).await {
             Err(source) if source.kind() == ErrorKind::NotFound => {
@@ -246,50 +238,100 @@ impl Lima {
             }
             result => serde_saphyr::from_slice(&result?).map_err(|source| LimaError::Decode { instance: name.to_owned(), source: Box::new(source) })?,
         };
-        let listing = self.run(&["list", "--format", FORMAT, name], &[]).await?;
-        let unread = |source| LimaError::Listing { instance: name.to_owned(), source };
-        let (reported, pid) = decode::<(Reported, u32)>(&listing).map_err(unread)?;
-        let pid = i32::try_from(pid).map_err(|source| unread(io::Error::other(source)))?;
-        let status = reported.status(&folder, name, Pid::from_raw(pid)).await?;
-        Ok(Some(Instance { status, template }))
+        Ok(Some(Instance { status: self.status(name, &folder).await?, template }))
     }
 
-    pub async fn apply(&self, name: &str, configuration: &Configuration, change: &Change) -> Result<(), LimaError> {
-        let encode = |settings: &Map<String, Value>| serde_json::to_vec(settings).map_err(io::Error::from);
-        let set = async |command: &str, settings: &Map<String, Value>| {
-            let expression = format!(r#". += ("{}" | @base64d | from_json)"#, Base64Display::new(&encode(settings)?, &STANDARD));
-            self.run(&[command, "--tty=false", "--set", &expression, name], &[]).await.map(drop)
+    async fn status(&self, name: &str, folder: &Path) -> Result<Status, LimaError> {
+        let listing = self.run(&["list", "--json", name], &[]).await?;
+        let Listing { status, agent, errors } = decode(&listing).map_err(|source| LimaError::Listing { instance: name.to_owned(), source })?;
+        let log = existing(end_of(&folder.join("ha.stdout.log")).await)?.unwrap_or_default();
+        let latest = log.trim_ascii_end().rsplit(|&byte| byte == b'\n').next().and_then(|line| decode::<Event>(line).ok()).map(|event| event.status);
+        let settled = match (status, latest) {
+            (ListedStatus::Stopped, _) => Some(Status::Stopped),
+            (ListedStatus::Running, Some(AgentStatus { running: true, degraded: true, .. })) => Some(Status::Degraded),
+            (ListedStatus::Running, Some(AgentStatus { running: true, .. })) => {
+                let modified = async |file: &str| existing(fs_err::tokio::metadata(folder.join(file)).await)?.map(|metadata| metadata.modified()).transpose();
+                let (started, edited) = (modified("ha.pid").await?, modified("lima.yaml").await?);
+                started.map(|started| match edited.cmp(&Some(started)) {
+                    Ordering::Greater => Status::Outdated,
+                    Ordering::Less | Ordering::Equal => Status::Running,
+                })
+            }
+            (ListedStatus::Broken, _) if agent == 0 => Some(Status::Stopped),
+            (ListedStatus::Broken, Some(_)) => {
+                let reached = UnixStream::connect(folder.join("ha.sock")).await;
+                reached.is_err_and(|refused| refused.kind() == ErrorKind::ConnectionRefused).then_some(Status::Stopped)
+            }
+            (ListedStatus::Running | ListedStatus::Broken | ListedStatus::Unknown, _) => None,
         };
-        match change {
-            Change::Create => {
+        settled.ok_or_else(|| LimaError::Busy { instance: name.to_owned(), errors })
+    }
+
+    pub async fn apply(&self, name: &str, change: &Change, progress: impl FnMut(Requirement)) -> Result<(), LimaError> {
+        let encode = |settings: &Map<String, Value>| serde_json::to_vec(settings).map_err(io::Error::from);
+        let assignment = |settings: &Map<String, Value>| Ok::<_, io::Error>(format!(r#". += ("{}" | @base64d | from_json)"#, Base64Display::new(&encode(settings)?, &STANDARD)));
+        let expression;
+        let arguments = match change {
+            Change::Unchanged => return Ok(()),
+            Change::Start => Self::start_arguments(name).to_vec(),
+            Change::Create(template) => {
                 let folder = self.folder(name)?;
-                let template = encode(&configuration.template())?;
+                let template = encode(template)?;
                 existing(fs_err::tokio::remove_dir(folder).await).map(drop)?;
-                self.run(&["start", "--name", name, "--tty=false", "-"], &template).await.map(drop)
+                self.run(&["create", "--name", name, "--tty=false", "-"], &template).await?;
+                Self::start_arguments(name).to_vec()
             }
-            Change::Start => self.start(name).await,
             Change::Edit(settings) => {
-                set("edit", settings).await?;
-                self.start(name).await
+                self.run(&["edit", "--tty=false", "--set", &assignment(settings)?, name], &[]).await?;
+                Self::start_arguments(name).to_vec()
             }
-            Change::Restart(settings) if settings.is_empty() => self.restart(name).await,
-            Change::Restart(settings) => set("restart", settings).await,
-            Change::Unchanged => Ok(()),
+            Change::Restart(settings) if settings.is_empty() => vec!["restart", "--tty=false", name],
+            Change::Restart(settings) => {
+                expression = assignment(settings)?;
+                vec!["restart", "--tty=false", "--set", &expression, name]
+            }
+        };
+        self.follow(name, &arguments, progress).await
+    }
+
+    async fn follow(&self, name: &str, arguments: &[&str], mut progress: impl FnMut(Requirement)) -> Result<(), LimaError> {
+        let watching = async {
+            let Ok(events) = Process::spawn(&mut self.command(&["watch", "--json", name])) else { return pending().await };
+            let mut lines = BufReader::new(events).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                decode::<WatchedEvent>(line.as_bytes()).ok().and_then(|watched| watched.event.status.requirement_progress).into_iter().for_each(&mut progress);
+            }
+            pending().await
+        };
+        tokio::select! {
+            biased;
+            started = self.run(arguments, &[]) => started.map(drop),
+            unwatched = watching => unwatched,
         }
     }
 
-    pub async fn start(&self, name: &str) -> Result<(), LimaError> { self.run(&Self::start_arguments(name), &[]).await.map(drop) }
+    pub async fn provisioning_log(&self, name: &str) -> Result<String, LimaError> {
+        let log = self.run(&["shell", "--tty=false", "--workdir", "/", name, "sudo", "tail", "-n", "20", "/var/log/cloud-init-output.log"], &[]).await?;
+        Ok(String::from_utf8_lossy_owned(log))
+    }
 
     pub async fn stop(&self, name: &str) -> Result<(), LimaError> { self.run(&["stop", name], &[]).await.map(drop) }
-
-    pub async fn restart(&self, name: &str) -> Result<(), LimaError> { self.run(&["restart", "--tty=false", name], &[]).await.map(drop) }
 
     pub async fn remove(&self, name: &str) -> Result<(), LimaError> { self.run(&["delete", "--force", name], &[]).await.map(drop) }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn decode<'data, T: Deserialize<'data>>(bytes: &'data [u8]) -> io::Result<T> {
+async fn end_of(log: &Path) -> io::Result<Vec<u8>> {
+    let mut file = fs_err::tokio::File::open(log).await?;
+    let length = file.metadata().await?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(1 << 16))).await?;
+    let mut end = Vec::new();
+    file.read_to_end(&mut end).await?;
+    Ok(end)
+}
+
+pub(crate) fn decode<'data, T: Deserialize<'data>>(bytes: &'data [u8]) -> io::Result<T> {
     let mut json = serde_json::Deserializer::from_slice(bytes);
     let value = serde_path_to_error::deserialize(&mut json).map_err(io::Error::other)?;
     json.end()?;

@@ -11,6 +11,8 @@ pub const ADMINISTRATOR: &str = "postgres";
 
 pub const MAX_IDENTIFIER_LENGTH: usize = 63;
 
+pub const OLDEST_MAJOR: NonZero<u16> = NonZero::new(18).unwrap();
+
 pub const PORT: NonZero<u16> = NonZero::new(5432).unwrap();
 
 pub const POOLER: &str = "pgbouncer";
@@ -30,14 +32,17 @@ pub struct RoleNames {
     pub writer: String,
     pub reader: String,
     pub owner: String,
+    pub editor: String,
     pub additional: Vec<String>,
 }
 
 impl RoleNames {
     #[must_use]
-    pub fn derived(database: &str) -> Self { Self { writer: database.to_owned(), reader: format!("{database}_read"), owner: format!("{database}_owner"), additional: Vec::new() } }
+    pub fn derived(database: &str) -> Self {
+        Self { writer: database.to_owned(), reader: format!("{database}_read"), owner: format!("{database}_owner"), editor: format!("{database}_write"), additional: Vec::new() }
+    }
 
-    pub fn iter(&self) -> impl Iterator<Item = &str> { [&self.writer, &self.reader, &self.owner].into_iter().chain(&self.additional).map(String::as_str) }
+    pub fn iter(&self) -> impl Iterator<Item = &str> { [&self.writer, &self.reader, &self.owner, &self.editor].into_iter().chain(&self.additional).map(String::as_str) }
 
     #[must_use]
     pub fn runtime(&self) -> [&str; 2] { [&self.writer, &self.reader] }
@@ -74,7 +79,7 @@ impl Requirement {
         match extension {
             "pg_cron" => Some(Self::Worker("cron.database_name")),
             "pg_net" => Some(Self::Worker("pg_net.database_name")),
-            "pg_hint_plan" | "pg_ivm" | "pg_stat_statements" | "pg_textsearch" | "pg_tle" | "pgactive" | "pgaudit" | "vchord" => Some(Self::Preload),
+            "anon" | "pg_hint_plan" | "pg_ivm" | "pg_stat_statements" | "pg_textsearch" | "pg_tle" | "pgactive" | "pgaudit" | "vchord" => Some(Self::Preload),
             "h3" | "h3_postgis" | "pgrouting" | "pointcloud" | "pointcloud_postgis" | "postgis" | "postgis_raster" | "postgis_sfcgal" | "postgis_topology" => Some(Self::Spatial),
             "pg_repack" | "pg_squeeze" | "timescaledb" => Some(Self::Unavailable),
             _ => None,

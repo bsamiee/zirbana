@@ -5,7 +5,9 @@ use zirbana_state::{Environment, Snapshot, StateFailure, StateKey};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+mod attachments;
 mod claims;
+mod host;
 mod readers;
 mod releases;
 mod transfers;

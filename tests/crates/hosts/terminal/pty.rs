@@ -1,19 +1,18 @@
-use core::{error::Error, time::Duration};
+use std::{io, os::fd::OwnedFd};
 
-use tokio::time::timeout;
-use zirbana_terminal::pty::Pty;
+use rustix::fs::{Mode, OFlags};
+use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use rustix::termios::{Winsize, tcsetwinsize};
 
-use super::process::shell;
+// --- [FIXTURES] ------------------------------------------------------------------------
 
-// --- [TESTS] ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn a_pseudoterminal_returns_what_was_queued_when_its_command_exits() -> Result<(), Box<dyn Error>> {
-    let (pty, peer) = Pty::open()?;
-    let mut child = shell("test -t 1 && seq 1 2000").stdout(peer).kill_on_drop(true).spawn()?;
-    let mut output = Vec::new();
-    let exited = async { drop(child.wait().await) };
-    timeout(Duration::from_secs(10), pty.relay(&mut output, exited)).await??;
-    assert_eq!(str::from_utf8(&output)?.lines().map(str::parse).collect::<Result<Vec<u32>, _>>()?, (1..=2000).collect::<Vec<_>>());
-    Ok(())
+pub(super) fn open() -> io::Result<(OwnedFd, OwnedFd)> {
+    let access = OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let controller = openpt(OpenptFlags::from_bits_retain((access | OFlags::NONBLOCK).bits()))?;
+    grantpt(&controller)?;
+    unlockpt(&controller)?;
+    let peer = rustix::fs::open(ptsname(&controller, Vec::new())?, access, Mode::empty())?;
+    Ok((controller, peer))
 }
+
+pub(super) fn resize(controller: &OwnedFd, rows: u16, columns: u16) -> io::Result<()> { Ok(tcsetwinsize(controller, Winsize { ws_row: rows, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0 })?) }

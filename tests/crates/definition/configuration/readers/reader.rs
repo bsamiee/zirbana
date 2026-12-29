@@ -12,21 +12,24 @@ macro_rules! read {
 }
 
 macro_rules! report {
-    ($($app:ident { $($constant:ident $entry:ident $(. $property:ident)?;)* })*) => {$({
+    ($($app:ident { $($constant:ident $entry:ident $name:literal [$($part:tt)*];)* })*) => {$({
         let app = stringify!($app);
         match read!($app, RESOURCES) {
             Ok(found) => {
-                $(print(app, "whole", concat!(stringify!($entry) $(, stringify!($property))?), &found.$entry $(.$property)?.to_string());)*
+                $(print(app, "whole", $name, &found.$entry $($part)*.to_string());)*
                 print(app, "printed", "", &format!("{found:?}"));
             }
             Err(unset) => print(app, "whole refused", "", &unset.to_string()),
         }
         $(match read!($app, $constant) {
             Ok(found) => {
-                print(app, "alone", concat!(stringify!($entry) $(, stringify!($property))?), &found $(.$property)?.to_string());
+                print(app, "alone", $name, &found $($part)*.to_string());
                 print(app, "printed", stringify!($entry), &format!("{found:?}"));
             }
             Err(unset) => print(app, "alone refused", stringify!($entry), &unset.to_string()),
+        }
+        if let Some(request) = $app::$constant.request() {
+            print(app, "fixture", request.key, &format!("[{:?},{},{}]", request.key, request.declaration, request.local.unwrap_or("null")));
         })*
     })*};
 }

@@ -75,13 +75,42 @@ Compare an account's first statement with its invoice. [DigitalOcean Billing Ins
 
 ## [03]-[PRICES]
 
-| [INDEX] | [FEATURE]      | [FUNCTION]                   | [READS]                                               | [RIGHTS]                  |
-| :-----: | :------------- | :--------------------------- | :---------------------------------------------------- | :------------------------ |
-|  [01]   | `aws-prices`   | `prices::aws::on_demand`     | On-demand products of a service that match your terms | `pricing:GetProducts`     |
-|  [02]   | `azure`        | `prices::azure::on_demand`   | Meters of a service that match your terms             | No account                |
-|  [03]   | `digitalocean` | `prices::digitalocean::skus` | Products of the groups you name                       | Any token                 |
-|  [04]   | `google`       | `prices::google::skus`       | Every SKU of a service. `covers` selects a region     | Cloud Billing API enabled |
+`PriceList::products` reads the on-demand products of one service. `Query::service` and `Query::terms` use the names of the supplier's own list, and `Query::region` leaves out what the region does not sell.
 
-AWS, Azure and DigitalOcean return a `Listing`. `Listing::quote` returns the prices of the products you select, with a warning for each rate it could not read. `Listing::prices` returns all of them or fails. For Google Cloud, `prices::google::price` reads one SKU.
+| [INDEX] | [FEATURE]      | [LIST]                 | [SERVICE]                             | [RIGHTS]                  |
+| :-----: | :------------- | :--------------------- | :------------------------------------ | :------------------------ |
+|  [01]   | `aws-prices`   | `aws::Account`         | Service code, such as `AmazonEC2`     | `pricing:GetProducts`     |
+|  [02]   | `azure`        | `azure::Client`        | Service name, such as `Storage`       | No account                |
+|  [03]   | `digitalocean` | `digitalocean::Client` | Product group, such as `reserved-ips` | Any token                 |
+|  [04]   | `google`       | `google::Client`       | Service ID, such as `6F81-5844-456A`  | Cloud Billing API enabled |
 
-Prices exclude account discounts. Rates with unsupported units or quantity tiers return an error with the published rate. `Price::of_bytes` converts a rate per GiB or GB to the price of a size. `prices::Charge::Cap` gives the maximum monthly charge for that product.
+`prices::azure::RetailPrices` reads the public list of Azure without a login. Each list is read once per client and query.
+
+```rust
+use jiff::Timestamp;
+use zirbana_accounts::ProviderError;
+use zirbana_costs::prices::{Estimate, PriceList, Query, azure::RetailPrices};
+
+pub async fn address() -> Result<Estimate, ProviderError> {
+    let query = Query { service: "Virtual Network", region: Some("westeurope"), terms: &[("productName", "IP Addresses")] };
+    let products = RetailPrices::connect()?.products(query, Timestamp::now()).await;
+    Ok(Estimate::new("a public address", &products, |product| product.has("skuName", "Standard")))
+}
+```
+
+- `Estimate::new` selects products. `prices` are their rates, and `warnings` name each rate it could not read, or say that the list has no such product
+- `Estimate::total` is the one price of what you selected, or `None` while a part is missing. `Charge::Cap` gives the highest monthly charge and never counts as the total
+- `Estimate::of_bytes` turns rates per GiB or GB into the price of a size
+- Rates with unsupported units or quantity tiers become warnings with the published rate, as their total depends on use
+- `google::Meters` adds up the rates of what Google Cloud bills in parts, such as the vCPUs and memory of a machine
+
+Prices exclude taxes and account discounts.
+
+## [04]-[ADD_A_SUPPLIER]
+
+Implement `PriceList` for the prices of another company and `Billing` for its charges. Both take an account of your own, as in the [accounts package](../accounts/README.md#06-add_a_supplier).
+
+- `Price::from_rate` reads the unit of a rate (`Hrs`, `1 GiB/Hour`, `ITEM_PER_SECOND`). Tell it what the list means by `GB`
+- Put what identifies a product into `Product::attributes`, and `None` into `Product::regions` when every region pays the same
+- `Query::selects` applies region and terms where the supplier's API cannot
+- `Statement::new` keeps the charges of the period and turns each failed read into a warning

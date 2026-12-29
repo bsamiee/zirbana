@@ -1,22 +1,24 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::PathBuf;
 
 use futures::future::{OptionFuture, join_all};
 use nonempty_collections::nev;
 use oci_spec::distribution::Reference;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
-use zirbana::app::App;
+use tokio::task::spawn_blocking;
 use zirbana::app::process::Trigger;
 use zirbana::app::source::{ImageDigest, Source};
 use zirbana::container::Lifetime;
-use zirbana::daemon::{BACKUP, BACKUP_PRUNE, Binary, COLLECTOR, LIVENESS, MONITOR, OUTBOX_RELAY};
+use zirbana::daemon::{BACKUP, BACKUP_PRUNE, BACKUP_SANITIZED, Binary, COLLECTOR, LIVENESS, MONITOR, OUTBOX_RELAY};
 use zirbana::names::VariableName;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::{environment::Environment, errors::Subject, names::Name, network::Vpc};
 use zirbana::{
     route::{Addressed, Visibility},
-    telemetry::{AlertReceiver, Telemetry},
+    telemetry::AlertReceiver,
 };
 use zirbana_placement::selection::{Role, Selection};
 use zirbana_placement::services::{Instance, InstancePlacement, ServicePlacement};
@@ -24,18 +26,21 @@ use zirbana_placement::{catalog::ServiceEngine, placement::Placement};
 use zirbana_postgres::installation::Installation;
 use zirbana_registry::platforms;
 
+use crate::accounts::credentials::Secret;
 use crate::changes::{self, ancestors, overlay};
-use crate::ingress::liveness;
+use crate::containers::{pinned, volumes};
+use crate::continuity::data;
+use crate::continuity::sanitized::{self, Original};
+use crate::definition::values::Values;
+use crate::host::duty::Duty;
+use crate::network::Topology;
+use crate::network::ingress::liveness;
+use crate::plan::inventory::Inventory;
 use crate::plan::{Artifacts, Planner, platform};
+use crate::state::record::Replica;
+use crate::state::release::Running;
 use crate::state::{Snapshot, sealed};
-use crate::values::Values;
-use crate::worker::Duty;
-use crate::{
-    DeploymentError, RecordError,
-    accounts::credentials::{Secret, app_secret},
-};
-use crate::{containers::pinned, host::digest, inventory::Inventory, network::Topology};
-use crate::{record::Replica, release::Running};
+use crate::{DeploymentError, RecordError};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -51,7 +56,7 @@ pub(super) async fn specifications(
 ) -> Result<BTreeMap<Address, Value>, DeploymentError> {
     let Planner { operator, named, .. } = planner;
     let host = operator.host;
-    let image = |reference: &Reference| images.get(reference).map(|image| image.reference.clone());
+    let image = |reference: &Reference| images.get(reference).map(|image| image.reference.whole());
     let platform = |machine: &Name| platform(inventory, machine).map(|platform| platforms::display(&platform).to_string());
     let resources = &placement.resources;
     let values = Values { document: operator.document, environment: Some(named), secrets: &operator.held.names };
@@ -71,19 +76,24 @@ pub(super) async fn specifications(
         let exports = !matches!(app.source, Source::Files(_));
         let app_telemetry = telemetry.filter(|_| exports && endpoint.is_none());
         let receiver = endpoint.filter(|_| exports).map_or_default(|address| json!({ "receiver": address }));
-        let secrets = app_secret_inputs(app, app_telemetry, &operator.held.names);
-        let settings = json!({ "stated": app.settings, "secrets": secrets, "overrides": overrides, "telemetry": app_telemetry });
+        let headers = app_telemetry
+            .into_iter()
+            .flat_map(|stated| stated.headers.values())
+            .map(|variable| (variable, operator.held.names.get(variable.as_ref()).map(ExposeSecret::expose_secret)))
+            .collect::<BTreeMap<_, _>>();
+        let settings = json!({ "stated": app.settings, "secrets": headers, "overrides": overrides, "telemetry": app_telemetry });
         let settings = overlay(overlay(settings, journal.clone()), receiver);
-        let credentials = crate::rotation::generations(app, operator.document, &resources.instances, state);
-        let settings = if credentials.is_empty() { sealed(key, &settings) } else { sealed(key, &(settings, credentials)) }?;
+        let credentials = crate::rotation::generations(values, app, &resources.instances, state);
+        let imports = planner.grants.generations(&(&app.id).into());
+        let settings = if credentials.is_empty() && imports.is_empty() { sealed(key, &settings) } else { sealed(key, &(settings, credentials, imports)) }?;
         let runs = placement.processes.iter().filter(move |run| run.process.app == app.id && !matches!(run.trigger, Trigger::Seed(_)));
         let configured = overlay(source.clone(), json!({ "settings": settings }));
         let runs = runs
             .map(move |run| {
                 let address = Address::from(&run.process);
                 let workload = overlay(configured.clone(), json!({ "routes": liveness::targets(placement.routes_to(&address), liveness::path(&run.keep, run.port)) }));
-                let env = values.specification(&address, key, app.environment(app.process(&run.process.process)))?;
-                Ok((address, overlay(workload, env)))
+                let program = app.process(&run.process.process).map(|process| values.process(app, (&run.process.process, process)).specification(key)).transpose()?;
+                Ok((address, overlay(workload, program.unwrap_or_default())))
             })
             .collect::<Result<Vec<_>, serde_json::Error>>()?;
         Ok(runs.into_iter().chain([(Address::from(&app.id).child(Segment::Artifacts), source)]))
@@ -94,38 +104,40 @@ pub(super) async fn specifications(
             Some(ServiceEngine::Postgres) => instance.startup(&named.postgres),
             _ => instance.settings.clone(),
         };
-        Some((instance.address().child(Segment::Runtime), overlay(json!({ "image": pinned(&service).reference, "major": instance.placed.major, "settings": settings }), journal.clone())))
+        Some((instance.address().child(Segment::Runtime), overlay(json!({ "image": pinned(&service).reference.whole(), "major": instance.placed.major, "settings": settings }), journal.clone())))
     });
     let containers = resources.containers.iter().map(|container| {
         let address = Address::from(&container.id);
         let work = json!({ "image": image(container.image.as_ref()), "routes": liveness::targets(placement.routes_to(&address), liveness::path(&container.keep, container.port)) });
-        let env = values.specification(&address, key, &container.env)?;
-        let generation = crate::rotation::workload_generations(operator.document, &resources.instances, state, &address, container.env.values());
+        let program = values.container(container);
+        let env = program.specification(key)?;
+        let generation = crate::rotation::workload_generations(values.view(), &program, &resources.instances, state);
         Ok((address, overlay(overlay(work, journal.clone()), overlay(env, credential_work(&generation)))))
     });
     let daemons = resources.daemons.iter().filter(|daemon| planner.includes(placement, &(&daemon.id).into()));
     let daemons = daemons.map(async |daemon| {
-        let program = match &daemon.binary {
+        let uploaded = match &daemon.binary {
             Binary::Present => None,
             Binary::File(file) => Some(hex::encode(digest(host.root.join(file)).await.map_err(|error| DeploymentError::from(error).at(&daemon.id))?)),
         };
-        let work = json!({ "digest": program, "platform": platform(daemon.on.name()) });
-        let address = Address::from(&daemon.id);
-        let env = values.specification(&address, key, &daemon.env)?;
-        let generation = crate::rotation::workload_generations(operator.document, &resources.instances, state, &address, daemon.env.values());
-        Ok((address, overlay(work, overlay(env, credential_work(&generation)))))
+        let work = json!({ "digest": uploaded, "platform": platform(daemon.on.name()) });
+        let program = values.daemon(daemon);
+        let generation = crate::rotation::workload_generations(values.view(), &program, &resources.instances, state);
+        Ok((Address::from(&daemon.id), overlay(work, overlay(program.specification(key)?, credential_work(&generation)))))
     });
-    let scheduled = named.backup.as_ref().and_then(|backups| backups.schedule.map(|schedule| (backups, schedule)));
+    let scheduled = named.backup.as_ref().filter(|backup| backup.schedule.or(backup.sanitized).is_some());
     let login = |credential: Secret| sealed(key, &credential.supplied(&operator.accounts.credentials));
-    let destination = scheduled.map(|(backup, _)| sealed(key, &backup.store)).transpose()?;
-    let writer = scheduled.map(|(backup, _)| login(Secret::from(&backup.store))).transpose()?;
-    let deletion = scheduled.and_then(|(backup, _)| Some(Secret::for_store(&backup.store, Some(&backup.deletion.as_ref().filter(|policy| policy.on.is_some())?.credential)))).map(login).transpose()?;
-    let expiring = deletion.as_ref().map(|_| crate::continuity::pruning::subjects(&resources.instances, named, state, &BTreeSet::new()));
+    let destination = scheduled.map(|backup| sealed(key, &backup.store)).transpose()?;
+    let writer = scheduled.map(|backup| login(Secret::from(&backup.store))).transpose()?;
+    let deletion = scheduled.and_then(|backup| Some(Secret::for_store(&backup.store, Some(&backup.deletion.as_ref().filter(|policy| policy.on.is_some())?.credential)))).map(login).transpose()?;
+    let expiring = deletion.as_ref().map(|_| crate::continuity::pruning::kept(operator.document, &resources.instances, named, state, &BTreeSet::new()));
+    let originals = sanitized::originals(host, operator.document, named, &resources.instances).await?;
+    let originals = originals.into_iter().map(|(owner, original)| Ok((owner, sealed(key, &original)?, original))).collect::<Result<Vec<_>, serde_json::Error>>()?;
     let input = |name: &VariableName| (name.to_string(), operator.held.names.get(name.as_ref()).map(ExposeSecret::expose_secret));
     let headers = telemetry.map(|stated| sealed(key, &stated.headers.values().map(input).collect::<BTreeMap<_, _>>())).transpose()?;
     let receivers = named.alert_receivers().flat_map(AlertReceiver::variables).map(input).collect::<BTreeMap<_, _>>();
-    let gateway = crate::ingress::owner(placement, state)?;
-    let monitoring = crate::monitoring::enabled(named)
+    let gateway = crate::network::ingress::owner(placement, state)?;
+    let monitoring = crate::observation::monitoring::enabled(named)
         .then(|| {
             let policy = (&named.monitoring, &named.alerts, &named.objectives, named.alert_receivers().collect::<Vec<_>>(), receivers);
             sealed(key, &(policy, &gateway, &placement.routes, &named.ingress, &observation))
@@ -136,17 +148,17 @@ pub(super) async fn specifications(
     let available = |owner: &Address| !restoring.contains(owner) && !readers.contains(owner);
     let duties = named.machines.iter().flat_map(|machine| {
         let liveness = liveness::required(placement, &machine.id).then(|| (LIVENESS, json!(operator.project.name)));
-        let volumes = crate::continuity::schedule::volumes(placement, &machine.id).map(crate::continuity::data::Data::Volume);
-        let pruning = scheduled.filter(|(backup, _)| backup.deletion.as_ref().and_then(|policy| policy.on.as_ref()) == Some(&machine.id)).map(|(backup, schedule)| {
+        let volumes = crate::continuity::schedule::volumes(placement, &machine.id);
+        let pruning = scheduled.filter(|backup| backup.deletion.as_ref().and_then(|policy| policy.on.as_ref()) == Some(&machine.id)).map(|backup| {
             (
                 BACKUP_PRUNE,
                 json!({
-                    "store": backup.store.name(), "destination": destination, "schedule": schedule,
-                    "deletion": backup.deletion, "credentials": deletion, "subjects": expiring,
+                    "store": backup.store.name(), "destination": destination, "schedule": backup.schedule, "sanitized": backup.sanitized,
+                    "deletion": backup.deletion, "credentials": deletion, "kept": expiring,
                 }),
             )
         });
-        let monitoring = monitoring.filter(|_| crate::monitoring::needed(named, &machine.id, gateway.as_ref())).map(|held| (MONITOR, json!({ "settings": held })));
+        let monitoring = monitoring.filter(|_| crate::observation::monitoring::needed(named, &machine.id, gateway.as_ref())).map(|held| (MONITOR, json!({ "settings": held })));
         let collecting = observation.as_ref().map(|collection| {
             let hosted = collection.store.as_ref().is_none_or(|store| store.on == machine.id);
             (COLLECTOR, json!({ "collection": collection, "telemetry": telemetry.filter(|_| hosted), "credentials": headers.filter(|_| hosted), "prometheus": named.prometheus }))
@@ -155,14 +167,10 @@ pub(super) async fn specifications(
         let here = resources.instances.iter().filter(|instance| instance.placed.machine().is_some_and(|on| on.name() == machine));
         let ready = here.clone().flat_map(|instance| &instance.shares).filter(|share| available(&share.owner));
         let messaging = ready.filter(|share| share.kind.messages().next().is_some()).map(|share| &share.owner).collect::<Vec<_>>();
-        let objects = crate::continuity::data::buckets(here.clone()).chain(volumes).filter(|data| available(data.owner()) && data.covered(state));
-        let archived = crate::continuity::databases(here)
-            .filter(|(_, share)| available(&share.owner))
-            .map(|(_, share)| share.owner.clone())
-            .chain(objects.map(|data| crate::continuity::data::archived_owner(state, data.owner())))
-            .collect::<Vec<_>>();
+        let sources = data::declared(here.clone(), volumes).filter(|source| available(&source.owner) && source.data.covered(state));
+        let archived = sources.map(|source| state.archive_owners.get(&source.owner).cloned().unwrap_or(source.owner)).collect::<Vec<_>>();
         let relayed = (!messaging.is_empty()).then(|| (OUTBOX_RELAY, json!(messaging)));
-        let archiving = scheduled.filter(|_| !archived.is_empty());
+        let archiving = scheduled.filter(|_| !archived.is_empty()).and_then(|backup| Some((backup, backup.schedule?)));
         let archiving = archiving.map(|(backup, schedule)| {
             (
                 BACKUP,
@@ -172,7 +180,20 @@ pub(super) async fn specifications(
                 }),
             )
         });
-        [relayed, archiving, pruning, liveness, collecting, monitoring].into_iter().flatten().map(move |(duty, stated)| (machine, duty, stated))
+        let is_here = |original: &Original| here.clone().any(|instance| original.data.instance() == Some(instance.name()));
+        let changed = originals.iter().filter(|(owner, _, original)| available(owner) && original.data.covered(state) && is_here(original));
+        let changed = changed.map(|(owner, changes, _)| (owner, changes)).collect::<BTreeMap<_, _>>();
+        let sanitizing = scheduled.filter(|_| !changed.is_empty()).and_then(|backup| Some((backup, backup.sanitized?)));
+        let sanitizing = sanitizing.map(|(backup, schedule)| {
+            (
+                BACKUP_SANITIZED,
+                json!({
+                    "resources": changed.keys().collect::<Vec<_>>(), "changes": changed.values().collect::<Vec<_>>(), "every": schedule.every, "within": schedule.limit(),
+                    "store": backup.store.name(), "destination": destination, "credentials": writer,
+                }),
+            )
+        });
+        [relayed, archiving, sanitizing, pruning, liveness, collecting, monitoring].into_iter().flatten().map(move |(duty, stated)| (machine, duty, stated))
     });
     let duties = duties.collect::<Vec<_>>();
     let engine = OptionFuture::from((!duties.is_empty()).then(|| host.engine.release_identity()));
@@ -187,12 +208,6 @@ pub(super) async fn specifications(
         Some((changes::machine_address(machine, Some(Segment::Daemon(duty.parse().ok()?))), work))
     });
     Ok(apps.chain(services).chain(schemas).chain(containers).chain(daemons).chain(duties).collect())
-}
-
-fn app_secret_inputs<'held>(app: &App, telemetry: Option<&Telemetry>, secrets: &'held BTreeMap<String, SecretString>) -> BTreeMap<String, Option<&'held str>> {
-    let named = app.secrets().map(|(key, name)| app_secret(&app.id, key, name));
-    let named = named.chain(telemetry.into_iter().flat_map(|stated| stated.headers.values().cloned()));
-    named.map(|name| (name.to_string(), secrets.get(name.as_ref()).map(ExposeSecret::expose_secret))).collect()
 }
 
 pub(crate) fn service_image(instance: &Instance<InstancePlacement>, state: &Snapshot) -> Option<ImageDigest> {
@@ -219,20 +234,16 @@ pub(crate) fn placement_conflicts(placement: &Placement, state: &Snapshot, topol
         }
         None => state.record(&replica.owner).is_some_and(|record| !record.is_vacant()) || state.services.server(&replica.owner).is_some(),
     };
-    let moved = state.volumes.stranded(&replicas, runs).map(|(owner, reason)| (release(owner).unwrap_or_else(|| owner.clone()), RecordError::Retained(nev![reason]).into()));
+    let stranded = state.volumes.stranded(&replicas, runs).filter(|(owner, _)| owner.kind() != Kind::Volume);
+    let moved = stranded.map(|(owner, reason)| (release(owner).unwrap_or_else(|| owner.clone()), RecordError::Retained(nev![reason]).into()));
     let (_, misplaced) = state.services.clone().place(service_engines(placement));
     let invalid = placement.resources.instances.iter().filter_map(|instance| Some((instance.address(), postgres_installation(instance, state).err()?)));
-    let backing = placement.resources.volumes.iter().filter_map(|volume| {
-        let address = Address::from(&volume.id);
-        let (_, held) = state.volumes.of(&address).next()?;
-        let disk = held.backing.as_ref().map(|held| &held.disk);
-        (disk != volume.disk.as_ref()).then(|| (address, DeploymentError::Reported("changing the backing store requires a volume transfer".to_owned())))
-    });
+    let relocated = placement.resources.volumes.iter().filter_map(|volume| Some((Address::from(&volume.id), volumes::require_in_place(&state.volumes, volume, Some(volume.on.name())).err()?)));
     let storage = placement.resources.instances.iter().filter_map(|instance| {
         let reason = state.services.storage_conflict(&state.volumes, instance)?;
         Some((instance.address().child(Segment::Runtime), DeploymentError::Reported(reason)))
     });
-    let refused = moved.chain(misplaced.into_iter().map(|(owner, error)| (owner, error.into()))).chain(invalid).chain(backing).chain(storage).chain(topology.unattachable());
+    let refused = moved.chain(misplaced.into_iter().map(|(owner, error)| (owner, error.into()))).chain(invalid).chain(relocated).chain(storage).chain(topology.unattachable());
     refused.map(|(owner, error): (Address, DeploymentError)| error.at(owner)).collect()
 }
 
@@ -271,3 +282,5 @@ pub(crate) fn includes_subject(reached: &Selection, is_placed: bool, (named, rou
         _ => is_covered(),
     }
 }
+
+async fn digest(file: PathBuf) -> io::Result<[u8; 32]> { spawn_blocking(move || zirbana_filesystem::digest(fs_err::File::open(file)?)).await? }

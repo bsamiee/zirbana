@@ -1,7 +1,9 @@
-use std::{borrow::Cow, collections::BTreeMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use hmac::{Hmac, KeyInit, Mac};
+use itertools::Itertools;
 use pbkdf2::pbkdf2_hmac_array;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -9,42 +11,58 @@ use sha2::Sha256;
 use sqlx::{AssertSqlSafe, FromRow, PgConnection};
 use stringprep::saslprep;
 
-use crate::connection::{execute, identifier, literal};
 use crate::databases::{Acquisition, Claim, SchemaState};
+use crate::server::{execute, identifier, literal};
 use crate::{errors::PostgresError, extensions, installation::RoleNames};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [OWNERSHIP_COMMENTS]
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct OwnershipComment {
-    pub(crate) owner: String,
+    pub(crate) owner: Option<String>,
     pub(crate) schema: Option<SchemaState>,
     pub(crate) schema_basis: Option<String>,
     pub(crate) schema_catalog: Option<String>,
-    #[serde(default)]
     pub(crate) settings_pending: bool,
+    pub(crate) extensions: BTreeMap<String, ExtensionBuild>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExtensionBuild {
+    version: String,
+    outdated_files: BTreeSet<u32>,
 }
 
 impl OwnershipComment {
     pub(crate) fn decode(comment: Option<&str>, owner: &str) -> (Claim, Option<Self>) {
         let held = comment.and_then(|comment| comment.parse::<serde_json::Value>().ok());
-        match held.as_ref().and_then(|held| held.get("owner")?.as_str()) {
-            Some(marked) if marked == owner => (Claim::Own, held.as_ref().and_then(|held| Self::deserialize(held).ok())),
+        let marked = held.as_ref().filter(|held| held.get("owner").is_some_and(serde_json::Value::is_string));
+        match marked.map(Self::deserialize) {
+            Some(Ok(mark)) if mark.owner.as_deref() == Some(owner) => (Claim::Own, Some(mark)),
             Some(_) => (Claim::Another, None),
-            None => (Claim::Nobody, None),
+            None => (Claim::Nobody, held.as_ref().filter(|held| held.is_object()).and_then(|held| Self::deserialize(held).ok())),
         }
     }
 
-    pub(crate) async fn update(connection: &mut PgConnection, (database, owner): (&str, &str), change: impl FnOnce(Self) -> Self) -> Result<(), PostgresError> {
+    pub(crate) async fn read(connection: &mut PgConnection, (database, owner): (&str, &str)) -> Result<(Claim, Option<Self>), sqlx::Error> {
         let comment = sqlx::query_scalar::<_, Option<String>>("SELECT shobj_description(oid, 'pg_database') FROM pg_catalog.pg_database WHERE datname = $1");
-        let (claim, held) = Self::decode(comment.bind(database).fetch_optional(&mut *connection).await?.flatten().as_deref(), owner);
+        Ok(Self::decode(comment.bind(database).fetch_optional(connection).await?.flatten().as_deref(), owner))
+    }
+
+    pub(crate) async fn write(&self, connection: &mut PgConnection, database: &str) -> Result<(), sqlx::Error> {
+        let written = serde_json::to_string(self).map_err(|source| sqlx::Error::Encode(source.into()))?;
+        execute(connection, format!("COMMENT ON DATABASE {} IS {}", identifier(database), literal(&written))).await
+    }
+
+    pub(crate) async fn update(connection: &mut PgConnection, (database, owner): (&str, &str), change: impl FnOnce(Self) -> Self) -> Result<(), PostgresError> {
+        let (claim, held) = Self::read(&mut *connection, (database, owner)).await?;
         (claim != Claim::Another).ok_or_else(|| unowned("database", database))?;
-        let changed = change(held.clone().unwrap_or_else(|| Self { owner: owner.to_owned(), schema: None, schema_basis: None, schema_catalog: None, settings_pending: false }));
+        let changed = Self { owner: Some(owner.to_owned()), ..change(held.clone().unwrap_or_default()) };
         if held.as_ref() != Some(&changed) {
-            let written = serde_json::to_string(&changed).map_err(|source| sqlx::Error::Encode(source.into()))?;
-            execute(connection, format!("COMMENT ON DATABASE {} IS {}", identifier(database), literal(&written))).await?;
+            changed.write(connection, database).await?;
         }
         Ok(())
     }
@@ -54,6 +72,7 @@ impl OwnershipComment {
 
 #[derive(Debug, FromRow)]
 pub(crate) struct ClusterCatalog {
+    pub(crate) major: i32,
     pub(crate) max_connections: i32,
     pub(crate) reserved_connections: i32,
     #[sqlx(json)]
@@ -136,6 +155,11 @@ impl Verifier {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn lock_names<'names>(names: impl IntoIterator<Item = &'names str>) -> String {
+    let locks = names.into_iter().sorted_unstable().dedup().map(|name| format!("; SELECT pg_advisory_lock(hashtextextended({}, 0))", literal(name)));
+    format!("SET LOCAL lock_timeout = 0{}", locks.format(""))
+}
 
 pub(crate) fn role_comment(owner: &str) -> String { serde_json::json!({ "owner": owner }).to_string() }
 

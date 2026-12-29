@@ -10,15 +10,16 @@ use itertools::{Either, Itertools};
 use serde::{Serialize, Serializer};
 use uuid::Uuid;
 
+use crate::comparison::SyncStatus;
 use crate::errors::{ProviderError, Refusal};
-use crate::resource::{Lookup, Observation, Owner, Recorded, is_same};
-use crate::supplier::{CONCURRENT_READS, Resource, Standing, Supplier};
+use crate::resource::{Lookup, ObjectReference, Observation, Owner, is_same};
+use crate::supplier::{CONCURRENT_READS, Resource, Supplier};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default)]
 pub struct Records {
-    pub objects: Vec<Recorded>,
+    pub objects: Vec<ObjectReference>,
     pub requests: BTreeSet<Uuid>,
 }
 
@@ -48,12 +49,22 @@ pub enum Holder {
 }
 
 impl Holder {
+    pub(crate) fn of(owner: Option<&Owner>, marks: bool, recorded: impl FnOnce(Option<Uuid>) -> bool) -> Self {
+        match owner {
+            Some(Owner::Other(mark)) => Self::Other(mark.clone()),
+            None if marks => Self::Nobody,
+            _ if recorded(owner.and_then(Owner::request)) => Self::Project,
+            Some(Owner::Request(request)) => Self::Another(*request),
+            None => Self::Unrecorded,
+        }
+    }
+
     #[must_use]
-    pub const fn adoption(&self) -> Standing {
+    pub const fn adoption(&self) -> SyncStatus {
         match self {
-            Self::Project | Self::Unrecorded => Standing::Settled,
-            Self::Nobody => Standing::Differs,
-            Self::Another(_) | Self::Other(_) => Standing::Refused(Refusal::Foreign),
+            Self::Project | Self::Unrecorded => SyncStatus::Synced,
+            Self::Nobody => SyncStatus::OutOfSync,
+            Self::Another(_) | Self::Other(_) => SyncStatus::Refused(Refusal::Foreign),
         }
     }
 }
@@ -66,7 +77,7 @@ pub struct Surveyed<T> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub declared: Vec<(&'static str, Standing)>,
+    pub declared: Vec<(&'static str, SyncStatus)>,
 }
 
 impl<T> fmt::Display for Surveyed<T> {
@@ -76,7 +87,7 @@ impl<T> fmt::Display for Surveyed<T> {
         name.iter().filter(|name| **name != identity.id).try_for_each(|name| write!(line, " ({name})"))?;
         location.zone.as_ref().or(location.region.as_ref()).into_iter().try_for_each(|place| write!(line, " in {place}"))?;
         write!(line, " belongs to {}", self.holder)?;
-        self.declared.iter().filter(|(_, standing)| *standing != Standing::Settled).try_for_each(|(field, standing)| write!(line, ", {field} {standing}"))
+        self.declared.iter().filter(|(_, standing)| *standing != SyncStatus::Synced).try_for_each(|(field, standing)| write!(line, ", {field} {standing}"))
     }
 }
 
@@ -118,21 +129,14 @@ impl<T> Survey<T> {
 impl<T: Resource> dyn Supplier<T> + '_ {
     #[must_use]
     pub fn holder(&self, found: &Observation<T>, records: &Records, account: Option<&str>) -> Holder {
-        let matches = |held: &Recorded| held.scope.as_ref().is_none_or(|scope| scope.contains(self.provider(), self.location())) && held.matches(self.provider(), account, found);
-        match &found.owner {
-            Some(Owner::Request(request)) => {
-                let mut owned = records.objects.iter().filter(|held| held.owner == Some(*request));
-                match owned.next() {
-                    None if records.requests.contains(request) => Holder::Project,
-                    Some(first) if iter::once(first).chain(owned).any(matches) => Holder::Project,
-                    _ => Holder::Another(*request),
-                }
+        let matches = |held: &ObjectReference| held.scope.as_ref().is_none_or(|scope| scope.contains(self.provider(), self.location())) && held.matches(self.provider(), account, found);
+        Holder::of(found.owner.as_ref(), self.marks(), |owner| {
+            let mut candidates = records.objects.iter().filter(|held| owner.is_none() || held.owner == owner).peekable();
+            match candidates.peek() {
+                None => owner.is_some_and(|request| records.requests.contains(&request)),
+                Some(_) => candidates.any(matches),
             }
-            Some(Owner::Other(mark)) => Holder::Other(mark.clone()),
-            None if self.marks() => Holder::Nobody,
-            None if records.objects.iter().any(matches) => Holder::Project,
-            None => Holder::Unrecorded,
-        }
+        })
     }
 
     pub fn survey<'survey, 'input, C: Sync>(&'survey self, records: &'survey Records, declared: &'survey [Declaration<'input, C>]) -> BoxFuture<'survey, Survey<T>>
@@ -145,7 +149,7 @@ impl<T: Resource> dyn Supplier<T> + '_ {
                 let matched = matched.into_iter().map(|(index, id, found)| {
                     let holder = held(&found);
                     let changes = declared.get(index).into_iter().flat_map(|declaration| &declaration.changes);
-                    let comparisons = changes.map(|(field, change)| (*field, T::compare(&found, change, self.provider())));
+                    let comparisons = changes.map(|(field, change)| (*field, self.compare(&found, change).status()));
                     let standings = iter::chain([("owner", holder.adoption())], comparisons).collect();
                     Surveyed { found, holder, requested: Some(id), declared: standings }
                 });

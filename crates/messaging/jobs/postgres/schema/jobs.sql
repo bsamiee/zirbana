@@ -10,19 +10,25 @@ create or replace function jobs.take_key(queue text, key text, id uuid, reopen b
         on conflict (queue, key) do select returning old.job
 $$;
 
-create or replace function jobs.enqueue(queue text, id uuid, message json, headers jsonb, key text, key_retention interval, delay interval, sent_at timestamptz) returns uuid
+create or replace function jobs.enqueue(named jobs.queue, id uuid, message json, headers jsonb, key text, key_retention interval, delay interval, sent_at timestamptz) returns uuid
     language plpgsql as $$
 declare
-    holder uuid := jobs.take_key(enqueue.queue, enqueue.key, enqueue.id);
+    holder uuid;
 begin
+    if named.stream then
+        insert into jobs.stream_buffer (id, stream, key, payload, headers, sent_at) values (enqueue.id, named.name, enqueue.key, enqueue.message, enqueue.headers, enqueue.sent_at)
+            on conflict do nothing;
+        return enqueue.id;
+    end if;
+    holder := jobs.take_key(named.name, enqueue.key, enqueue.id);
     if holder is not null then
         return holder;
     end if;
     insert into jobs.job (id, queue, message, headers, key, key_retention, visible_at, enqueued_at)
-        values (enqueue.id, enqueue.queue, enqueue.message, enqueue.headers, enqueue.key, enqueue.key_retention, jobs.now() + coalesce(enqueue.delay, '0'), enqueue.sent_at)
+        values (enqueue.id, named.name, enqueue.message, enqueue.headers, enqueue.key, enqueue.key_retention, jobs.now() + coalesce(enqueue.delay, '0'), enqueue.sent_at)
         on conflict on constraint job_pkey do nothing;
     if not found and enqueue.key is not null then
-        delete from jobs.key_claim c where (c.queue, c.key, c.job) = (enqueue.queue, enqueue.key, enqueue.id);
+        delete from jobs.key_claim c where (c.queue, c.key, c.job) = (named.name, enqueue.key, enqueue.id);
     end if;
     return enqueue.id;
 end $$;
@@ -50,11 +56,7 @@ begin
         return made;
     end if;
     perform store.message::jsonb;
-    if named.stream then
-        insert into jobs.stream_buffer (id, stream, key, payload, headers, sent_at) values (made, named.name, store.key, store.message, store.headers, clock_timestamp());
-    else
-        made := jobs.enqueue(named.name, made, store.message, store.headers, store.key, store.key_retention, store.delay, clock_timestamp());
-    end if;
+    made := jobs.enqueue(named, made, store.message, store.headers, store.key, store.key_retention, store.delay, clock_timestamp());
     perform jobs.notify_workers(named.name);
     return made;
 end $$;
@@ -91,43 +93,48 @@ declare
 begin
     perform jobs.require_local_queue(queue_name, false);
     insert into jobs.schedule as s (queue, name, last_scheduled_at)
-        select q.name, schedule_name, due from jobs.queue q where q.name = queue_name and due <= observed + interval '1 minute' for key share
+        select q.name, schedule_name, due from jobs.queue q cross join jobs.installation i where q.name = queue_name and due > i.schedules_from and due <= observed + interval '1 minute' for key share of q
         on conflict (queue, name) do update set last_scheduled_at = excluded.last_scheduled_at where s.last_scheduled_at < excluded.last_scheduled_at;
     insert into jobs.job (id, queue, message, headers, visible_at, enqueued_at)
         select uuidv7(), q.name, to_json(to_char(due at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')), jsonb_strip_nulls(jsonb_build_object('schedule', nullif(schedule_name, ''))),
                jobs.now() + greatest(due - observed, '0'), observed
         from jobs.queue q where found and q.name = queue_name and not q.retired;
     perform jobs.notify_workers(queue_name) where found;
-    return query select (select s.last_scheduled_at from jobs.schedule s where s.queue = queue_name and s.name = schedule_name), observed;
+    return query select greatest((select s.last_scheduled_at from jobs.schedule s where s.queue = queue_name and s.name = schedule_name), nullif(least(i.schedules_from, observed), '-infinity')), observed
+        from jobs.installation i;
 end $$;
+
+create or replace function jobs.run_schedules(runs boolean) returns boolean language sql as $$
+    with changed as (update jobs.installation i set schedules_from = case when run_schedules.runs then clock_timestamp() else 'infinity' end
+                     where (i.schedules_from < 'infinity') <> run_schedules.runs returning i.one)
+    select exists (select from changed)
+$$;
 
 create or replace function jobs.finish(ids uuid[], outcomes jobs.job_outcome[], reasons text[], is_withdrawn boolean default false) returns bigint language plpgsql as $$
 declare
     ended bigint;
-    positioned bigint;
+    ordered bigint;
 begin
     perform jobs.prepare_write();
     with ended as (
-        update jobs.job j set outcome = e.outcome, finished_at = clock_timestamp(), failure = case when is_withdrawn then j.failure else e.reason end,
-                              settled = case when is_withdrawn then j.settled else j.delivery end, delivery = null
+        update jobs.job j set outcome = e.outcome, finished_at = clock_timestamp(), has_pending_effects = exists (select from jobs.pending_effects(j.id)),
+                              failure = case when is_withdrawn then j.failure else e.reason end, settled = case when is_withdrawn then j.settled else j.delivery end, delivery = null
             from unnest(finish.ids, finish.outcomes, finish.reasons) e (id, outcome, reason)
             where j.id = e.id and j.id = any(finish.ids) and j.finished_at is null
               and (j.ordering_key is null or pg_advisory_xact_lock(jobs.ordering_lock(j.queue, j.stream_group, j.ordering_key)) is not null)
-            returning j.id, j.queue, j.stream_position, j.key, j.key_retention, j.finished_at
+            returning j.id, j.queue, j.stream_group, j.stream_position, j.ordering_key, j.key, j.key_retention, j.finished_at
     ), released as (
         merge into jobs.key_claim c using ended e on (c.queue, c.key, c.job) = (e.queue, e.key, e.id)
             when matched and e.key_retention is null then delete
             when matched then update set expires_at = (e.finished_at at time zone 'UTC' + e.key_retention) at time zone 'UTC'
+    ), told as (
+        select jobs.notify_workers(e.queue) from ended e join jobs.consumer_group g on g.stream = e.queue and g.name = e.stream_group join jobs.stream s on s.name = g.stream
+            where e.ordering_key is not null or g.position - e.stream_position >= s.partition_size
     )
-    select count(*), count(e.stream_position) into ended, positioned from ended e;
-    if positioned > 0 then
-        update jobs.job j set visible_at = jobs.now() where j.visible_at = 'infinity' and j.id = any(array(
-            select (select n.id from jobs.job n where n.queue = e.queue and n.stream_group = e.stream_group and n.ordering_key = e.ordering_key and n.finished_at is null
-                    order by n.stream_position limit 1) from jobs.job e where e.id = any(finish.ids) and e.ordering_key is not null));
-        perform jobs.notify_workers(j.queue)
-            from jobs.job j join jobs.consumer_group g on g.stream = j.queue and g.name = j.stream_group join jobs.stream s on s.name = g.stream
-            where j.id = any(finish.ids) and (j.ordering_key is not null or g.position - j.stream_position >= s.partition_size);
-    end if;
+    select count(*), count(e.ordering_key) into ended, ordered from ended e cross join (select count(*) from told) t;
+    update jobs.job j set visible_at = jobs.now() where ordered > 0 and j.visible_at = 'infinity' and j.id = any(array(
+        select (select n.id from jobs.job n where n.queue = e.queue and n.stream_group = e.stream_group and n.ordering_key = e.ordering_key and n.finished_at is null
+                order by n.stream_position limit 1) from jobs.job e where e.id = any(finish.ids) and e.ordering_key is not null));
     return ended;
 end $$;
 
@@ -136,9 +143,7 @@ create or replace function jobs.keep_present(queue text, group_name text, versio
         select keep_present.queue, keep_present.group_name, keep_present.version, clock.at, clock.at + keep_present.lease from (select jobs.now() as at) clock
         where not exists (select from jobs.worker_version p
                           where p.queue = keep_present.queue and p.stream_group = keep_present.group_name and p.version = keep_present.version and p.present_until > clock.at + keep_present.lease / 2)
-        on conflict (queue, stream_group, version) do update
-        set first_leased_at = case when v.present_until <= excluded.first_leased_at then excluded.first_leased_at else v.first_leased_at end,
-            present_until = greatest(v.present_until, excluded.present_until)
+        on conflict (queue, stream_group, version) do update set present_until = greatest(v.present_until, excluded.present_until)
 $$;
 
 create or replace function jobs.lease(name text, deliveries uuid[], attempts int, lease interval, version text, group_name text default '', from_start boolean default null,
@@ -171,7 +176,7 @@ begin
                         order by w.visible_at, w.id limit cardinality(lease.deliveries) for update skip locked) l
                   window ordered as (order by l.visible_at, l.id)) c;
         exit when exhausted is null and (missing = 0 or lease.from_start is null) or clock_timestamp() > statement_timestamp() + lease.lease / 2;
-        perform jobs.finish(array_agg(j.id), array_agg('attempts'::jobs.job_outcome), null, true) from jobs.job j where j.id = any(exhausted) having count(*) > 0;
+        perform jobs.finish(exhausted, array_fill('attempts'::jobs.job_outcome, array[cardinality(exhausted)]), null, true) where exhausted is not null;
         perform jobs.feed_group(named.name, lease.group_name, missing, lease.from_start, lease.at_position) where lease.from_start is not null;
         lease.from_start := null;
     end loop;
@@ -216,7 +221,7 @@ create or replace function jobs.next_visible(name text, version text, group_name
 $$;
 
 create or replace function jobs.update_deliveries(ids uuid[], deliveries uuid[], changes text[], delays interval[], reasons text[]) returns setof jobs.lease_status
-    language sql set lock_timeout = '1s' set plan_cache_mode = force_generic_plan set enable_seqscan = off set enable_hashjoin = off set enable_mergejoin = off as $$
+    language sql set lock_timeout = '1s' set plan_cache_mode = force_generic_plan set enable_seqscan = off as $$
     select jobs.prepare_write() where update_deliveries.changes && array['retry', 'release'];
     with asked as (
         select * from unnest(update_deliveries.ids, update_deliveries.deliveries, update_deliveries.changes, update_deliveries.delays, update_deliveries.reasons)
@@ -287,9 +292,8 @@ begin
     perform jobs.require_local_queue(replay.queue, null);
     perform from jobs.job j join jobs.consumer_group g on g.stream = j.queue and g.name = j.stream_group
         where j.queue = replay.queue and j.id = replay.id and j.finished_at = replay.finished_at for update of g;
-    select j.queue, j.id, j.key, j.stream_group, j.stream_position into held from jobs.job j join jobs.queue q on q.name = j.queue
-        where j.queue = replay.queue and j.id = replay.id and j.finished_at = replay.finished_at and j.outcome >= 'failed'
-          and jobs.retained_dead(j.id, j.outcome, j.finished_at, j.dead_letter_released_at, q.retention) for update of j;
+    select j.queue, j.id, j.key, j.stream_group, j.stream_position, j.ordering_key into held from jobs.job j join jobs.queue q on q.name = j.queue
+        where j.queue = replay.queue and j.id = replay.id and j.finished_at = replay.finished_at and j.outcome >= 'failed' and jobs.is_dead_letter(j, q) for update of j;
     if not found then
         return 'unavailable';
     end if;
@@ -297,8 +301,12 @@ begin
         return 'key_in_use';
     end if;
     perform jobs.prepare_write();
-    update jobs.job j set attempt = 0, visible_at = jobs.now(), finished_at = null, outcome = null, failure = null, dead_letter_released_at = null, settled = null
+    update jobs.job j set attempt = 0, visible_at = jobs.now(), finished_at = null, outcome = null, failure = null, has_pending_effects = default, dead_letter_released_at = null, settled = null
         where j.id = held.id;
+    perform pg_advisory_xact_lock(jobs.ordering_lock(held.queue, held.stream_group, held.ordering_key)) where held.ordering_key is not null;
+    update jobs.job n set visible_at = 'infinity' where n.finished_at is null and n.delivery is null and n.id = (
+        select f.id from jobs.job f where f.queue = held.queue and f.stream_group = held.stream_group and f.ordering_key = held.ordering_key and f.finished_at is null
+            and f.stream_position > held.stream_position order by f.stream_position limit 1);
     update jobs.consumer_group g set unfinished_from = held.stream_position
         where g.stream = held.queue and g.name = held.stream_group and g.unfinished_from > held.stream_position;
     perform jobs.notify_workers(held.queue);
@@ -310,7 +318,7 @@ create or replace function jobs.status(queue text, id uuid) returns json languag
                         else json_build_object(case j.outcome when 'done' then 'completed' when 'cancelled' then 'cancelled' else 'failed' end,
                                                json_build_object('at', j.finished_at, 'cause', j.outcome, 'failure', j.failure)) end
             from jobs.job j where j.queue = q.name and j.id = status.id
-                and (j.dead_letter_released_at is null or jobs.retained_dead(j.id, j.outcome, j.finished_at, j.dead_letter_released_at, q.retention)))
+                and (j.dead_letter_released_at is null or jobs.is_dead_letter(j, q)))
     from jobs.require_local_queue(status.queue, null) q
 $$;
 
@@ -323,7 +331,7 @@ create or replace function jobs.dead_letters(queue text, most int, cause text de
                              'stream', case when d.stream_position is not null then json_build_object('group', d.stream_group, 'position', d.stream_position) end)
     from jobs.require_local_queue(dead_letters.queue, null) q cross join lateral (
         select j.* from jobs.job j
-        where j.queue = q.name and j.outcome >= 'cancelled' and jobs.retained_dead(j.id, j.outcome, j.finished_at, j.dead_letter_released_at, q.retention)
+        where j.queue = q.name and jobs.is_dead_letter(j, q)
           and (dead_letters.after_at is null or (j.finished_at, j.id) > (dead_letters.after_at, dead_letters.after_id))
           and (dead_letters.cause is null or j.outcome::text = dead_letters.cause)
           and (dead_letters.key is null or coalesce(j.key, j.ordering_key) = dead_letters.key)
@@ -336,7 +344,7 @@ create or replace function jobs.release_dead_batch(queues text[], ids uuid[], fi
     with released as (update jobs.job j set dead_letter_released_at = statement_timestamp()
         from unnest(queues, ids, finished) e(queue, id, finished_at)
         where (j.queue, j.id, j.finished_at) = (e.queue, e.id, e.finished_at)
-          and (j.outcome >= 'failed' or j.outcome = 'cancelled' and exists (select from jobs.pending_effects(j.id)))
+          and (j.has_pending_effects or j.outcome >= 'failed')
           and j.dead_letter_released_at is null returning j.id)
     select count(*) from released
 $$;
@@ -349,15 +357,14 @@ create or replace function jobs.dead_letter_events(most int, after_queue text, a
     select json_build_object('queue', j.queue, 'address', q.address, 'id', j.id, 'finished', j.finished_at, 'released_at', j.dead_letter_released_at,
                              'cause', j.outcome, 'failure', j.failure, 'key', coalesce(j.key, j.ordering_key), 'group', nullif(j.stream_group, ''))
     from jobs.job j join jobs.queue q on q.name = j.queue
-    where j.outcome >= 'cancelled' and jobs.retained_dead(j.id, j.outcome, j.finished_at, j.dead_letter_released_at, q.retention)
+    where jobs.is_dead_letter(j, q)
       and (after_queue is null or (j.queue, j.finished_at, j.id) > (after_queue, after_at, after_id))
     order by j.queue, j.finished_at, j.id limit most
 $$;
 
 create or replace function jobs.discard_dead(queue text, id uuid, finished_at timestamptz) returns boolean language sql as $$
     with discarded as (delete from jobs.job j using jobs.require_local_queue(discard_dead.queue, null) q
-        where j.queue = q.name and j.id = discard_dead.id and j.finished_at = discard_dead.finished_at and j.outcome >= 'cancelled'
-          and jobs.retained_dead(j.id, j.outcome, j.finished_at, j.dead_letter_released_at, q.retention) returning j.id)
+        where j.queue = q.name and j.id = discard_dead.id and j.finished_at = discard_dead.finished_at and jobs.is_dead_letter(j, q) returning j.id)
     select exists (select from discarded)
 $$;
 

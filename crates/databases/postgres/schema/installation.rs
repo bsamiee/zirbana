@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Connection, PgConnection, Postgres, postgres::PgArguments, query::QueryScalar};
 
 use super::{changes::Catalog, digest};
-use crate::connection::{execute, execute_formatted, identifier, literal, milliseconds};
+use crate::server::{execute, execute_formatted, identifier, literal, milliseconds};
 use crate::{errors::PostgresError, hazards::HazardKind, installation::LOCK_TIMEOUT};
 
 // --- [TYPES] ---------------------------------------------------------------------------

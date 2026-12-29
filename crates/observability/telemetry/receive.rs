@@ -3,7 +3,7 @@ use std::io::{self, Read};
 use std::sync::Arc;
 use std::{collections::BTreeMap, error::Report};
 
-use axum::extract::{self, Path, Request, State};
+use axum::extract::{Request, State};
 use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -15,9 +15,10 @@ use futures::future::{Either, join, join_all, select};
 use futures::{FutureExt, TryStreamExt, stream};
 use http_body_util::{BodyExt, Collected, LengthLimitError, Limited};
 use jiff::Timestamp;
+use prometheus_client::encoding::prometheus_text;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
+use prometheus_client::metrics::{counter::Counter, family::Family, gauge::Gauge};
 use prometheus_client::registry::{Registry, Unit};
-use prometheus_client::{encoding::prometheus_text, metrics::counter::Counter, metrics::family::Family, metrics::gauge::Gauge};
 use reqwest::Url;
 use serde_json::json;
 use strum::VariantArray;
@@ -30,15 +31,17 @@ use tonic_types::{BadRequest, StatusExt};
 use uuid::Uuid;
 
 use self::messages::{decode_batch, encode_response};
-use crate::Protocol;
-use crate::export::{BATCH_ID, BATCH_TIME, HISTORY_TIME, OtlpExporter, is_loopback};
-use crate::otlp::{GrpcBytesCodec, PartialSuccess, decode_grpc_message, read_json};
-use crate::signals::{Signal, excerpt, read};
-use crate::storage::{Query, QueryKind, QueryResult, Receipt, StoreError, TelemetryStore};
+use crate::export::{BATCH_ID, BATCH_TIME, HISTORY_TIME};
+use crate::protocol::encoding::{excerpt, read};
+use crate::protocol::is_loopback;
+use crate::protocol::messages::{GrpcBytesCodec, PartialSuccess, decode_grpc_message};
+use crate::storage::{QueueQuery, Queues, Receipt, StoreError};
+use crate::{OtlpExporter, Protocol, Signal, TelemetryStore};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod messages;
+mod queries;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -64,11 +67,24 @@ struct ReceiverState {
     destinations: BTreeMap<String, OtlpExporter>,
     ingestion_slots: Arc<Semaphore>,
     query_slots: Semaphore,
+    meters: Meters,
+    stopping: watch::Sender<bool>,
+}
+
+#[derive(Debug)]
+struct Meters {
     accepted: Family<[(&'static str, &'static str); 1], Counter>,
     rejected: Family<[(&'static str, &'static str); 1], Counter>,
     refused: Family<[(&'static str, &'static str); 2], Counter>,
     waiting: Family<[(&'static str, &'static str); 1], Histogram, fn() -> Histogram>,
     duration: Family<[(&'static str, &'static str); 1], Histogram, fn() -> Histogram>,
+}
+
+impl Meters {
+    fn new() -> Self {
+        let [waiting, duration] = [(); 2].map(|()| Family::<_, _, fn() -> _>::new_with_constructor(|| Histogram::new(exponential_buckets(0.001, 2.0, 16))));
+        Self { accepted: Family::default(), rejected: Family::default(), refused: Family::default(), waiting, duration }
+    }
 }
 
 #[derive(Debug)]
@@ -95,12 +111,13 @@ impl Refusal {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl OtlpReceiver {
+    pub const PORT: NonZero<u16> = const { NonZero::new(4318).unwrap() };
+
     #[must_use]
     pub fn new(store: TelemetryStore, limits: Limits, destinations: impl IntoIterator<Item = (String, OtlpExporter)>) -> Self {
         let [ingestion_slots, query_slots] = [(); 2].map(|()| Semaphore::new(NonZero::<usize>::from(limits.requests).get()));
-        let [waiting, duration] = [(); 2].map(|()| Family::<_, _, fn() -> _>::new_with_constructor(|| Histogram::new(exponential_buckets(0.001, 2.0, 16))));
-        let ([accepted, rejected], refused, destinations) = ([(); 2].map(|()| Family::default()), Family::default(), destinations.into_iter().collect());
-        Self(Arc::new(ReceiverState { store, limits, destinations, ingestion_slots: Arc::new(ingestion_slots), query_slots, accepted, rejected, refused, waiting, duration }))
+        let (destinations, stopping) = (destinations.into_iter().collect(), watch::Sender::new(false));
+        Self(Arc::new(ReceiverState { store, limits, destinations, ingestion_slots: Arc::new(ingestion_slots), query_slots, meters: Meters::new(), stopping }))
     }
 
     pub async fn serve(self, listener: TcpListener, shutdown: impl Future<Output = ()> + Send + 'static) -> io::Result<()> {
@@ -117,6 +134,8 @@ impl OtlpReceiver {
             Some((Ok::<_, !>(connection), open))
         });
         let server = Server::builder().accept_http1(true).max_concurrent_streams(requests).initial_connection_window_size(i32::MAX.cast_unsigned()).http2_keepalive_interval(Some(within));
+        let stopping = self.0.stopping.clone();
+        let shutdown = shutdown.map(move |()| _ = stopping.send_replace(true));
         let serving = server.serve_with_incoming_shutdown(Routes::from(self.router()), connections, shutdown);
         let (stop, stopped) = oneshot::channel::<()>();
         let (ended, ()) = join(serving.inspect(move |_| drop(stop)), receiver.forward(stopped.map(drop))).await;
@@ -143,13 +162,13 @@ impl OtlpReceiver {
     }
 
     pub fn router(self) -> Router {
-        let routes = Signal::VARIANTS.iter().fold(Router::new(), |routes, &signal| {
+        let routes = Signal::VARIANTS.iter().fold(queries::routes(), |routes, &signal| {
             let handler = move |receiver, request| receive(receiver, signal, request);
             routes.route(&format!("/v1/{signal}"), post(handler)).route(signal.grpc_path(), post(handler))
         });
         #[cfg(feature = "viewer")]
         let routes = routes.route("/", get(async || axum::response::Html(include_str!("viewer.html"))));
-        routes.route("/metrics", get(exposition)).route("/query/{kind}", get(run_query)).with_state(self.0)
+        routes.route("/metrics", get(exposition)).with_state(self.0)
     }
 }
 
@@ -174,69 +193,6 @@ impl ReceiverState {
     }
 }
 
-// --- [QUERIES]
-
-async fn exposition(State(receiver): State<Arc<ReceiverState>>) -> Result<impl IntoResponse, StatusCode> {
-    let (mut body, mut registry) = (String::new(), Registry::with_prefix("otlp_receiver"));
-    registry.register("accepted_records", "Metric points, log records or spans accepted into storage", receiver.accepted.clone());
-    registry.register("rejected_records", "Metric points, log records or spans that could not be read in an accepted batch", receiver.rejected.clone());
-    registry.register("refused_batches", "Batches refused before storage, by reason", receiver.refused.clone());
-    registry.register_with_unit("wait", "Time a batch waited for its turn", Unit::Seconds, receiver.waiting.clone());
-    registry.register_with_unit("ingest_duration", "Time to receive, decode and retain an accepted batch", Unit::Seconds, receiver.duration.clone());
-    let [pending, bytes] = core::array::from_fn(|_| Family::<[(&str, String); 2], Gauge>::default());
-    let [dropped, refused] = core::array::from_fn(|_| Family::<[(&str, String); 2], Counter>::default());
-    let query = Query { limit: Some(NonZero::<u32>::MAX), ..Query::default() };
-    for queue in receiver.store.exports(&query, Timestamp::now()).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?.records {
-        let labels = [("destination", queue.destination), ("signal", queue.signal.to_string())];
-        pending.get_or_create(&labels).set(queue.pending.cast_signed());
-        bytes.get_or_create(&labels).set(queue.bytes.cast_signed());
-        dropped.get_or_create(&labels).inc_by(queue.dropped);
-        refused.get_or_create(&labels).inc_by(queue.refused);
-    }
-    registry.register("pending_batches", "Batches waiting for export", pending);
-    registry.register_with_unit("pending", "Compressed payload awaiting export", Unit::Bytes, bytes);
-    registry.register("dropped_batches", "Batches dropped before export by retention or backlog limits", dropped);
-    registry.register("export_refused_batches", "Batches a destination refused in full or in part", refused);
-    prometheus_text::encode(&mut body, &registry).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(([(CONTENT_TYPE, prometheus_text::CONTENT_TYPE)], body))
-}
-
-impl QueryKind {
-    pub async fn fetch(self, client: &reqwest::Client, endpoint: &Url, query: &Query, limits: Limits) -> Result<QueryResult, StoreError> {
-        let mut address = endpoint.clone();
-        address.set_path(&format!("{}/query/{self}", address.path().trim_end_matches('/')));
-        let transport = |source: reqwest::Error| StoreError::Receiver(source.without_url().into());
-        let response = client.get(address).query(query).timeout(limits.timeout).send().await.map_err(transport)?;
-        let status = response.status();
-        if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
-            response.error_for_status_ref().map_err(transport)?;
-        }
-        let bytes = Limited::new(reqwest::Body::from(response), limits.body_bytes.get() as usize).collect().await.map_err(StoreError::Receiver)?.to_bytes();
-        status.is_success().then_some(()).ok_or_else(|| StoreError::Query(format!("{status}: {}", String::from_utf8_lossy(&bytes))))?;
-        match self {
-            Self::Batches => read_json(&bytes).map(QueryResult::Batches),
-            Self::Errors => read_json(&bytes).map(QueryResult::Errors),
-            Self::Exports => read_json(&bytes).map(QueryResult::Exports),
-            Self::Routes => read_json(&bytes).map(QueryResult::Routes),
-            Self::Series => read_json(&bytes).map(QueryResult::Series),
-            Self::Services => read_json(&bytes).map(QueryResult::Services),
-        }
-        .map_err(|source| StoreError::Receiver(source.into()))
-    }
-}
-
-async fn run_query(State(receiver): State<Arc<ReceiverState>>, Path(kind): Path<QueryKind>, extract::Query(query): extract::Query<Query>) -> Result<axum::Json<QueryResult>, (StatusCode, String)> {
-    let search = async {
-        let _slot = receiver.query_slots.acquire().await;
-        receiver.store.search(kind, &query, Timestamp::now()).await
-    };
-    let found = timeout(receiver.limits.timeout, search).await.map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "The query did not finish in time. Narrow its period or filters".to_owned()))?;
-    found.map(axum::Json).map_err(|error| {
-        let status = if matches!(error, StoreError::Query(_)) { StatusCode::BAD_REQUEST } else { StatusCode::INTERNAL_SERVER_ERROR };
-        (status, Report::new(&error).to_string())
-    })
-}
-
 // --- [INGESTION]
 
 async fn receive(State(receiver): State<Arc<ReceiverState>>, signal: Signal, request: Request) -> Response {
@@ -259,7 +215,7 @@ async fn receive(State(receiver): State<Arc<ReceiverState>>, signal: Signal, req
         let oversized = move || Refusal::new("size", Code::ResourceExhausted, format!("Expected at most {limit} bytes, packed and unpacked"));
         let turn = timeout(limits.remaining(started), Arc::clone(&receiver.ingestion_slots).acquire_owned()).await;
         let slot = turn.ok().and_then(Result::ok).ok_or_else(|| Refusal::new("capacity", Code::Unavailable, "Telemetry receiver is busy"))?;
-        receiver.waiting.get_or_create(&[label]).observe(started.elapsed().as_secs_f64());
+        receiver.meters.waiting.get_or_create(&[label]).observe(started.elapsed().as_secs_f64());
         let arriving = async {
             match protocol {
                 Protocol::Grpc =>
@@ -282,23 +238,24 @@ async fn receive(State(receiver): State<Arc<ReceiverState>>, signal: Signal, req
             (plain.len() <= limit.get() as usize).ok_or_else(oversized)?;
             let (batch, message, partial) = decode_batch(signal, protocol, plain).map_err(Refusal::malformed)?;
             let owed = shared.destinations.keys().filter(|_| history.is_none()).map(String::as_str).collect::<Vec<_>>();
-            let receipt = Receipt::Forwarded { identity, origin, history };
-            let record = async { timeout(limits.remaining(started), shared.store.record_encoded(&batch, message, Timestamp::now(), receipt, &owed)).await };
+            let now = Timestamp::now();
+            let receipt = Receipt { identity, received: history.map_or(now, |at| at.min(now)), origin: origin.or(history).unwrap_or(now), .. };
+            let record = async { timeout(limits.remaining(started), shared.store.record_encoded(&batch, message, now, receipt, &owed)).await };
             Handle::current().block_on(record).map_err(late)?.map_err(|error| match error {
                 StoreError::Oversized { .. } => Refusal::new("size", Code::ResourceExhausted, error.to_string()),
                 error => Refusal::unstored(error),
             })?;
-            shared.accepted.get_or_create(&[label]).inc_by(batch.record_count() as u64);
-            shared.rejected.get_or_create(&[label]).inc_by(partial.as_ref().map_or(0, |held| held.rejected.cast_unsigned()));
+            shared.meters.accepted.get_or_create(&[label]).inc_by(batch.record_count() as u64);
+            shared.meters.rejected.get_or_create(&[label]).inc_by(partial.as_ref().map_or(0, |partial| partial.rejected.cast_unsigned()));
             Ok(partial)
         });
         stored.await.map_err(Refusal::unstored)?
     };
     let outcome = ingested.await;
     match &outcome {
-        Ok(_) => receiver.duration.get_or_create(&[label]).observe(started.elapsed().as_secs_f64()),
+        Ok(_) => receiver.meters.duration.get_or_create(&[label]).observe(started.elapsed().as_secs_f64()),
         Err(Refusal { reason, .. }) => {
-            receiver.refused.get_or_create(&[label, ("reason", *reason)]).inc();
+            receiver.meters.refused.get_or_create(&[label, ("reason", *reason)]).inc();
             let unread = body.into_data_stream().try_for_each(|_| future::ready(Ok(())));
             drop(timeout(limits.remaining(started), unread).await);
         }
@@ -334,3 +291,35 @@ fn answer(signal: Signal, protocol: Protocol, outcome: Result<Option<PartialSucc
         }
     }
 }
+
+// --- [METRICS]
+
+async fn exposition(State(receiver): State<Arc<ReceiverState>>) -> Result<impl IntoResponse, StatusCode> {
+    let (mut body, mut registry) = (String::new(), Registry::with_prefix("otlp_receiver"));
+    let Meters { accepted, rejected, refused, waiting, duration } = &receiver.meters;
+    registry.register("accepted_records", "Metric points, log records or spans accepted into storage", accepted.clone());
+    registry.register("rejected_records", "Metric points, log records or spans that could not be read in an accepted batch", rejected.clone());
+    registry.register("refused_batches", "Batches refused before storage, by reason", refused.clone());
+    registry.register_with_unit("wait", "Time a batch waited for its turn", Unit::Seconds, waiting.clone());
+    registry.register_with_unit("ingest_duration", "Time to receive, decode and retain an accepted batch", Unit::Seconds, duration.clone());
+    let [pending, bytes] = core::array::from_fn(|_| Family::<[(&str, String); 2], Gauge>::default());
+    let [dropped, export_refused] = core::array::from_fn(|_| Family::<[(&str, String); 2], Counter>::default());
+    let Queues(queues) = receiver.store.read(&QueueQuery::default(), Timestamp::now()).await.map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    for queue in queues {
+        let labels = [("destination", queue.destination), ("signal", queue.signal.to_string())];
+        pending.get_or_create(&labels).set(queue.pending.cast_signed());
+        bytes.get_or_create(&labels).set(queue.bytes.cast_signed());
+        dropped.get_or_create(&labels).inc_by(queue.dropped);
+        export_refused.get_or_create(&labels).inc_by(queue.refused);
+    }
+    registry.register("pending_batches", "Batches waiting for export", pending);
+    registry.register_with_unit("pending", "Compressed payload awaiting export", Unit::Bytes, bytes);
+    registry.register("dropped_batches", "Batches dropped before export by retention or backlog limits", dropped);
+    registry.register("export_refused_batches", "Batches a destination refused in full or in part", export_refused);
+    prometheus_text::encode(&mut body, &registry).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(([(CONTENT_TYPE, prometheus_text::CONTENT_TYPE)], body))
+}
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use self::queries::fetch;

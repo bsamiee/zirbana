@@ -10,6 +10,7 @@ use tempfile::TempDir;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use zirbana_machine::commands::{Privilege, shell};
+use zirbana_machine::files::Content;
 use zirbana_machine::{Machine, MachineError};
 use zirbana_ssh_tests::Container;
 
@@ -28,7 +29,7 @@ async fn one_worker_at_a_time_holds_a_lock_across_connections_users_and_programs
     let remote = [(&first, Privilege::User), (&first, Privilege::Root), (&second, Privilege::User), (&second, Privilege::Root)];
     for (folder, callers) in [(home.path(), [(&here, Privilege::User); 4]), (Path::new("/home/trial"), remote)] {
         let (lock, count, [(machine, _), ..]) = (folder.join("locks/host"), folder.join("count"), callers);
-        machine.while_locked(&lock, Privilege::User, machine.write(&count, b"0\n", 0o644, Privilege::User), |failure| failure).await?;
+        machine.while_locked(&lock, Privilege::User, machine.place([(count.as_path(), Content::file(b"0\n", 0o644))], Privilege::User), |failure| failure).await?;
         let add = shell(ADD, [&count]);
         let ours = callers.map(|(caller, privilege)| caller.while_locked(&lock, privilege, caller.exec(&add, &[], Privilege::User), |failure| failure));
         let guarded = shell(GUARDED, iter::once(lock.clone().into_os_string()).chain(add.clone()));

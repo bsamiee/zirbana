@@ -4,49 +4,56 @@ use std::path::PathBuf;
 
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
-use serde::{Deserialize, Serialize};
-use serde_with::serde_as;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize, Serializer};
 
-use crate::errors::{Pointer, Refusal, Segment, Site, Subject, grouped};
+use crate::environment::Environment;
+use crate::errors::{Pointer, Refusal, Segment, Site, Subject};
 use crate::project::Document;
 use crate::reference::{Address, LOCAL};
-use crate::{decoding::read, environment::Environment};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, derive_more::Display)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[display(
-    "{}{refusal}{}",
+    "{}{message}{}",
     position.iter().format_with("", |place, write| write(&format_args!("{place}: "))),
     related.iter().format_with("", |place, write| write(&format_args!("\n  related: {place}")))
 )]
-pub struct Diagnostic {
-    pub position: Option<SourcePosition>,
-    pub related: Vec<SourcePosition>,
-    pub refusal: Refusal,
+#[schemars(rename = "Diagnostic")]
+pub struct Diagnostic<Message = Refusal> {
+    pub message: Message,
+    pub position: Option<Position>,
+    pub related: Vec<Position>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, derive_more::Display)]
-#[display("{}:{_1}", _0.display())]
-pub struct SourcePosition(pub PathBuf, pub NonZero<u32>);
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, derive_more::Display)]
+#[display("{}:{line}", file.display())]
+pub struct Position {
+    pub file: PathBuf,
+    pub line: NonZero<u32>,
+}
 
-#[serde_as]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SourceMap(#[serde_as(as = "Vec<(_, _)>")] BTreeMap<Pointer, BTreeSet<SourcePosition>>);
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(from = "Vec<(Pointer, PathBuf, NonZero<u32>)>")]
+pub struct SourceMap(BTreeMap<Pointer, Position>);
+
+impl From<Vec<(Pointer, PathBuf, NonZero<u32>)>> for SourceMap {
+    fn from(rows: Vec<(Pointer, PathBuf, NonZero<u32>)>) -> Self { Self(rows.into_iter().map(|(path, file, line)| (path, Position { file, line })).collect()) }
+}
+
+impl Serialize for SourceMap {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> { serializer.collect_seq(self.0.iter().map(|(path, Position { file, line })| (path, file, line))) }
+}
 
 impl SourceMap {
-    pub fn read(bytes: &[u8]) -> Result<Self, serde_path_to_error::Error<serde_json::Error>> {
-        read::<Vec<(Pointer, PathBuf, NonZero<u32>)>>(bytes).map(|rows| Self(grouped(rows.into_iter().map(|(path, file, line)| (path, [SourcePosition(file, line)])))))
+    #[must_use]
+    pub fn position(&self, pointer: &Pointer) -> Option<&Position> {
+        iter::successors(Some(pointer.0.as_slice()), |steps| steps.split_last().map(|(_, parent)| parent)).find_map(|prefix| self.0.get(prefix))
     }
 
     #[must_use]
-    pub fn position(&self, pointer: &Pointer) -> Option<&SourcePosition> {
-        let steps = pointer.0.as_slice();
-        iter::successors(Some(steps), |steps| steps.split_last().map(|(_, parent)| parent)).find_map(|prefix| self.0.get(prefix).filter(|sites| sites.len() == 1).and_then(BTreeSet::first))
-    }
-
-    #[must_use]
-    pub fn shape(&self, error: &serde_path_to_error::Error<serde_json::Error>) -> Option<&SourcePosition> {
+    pub fn shape(&self, error: &serde_path_to_error::Error<serde_json::Error>) -> Option<&Position> {
         let path = error.path().iter().map_while(|segment| match segment {
             serde_path_to_error::Segment::Seq { index } => Some(Segment::Index(*index)),
             serde_path_to_error::Segment::Map { key } | serde_path_to_error::Segment::Enum { variant: key } => Some(Segment::Key(key.clone())),
@@ -66,7 +73,7 @@ impl SourceMap {
             .map(|refusal| {
                 let at = position(&refusal.at);
                 let related = refusal.related.iter().filter_map(position).filter(|&found| Some(found) != at).collect::<BTreeSet<_>>();
-                Diagnostic { position: at.cloned(), related: related.into_iter().cloned().collect(), refusal }
+                Diagnostic { message: refusal, position: at.cloned(), related: related.into_iter().cloned().collect() }
             })
             .collect()
     }

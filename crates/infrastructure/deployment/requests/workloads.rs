@@ -9,10 +9,10 @@ use zirbana::reference::{Address, LOCAL};
 
 use super::declared;
 use crate::DeploymentError;
+use crate::application::workloads;
+use crate::definition::target::Target;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
-use crate::plan::Target;
-use crate::workloads;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -86,4 +86,4 @@ const fn history_limit() -> NonZero<usize> { const { NonZero::new(10).unwrap() }
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use crate::workloads::{Skip, Status, WorkloadRun};
+pub use crate::application::workloads::{Skip, Status, WorkloadRun};

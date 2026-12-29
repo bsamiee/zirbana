@@ -6,9 +6,8 @@ use jiff::fmt::friendly::SpanPrinter;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, types::Json};
-use tokio::time::sleep;
 
-use crate::{connection::pauses, errors::PostgresError, installation::REVISION};
+use crate::{errors::PostgresError, installation::REVISION, server::poll};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -37,8 +36,7 @@ struct Reading {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-#[must_use]
-pub fn render(inherited: &str, settings: &BTreeMap<String, String>) -> Vec<u8> {
+pub(crate) fn render(inherited: &str, settings: &BTreeMap<String, String>) -> Vec<u8> {
     let literal = |value: &str| value.replace('\\', "\\\\").replace('\'', "''").replace('\n', "\\n").replace('\r', "\\r");
     let parameters = core::iter::once(("include_if_exists", inherited)).chain(settings.iter().map(|(name, value)| (name.as_str(), value.as_str())));
     let body = parameters.map(|(name, value)| format!("{name} = '{}'\n", literal(value))).join("");
@@ -46,7 +44,7 @@ pub fn render(inherited: &str, settings: &BTreeMap<String, String>) -> Vec<u8> {
     format!("{body}{REVISION} = '{revision}'\n").into_bytes()
 }
 
-pub async fn plan(connection: &mut PgConnection, desired: &BTreeMap<String, String>, recorded: Option<u64>) -> Result<SettingChanges, PostgresError> {
+pub(crate) async fn plan(connection: &mut PgConnection, desired: &BTreeMap<String, String>, recorded: Option<u64>) -> Result<SettingChanges, PostgresError> {
     let Reading { system: found, overridden, unavailable, errors, stale, changes } = read(connection, desired).await?;
     recorded.filter(|&expected| expected != found).map_or(Ok(()), |expected| Err(PostgresError::ClusterMismatch { expected, found }))?;
     let refusals = [
@@ -57,7 +55,7 @@ pub async fn plan(connection: &mut PgConnection, desired: &BTreeMap<String, Stri
     Ok(SettingChanges { loaded: errors.is_empty() && stale.is_none(), ..changes })
 }
 
-pub async fn configured_settings(connection: &mut PgConnection) -> Result<BTreeMap<String, String>, PostgresError> {
+pub(crate) async fn configured_settings(connection: &mut PgConnection) -> Result<BTreeMap<String, String>, PostgresError> {
     let settings = sqlx::query_scalar::<_, Json<_>>(
         "WITH files AS MATERIALIZED (
              SELECT lower(name) AS name, setting, applied FROM pg_file_settings WHERE sourcefile = current_setting('config_file')
@@ -70,7 +68,7 @@ pub async fn configured_settings(connection: &mut PgConnection) -> Result<BTreeM
     Ok(settings.bind(REVISION).fetch_one(connection).await?.0)
 }
 
-pub async fn reload(connection: &mut PgConnection, within: Duration) -> Result<Vec<i32>, PostgresError> {
+pub(crate) async fn reload(connection: &mut PgConnection, within: Duration) -> Result<Vec<i32>, PostgresError> {
     let usable = |errors: &[String]| errors.is_empty().ok_or_else(|| PostgresError::refused("server", format_args!("cannot use its configuration files: {}", errors.iter().format(", "))));
     usable(&read(connection, const { &BTreeMap::new() }).await?.errors)?;
     let signalled = sqlx::query_scalar::<_, bool>("SELECT pg_reload_conf()").fetch_one(&mut *connection).await?;
@@ -79,15 +77,11 @@ pub async fn reload(connection: &mut PgConnection, within: Duration) -> Result<V
         let within = SpanPrinter::new().unsigned_duration_to_string(&within);
         PostgresError::refused("server", format_args!("did not load its configuration file within {within}, as {reason}"))
     };
-    let mut pauses = pauses(within);
-    loop {
+    let loading = poll(within, async || {
         let Reading { errors, stale, changes, .. } = read(connection, const { &BTreeMap::new() }).await?;
-        let loaded = usable(&errors).and_then(|()| stale.map_or(Ok(changes.outdated), |reason| Err(overdue(reason))));
-        match (loaded, pauses.next()) {
-            (Err(_), Some(pause)) => sleep(pause).await,
-            (settled, _) => break settled,
-        }
-    }
+        Ok(usable(&errors).and_then(|()| stale.map_or(Ok(changes.outdated), |reason| Err(overdue(reason)))))
+    });
+    loading.await?.map_err(|pending| pending.unwrap_or_else(|| overdue("it does not answer".to_owned())))
 }
 
 async fn read(connection: &mut PgConnection, desired: &BTreeMap<String, String>) -> Result<Reading, PostgresError> {

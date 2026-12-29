@@ -136,7 +136,7 @@ impl Account {
         match &self.location().region {
             Some(region) => Ok(vec![region.clone()]),
             None => {
-                let home = home_region(self.config().region().map_or("", AsRef::as_ref)).to_owned();
+                let home = home_region(self.config().region().map_or("", AsRef::as_ref));
                 let answer = Client::new(&self.at(&Location { region: Some(home), zone: None })).describe_regions().send().await.map_err(read_error("list the account's regions"))?;
                 Ok(answer.regions.into_iter().flatten().filter_map(|region| region.region_name).collect())
             }

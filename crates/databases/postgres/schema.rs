@@ -3,17 +3,21 @@ use core::future::{Ready, ready};
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::{error::Report, ffi::OsStr, io, sync::Arc};
+use std::{ffi::OsStr, io, sync::Arc};
 
+#[cfg(not(feature = "docker"))]
 use secrecy::SecretString;
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, PgConnection, types::Json};
 use walkdir::WalkDir;
 
-use self::changes::{Catalog, Changes, Lock, Step};
-use crate::connection::{Server, execute, milliseconds};
+use self::changes::{Catalog, Changes, Lock};
 use crate::databases::{Database, DeclaredSchema};
-use crate::{errors::PostgresError, extensions::ExtensionChange, hazards::HazardKind, installation::LOCK_TIMEOUT, maintenance::change};
+use crate::hazards::HazardKind;
+use crate::installation::{LOCK_TIMEOUT, RoleNames};
+#[cfg(not(feature = "docker"))]
+use crate::server::Server;
+use crate::{errors::PostgresError, extensions::ExtensionChange};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -33,6 +37,18 @@ pub struct Declaration<'files> {
 impl<'files> Declaration<'files> {
     pub fn ordered(self) -> impl Iterator<Item = Result<(&'files PathBuf, &'files Vec<u8>), &'files PathBuf>> {
         self.sql().map(|(path, bytes)| (path.extension() == Some(OsStr::new("sql")) && path.parent() == Some(Path::new(""))).then_some((path, bytes)).ok_or(path))
+    }
+
+    pub(crate) fn declared(self, roles: RoleNames) -> DeclaredSchema {
+        DeclaredSchema {
+            roles,
+            files: self.ordered().filter_map(Result::ok).map(|(path, bytes)| (path.clone(), bytes.clone())).collect(),
+            allowed_hazards: self.allowed_hazards.clone(),
+            digest: self.digest(),
+            lock_timeout: self.lock_timeout,
+            compared: None,
+            reviewed: self.reviewed.cloned(),
+        }
     }
 
     #[must_use]
@@ -68,6 +84,14 @@ pub(crate) struct Pending<'plan> {
     pub(crate) creating: bool,
     pub(crate) extensions: &'plan [ExtensionChange],
     pub(crate) settings: Option<&'plan BTreeMap<String, String>>,
+}
+
+pub(crate) struct SchemaRequest<'plan> {
+    pub(crate) database: &'plan str,
+    pub(crate) schema: DeclaredSchema,
+    pub(crate) live: Option<&'plan Database>,
+    pub(crate) pending: Pending<'plan>,
+    pub(crate) is_early: bool,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -119,96 +143,14 @@ impl Catalog {
 
 #[cfg(not(feature = "docker"))]
 impl Server<'_> {
-    fn compare_schema(&self, database: &str, _: &DeclaredSchema, _: Option<(Pending<'_>, Option<&str>)>) -> Ready<Result<Option<Comparison>, PostgresError>> { self.requires_docker(database) }
+    pub(crate) fn plan_schemas(&self, requests: Vec<SchemaRequest<'_>>) -> Ready<BTreeMap<String, Result<Option<DeclaredSchema>, PostgresError>>> {
+        ready(requests.into_iter().map(|SchemaRequest { database, .. }| (database.to_owned(), self.requires_docker(database).into_inner())).collect())
+    }
 
-    fn remaining_schema_changes(&self, database: &str, _: &Catalog, _: &DeclaredSchema) -> Ready<Result<(Changes, (String, String)), PostgresError>> { self.requires_docker(database) }
-
-    fn session_format_settings(&self, database: &str, _: &str) -> Ready<Result<String, PostgresError>> { self.requires_docker(database) }
+    pub(crate) fn apply_schema(&self, database: &str, _: &DeclaredSchema, _: &SecretString) -> Ready<Result<(), PostgresError>> { self.requires_docker(database) }
 
     #[expect(clippy::unused_self, reason = "The server's container supplies it with `docker`")]
     fn requires_docker<T>(&self, database: &str) -> Ready<Result<T, PostgresError>> {
         ready(Err(PostgresError::refused(format_args!("database `{database}`"), "can compare its declared schema with the `docker` feature alone")))
-    }
-}
-
-impl Server<'_> {
-    pub(crate) async fn plan_schema(&self, database: &str, mut change: DeclaredSchema, held: Option<&Database>, pending: Pending<'_>, is_early: bool) -> Result<Option<DeclaredSchema>, PostgresError> {
-        if pending.creating && matches!(change.reviewed, Some(Reviewed::Changes { creating: false, .. })) {
-            return Err(PostgresError::refused(format_args!("database `{database}`"), "its creation was outside the reviewed changes"));
-        }
-        let known = held.filter(|held| held.schema.digest() == Some(change.digest.as_str())).and_then(|held| held.schema_basis.as_deref());
-        change.compared = match self.compare_schema(database, &change, Some((pending, known))).await {
-            Ok(None) => return Ok(None),
-            Ok(Some(found)) => Some(Ok(Box::new(found))),
-            Err(failure)
-                if !pending.creating
-                    && is_early
-                    && change.reviewed.is_none()
-                    && !matches!(failure, PostgresError::ClusterMismatch { .. } | PostgresError::Hazards { .. } | PostgresError::Database(_) | PostgresError::Independent(_)) =>
-                Some(Err(Report::new(failure).to_string())),
-            Err(failure) => return Err(failure),
-        };
-        Ok(Some(change))
-    }
-
-    pub(crate) async fn apply_schema(&self, database: &str, change: &DeclaredSchema, password: &SecretString) -> Result<(), PostgresError> {
-        let DeclaredSchema { roles, digest, lock_timeout, compared, .. } = change;
-        let owner = roles.owner.as_str();
-        let planned = compared.as_ref().and_then(|planned| planned.as_deref().ok());
-        let evaluated = match planned {
-            Some(_) => None,
-            None => Box::pin(self.compare_schema(database, change, None)).await?,
-        };
-        let comparison = planned.or(evaluated.as_ref());
-        let Comparison { desired, .. } = comparison.ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), "was not compared with its declared schema"))?;
-        let (changes, basis) = self.remaining_schema_changes(database, desired, change).await?;
-        let settled = match changes.steps.as_slice() {
-            [] => Ok(basis),
-            _ => match self.change_schema((owner, password), database, &changes, *lock_timeout).await {
-                Ok(()) => self.remaining_schema_changes(database, desired, change).await.and_then(|(remaining, applied_basis)| {
-                    remaining
-                        .is_empty()
-                        .then_some(applied_basis)
-                        .ok_or_else(|| PostgresError::refused(format_args!("database `{database}`"), format_args!("still differs from its declared schema: {remaining}")))
-                }),
-                Err(failure) => {
-                    let (statement, source) = match failure {
-                        PostgresError::SchemaApply { statement, source, .. } => (statement, source),
-                        other => (changes.to_string(), Box::new(other)),
-                    };
-                    let remaining =
-                        self.with_cluster(database, None, async |connection| Catalog::read(connection, self.reserved_schemas, None).await?.changes(desired, database, &change.allowed_hazards)).await;
-                    Err(PostgresError::SchemaApply { database: database.to_owned(), statement, source, remaining: Some(Box::new(remaining)) })
-                }
-            },
-        };
-        let recorded = PostgresError::cleaned(settled, self.endpoints.reconnect_pooler(Some(database), Duration::ZERO).await.map(drop))?;
-        self.record_schema(database, roles, digest, recorded).await
-    }
-
-    async fn change_schema(&self, (owner, password): (&str, &SecretString), database: &str, changes: &Changes, lock_timeout: Duration) -> Result<(), PostgresError> {
-        let formats = self.session_format_settings(database, owner).await?;
-        let options = self.endpoints.maintaining(owner, password, (database, Duration::ZERO))?.options([("check_function_bodies", "off")]).extra_float_digits(None);
-        let changing = self.endpoints.opened(options, async |connection| {
-            execute(connection, formats).await?;
-            for step in &changes.steps {
-                match step {
-                    Step::Alone(_) | Step::ConcurrentIndex { .. } =>
-                        for statement in step.statements() {
-                            change(connection, database, statement.clone()).await?;
-                        },
-                    Step::Transaction(statements) => {
-                        let mut transaction = connection.begin().await?;
-                        execute(&mut transaction, format!("SET LOCAL lock_timeout = {}", milliseconds(lock_timeout))).await?;
-                        for statement in statements {
-                            change(&mut transaction, database, statement.clone()).await?;
-                        }
-                        transaction.commit().await?;
-                    }
-                }
-            }
-            Ok(())
-        });
-        changing.await
     }
 }

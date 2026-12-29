@@ -1,21 +1,25 @@
 use core::pin::{Pin, pin};
 use core::time::Duration;
-use core::{future::ready, num::NonZero};
+use core::{future::ready, mem::DropGuard, num::NonZero, ops::ControlFlow};
+use std::{env, error::Report};
 
 use bollard::container::{AttachContainerResults, LogOutput};
 use bollard::errors::Error;
 use bollard::exec::{CreateExecResults, StartExecOptions, StartExecResults};
-use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerState, ExecConfig, ExecInspectResponse, HostConfig};
-use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions, LogsOptions, WaitContainerOptions};
+use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerState, ExecConfig, ExecInspectResponse, HostConfig, HostConfigLogConfig};
+use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions, LogsOptions, ResizeExecOptions, WaitContainerOptions};
 use futures::future::OptionFuture;
 use futures::{Stream, StreamExt, TryStreamExt};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::runtime::Handle;
 use tokio::time::timeout;
 use zirbana_terminal::capture::Capture;
+use zirbana_terminal::console::{Console, OutputStreams};
 use zirbana_terminal::process::{CommandOutput, ExitStatus, is_closed, line};
+use zirbana_terminal::raw_mode::Terminal;
 
-use crate::client::{Docker, within};
-use crate::containers::health::{pauses, unchecked};
+use crate::client::{Docker, pauses, within};
+use crate::containers::health::unchecked;
 use crate::projects::{Namespace, warn};
 use crate::{containers::is_active, errors::DockerError};
 
@@ -40,6 +44,11 @@ pub enum ExitCause {
     OutOfMemory,
     #[display("{_0}")]
     Engine(String),
+}
+
+impl Exit {
+    #[must_use]
+    pub fn signal(&self) -> Option<i32> { self.status.checked_sub(128).filter(|signal| (1..=64).contains(signal)).map(u32::cast_signed) }
 }
 
 impl ExitCause {
@@ -67,15 +76,23 @@ pub struct Attached {
 // --- [ATTACHMENT]
 
 impl Docker {
-    pub(super) async fn attach(&self, id: &str, streams: AttachContainerOptions) -> Result<AttachContainerResults, DockerError> {
+    pub(crate) async fn attach(&self, id: &str, streams: AttachContainerOptions) -> Result<AttachContainerResults, DockerError> {
         let options = AttachContainerOptions { stream: true, stdout: true, ..streams };
         self.api().attach_container(id, Some(options)).await.map_err(DockerError::operation("attach to container", id))
     }
 
     pub(crate) async fn start_attached(&self, options: CreateContainerOptions, body: ContainerCreateBody) -> Result<Attached, DockerError> {
-        let host = HostConfig { auto_remove: Some(true), ..body.host_config.unwrap_or_default() };
-        let body =
-            ContainerCreateBody { attach_stdin: Some(true), open_stdin: Some(true), stdin_once: Some(true), stop_timeout: Some(0), healthcheck: Some(unchecked()), host_config: Some(host), ..body };
+        let unlogged = HostConfigLogConfig { typ: Some("none".to_owned()), config: None };
+        let host = HostConfig { auto_remove: Some(true), log_config: Some(unlogged), ..body.host_config.unwrap_or_default() };
+        let body = ContainerCreateBody {
+            attach_stdin: Some(true),
+            open_stdin: Some(true),
+            stdin_once: body.stdin_once.or(Some(true)),
+            stop_timeout: Some(0),
+            healthcheck: Some(unchecked()),
+            host_config: Some(host),
+            ..body
+        };
         let (docker, cleanup) = (self.clone(), self.unfenced());
         let starting = async move {
             let image = body.image.as_deref().unwrap_or_default();
@@ -205,6 +222,82 @@ impl Docker {
             None => ended_by("KILL").await?.ok_or_else(|| DockerError::missing(format!("exit status of command {id}"))),
         }
     }
+}
+
+// --- [INTERACTION]
+
+impl Docker {
+    pub async fn interact(
+        &self,
+        namespace: &Namespace,
+        container: &str,
+        config: ExecConfig,
+        console: Console<impl AsyncRead, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>,
+    ) -> Result<ExitStatus, DockerError> {
+        let size = console.terminal().map(Terminal::size).transpose()?;
+        let is_terminal = size.is_some();
+        let term = size.and_then(|_| env::var("TERM").ok()).filter(|term| !term.is_empty()).map(|term| format!("TERM={term}"));
+        let config = ExecConfig {
+            tty: Some(is_terminal),
+            attach_stdin: Some(true),
+            console_size: size.map(|window| [window.ws_row, window.ws_col].map(usize::from).into()),
+            env: Some(term.into_iter().chain(config.env.into_iter().flatten()).collect()),
+            ..config
+        };
+        let (docker, owner, subject) = (self.clone(), namespace.clone(), container.to_owned());
+        let starting = async move {
+            let attached = docker.attach_exec(&subject, config).await?;
+            let (runtime, command) = (Handle::current(), attached.id.clone());
+            let unattended = DropGuard::new(docker.unfenced(), move |docker: Self| {
+                let ending = docker.clone();
+                docker.release_later(&runtime, async move {
+                    let ended = ending.end_exec(&owner, &command).await;
+                    ended.map_or_else(|error| tracing::warn!(error = %Report::new(error), command, "a command may go on in its container"), drop);
+                });
+            });
+            Ok::<_, DockerError>((attached, unattended))
+        };
+        let (Attached { id, input, output }, unattended) = self.finishing(Box::pin(starting)).await?;
+        let relaying = console.interact(
+            input,
+            async |streams| relay(output, streams, is_terminal).await,
+            async |window| {
+                let resized = self.api().resize_exec(&id, ResizeExecOptions { w: window.ws_col.into(), h: window.ws_row.into() }).await;
+                resized.unwrap_or_else(|error| tracing::debug!(error = %Report::new(error), "could not resize the terminal of a command"));
+                Ok(())
+            },
+            DockerError::from,
+        );
+        let status = match relaying.await? {
+            ControlFlow::Continue(()) => self.exit_status(&id).await?,
+            ControlFlow::Break(()) => self.end_exec(namespace, &id).await?,
+        };
+        drop(DropGuard::dismiss(unattended));
+        Ok(ExitStatus::Exited(status))
+    }
+}
+
+async fn relay(
+    output: impl Stream<Item = Result<LogOutput, Error>>,
+    streams: &mut OutputStreams<impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>,
+    is_terminal: bool,
+) -> Result<ControlFlow<()>, DockerError> {
+    let mut output = pin!(output);
+    while let Some(frame) = output.try_next().await? {
+        let written = match frame {
+            LogOutput::StdErr { message } => streams.stderr.write(&message).await,
+            LogOutput::StdOut { message } | LogOutput::Console { message } => streams.stdout.write(&message).await,
+            LogOutput::StdIn { .. } => Ok(()),
+        };
+        match written {
+            Err(error) if is_terminal => tracing::error!(error = %Report::new(error), "could not write to the terminal"),
+            written => written?,
+        }
+        if !is_terminal && streams.has_closed_stream() {
+            return Ok(ControlFlow::Break(()));
+        }
+    }
+    Ok(ControlFlow::Continue(()))
 }
 
 // --- [EXIT_AND_LOGS]

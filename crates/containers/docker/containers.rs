@@ -6,32 +6,40 @@ use bollard::models::{
     ContainerCreateBody, ContainerCreateResponse, ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummary, EndpointSettings, HostConfig, HostConfigLogConfig, Mount, MountType,
     MountVolumeOptions, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum, Volume,
 };
-use bollard::query_parameters::{CreateContainerOptions, ListContainersOptions, RemoveContainerOptions, RenameContainerOptions, WaitContainerOptions};
+use bollard::query_parameters::{CreateContainerOptions, KillContainerOptions, ListContainersOptions, RemoveContainerOptions, RenameContainerOptions, UploadToContainerOptions, WaitContainerOptions};
 use bollard::{container::StartContainerResult, errors::Error};
 use futures::future;
 use itertools::Itertools;
 use jiff::Timestamp;
 use secrecy::ExposeSecret;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana_registry::{PinnedImage, sha256};
 
-use self::comparison::{fields, fingerprint, inherited, variable};
-use self::files::{Upload, UploadChange};
+use self::comparison::{fingerprint, inherited, variable};
+use self::files::{Contents, Upload, UploadChange};
 use self::health::Probe;
 use self::ports::{PublishedPort, publish};
 use crate::client::Docker;
 use crate::errors::{Conflict, ConflictOwner, DockerError, allow_missing};
-use crate::projects::{Label, Project, warn};
+use crate::networks::SharedNetwork;
+use crate::projects::{Label, Project, filters, warn};
 use crate::{projects::plan::Resource, projects::replacement::Retention};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod comparison;
 pub mod connections;
+pub mod events;
 pub mod exec;
 pub mod files;
 pub mod health;
+pub mod output;
+pub mod pause;
 pub mod ports;
+#[cfg(feature = "ssh")]
+pub mod relay;
+mod revision;
 pub mod supervision;
 pub mod temporary;
 
@@ -41,26 +49,31 @@ const ANONYMOUS_VOLUME_LABEL: &str = "com.docker.volume.anonymous";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[serde(remote = "Self")]
 pub struct ContainerSpec {
     pub project: Project,
     pub name: String,
     pub identity: String,
+    #[serde(with = "PinnedImage")]
     pub image: PinnedImage,
     pub body: ContainerCreateBody,
     pub started: bool = true,
     pub probe: Probe = Probe { .. },
+    #[serde(with = "files")]
     pub uploads: Vec<Upload> = Vec::new(),
+    pub reload: Reload = Reload::Signal(Signal::Hup),
+    pub revision: Option<Revision> = None,
     pub drain: Duration = Duration::from_secs(10),
     pub retention: Retention = Retention::Remove,
-    pub fixed_ports: bool = false,
     pub allow_extra_networks: bool = false,
+    pub shared: BTreeSet<SharedNetwork> = BTreeSet::new(),
     pub existing_volumes: BTreeSet<String> = BTreeSet::new(),
     pub replaces: Option<String> = None,
     pub provenance: Provenance = Provenance { .. },
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Provenance {
     pub labels: BTreeMap<String, String> = BTreeMap::new(),
     pub variables: BTreeMap<String, String> = BTreeMap::new(),
@@ -68,7 +81,7 @@ pub struct Provenance {
 
 impl fmt::Debug for ContainerSpec {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { project, name, identity, image, body, started, probe, uploads, drain, retention, fixed_ports, allow_extra_networks, existing_volumes, replaces, provenance } = self;
+        let Self { project, name, identity, image, body, started, probe, uploads, reload, revision, drain, retention, allow_extra_networks, shared, existing_volumes, replaces, provenance } = self;
         let env = body.env.as_ref().map(|env| env.iter().map(|pair| format!("{}=[REDACTED]", variable(pair))).collect());
         let body = ContainerCreateBody { env, ..body.clone() };
         out.debug_struct("ContainerSpec")
@@ -80,10 +93,12 @@ impl fmt::Debug for ContainerSpec {
             .field("started", started)
             .field("probe", probe)
             .field("uploads", uploads)
+            .field("reload", reload)
+            .field("revision", revision)
             .field("drain", drain)
             .field("retention", retention)
-            .field("fixed_ports", fixed_ports)
             .field("allow_extra_networks", allow_extra_networks)
+            .field("shared", shared)
             .field("existing_volumes", existing_volumes)
             .field("replaces", replaces)
             .field("provenance", provenance)
@@ -120,22 +135,44 @@ impl ContainerSpec {
         Self { project: project.clone(), name: project.container_name(alias), identity: alias.to_owned(), image, body, probe, .. }
     }
 
+    #[must_use]
+    pub fn invocation(self, name: String, labels: impl IntoIterator<Item = (String, String)>) -> Self {
+        let host_config = self.body.host_config.map(|host| HostConfig { auto_remove: None, restart_policy: None, ..host });
+        let unnamed = |(network, endpoint)| (network, EndpointSettings { aliases: None, ..endpoint });
+        let networking_config = self.body.networking_config.map(|config| NetworkingConfig { endpoints_config: config.endpoints_config.map(|endpoints| endpoints.into_iter().map(unnamed).collect()) });
+        let labels = labels.into_iter().chain([(self.project.namespace.key(Label::Invocation), name.clone())]).collect();
+        let body = ContainerCreateBody { labels: Some(labels), host_config, networking_config, ..self.body };
+        Self { name: name.clone(), identity: name, body, ..self }
+    }
+
+    #[must_use]
+    pub fn sharing(self, networks: impl IntoIterator<Item = SharedNetwork>) -> Self {
+        networks.into_iter().fold(self, |mut spec, network| {
+            let aliases = (network.owner == spec.project.name).then(|| vec![spec.name.clone()]);
+            let endpoints = spec.body.networking_config.get_or_insert_default().endpoints_config.get_or_insert_default();
+            endpoints.insert(network.name(&spec.project.namespace), EndpointSettings { aliases, ..EndpointSettings::default() });
+            spec.shared.insert(network);
+            spec
+        })
+    }
+
     pub fn labels(&self) -> Result<HashMap<String, String>, DockerError> {
-        let digests = fields(&self.image.digest, &self.request())?.into_iter().map(|(field, value)| Ok((field, fingerprint(&value)?))).collect::<Result<BTreeMap<_, _>, DockerError>>()?;
         let namespace = &self.project.namespace;
-        let uploads = self
-            .uploads
-            .iter()
-            .map(|Upload { path, mode, uid, gid, bytes, on_change, .. }| (path, mode, uid, gid, (*on_change == UploadChange::Recreate).then(|| sha256(bytes.expose_secret()).digest().to_owned())))
-            .collect::<Vec<_>>();
-        let uploaded = (!uploads.is_empty()).then(|| fingerprint(&uploads).map(|hash| (Label::Uploads, hash))).transpose()?;
+        let file =
+            |upload: &Upload| (upload.path.clone(), upload.mode, upload.owner.clone(), (upload.on_change == UploadChange::Recreate).then(|| sha256(upload.bytes.expose_secret()).digest().to_owned()));
+        let files = self.uploads.iter().map(file).collect::<Vec<_>>();
+        let settings = self.fields()?.into_iter().map(|(field, value)| fingerprint(&value).map(|digest| (field, digest)));
+        let digests = settings.chain((!files.is_empty()).then(|| fingerprint(&files).map(|digest| ("Files".to_owned(), digest)))).collect::<Result<BTreeMap<_, _>, _>>()?;
         let derived = [
             (Label::Name, self.identity.clone()),
             (Label::ConfigHash, serde_json::to_string(&digests)?),
             (Label::Readiness, serde_json::to_string(&self.probe)?),
             (Label::Drain, self.drain.as_millis().to_string()),
         ];
-        let derived = namespace.keyed(derived.into_iter().chain(uploaded));
+        let revision = self.revision.as_ref().map(|revision| (Label::Revision, revision.digest.to_string()));
+        let has_contents = self.revision.is_some() || !self.uploads.is_empty();
+        let contents = has_contents.then(|| serde_json::to_string(&Contents::declared(self)).map(|contents| (Label::Contents, contents))).transpose()?;
+        let derived = namespace.keyed(derived.into_iter().chain(revision).chain(contents));
         let stated = self.provenance.labels.clone().into_iter().chain(self.body.labels.clone().into_iter().flatten());
         Ok(stated.chain(self.project.labels()).chain(derived).collect())
     }
@@ -169,6 +206,8 @@ impl Docker {
         Ok(self.api().list_containers(Some(ListContainersOptions { all: true, filters: Some(filters), ..ListContainersOptions::default() })).await?)
     }
 
+    pub async fn running_containers(&self) -> Result<Vec<ContainerSummary>, DockerError> { Ok(self.api().list_containers(None::<ListContainersOptions>).await?) }
+
     pub async fn container(&self, name: &str) -> Result<Option<ContainerInspectResponse>, DockerError> { allow_missing(self.api().inspect_container(name, None).await) }
 
     pub async fn create(&self, spec: &ContainerSpec) -> Result<String, DockerError> {
@@ -179,9 +218,7 @@ impl Docker {
     pub(crate) async fn container_body(&self, spec: &ContainerSpec) -> Result<(ContainerCreateBody, Vec<Mount>), DockerError> {
         let image = self.acquire(&spec.image, None).await?;
         let (id, config, mut request) = (image.id.to_string(), image.config.unwrap_or_default(), spec.request());
-        if spec.fixed_ports {
-            self.fix_ports(request.host_config.as_mut()).await?;
-        }
+        self.assign_ports(request.host_config.as_mut()).await?;
         let check = spec.probe.selected_check([&request.healthcheck, &config.healthcheck].into_iter().flatten(), config.shell.as_deref());
         self.acquire_probe(check.as_ref()).await?;
         let inherited = (spec.project.namespace.key(Label::Inherited), fingerprint(&inherited(config.env.as_deref(), request.env.as_deref()))?);
@@ -216,7 +253,7 @@ impl Docker {
         let options = CreateContainerOptions { name: Some(name.to_owned()), ..CreateContainerOptions::default() };
         let created = self.api().create_container(Some(options), body).await;
         let recovered = |held: &ContainerInspectResponse| {
-            let is_unstarted = held.state.as_ref().and_then(|state| state.status) == Some(ContainerStateStatusEnum::CREATED);
+            let is_unstarted = status(held) == Some(ContainerStateStatusEnum::CREATED);
             let is_requested = is_unstarted && labels(held).is_some_and(|held| stated.iter().all(|(key, value)| held.get(key) == Some(value)));
             held.id.clone().filter(|_| is_requested).map(|id| ContainerCreateResponse { id, warnings: Vec::new() })
         };
@@ -259,39 +296,62 @@ impl Docker {
         }
     }
 
+    pub async fn signal(&self, container: &str, signal: Signal) -> Result<(), DockerError> {
+        let options = KillContainerOptions { signal: format!("SIG{signal}") };
+        self.api().kill_container(container, Some(options)).await.map_err(DockerError::operation("signal", container))
+    }
+
     pub async fn restart(&self, container: &str) -> Result<(), DockerError> { self.api().restart_container(container, None).await.map_err(DockerError::operation("restart", container)) }
+}
+
+// --- [FILES]
+
+impl Docker {
+    pub async fn populate(&self, spec: &ContainerSpec, container: &str) -> Result<(), DockerError> {
+        if let Some(Revision { archive, .. }) = &spec.revision {
+            let options = UploadToContainerOptions { path: "/".to_owned(), copy_uidgid: Some("true".to_owned()), ..UploadToContainerOptions::default() };
+            self.extract(container, options, fs_err::tokio::File::open(archive).await?).await?;
+        }
+        self.upload(container, &spec.uploads).await
+    }
 }
 
 // --- [REMOVAL]
 
 impl Docker {
     pub async fn stop_and_remove(&self, container: &str) -> Result<(), DockerError> {
-        let Some(held) = self.container(container).await? else { return Ok(()) };
-        let (docker, id, volumes) = (self.clone(), id_of(&held)?.to_owned(), self.anonymous_volumes(&held).await?);
+        let Some(current) = self.container(container).await? else { return Ok(()) };
+        let (docker, id, (anonymous, _)) = (self.clone(), id_of(&current)?.to_owned(), self.volumes_of(&current).await?);
         let removing = async move {
             docker.stop(&id).await?;
-            docker.remove_with(&id, true).await?;
-            let removed = future::join_all(volumes.iter().map(async |volume| match docker.remove_observed_volume(volume).await {
-                Err(in_use) if in_use.status() == Some(409) => Ok(()),
-                removed => removed,
-            }));
-            removed.await.into_iter().collect::<Result<(), DockerError>>()
+            docker.remove_beside(&id, &anonymous).await
         };
         self.finishing(Box::pin(removing)).await
     }
 
-    pub(crate) async fn stop_and_retire(&self, container: &str, carried: &BTreeSet<String>) -> Result<(), DockerError> {
-        let Some(held) = self.container(container).await? else { return Ok(()) };
-        let volumes = mounted_volumes(&held).filter(|volume| !carried.contains(*volume)).collect::<Vec<_>>();
-        let id = id_of(&held)?;
-        self.stop(id).await?;
-        self.remove_with(id, false).await?;
-        let standing = future::join_all(volumes.iter().map(|volume| self.volume(volume))).await;
-        let left = iter::zip(&volumes, standing).filter(|(_, found)| !matches!(found, Ok(None))).map(|(volume, _)| volume).join(" ");
+    pub(crate) async fn retire(&self, container: &str) -> Result<(), DockerError> {
+        let Some(former) = self.container(container).await? else { return Ok(()) };
+        let (anonymous, named) = self.volumes_of(&former).await?;
+        self.remove_beside(id_of(&former)?, &anonymous).await?;
+        let names = named.into_iter().map(|volume| volume.name).collect::<Vec<_>>();
+        if names.is_empty() {
+            return Ok(());
+        }
+        let unused = iter::chain(filters("dangling", vec!["true".to_owned()]), filters("name", names.clone())).collect();
+        let left = self.volumes(unused).await?.into_iter().map(|volume| volume.name).filter(|name| names.contains(name)).join(" ");
         if !left.is_empty() {
-            tracing::warn!(container = name_of(&held), volumes = left, "the new version stores elsewhere, so these volumes keep what the previous one stored until `docker volume rm` removes them");
+            tracing::warn!(container = name_of(&former), volumes = left, "the new version stores elsewhere, so these volumes keep what the previous one stored until `docker volume rm` removes them");
         }
         Ok(())
+    }
+
+    async fn remove_beside(&self, id: &str, anonymous: &[Volume]) -> Result<(), DockerError> {
+        self.remove_with(id, true).await?;
+        let removing = anonymous.iter().map(async |volume| match self.remove_observed_volume(volume).await {
+            Err(in_use) if in_use.status() == Some(409) => Ok(()),
+            removed => removed,
+        });
+        future::join_all(removing).await.into_iter().collect()
     }
 
     pub async fn remove(&self, container: &str) -> Result<(), DockerError> {
@@ -309,19 +369,21 @@ impl Docker {
     async fn remove_with(&self, container: &str, volumes: bool) -> Result<(), DockerError> {
         let options = RemoveContainerOptions { force: true, v: volumes, ..RemoveContainerOptions::default() };
         match self.api().remove_container(container, Some(options)).await {
-            Err(Error::DockerResponseServerError { status_code: 409, message }) if message.ends_with(" is already in progress") => {
-                match self.wait_exit(container, Some(WaitContainerOptions { condition: "removed".to_owned() })).await {
-                    Err(gone) if gone.status() == Some(404) => Ok(()),
-                    ended => ended.map(drop),
-                }
-            }
+            Err(Error::DockerResponseServerError { status_code: 409, message }) if message.ends_with(" is already in progress") => self.wait_removed(container).await,
             removal => allow_missing(removal).map(drop),
         }
     }
 
-    async fn anonymous_volumes(&self, held: &ContainerInspectResponse) -> Result<Vec<Volume>, DockerError> {
-        let volumes = future::join_all(mounted_volumes(held).map(|name| self.volume(name))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
-        Ok(volumes.into_iter().flatten().filter(|volume| volume.labels.contains_key(ANONYMOUS_VOLUME_LABEL)).collect())
+    async fn wait_removed(&self, container: &str) -> Result<(), DockerError> {
+        match self.wait_exit(container, Some(WaitContainerOptions { condition: "removed".to_owned() })).await {
+            Err(gone) if gone.status() == Some(404) => Ok(()),
+            ended => ended.map(drop),
+        }
+    }
+
+    async fn volumes_of(&self, container: &ContainerInspectResponse) -> Result<(Vec<Volume>, Vec<Volume>), DockerError> {
+        let volumes = future::join_all(mounted_volumes(container).map(|name| self.volume(name))).await.into_iter().collect::<Result<Vec<_>, _>>()?;
+        Ok(volumes.into_iter().flatten().partition(|volume| volume.labels.contains_key(ANONYMOUS_VOLUME_LABEL)))
     }
 }
 
@@ -348,6 +410,8 @@ pub fn instant(subject: &str, stated: Option<&str>) -> Result<Option<Timestamp>,
     Ok(stated.map_err(|source| DockerError::malformed(subject, source))?.filter(|at| *at > Timestamp::UNIX_EPOCH))
 }
 
+pub(crate) fn status(held: &ContainerInspectResponse) -> Option<ContainerStateStatusEnum> { held.state.as_ref()?.status }
+
 #[must_use]
 pub fn is_running(held: &ContainerInspectResponse) -> bool { held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true) && state.paused != Some(true)) }
 
@@ -366,7 +430,7 @@ pub fn has_ended(held: &ContainerInspectResponse) -> bool {
         Some(RestartPolicyNameEnum::ON_FAILURE) => has_succeeded(held),
         Some(RestartPolicyNameEnum::ALWAYS | RestartPolicyNameEnum::UNLESS_STOPPED) => false,
     };
-    stays_ended && held.state.as_ref().and_then(|state| state.status) == Some(ContainerStateStatusEnum::EXITED)
+    stays_ended && status(held) == Some(ContainerStateStatusEnum::EXITED)
 }
 
 #[must_use]
@@ -375,3 +439,9 @@ pub fn is_completed(held: &ContainerInspectResponse) -> bool { has_ended(held) &
 fn has_succeeded(held: &ContainerInspectResponse) -> bool { held.state.as_ref().and_then(|state| state.exit_code) == Some(0) }
 
 pub(crate) fn auto_removes(host: Option<&HostConfig>) -> bool { host.is_some_and(|host| host.auto_remove == Some(true)) }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use zirbana_service_manager::supervision::{Reload, Signal};
+
+pub use self::revision::Revision;

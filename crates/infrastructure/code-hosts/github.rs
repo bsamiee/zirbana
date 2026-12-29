@@ -1,12 +1,13 @@
-use core::{error::Error, iter, num::NonZero, time::Duration};
-use std::path::Path;
+use core::{error::Error, future::ready, iter, num::NonZero, pin::pin, time::Duration};
+use std::{env, path::Path};
 
 use backon::{ExponentialBuilder, Retryable};
+use futures::{Stream, TryStreamExt, stream};
 use gix::ObjectId;
 use http::{Method, StatusCode, header::LINK};
 use jiff::Timestamp;
 use parse_net::{link::LinkValue, parse_link};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use serde_with::{As, DisplayFromStr};
@@ -15,7 +16,7 @@ use tokio::time::timeout;
 use url::Url;
 use zirbana_accounts::{
     Provider, ProviderError,
-    http::{Client, Response, stated},
+    http::{Client, Response, omit_nulls},
 };
 use zirbana_terminal::process::CommandError;
 
@@ -27,6 +28,12 @@ pub struct Commit {
     pub repository: NonZero<u64>,
     #[serde(rename = "commit", with = "As::<DisplayFromStr>")]
     pub id: ObjectId,
+}
+
+impl Commit {
+    pub(crate) fn new(repository: NonZero<u64>, sha: &str) -> Result<Self, GitHubError> {
+        sha.parse().map(|id| Self { repository, id }).map_err(|source| GitHubError::Commit { sha: sha.to_owned(), source })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -56,6 +63,13 @@ pub struct PullRequest {
     pub head: Revision,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Comment {
+    pub id: NonZero<u64>,
+    #[serde(rename = "html_url")]
+    pub url: Url,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeploymentState {
@@ -77,13 +91,20 @@ pub enum CommitState {
     Error,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PublicationAttempt {
     Initial,
     Recovery,
 }
 
 impl PublicationAttempt {
+    pub async fn begin<E>(self, save: impl AsyncFnOnce(Self) -> Result<(), E>) -> Result<Self, E> {
+        match self {
+            Self::Initial => save(Self::Recovery).await.map(|()| self),
+            Self::Recovery => Ok(self),
+        }
+    }
+
     const fn schedule(self) -> ExponentialBuilder {
         match self {
             Self::Initial => ExponentialBuilder::new().with_max_times(0),
@@ -116,6 +137,10 @@ pub enum GitHubError {
     WrongOrigin { source_id: NonZero<u64>, available: NonZero<u64> },
     #[error("Git could not check out {commit}")]
     Clone { commit: ObjectId, source: CommandError },
+    #[error("`{0}` of this Actions job is missing or malformed")]
+    Variable(&'static str),
+    #[error("the payload of this Actions event is unreadable")]
+    Event(#[source] serde_path_to_error::Error<serde_json::Error>),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -127,6 +152,17 @@ pub struct GitHub {
 }
 
 impl GitHub {
+    pub const COMMENT_LIMIT: usize = 65_536;
+
+    pub fn client(token: Option<&SecretString>) -> Result<Client, ProviderError> {
+        let address = env::var("GITHUB_API_URL").ok().filter(|address| !address.is_empty());
+        let client = Client::hosted(Provider::Github, address.as_deref().unwrap_or("https://api.github.com"))?;
+        match token {
+            Some(token) => client.authorized("Bearer", token.expose_secret()),
+            None => Ok(client),
+        }
+    }
+
     pub async fn open(client: Client, owner: &str, name: &str) -> Result<Self, GitHubError> { Self::lookup(client, ["repos", owner, name]).await }
 
     pub async fn by_id(client: Client, id: NonZero<u64>) -> Result<Self, GitHubError> {
@@ -148,7 +184,7 @@ impl GitHub {
 
     // --- [REVISIONS]
 
-    pub fn commit(&self, sha: &str) -> Result<Commit, GitHubError> { sha.parse().map(|id| Commit { repository: self.id(), id }).map_err(|source| GitHubError::Commit { sha: sha.to_owned(), source }) }
+    pub fn commit(&self, sha: &str) -> Result<Commit, GitHubError> { Commit::new(self.id(), sha) }
 
     pub async fn checkout(&self, source: Commit, credential: Option<&SecretString>, scratch: &Path) -> Result<TempDir, GitHubError> {
         crate::checkout::create(&self.repository.clone_url, self.own(source)?, credential, scratch).await
@@ -186,7 +222,7 @@ impl GitHub {
         }
         let commit = self.own(source)?.to_string();
         let merged = |pull: &Associated| pull.merged_at.is_some() && pull.base.branch == branch && pull.merge_commit_sha.as_deref() == Some(commit.as_str());
-        Ok(self.find(["commits", &commit, "pulls"], &[], merged, |pull| pull.number).await?.map(|pull| pull.number))
+        Ok(self.find(["commits", &commit, "pulls"], &[], merged).await?.map(|pull| pull.content.number))
     }
 
     pub async fn workflow_finished(&self, run: NonZero<u64>, attempt: NonZero<u64>) -> Result<bool, GitHubError> {
@@ -208,17 +244,17 @@ impl GitHub {
         Self { client: self.client.fenced(fence), ..self }
     }
 
-    pub async fn comment(&self, attempt: PublicationAttempt, pull: NonZero<u64>, body: &str) -> Result<NonZero<u64>, GitHubError> {
+    pub async fn comment(&self, attempt: PublicationAttempt, pull: NonZero<u64>, body: &str) -> Result<Comment, GitHubError> {
         #[derive(Deserialize)]
-        struct Comment {
-            id: NonZero<u64>,
+        struct Posted {
             body: String,
+            html_url: Url,
         }
         let number = pull.to_string();
         let path = ["issues", &number, "comments"];
         let recorded = async || {
-            let same = |comment: &Comment| comment.body.lines().eq(body.lines());
-            Ok(self.find(path, &[], same, |comment| comment.id).await?.map(|comment| comment.id))
+            let same = |posted: &Posted| posted.body.lines().eq(body.lines());
+            Ok(self.find(path, &[], same).await?.map(|Row { id, content }| Comment { id, url: content.html_url }))
         };
         self.publish(attempt, path, recorded, || json!({ "body": body })).await
     }
@@ -226,7 +262,6 @@ impl GitHub {
     pub async fn deployment(&self, attempt: PublicationAttempt, source: Commit, environment: &str, transient: bool, task: Option<&str>) -> Result<NonZero<u64>, GitHubError> {
         #[derive(Deserialize)]
         struct Deployment {
-            id: NonZero<u64>,
             sha: String,
             environment: String,
             task: String,
@@ -248,25 +283,24 @@ impl GitHub {
         };
         let task = match (task, attempt) {
             (Some(task), _) => task,
-            (None, PublicationAttempt::Initial) => return self.post(path, body()).await,
+            (None, PublicationAttempt::Initial) => return self.post::<Origin>(path, body()).await.map(|created| created.id),
             (None, PublicationAttempt::Recovery) => return Err(Provider::Github.refuse(environment, "recovering a deployment requires its original task").into()),
         };
         let query = [("sha", sha.as_str()), ("environment", environment), ("task", task)];
-        let same = |held: &Deployment| {
-            held.sha == sha
-                && held.environment == environment
-                && held.task == task
-                && held.transient_environment.is_none_or(|value| value == transient)
-                && held.production_environment.is_none_or(|value| value != transient)
+        let same = |deployment: &Deployment| {
+            deployment.sha == sha
+                && deployment.environment == environment
+                && deployment.task == task
+                && deployment.transient_environment.is_none_or(|value| value == transient)
+                && deployment.production_environment.is_none_or(|value| value != transient)
         };
-        let recorded = async || Ok(self.find(path, &query, same, |held| held.id).await?.map(|held| held.id));
-        self.publish(attempt, path, recorded, body).await
+        let recorded = async || Ok(self.find(path, &query, same).await?.map(|row| Origin { id: row.id }));
+        self.publish(attempt, path, recorded, body).await.map(|created| created.id)
     }
 
     pub async fn deployment_status(&self, attempt: PublicationAttempt, deployment: NonZero<u64>, state: DeploymentState, log: Option<&Url>, endpoint: Option<&Url>) -> Result<(), GitHubError> {
         #[derive(Deserialize)]
         struct Status {
-            id: NonZero<u64>,
             state: DeploymentState,
             log_url: Option<String>,
             environment_url: Option<String>,
@@ -274,11 +308,12 @@ impl GitHub {
         let id = deployment.to_string();
         let path = ["deployments", &id, "statuses"];
         let recorded = async || {
-            let latest = self.find(path, &[], |_: &Status| true, |held| held.id).await?;
-            let matches = |wanted: Option<&Url>, held: Option<&str>| wanted.map(Url::as_str) == held.filter(|url| !url.is_empty());
-            Ok(latest
-                .filter(|latest| latest.state == DeploymentState::Inactive || latest.state == state && matches(log, latest.log_url.as_deref()) && matches(endpoint, latest.environment_url.as_deref()))
-                .map(|latest| latest.id))
+            let latest = self.find(path, &[], |_: &Status| true).await?;
+            let is_linked = |url: Option<&Url>, reported: Option<&str>| url.map(Url::as_str) == reported.filter(|reported| !reported.is_empty());
+            let same = |status: &Status| {
+                status.state == DeploymentState::Inactive || status.state == state && is_linked(log, status.log_url.as_deref()) && is_linked(endpoint, status.environment_url.as_deref())
+            };
+            Ok(latest.filter(|latest| same(&latest.content)).map(|latest| Origin { id: latest.id }))
         };
         self.publish(attempt, path, recorded, || json!({ "state": state, "log_url": log, "environment_url": endpoint, "auto_inactive": false })).await.map(drop)
     }
@@ -286,7 +321,6 @@ impl GitHub {
     pub async fn commit_status(&self, attempt: PublicationAttempt, source: Commit, context: &str, state: CommitState, description: &str, log: &Url) -> Result<(), GitHubError> {
         #[derive(Deserialize)]
         struct Status {
-            id: NonZero<u64>,
             context: String,
             state: CommitState,
             description: Option<String>,
@@ -294,19 +328,20 @@ impl GitHub {
         }
         let sha = self.own(source)?.to_string();
         let recorded = async || {
-            let latest = self.find(["commits", &sha, "statuses"], &[], |status: &Status| status.context.eq_ignore_ascii_case(context), |held| held.id).await?;
-            Ok(latest.filter(|held| held.state == state && held.target_url.as_deref() == Some(log.as_str()) && held.description.as_deref() == Some(description)).map(|held| held.id))
+            let latest = self.find(["commits", &sha, "statuses"], &[], |status: &Status| status.context.eq_ignore_ascii_case(context)).await?;
+            let same = |status: &Status| status.state == state && status.target_url.as_deref() == Some(log.as_str()) && status.description.as_deref() == Some(description);
+            Ok(latest.filter(|latest| same(&latest.content)).map(|latest| Origin { id: latest.id }))
         };
         self.publish(attempt, ["statuses", &sha], recorded, || json!({ "state": state, "context": context, "description": description, "target_url": log })).await.map(drop)
     }
 
-    async fn publish<'path>(
+    async fn publish<'path, T: DeserializeOwned>(
         &self,
         attempt: PublicationAttempt,
         path: impl IntoIterator<Item = &'path str>,
-        recorded: impl AsyncFn() -> Result<Option<NonZero<u64>>, GitHubError>,
+        recorded: impl AsyncFn() -> Result<Option<T>, GitHubError>,
         body: impl FnOnce() -> serde_json::Value,
-    ) -> Result<NonZero<u64>, GitHubError> {
+    ) -> Result<T, GitHubError> {
         let visible = async |lookup_policy: PublicationAttempt| {
             let lookup = async || recorded().await.transpose().ok_or(());
             let attempts = lookup.retry(lookup_policy.schedule());
@@ -314,7 +349,7 @@ impl GitHub {
             result.ok().transpose()
         };
         match visible(attempt).await? {
-            Some(id) => Ok(id),
+            Some(publication) => Ok(publication),
             None => match self.post(path, body()).await {
                 Err(error @ GitHubError::GitHub(ProviderError::Unconfirmed(_))) => visible(PublicationAttempt::Recovery).await.ok().flatten().ok_or(error),
                 sent => sent,
@@ -322,68 +357,60 @@ impl GitHub {
         }
     }
 
-    async fn post<'path>(&self, path: impl IntoIterator<Item = &'path str>, body: serde_json::Value) -> Result<NonZero<u64>, GitHubError> {
-        let request = self.client.request(Method::POST, path)?.json(&stated(body));
-        match self.client.send(request).await.map_err(GitHubError::from).and_then(decode::<Origin>) {
-            Ok(receipt) => Ok(receipt.id),
-            Err(GitHubError::GitHub(source)) => Err(source.mutation().into()),
-            Err(error) => Err(error),
-        }
+    async fn post<'path, T: DeserializeOwned>(&self, path: impl IntoIterator<Item = &'path str>, body: serde_json::Value) -> Result<T, GitHubError> {
+        let request = self.client.request(Method::POST, path)?.json(&omit_nulls(body));
+        self.client.send(request).await.map_err(GitHubError::from).and_then(decode).map_err(|error| match error {
+            GitHubError::GitHub(source) => source.mutation().into(),
+            error => error,
+        })
     }
 
     // --- [PAGINATION]
 
-    async fn find<T: DeserializeOwned, const N: usize>(
-        &self,
-        path: [&str; N],
-        query: &[(&str, &str)],
-        matches: impl Fn(&T) -> bool,
-        identity: impl Fn(&T) -> NonZero<u64>,
-    ) -> Result<Option<T>, GitHubError> {
+    async fn find<T: DeserializeOwned, const N: usize>(&self, path: [&str; N], query: &[(&str, &str)], matches: impl Fn(&T) -> bool) -> Result<Option<Row<T>>, GitHubError> {
+        let mut rows = pin!(self.rows::<T, N>(path, query).try_filter(|row| ready(matches(&row.content))));
+        rows.try_next().await
+    }
+
+    fn rows<T: DeserializeOwned, const N: usize>(&self, path: [&str; N], query: &[(&str, &str)]) -> impl Stream<Item = Result<Row<T>, GitHubError>> {
         const LIMIT: usize = 100;
-        let invalid = ProviderError::sdk(Provider::Github, "read the collection");
-        let read = async |page: &Page| {
-            let request = self.client.request(Method::GET, path)?.query(query).query(&[("per_page", LIMIT), ("page", page.number)]);
-            let response = self.client.send(request).await?;
-            let next = page.next(&response);
-            let rows = decode::<Vec<T>>(response)?;
-            Ok::<_, GitHubError>((rows, next?))
-        };
-        let mut page = Page { number: 1, last: None };
-        let mut previous = None;
-        loop {
-            let (rows, next) = read(&page).await?;
-            let first = match rows.first().map(&identity) {
-                None if page.number == 1 && next.is_none() => return Ok(None),
-                None => return Err(invalid("an advertised page is empty").into()),
-                Some(id) if previous == Some(id) => return Err(invalid("a page repeats the preceding results").into()),
-                Some(id) => id,
-            };
-            let count = rows.len();
-            match (rows.into_iter().find(&matches), next) {
-                (Some(found), _) => return Ok(Some(found)),
-                (None, Some(following)) => (page, previous) = (following, Some(first)),
-                (None, None) if count == LIMIT && page.last.is_none() => {
-                    let number = page.number.checked_add(1).ok_or_else(|| invalid("page number overflow"))?;
-                    let (extra, more) = read(&Page { number, last: None }).await?;
-                    return match (extra.as_slice(), more) {
-                        ([], None) => Ok(None),
-                        _ => extra.into_iter().find(&matches).map(Some).ok_or_else(|| invalid("the collection continues without a link").into()),
-                    };
-                }
-                (None, None) => return Ok(None),
-            }
-        }
+        let first = Ok::<_, ProviderError>(Some(Page { number: 1, last: None, position: Position::First }));
+        let pages = stream::try_unfold((first, (self, path, query)), async |(page, (github, segments, filters))| {
+            let Some(page) = page? else { return Ok(None) };
+            let request = github.client.request(Method::GET, segments)?.query(filters).query(&[("per_page", LIMIT), ("page", page.number)]);
+            let response = github.client.send(request).await?;
+            let links = page.links(&response);
+            let rows = decode::<Vec<Row<T>>>(response)?;
+            let following = page.following(links?, rows.first().map(|row| row.id), rows.len() == LIMIT)?;
+            Ok::<_, GitHubError>(Some((stream::iter(rows.into_iter().map(Ok::<_, GitHubError>)), (following, (github, segments, filters)))))
+        });
+        pages.try_flatten()
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct Row<T> {
+    id: NonZero<u64>,
+    #[serde(flatten)]
+    content: T,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct Page {
     number: usize,
     last: Option<usize>,
+    position: Position,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Position {
+    First,
+    Linked { preceding: NonZero<u64> },
+    Unlinked { preceding: NonZero<u64> },
 }
 
 impl Page {
-    fn next(&self, response: &Response) -> Result<Option<Self>, ProviderError> {
+    fn links(&self, response: &Response) -> Result<(Option<usize>, Option<usize>), ProviderError> {
         let invalid = ProviderError::sdk(Provider::Github, "read the pagination links");
         let follow = |(next, last): (Option<usize>, Option<usize>), link: LinkValue<'_>| {
             let mut relations = link.params().iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"rel"));
@@ -406,15 +433,24 @@ impl Page {
             (!links.is_empty()).ok_or_else(|| invalid("empty pagination links"))?;
             links.iter().try_fold(pages, follow)
         })?;
-        let last = match (self.last, last) {
-            (Some(known), Some(end)) if end < known => return Err(invalid("the collection lost pages")),
-            (known, stated) => stated.or(known),
-        };
-        match next {
-            Some(number) if number.checked_sub(1) != Some(self.number) || last.is_some_and(|end| end < number) => Err(invalid("the next page repeats or skips results")),
-            Some(number) => Ok(Some(Self { number, last })),
-            None if last.is_some_and(|end| end != self.number) => Err(invalid("missing next page")),
-            None => Ok(None),
+        match (next, last.or(self.last)) {
+            (_, Some(end)) if self.last.is_some_and(|known| end < known) => Err(invalid("the collection lost pages")),
+            (Some(number), end) if number.checked_sub(1) != Some(self.number) || end.is_some_and(|end| end < number) => Err(invalid("the next page repeats or skips results")),
+            (None, Some(end)) if end != self.number => Err(invalid("missing next page")),
+            links => Ok(links),
+        }
+    }
+
+    fn following(&self, (next, last): (Option<usize>, Option<usize>), first: Option<NonZero<u64>>, is_full: bool) -> Result<Result<Option<Self>, ProviderError>, ProviderError> {
+        let invalid = ProviderError::sdk(Provider::Github, "read the collection");
+        match (self.position, first, next) {
+            (Position::First | Position::Unlinked { .. }, None, None) => Ok(Ok(None)),
+            (_, None, _) => Err(invalid("an advertised page is empty")),
+            (Position::Linked { preceding } | Position::Unlinked { preceding }, Some(id), _) if id == preceding => Err(invalid("a page repeats the preceding results")),
+            (Position::Unlinked { .. }, Some(_), _) => Ok(Err(invalid("the collection continues without a link"))),
+            (_, Some(preceding), Some(number)) => Ok(Ok(Some(Self { number, last, position: Position::Linked { preceding } }))),
+            (_, Some(preceding), None) if is_full && last.is_none() => Ok(Ok(Some(Self { number: self.number.saturating_add(1), last, position: Position::Unlinked { preceding } }))),
+            (_, Some(_), None) => Ok(Ok(None)),
         }
     }
 }

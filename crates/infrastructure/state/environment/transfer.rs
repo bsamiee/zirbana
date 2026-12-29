@@ -1,9 +1,17 @@
+use std::collections::BTreeSet;
+
+use futures::{StreamExt, TryStreamExt, stream};
+use object_store::path::Path;
 use uuid::Uuid;
 
 use super::{Environment, Head, TransferStatus};
 use crate::claim::{Claim, Holder, Scope};
 use crate::records::{Address, Snapshot, Value};
-use crate::{encryption::Vault, errors::StateFailure};
+use crate::{encryption::Vault, errors::StateFailure, store::write_confirmed};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const MAX_CONCURRENT_COPIES: usize = 8;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -77,6 +85,7 @@ impl Environment {
             }
         }
         claim.require_current().await?;
+        self.copy_attachments(to).await?;
         nested(snapshot).await?;
         loop {
             claim.require_current().await?;
@@ -89,6 +98,18 @@ impl Environment {
         }
         Ok(())
     }
+
+    async fn copy_attachments(&self, to: &Self) -> Result<(), StateFailure> {
+        let (stored, arrived) = tokio::join!(self.attached(), to.attached());
+        let copies = stream::iter(&stored? - &arrived?).map(async |name| {
+            let [from, target] = [self, to].map(|place| place.root.parts().chain(name.parts()).collect::<Path>());
+            let source = self.store.read(&from).await?.ok_or_else(|| StateFailure::altered(format_args!("`{from}` of {}", self.store)))?;
+            write_confirmed(&*to.store, &target, None, &source.bytes).await?.map(drop).ok_or_else(|| StateFailure::conflict(&target, "already holds other contents"))
+        });
+        copies.buffer_unordered(MAX_CONCURRENT_COPIES).try_collect().await
+    }
+
+    async fn attached(&self) -> Result<BTreeSet<Path>, StateFailure> { Ok(self.list_attachments().await?.iter().filter_map(|key| key.prefix_match(&self.root).map(Iterator::collect)).collect()) }
 
     async fn finish_transfer(&self, to: &Self) -> Result<(), StateFailure> {
         loop {
@@ -103,7 +124,8 @@ impl Environment {
                     to.write_head(Some(&at), &mut arrived).await?;
                 }
                 TransferStatus::Active => {
-                    let listed = self.list_state_records().await?;
+                    let (records, attachments) = tokio::join!(self.list_state_records(), self.list_attachments());
+                    let listed = [records?, attachments?].concat();
                     if self.write_head(Some(&version), &mut head).await?.is_some() {
                         break self.remove_records(listed).await;
                     }

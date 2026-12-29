@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor, PgPool, SqlSafeStr, SqlStr, types::Json};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor, PgPool, Row, SqlSafeStr, SqlStr, Transaction, types::Json};
 use tokio::time::sleep;
 use uuid::Uuid;
 use zirbana_postgres::schema::installation::{self, IdentityColumn, SchemaChange, SchemaObjects};
@@ -25,6 +25,7 @@ const DECLARATION: &str = concat!(
     include_str!("schema/outbox.sql"),
     include_str!("schema/retention.sql"),
     include_str!("schema/statistics.sql"),
+    include_str!("schema/copies.sql"),
 );
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -103,6 +104,12 @@ impl StoredQueue {
 
     #[must_use]
     pub fn is_publishing(&self) -> bool { self.destination().is_some() && (!self.is_retired || self.holds(Contents::Undelivered)) }
+
+    #[must_use]
+    pub fn needs_worker(&self) -> bool { self.holds(Contents::Work) || !self.is_retired && self.destination().is_none() }
+
+    #[must_use]
+    pub fn is_drained(&self) -> bool { self.is_retired && !self.holds(Contents::Records) && !self.holds(Contents::Expiring) }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,6 +118,22 @@ pub enum Installed {
     Foreign,
     Behind,
     Current(BTreeMap<String, StoredQueue>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, derive_more::Display)]
+#[display(rename_all = "lowercase")]
+pub enum History {
+    Keep,
+    Discard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Discarded {
+    pub jobs: u64,
+    pub dead_letters: u64,
+    pub messages: u64,
+    pub records: u64,
 }
 
 impl Default for Schema {
@@ -160,7 +183,50 @@ impl Schema {
         observed.and_then(|queues| rollback.map(|()| queues))
     }
 
-    fn failed(&self) -> impl Fn(PostgresError) -> JobsError { |source| JobsError::Schema { schema: self.to_string(), source: Arc::new(source) } }
+    fn failed(&self) -> impl Fn(PostgresError) -> JobsError {
+        |source| match source.code() {
+            Some("55P03") => JobsError::SchemaInUse { schema: self.to_string(), source: Arc::new(source) },
+            _ => JobsError::Schema { schema: self.to_string(), source: Arc::new(source) },
+        }
+    }
+
+    pub async fn declare(&self, connection: &mut PgConnection, owner: Option<&str>, queues: &[QueueDefinition]) -> Result<BTreeMap<String, StoredQueue>, JobsError> {
+        Box::pin(self.reconcile(&mut *connection, owner)).await?;
+        let Json(stored) = sqlx::query_scalar(self.sql("SELECT jobs.declare_queues($1)")).bind(Json(queues)).fetch_one(connection).await?;
+        Ok(stored)
+    }
+
+    #[must_use]
+    pub fn fork_statement(&self, history: History) -> String {
+        let statement = self.qualify(
+            "do $fork$ begin
+                if to_regclass('jobs.installation') is null then
+                    set local fork.discarded = '{}';
+                elsif to_regprocedure('jobs.fork(jobs.history)') is null then
+                    raise exception 'job schema % comes from a release that cannot fork a copy. Upgrade the copy first', split_part('jobs.installation', '.', 1) using errcode = '0A000';
+                else
+                    perform set_config('fork.discarded', jobs.fork('$history')::text, true);
+                end if;
+            end $fork$;
+            select current_setting('fork.discarded')::json",
+        );
+        statement.replace("$history", &history.to_string())
+    }
+
+    pub async fn fork(&self, transaction: &mut Transaction<'_, sqlx::Postgres>, history: History) -> Result<BTreeMap<String, Discarded>, JobsError> {
+        let answer = sqlx::raw_sql(AssertSqlSafe(self.fork_statement(history))).fetch_one(&mut **transaction).await?;
+        let Json(discarded) = answer.try_get(0)?;
+        Ok(discarded)
+    }
+
+    pub async fn hold_deliveries(&self, transaction: &mut Transaction<'_, sqlx::Postgres>) -> Result<(), JobsError> {
+        let hold = "do $hold$ begin
+            if to_regclass('jobs.inbox_position') is not null then
+                lock table jobs.inbox_position in share mode;
+            end if;
+        end $hold$";
+        Ok(sqlx::raw_sql(self.sql(hold)).execute(&mut **transaction).await.map(drop)?)
+    }
 
     pub async fn define(&self, executor: impl PgExecutor<'_>, queue: &QueueDefinition) -> Result<(), JobsError> {
         Ok(sqlx::query(self.sql("SELECT jobs.define_queue($1)")).bind(Json(queue)).execute(executor).await.map(drop)?)

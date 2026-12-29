@@ -76,14 +76,15 @@ impl Rustfs {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn rotate_service_account(storage: &ObjectStorage, user: &str, key: AccessKey<'_>, retire: Option<&str>) -> Result<(), ProviderError> {
+#[cfg(feature = "docker")]
+pub(crate) async fn rotate_service_account(storage: &ObjectStorage, user: &str, key: AccessKey<'_>, retire: Option<&str>) -> Result<(), ProviderError> {
     let server = Rustfs(storage.clone());
-    let held = server.accounts(user).await?;
-    if let Some(change) = UserIdentity::issue(Some(&held), key) {
+    let identity = server.accounts(user).await?;
+    if let Some(change) = identity.issue(key) {
         server.change(user, &change).await?;
     }
-    if let Some(change) = held.retire(key, retire) {
-        storage.configured(|request| request.credentials_provider(key.credentials())).bucket_names().await?;
+    storage.confirm_key(key, "list the buckets with the administrator's key", |s3| s3.list_buckets().send()).await?;
+    if let Some(change) = identity.retire(key, retire) {
         server.change(user, &change).await?;
     }
     Ok(())
@@ -108,7 +109,7 @@ impl Users for Rustfs {
             join3(self.read::<User>("read the user", "user-info", &[("accessKey", name)]), self.read::<Policy>("read the user's policy", "info-canned-policy", &[("name", name)]), self.accounts(name))
                 .await;
         let (user, policy, keys) = (user?, policy?, keys?);
-        Ok(user.map(|User { policy_name }| UserIdentity { policy: policy.filter(|_| policy_name.as_deref() == Some(name)).map(|held| held.policy), ..keys }))
+        Ok(user.map(|User { policy_name }| UserIdentity { policy: policy.filter(|_| policy_name.as_deref() == Some(name)).map(|document| document.policy), ..keys }))
     }
 
     async fn change(&self, name: &str, change: &UserChange<'_>) -> Result<(), ProviderError> {

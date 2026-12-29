@@ -15,11 +15,6 @@ bench   = false
 name = "backup"
 path = "main.rs"
 
-[[test]]
-name = "host"
-path = "host.rs"
-test = false
-
 [dependencies]
 fs-err.workspace = true
 jiff = { workspace = true, features = ["std"] }

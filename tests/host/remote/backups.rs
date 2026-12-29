@@ -2,6 +2,7 @@ use core::assert_matches;
 use core::error::Error;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Cursor;
 use std::sync::Arc;
 
 use aws_sdk_s3::primitives::ByteStream;
@@ -15,24 +16,27 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::AssertSqlSafe;
 use sysexits::ExitCode;
+use tempfile::NamedTempFile;
 use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::decoding::read;
 use zirbana_accounts::aws_sdk::AccessKey;
-use zirbana_backup::{ArchiveFormat, Repository, S3, Subject};
-use zirbana_deployment::continuity::service_restore::{Difference, ObjectDifference, Restoration, Retained, Target};
-use zirbana_deployment::continuity::{DataRestoration, Database};
-use zirbana_deployment::requests::Progress;
-use zirbana_docker_tests::{Store, store};
+use zirbana_backup::{Extent, Repository, Subject};
+use zirbana_deployment::continuity::data::{Data, Database};
+use zirbana_deployment::continuity::loading::{Change, ObjectDifference};
+use zirbana_deployment::continuity::recovery::{Entry, Restoration, former::Retained};
+use zirbana_deployment::host::progress::Progress;
+use zirbana_docker_tests::Service;
 use zirbana_faults::{Fault, Line, wire};
-use zirbana_object_storage::{AddressingStyle, BucketError, ObjectStorage};
+use zirbana_object_storage::{BucketError, Endpoint, ObjectStorage};
 use zirbana_placement::catalog::{Generated, REGION};
 use zirbana_postgres::backup::VerifiedRestore;
-use zirbana_postgres::docker::ArchiveReader;
+use zirbana_postgres::docker::{ArchiveReader, Container};
+use zirbana_postgres::{Hosting, Server};
 
 use crate::support::machine::{Machine, WITHIN, app, handover, object_server};
-use crate::support::services::secret;
-use crate::support::shared::archive_store;
+use crate::support::services::{credential, postgres, recorded_port, secret};
+use crate::support::stores::{archive_store, call, login};
 use crate::support::{BUSYBOX, succeeded};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -63,8 +67,7 @@ struct Applied {
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn repository(machine: &Machine, storage: ObjectStorage) -> Repository {
-    let format = ArchiveFormat { content_type: "application/octet-stream", metadata_name: "snapshot" };
-    Repository::new(Arc::new(S3 { storage, bucket: "archives".to_owned() }), format!("{}/production/backups/", machine.backend), format)
+    Repository::new(zirbana_backup::Store::s3(storage, "archives".to_owned()), format!("{}/production/backups/", machine.backend))
 }
 
 fn volume(machine: &Machine, resource: &str, backup: &Value) -> std::io::Result<()> {
@@ -146,7 +149,7 @@ async fn a_saved_removal_cannot_follow_a_renamed_volume() -> Result<(), Box<dyn 
 }
 
 #[tokio::test]
-async fn a_removal_retry_finishes_the_proof_without_deleting_a_replacement() -> Result<(), Box<dyn Error>> {
+async fn a_removal_retry_after_a_lost_reply_spares_a_replacement() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("remove-proof").await?;
     let (storage, endpoint, [writer, deletion]) = archive_store("archives", false).await?;
     let store = json!({ "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": REGION } });
@@ -155,40 +158,34 @@ async fn a_removal_retry_finishes_the_proof_without_deleting_a_replacement() -> 
     machine.converge().await?;
     let created = succeeded(machine.engine(&["backup", "create", "--json", "production", "--resource", resource]).envs(writer).output().await?)?;
     let Kept { subject, id } = read::<Archived>(created.as_bytes())?.archives.into_iter().exactly_one()?;
-    let held = repository(&machine, storage.clone());
-    let archive = held.find(&subject, id).await?.ok_or("missing archive")?;
-    held.rehearsed(&archive).await?;
-    let plan = async |file: &str| {
-        let mut remove = machine.engine(&["backup", "remove", "production", "--resource", resource, "--archive", &id.to_string(), "--out", file]);
-        succeeded(remove.envs(deletion).output().await?)
-    };
-    plan("delete.json").await?;
-    let line = Arc::new(Line::new(Fault::KilledBefore, 0));
-    let (relayed, _relay) = wire::http_over_tcp(endpoint.trim_start_matches("http://").parse()?, &line, |method, uri| *method == Method::DELETE && uri.path().contains("/.rehearsed/")).await?;
+    let archives = repository(&machine, storage.clone());
+    let archive = archives.find(&subject, id, None).await?.ok_or("missing archive")?;
+    let mut plan = machine.engine(&["backup", "remove", "production", "--resource", resource, "--archive", &id.to_string(), "--out", "delete.json"]);
+    succeeded(plan.envs(deletion).output().await?)?;
+    let line = Arc::new(Line::new(Fault::KilledAfter, 0));
+    let (relayed, _relay) = wire::http_over_tcp(endpoint.trim_start_matches("http://").parse()?, &line, |method, _| *method == Method::DELETE).await?;
     let [(_, access), (_, secret)] = deletion;
     let key = AccessKey { id: access, secret, session_token: None };
-    let interrupted = repository(&machine, ObjectStorage::compatible(&format!("http://{relayed}"), REGION, key, AddressingStyle::Path));
-    let version = archive.version.as_deref();
-    assert_matches!(timeout(WITHIN, line.until_killed(interrupted.remove(&subject, id, version))).await?, None);
-    plan("markers.json").await?;
-    let apply = async |file: &str| machine.engine(&["apply", "--plan", file]).envs(deletion).output().await;
-    succeeded(apply("delete.json").await?)?;
-    assert!(!held.unfinished_removal(&subject, id, version).await?);
+    let interrupted = repository(&machine, ObjectStorage::compatible(&Endpoint::compatible(&format!("http://{relayed}"), REGION), key));
+    assert_matches!(timeout(WITHIN, line.until_killed(interrupted.remove(&subject, id, archive.version.as_deref()))).await?, None);
+    let apply = async || machine.engine(&["apply", "--plan", "delete.json", "--json"]).envs(deletion).output().await;
+    let retried = succeeded(apply().await?)?.parse::<Value>()?;
+    assert_eq!(retried.get("wasAbsent"), Some(&json!(true)), "{retried}");
     let replacement = Uuid::new_v4();
-    let path = held.key(&subject, id);
+    let path = archives.key(&subject, id);
     storage.s3().put_object().bucket("archives").key(&path).body(ByteStream::from(replacement.as_bytes().to_vec())).send().await?;
-    let refused = apply("markers.json").await?;
+    let refused = apply().await?;
     let found = storage.s3().get_object().bucket("archives").key(path).send().await?.body.collect().await?.into_bytes();
     assert_eq!((ExitCode::try_from(refused.status), Uuid::from_slice(&found)?), (Ok(ExitCode::DataErr), replacement), "{refused:?}");
     Ok(())
 }
 
 #[tokio::test]
-async fn pruning_leaves_a_rehearsal_reserved_until_it_publishes_its_proof() -> Result<(), Box<dyn Error>> {
+async fn pruning_waits_for_a_rehearsal_and_releases_abandoned_reservations() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("rehearsal").await?;
     let (storage, endpoint, [writer, deletion]) = archive_store("archives", false).await?;
     let line = Arc::new(Line::new(Fault::Held, 0));
-    let (relayed, _relay) = wire::http_over_tcp(endpoint.trim_start_matches("http://").parse()?, &line, |method, uri| *method == Method::PUT && uri.path().contains("/.rehearsed/")).await?;
+    let (relayed, _relay) = wire::http_over_tcp(endpoint.trim_start_matches("http://").parse()?, &line, |method, uri| *method == Method::PUT && uri.path().contains("/.journal/rehearsed/")).await?;
     let store = json!({ "s3Compatible": { "bucket": "archives", "endpoint": format!("http://{relayed}"), "region": REGION } });
     let resource = "volume:files";
     volume(&machine, resource, &json!({ "store": store }))?;
@@ -199,18 +196,16 @@ async fn pruning_leaves_a_rehearsal_reserved_until_it_publishes_its_proof() -> R
     let mut test = machine.engine(&["backup", "test", "production", "--resource", resource, "--machine", "machine:web"]);
     let mut testing = core::pin::pin!(test.envs(writer).output());
     assert_matches!(timeout(WITHIN, line.until_killed(&mut testing)).await?, None);
-    let repository = repository(&machine, storage);
-    let request = repository.pending(&kept.subject).await?.into_iter().exactly_one()?;
     let prune = async || machine.engine(&["backup", "prune", "production", "--apply"]).envs(deletion).output().await;
     let refused = timeout(WITHIN, prune()).await??;
-    let pending = repository.pending(&kept.subject).await?;
     line.release();
     succeeded(timeout(WITHIN, testing).await??)?;
-    assert_eq!((ExitCode::try_from(refused.status), pending, repository.pending(&kept.subject).await?), (Ok(ExitCode::TempFail), BTreeSet::from([request]), BTreeSet::new()), "{refused:?}");
-    let abandoned = Uuid::new_v4();
-    repository.reserve_subject(&kept.subject, abandoned).await?;
+    assert_eq!(ExitCode::try_from(refused.status), Ok(ExitCode::TempFail), "{refused:?}");
+    let repository = repository(&machine, storage);
+    let archive = repository.find(&kept.subject, kept.id, None).await?.ok_or("missing archive")?;
+    repository.reserve(&archive, Uuid::new_v4(), Extent::Subject).await?;
     succeeded(prune().await?)?;
-    assert_eq!(repository.pending(&kept.subject).await?, BTreeSet::new());
+    assert_eq!(repository.reservations(&kept.subject).await?, BTreeSet::new());
     Ok(())
 }
 
@@ -218,8 +213,9 @@ async fn pruning_leaves_a_rehearsal_reserved_until_it_publishes_its_proof() -> R
 async fn a_rejected_restore_cannot_reuse_a_copy_from_before_writers_resumed() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("volume-retry").await?;
     let (storage, endpoint, [writer, _]) = archive_store("archives", false).await?;
-    let line = Arc::new(Line::new(Fault::Held, 1));
-    let (relayed, _relay) = wire::http_over_tcp(endpoint.trim_start_matches("http://").parse()?, &line, |method, uri| *method == Method::PUT && uri.path().contains("/.reserved/")).await?;
+    let line = Arc::new(Line::new(Fault::Held, 0));
+    let (relayed, _relay) =
+        wire::http_over_tcp(endpoint.trim_start_matches("http://").parse()?, &line, |method, uri| *method == Method::PUT && uri.path().contains("/.journal/archive-reserved/")).await?;
     let store = json!({ "s3Compatible": { "bucket": "archives", "endpoint": format!("http://{relayed}"), "region": REGION } });
     let files = "volume:files";
     volume(&machine, files, &json!({ "store": store }))?;
@@ -241,8 +237,8 @@ async fn a_rejected_restore_cannot_reuse_a_copy_from_before_writers_resumed() ->
     let mut applying = core::pin::pin!(apply());
     assert_matches!(timeout(WITHIN, line.until_killed(&mut applying)).await?, None);
     let repository = repository(&machine, storage);
-    let reservation = repository.pending(&kept.subject).await?.into_iter().exactly_one()?;
-    repository.discard_reservation(&kept.subject, reservation).await?;
+    let reservation = repository.reservations(&kept.subject).await?.into_iter().exactly_one()?;
+    repository.release(&kept.subject, reservation).await?;
     line.release();
     let rejected = timeout(WITHIN, applying).await??;
     assert_eq!((ExitCode::try_from(rejected.status), mark("cat /data/mark").await?), (Ok(ExitCode::TempFail), former), "{rejected:?}");
@@ -259,8 +255,8 @@ async fn a_rejected_restore_cannot_reuse_a_copy_from_before_writers_resumed() ->
 #[tokio::test]
 async fn a_stale_bucket_restore_leaves_its_writer_running_through_metadata_drift() -> Result<(), Box<dyn Error>> {
     let machine = Machine::start("bucket-restore").await?;
-    let endpoint = store(Store::Seaweedfs, KEY.id, KEY.secret)?;
-    ObjectStorage::compatible(&endpoint, REGION, KEY, AddressingStyle::Path).s3().create_bucket().bucket("archives").send().await?;
+    let endpoint = Service::seaweedfs(KEY.id, KEY.secret)?.url();
+    ObjectStorage::compatible(&Endpoint::compatible(&endpoint, REGION), KEY).s3().create_bucket().bucket("archives").send().await?;
     let destination = json!({ "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": REGION } });
     let consumers = ["web", "worker"];
     let files = json!({ "files": { "bucket": { "name": "media" } } });
@@ -272,7 +268,7 @@ async fn a_stale_bucket_restore_leaves_its_writer_running_through_metadata_drift
     let held = object_server(&state)?;
     let key = AccessKey { id: secret(held, Generated::AccessKeyId)?.expose_secret(), secret: secret(held, Generated::SecretAccessKey)?.expose_secret(), session_token: None };
     let port = held.ports.values().exactly_one().map_err(|_| "expected one object server port")?;
-    let storage = ObjectStorage::compatible(&format!("http://127.0.0.1:{port}"), REGION, key, AddressingStyle::Path);
+    let storage = ObjectStorage::compatible(&Endpoint::compatible(&format!("http://127.0.0.1:{port}"), REGION), key);
     let bucket = held.shares.keys().exactly_one().map_err(|_| "expected one bucket")?;
     let update = async |author: &str| storage.s3().put_object().bucket(bucket).key("page").metadata("author", author).body(ByteStream::from_static(b"page")).send().await;
     let credentials = [("S3_ACCESS_KEY_ID", KEY.id), ("S3_SECRET_ACCESS_KEY", KEY.secret)];
@@ -290,11 +286,11 @@ async fn a_stale_bucket_restore_leaves_its_writer_running_through_metadata_drift
     let until = (Timestamp::now() + Duration::from_hours(1)).to_string();
     let restore = async |path: &std::path::Path| -> Result<_, Box<dyn Error>> {
         let output = backup("restore").args(["--keep-until", &until, "--out"]).arg(path).output().await?;
-        Ok(read::<DataRestoration>(succeeded(output)?.as_bytes())?)
+        Ok(read::<Restoration>(succeeded(output)?.as_bytes())?.entries.into_iter().exactly_one()?)
     };
     let apply = async |path: &std::path::Path| machine.elsewhere(&["apply", "--json", "--progress", "json", "--plan"]).arg(path).envs(credentials).output().await;
     let preview = restore(&plan).await?;
-    let bucket_plan = preview.bucket().ok_or("the preview has no bucket conditions")?;
+    let Entry { data: Data::Bucket { owner, .. }, change: Change::Bucket { restore: reviewed_changes }, .. } = &preview else { return Err("the preview has no bucket conditions".into()) };
     let tag = Tag::builder().key("editor").value("intervening").build()?;
     let tags = Tagging::builder().tag_set(tag.clone()).build()?;
     storage.s3().put_object_tagging().bucket(bucket).key("page").tagging(tags).send().await?;
@@ -304,7 +300,7 @@ async fn a_stale_bucket_restore_leaves_its_writer_running_through_metadata_drift
     let (refused, events) = machine.changes(async { Ok(apply(&plan).await?) }).await?;
     let first = str::from_utf8(&refused.stderr)?.lines().next().ok_or("the submission omitted its bucket conditions")?;
     let Progress::BucketRestore { address, conditions } = read::<Progress>(first.as_bytes())? else { return Err(first.into()) };
-    assert_eq!((&address, &conditions), (preview.owner(), bucket_plan.conditions()));
+    assert_eq!((&address, &conditions), (owner, reviewed_changes.conditions()));
     let observed = storage.s3().head_object().bucket(bucket).key("page").send().await?;
     let observed_tags = storage.s3().get_object_tagging().bucket(bucket).key("page").send().await?;
     assert_eq!(observed.metadata().and_then(|metadata| metadata.get("author")), Some(&author));
@@ -314,7 +310,8 @@ async fn a_stale_bucket_restore_leaves_its_writer_running_through_metadata_drift
     let fresh = machine.path("fresh.json");
     let current = restore(&fresh).await?;
     assert_eq!(preview.archive, current.archive);
-    assert_matches!(bucket_plan.covers(current.bucket().ok_or("missing bucket review")?), Err(BucketError::Changed(_)));
+    let Change::Bucket { restore: remaining } = &current.change else { return Err("missing bucket review".into()) };
+    assert_matches!(reviewed_changes.covers(remaining), Err(BucketError::Changed(_)));
     let (_, transitions) = machine.changes(async { succeeded(apply(&fresh).await?) }).await?;
     let restored = storage.s3().head_object().bucket(bucket).key("page").send().await?;
     let archived_author = restored.metadata().and_then(|metadata| metadata.get("author")).map(String::as_str);
@@ -324,8 +321,8 @@ async fn a_stale_bucket_restore_leaves_its_writer_running_through_metadata_drift
 
 #[tokio::test]
 async fn a_backup_whose_reply_was_lost_can_restore_the_rows_it_captured() -> Result<(), Box<dyn Error>> {
-    let (machine, line, endpoint) = (Machine::start("archived").await?, Arc::new(Line::new(Fault::KilledAfter, 0)), store(Store::Seaweedfs, KEY.id, KEY.secret)?);
-    ObjectStorage::compatible(&endpoint, "us-east-1", KEY, AddressingStyle::Path).s3().create_bucket().bucket("archives").send().await?;
+    let (machine, line, endpoint) = (Machine::start("archived").await?, Arc::new(Line::new(Fault::KilledAfter, 0)), Service::seaweedfs(KEY.id, KEY.secret)?.url());
+    ObjectStorage::compatible(&Endpoint::compatible(&endpoint, "us-east-1"), KEY).s3().create_bucket().bucket("archives").send().await?;
     let (relayed, _relay) = wire::http_over_tcp(endpoint.trim_start_matches("http://").parse()?, &line, |method, _| *method == Method::PUT).await?;
     let define = |at: &str| {
         let kept = json!({ "s3Compatible": { "bucket": "archives", "endpoint": at, "region": "us-east-1" } });
@@ -378,11 +375,11 @@ async fn a_backup_whose_reply_was_lost_can_restore_the_rows_it_captured() -> Res
     let (answer, changed) = machine.changes(async { succeeded(review.output().await?) }).await?;
     assert!(changed.is_empty(), "review interrupted the deployment: {changed:?}");
     let reviewed = read::<Restoration>(answer.as_bytes())?;
-    let [selection] = reviewed.restores.as_slice() else { return Err("one reviewed database was expected".into()) };
-    assert_eq!((reviewed.keep_until, &selection.database, selection.archive.id), (until, &database, older));
-    let Target::Postgres { oid, .. } = selection.target else { return Err("a PostgreSQL target was expected".into()) };
-    assert_eq!(i64::from(oid), original);
-    let Difference::Postgres { source_system, reader, bytes, required_bytes, objects } = &selection.difference else { return Err("review omits the PostgreSQL changes".into()) };
+    let [selection] = reviewed.entries.as_slice() else { return Err("one reviewed database was expected".into()) };
+    let data = Data::Database(database.clone());
+    assert_eq!((reviewed.keep_until, &selection.data, selection.archive.id), (until, &data, older));
+    let Change::Postgres { oid, source_system, reader, bytes, required_bytes, objects, .. } = &selection.change else { return Err("review omits the PostgreSQL changes".into()) };
+    assert_eq!(i64::from(*oid), original);
     assert_eq!((*source_system, *reader), (system.cast_unsigned(), ArchiveReader::PgRestoreDirectoryZstdStatistics { major: major.try_into()? }));
     assert_eq!(*required_bytes, *bytes + u64::try_from(wal)?);
     assert!(objects.contains(&ObjectDifference { object: "rows of public.kept".into(), archive: json!(1), current: json!(2) }), "{objects:?}");
@@ -396,7 +393,7 @@ async fn a_backup_whose_reply_was_lost_can_restore_the_rows_it_captured() -> Res
     let (applied, events) = machine.changes(apply()).await?;
     assert_eq!(handover(&events, writer, writer), ["die", "start"], "the same writer stops for the database exchange and then restarts: {events:?}");
     let [former] = &applied.retained;
-    assert_eq!((&applied.review, &former.database), (&reviewed, &database), "the other checkout applied the complete review");
+    assert_eq!((&applied.review, &former.data), (&reviewed, &data), "the other checkout applied the complete review");
     assert_eq!(applied.verified.get(&database.to_string()).map(|copy| copy.rows), Some(1));
     let (restored, _) = identity(&database.name).await?;
     assert_ne!(restored, original, "the recovered database has taken the serving name");
@@ -420,5 +417,64 @@ async fn a_backup_whose_reply_was_lost_can_restore_the_rows_it_captured() -> Res
     let saved = rows("inspection").await;
     sqlx::query("DROP DATABASE inspection WITH (FORCE)").execute(&mut admin).await?;
     assert_eq!(saved?, ["changed", "current"], "the former database still holds the writes after capture");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_sanitized_archive_holds_what_each_resource_lets_out_and_resources_without_copies_have_none() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("sanitized").await?;
+    let (archives, endpoint, [writer, _]) = archive_store("archives", false).await?;
+    let resources = json!({
+        "db": { "postgres": { "copies": { "sanitize": "sanitize" } } },
+        "carts": { "kv": { "copies": { "omit": ["session:*"] } } },
+        "media": { "bucket": { "copies": { "omit": ["exports/*"] } } },
+        "ledger": { "postgres": {} },
+    });
+    let web = app("web", &resources, &json!({ "serve": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } } }));
+    let sanitize = machine.author.path().join("sanitize");
+    fs_err::create_dir(&sanitize)?;
+    fs_err::write(sanitize.join("people.sql"), "UPDATE person SET email = 'person@example.com';")?;
+    machine.define(&json!([web]), &json!({ "backup": { "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": REGION } } } }))?;
+    machine.converge().await?;
+
+    sqlx::raw_sql("CREATE TABLE person AS SELECT 'ali@example.com' AS email").execute(&mut machine.postgres("web_db").await?).await?;
+    let state = machine.state().await?;
+    let keys = state.services.instances.values().find(|held| held.ports.contains_key(&zirbana_valkey::PORT)).ok_or("no key-value store is recorded")?;
+    let session = login(recorded_port(keys, zirbana_valkey::PORT)?, "web_carts", credential(keys, "web_carts", Generated::Password)?).await?;
+    call::<()>(&session, &["MSET", "web_carts:cart:1", "kept", "web_carts:session:1", "omitted"]).await?;
+    let held = object_server(&state)?;
+    let key = AccessKey { id: secret(held, Generated::AccessKeyId)?.expose_secret(), secret: secret(held, Generated::SecretAccessKey)?.expose_secret(), session_token: None };
+    let port = held.ports.values().exactly_one().map_err(|_| "expected one object server port")?;
+    let storage = ObjectStorage::compatible(&Endpoint::compatible(&format!("http://127.0.0.1:{port}"), REGION), key);
+    let bucket = held.shares.keys().exactly_one().map_err(|_| "expected one bucket")?;
+    for object in ["photo", "exports/all"] {
+        storage.s3().put_object().bucket(bucket).key(object).body(ByteStream::from_static(b"object")).send().await?;
+    }
+
+    let backup = async |arguments: &[&str]| succeeded(machine.engine(&[&["backup"], arguments, &["--json", "production"]].concat()).envs(writer).output().await?);
+    backup(&["create"]).await?;
+    let made = read::<Archived>(backup(&["create", "--sanitized"]).await?.as_bytes())?.archives;
+    let listed = read::<Archived>(backup(&["list", "--sanitized"]).await?.as_bytes())?.archives;
+    let owners = |archives: &[Kept]| archives.iter().map(|kept| (kept.subject.service.clone(), kept.id)).collect::<BTreeMap<_, _>>();
+    let expected = ["app:web/bucket:media", "app:web/database:db", "app:web/kv:carts"].map(str::to_owned);
+    assert_eq!((owners(&made).into_keys().collect::<Vec<_>>(), owners(&made)), (expected.into(), owners(&listed)), "resources that state `copies`");
+
+    let sanitized = Repository::new(zirbana_backup::Store::s3(archives, "archives".to_owned()), format!("{}/production/sanitized/", machine.backend));
+    let contents = async |kind: &str| -> Result<Vec<u8>, Box<dyn Error>> {
+        let Kept { id, subject } = listed.iter().find(|kept| kept.subject.name == kind).ok_or_else(|| format!("no sanitized archive of the {kind}"))?;
+        let archive = sanitized.find(subject, *id, None).await?.ok_or("a listed archive is gone")?;
+        Ok(fs_err::read(sanitized.download(&archive, NamedTempFile::new()?).await?.path())?)
+    };
+    let holds = |contents: &[u8], word: &str| contents.windows(word.len()).any(|window| window == word.as_bytes());
+    let (entries, objects) = (contents("kv").await?, contents("bucket").await?);
+    let found = [holds(&entries, "cart:1"), holds(&entries, "session:1"), holds(&objects, "photo"), holds(&objects, "exports/all")];
+    assert_eq!(found, [true, false, true, false], "a cart, a session, a photo and an export");
+
+    let (name, database) = state.services.instances.iter().find(|(_, held)| held.shares.contains_key("web_db")).ok_or("no PostgreSQL server holds the database")?;
+    let container = Some(Container { docker: &machine.docker, project: &machine.project, name: name.as_ref() });
+    let server = Server { hosting: Hosting::SelfHosted { pooler: None, former_administrator: None, container }, ..postgres(database)? };
+    Box::pin(server.recover(Cursor::new(contents("database").await?), "inspection")).await?;
+    let people = sqlx::query_scalar::<_, String>("SELECT email FROM person").fetch_all(&mut machine.postgres("inspection").await?).await?;
+    assert_eq!(people, ["person@example.com"], "the rows after the SQL of the team");
     Ok(())
 }

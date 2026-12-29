@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::pin::pin;
+use core::time::Duration;
 use std::sync::Arc;
 
 use axum::{Router, routing::get};
@@ -9,19 +10,21 @@ use object_store::path::Path;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 use sysexits::ExitCode;
-use tokio::{sync::watch, time::timeout};
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 use zirbana::daemon::{COLLECTOR, MONITOR};
 use zirbana_deployment::accounts::credentials::ROOT_KEY;
 use zirbana_deployment::controller::Status;
-use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
+use zirbana_deployment::host::paths::{EngineHome, Location};
 use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_faults::wire::served;
+use zirbana_postgres_tests::{PASSWORD, SharedServer};
 use zirbana_state::{Environment, Postgres, Scope, StateKey};
-use zirbana_telemetry::storage::{Page, StoredSeries};
+use zirbana_telemetry::signals::text;
+use zirbana_telemetry::storage::{Page, StoredBatch, StoredSeries};
 
 use crate::support::machine::{Machine, WITHIN};
-use crate::support::shared::{PASSWORD, postgres};
 use crate::support::succeeded;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -37,9 +40,9 @@ async fn remote<'argument>(machine: &Machine, command: impl IntoIterator<Item = 
     Ok(String::from_utf8(machine.docker.output(&machine.container, config).await?)?)
 }
 
-async fn query(machine: &Machine, arguments: &[&str]) -> Result<String, Box<dyn Error>> {
-    let engine = EngineHome::System.path(Location::Engine { version: "current" });
-    let history = EngineHome::System.path(Location::Directory(Directory::Store)).join(machine.project.to_string()).join("observations.sqlite3");
+pub(super) async fn query(machine: &Machine, arguments: &[&str]) -> Result<String, Box<dyn Error>> {
+    let engine = EngineHome::System.path(Location::CurrentEngine);
+    let history = EngineHome::System.path(Location::Store).join(machine.project.to_string()).join("observations.sqlite3");
     let command = [engine.to_str().ok_or("engine path is not UTF-8")?, "telemetry", "query", "--history", history.to_str().ok_or("history path is not UTF-8")?, "--json"];
     remote(machine, command.into_iter().chain(arguments.iter().copied())).await
 }
@@ -55,7 +58,7 @@ async fn evidence(machine: &Machine, monitor: &str) -> String {
 
 #[tokio::test]
 async fn the_running_monitor_requires_a_leader_only_while_a_controller_is_enrolled() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("heartbeat").await?;
+    let machine = Machine::with_engine("heartbeat").await?;
     let (pings, traffic) = watch::channel(Traffic::default());
     let probes = pings.clone();
     let endpoint = get(async move || probes.send_modify(|seen| seen.probes += 1)).post(async move || pings.send_modify(|seen| seen.pings += 1));
@@ -102,7 +105,7 @@ async fn the_running_monitor_requires_a_leader_only_while_a_controller_is_enroll
         command
     };
     let run = async |arguments: &[&str]| succeeded(timeout(WITHIN, command(arguments).output()).await.map_err(|error| format!("{arguments:?}: {error}"))??).map(drop);
-    let state = postgres().await?;
+    let state = SharedServer::of_this_run()?;
     let (before, after, since, until) = state
         .with_database("heartbeat", async |database| {
             let store = json!({ "postgresStore": { "url": format!("postgresql://postgres@127.0.0.1:{}/{database}", state.port) } });
@@ -161,5 +164,25 @@ async fn the_running_monitor_requires_a_leader_only_while_a_controller_is_enroll
     let workers: Page<StoredSeries> = zirbana::decoding::read(readings.as_bytes())?;
     let healthy = workers.records.iter().map(|worker| worker.samples.last().and_then(|sample| sample.value)).collect::<Vec<_>>();
     assert_eq!(healthy, [Some(1.0); 2], "monitor and objective health during enrollment: {workers:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_daemon_that_prints_json_keeps_its_level_trace_and_exception_in_the_history() -> Result<(), Box<dyn Error>> {
+    let (machine, trace) = (Machine::with_engine("daemon-logs").await?, Uuid::new_v4());
+    let line = json!({ "level": "warn", "msg": "retrying the charge", "trace_id": trace.simple().to_string(), "err": { "type": "TimeoutError" } });
+    let command = ["sh", "-c", &format!("echo '{line}'; echo waiting for work; exec sleep infinity")];
+    machine.define(&json!([]), &json!({ "collection": {}, "daemons": [{ "id": "daemon:billing", "command": command }] }))?;
+    machine.converge().await?;
+    let recorded = async |words: &str| loop {
+        let answer = query(&machine, &["batches", "--signal", "logs", "--service", "billing", "--contains", words]).await.unwrap_or_default();
+        let stored = zirbana::decoding::read::<Page<StoredBatch>>(answer.as_bytes()).map_or_default(|page| page.records);
+        if let Some((_, log)) = stored.iter().flat_map(|stored| stored.batch.log_records()).next() {
+            break (log.severity_number, log.trace_id.clone(), text(&log.attributes, "exception.type").map(str::to_owned));
+        }
+        sleep(Duration::from_millis(250)).await;
+    };
+    let printed = timeout(WITHIN, async { [recorded("retrying the charge").await, recorded("waiting for work").await] }).await?;
+    assert_eq!(printed, [(13, trace.as_bytes().to_vec(), Some("TimeoutError".to_owned())), (9, Vec::new(), None)], "a line without a level takes the priority of the journal");
     Ok(())
 }

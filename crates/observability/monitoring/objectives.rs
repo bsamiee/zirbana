@@ -7,8 +7,8 @@ use rust_decimal::Decimal;
 use serde::Serialize;
 
 use crate::InvalidSetting;
-use crate::alerts::{Alert, parse_rule};
-use crate::probes::{CheckResult, ProbeIdentity};
+use crate::alerts::{Alert, AlertState, Coverage, Evaluation, Rule};
+use crate::probes::{CheckResult, FailureKind, ProbeIdentity};
 use crate::timing::{Interval, format_duration, parse_duration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -23,14 +23,13 @@ pub struct ServiceLevelObjective {
     pub(crate) window: Duration,
     interval: Interval,
     #[serde(skip)]
-    alerts: Vec<BurnRateRule>,
+    rules: Vec<Rule<BurnRate>>,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
-#[display("{name}={budget}:{}:{}", format_duration(*short), format_duration(*long))]
-pub struct BurnRateRule {
-    pub name: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, derive_more::Display)]
+#[display("{budget}:{}:{}", format_duration(*short), format_duration(*long))]
+pub struct BurnRate {
     #[serde(serialize_with = "rust_decimal::serde::float::serialize")]
     #[cfg_attr(feature = "schema", schemars(with = "f64"))]
     pub budget: Decimal,
@@ -38,29 +37,28 @@ pub struct BurnRateRule {
     pub long: Duration,
 }
 
-impl FromStr for BurnRateRule {
+impl FromStr for BurnRate {
     type Err = InvalidSetting;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        parse_rule(text, "name=budget:short-window:long-window, such as page=0.02:5m:1h", |name, fields| {
-            let &[budget, short, long] = fields.as_array()?;
-            Some(Self { name: name.to_owned(), budget: budget.parse().ok()?, short: parse_duration(short)?, long: parse_duration(long)? })
-        })
+        let read = |[budget, short, long]: [&str; 3]| Some(Self { budget: budget.parse().ok()?, short: parse_duration(short)?, long: parse_duration(long)? });
+        let fields = text.split(':').collect_array().and_then(read);
+        fields.ok_or_else(|| InvalidSetting::new("alert", format!("`{text}` is no condition such as `0.02:5m:1h`: a share of the error budget, then a short and a long window")))
     }
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ObjectiveReport<'stated> {
-    pub probe: ProbeIdentity<'stated>,
-    pub objective: &'stated ServiceLevelObjective,
+pub struct ObjectiveReport<'objective> {
+    pub probe: ProbeIdentity<'objective>,
+    pub objective: &'objective ServiceLevelObjective,
     #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub through: Timestamp,
     pub measured: Availability,
     #[serde(serialize_with = "rust_decimal::serde::float_option::serialize")]
     #[cfg_attr(feature = "schema", schemars(with = "Option<f64>"))]
     pub availability: Option<Decimal>,
-    pub met: Option<bool>,
+    pub state: AlertState,
     #[serde(serialize_with = "rust_decimal::serde::float::serialize")]
     #[cfg_attr(feature = "schema", schemars(with = "f64"))]
     pub budget_consumed: Decimal,
@@ -71,7 +69,7 @@ pub struct ObjectiveReport<'stated> {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BurnRateState {
-    pub rule: BurnRateRule,
+    pub rule: Rule<BurnRate>,
     #[serde(serialize_with = "rust_decimal::serde::float::serialize")]
     #[cfg_attr(feature = "schema", schemars(with = "f64"))]
     pub limit: Decimal,
@@ -80,7 +78,7 @@ pub struct BurnRateState {
     pub burn_rate: Decimal,
     pub long: Availability,
     pub short: Availability,
-    pub firing: Option<bool>,
+    pub state: AlertState,
 }
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -99,17 +97,18 @@ pub struct Outage {
     #[cfg_attr(feature = "schema", schemars(with = "Option<String>"))]
     pub recovered: Option<Timestamp>,
     pub measured: Availability,
-    pub causes: BTreeSet<String>,
+    #[cfg_attr(feature = "schema", schemars(with = "BTreeSet<String>"))]
+    pub causes: BTreeSet<FailureKind>,
 }
 
 // --- [EVALUATION]
 
 impl ServiceLevelObjective {
-    pub fn new(name: String, target: Decimal, window: Duration, interval: Duration, alerts: impl IntoIterator<Item = BurnRateRule>) -> Result<Self, InvalidSetting> {
-        let objective = Self { name, target, window, interval: Interval::new(interval)?, alerts: alerts.into_iter().collect() };
+    pub fn new(name: String, target: Decimal, window: Duration, interval: Duration, rules: impl IntoIterator<Item = Rule<BurnRate>>) -> Result<Self, InvalidSetting> {
+        let objective = Self { name, target, window, interval: interval.try_into()?, rules: rules.into_iter().collect() };
         (Decimal::ZERO < target && target < Decimal::ONE).ok_or_else(|| InvalidSetting::new("target", format!("is {target}, outside zero to one")))?;
         (1..u32::MAX).contains(&objective.interval.count(window)).ok_or_else(|| InvalidSetting::new("window", format!("holds no check or more than {}", u32::MAX - 1)))?;
-        objective.alerts.iter().try_for_each(|BurnRateRule { name: rule, budget, short, long }| {
+        objective.rules.iter().try_for_each(|Rule { name: rule, condition: BurnRate { budget, short, long }, .. }| {
             [interval, *short, *long, window].is_sorted().ok_or_else(|| {
                 let [short, long, interval, window] = [*short, *long, interval, window].map(format_duration);
                 InvalidSetting::new("alert", format!("{rule} has windows {short} and {long} out of order between {interval} and {window}"))
@@ -117,7 +116,7 @@ impl ServiceLevelObjective {
             (Decimal::ZERO < *budget && *budget <= Decimal::ONE && objective.allowed_failures(*budget) < objective.interval.count(*long).into())
                 .ok_or_else(|| InvalidSetting::new("alert", format!("{rule} spends {budget} of the budget, more than {} can spend", format_duration(*long))))
         })?;
-        objective.alerts.iter().map(|rule| &rule.name).all_unique().ok_or_else(|| InvalidSetting::new("alert", "names more than one rule alike"))?;
+        objective.rules.iter().map(|rule| &rule.name).all_unique().ok_or_else(|| InvalidSetting::new("alert", "names more than one rule alike"))?;
         Ok(objective)
     }
 
@@ -127,7 +126,7 @@ impl ServiceLevelObjective {
         end.saturating_sub(self.window).unwrap_or(Timestamp::MIN)..end
     }
 
-    pub fn evaluate<'stated>(&'stated self, probe: ProbeIdentity<'stated>, results: impl IntoIterator<Item = CheckResult>, through: Timestamp) -> ObjectiveReport<'stated> {
+    pub fn evaluate<'objective>(&'objective self, probe: ProbeIdentity<'objective>, results: impl IntoIterator<Item = CheckResult>, through: Timestamp) -> ObjectiveReport<'objective> {
         let range = self.range(through);
         let mut checks = results.into_iter().map(|check| (self.interval.start(check.started), check)).filter(|(slot, _)| range.contains(slot)).collect::<Vec<_>>();
         checks.sort_by_key(|(slot, check)| (*slot, check.failure.is_none(), check.started));
@@ -151,21 +150,23 @@ impl ServiceLevelObjective {
                     began: first.started,
                     recovered: recovery.map(|(_, check)| check.started),
                     measured: measure(until, until.duration_since(*slot).unsigned_abs()),
-                    causes: run.iter().filter_map(|(_, check)| check.failure.clone()).collect(),
+                    causes: run.iter().filter_map(|(_, check)| check.failure).collect(),
                 })
             })
             .collect();
         let error_budget = Decimal::ONE - self.target;
         let burn_rate = |measured: Availability| Decimal::from(measured.failed) / (Decimal::from(measured.expected()) * error_budget);
-        let alerts = self.alerts.iter().map(|rule| {
-            let [long, short] = [rule.long, rule.short].map(|window| measure(range.end, window));
-            let (allowed, expected) = (self.allowed_failures(rule.budget), Decimal::from(long.expected()));
-            let firing = match (long.within(allowed), short.within(allowed * Decimal::from(short.expected()) / expected)) {
-                (Some(false), Some(false)) => Some(true),
-                (Some(true), _) | (_, Some(true)) => Some(false),
-                _ => None,
-            };
-            BurnRateState { rule: rule.clone(), limit: allowed / (expected * error_budget), burn_rate: burn_rate(long).min(burn_rate(short)), long, short, firing }
+        let alerts = self.rules.iter().map(|rule| {
+            let [long, short] = [rule.condition.long, rule.condition.short].map(|window| measure(range.end, window));
+            let (allowed, expected) = (self.allowed_failures(rule.condition.budget), Decimal::from(long.expected()));
+            BurnRateState {
+                rule: rule.clone(),
+                limit: allowed / (expected * error_budget),
+                burn_rate: burn_rate(long).min(burn_rate(short)),
+                long,
+                short,
+                state: long.exceeds(allowed).min(short.exceeds(allowed * Decimal::from(short.expected()) / expected)),
+            }
         });
         let measured = measure(range.end, self.window);
         ObjectiveReport {
@@ -174,7 +175,7 @@ impl ServiceLevelObjective {
             through,
             measured,
             availability: Decimal::from(measured.available).checked_div(Decimal::from(measured.available + measured.failed)),
-            met: measured.within(self.allowed_failures(Decimal::ONE)),
+            state: measured.exceeds(self.allowed_failures(Decimal::ONE)),
             budget_consumed: burn_rate(measured),
             outages,
             alerts: alerts.collect(),
@@ -188,10 +189,7 @@ impl Availability {
     #[must_use]
     pub const fn expected(self) -> u32 { self.available + self.failed + self.unobserved }
 
-    fn within(self, errors: Decimal) -> Option<bool> {
-        let [proven, possible] = [self.failed + self.unobserved, self.failed].map(|failed| Decimal::from(failed) <= errors);
-        (proven == possible).then_some(proven)
-    }
+    fn exceeds(self, allowed: Decimal) -> AlertState { AlertState::decided(Decimal::from(self.failed) > allowed, Decimal::from(self.failed + self.unobserved) > allowed) }
 }
 
 // --- [REPORTS]
@@ -200,23 +198,22 @@ impl ObjectiveReport<'_> {
     #[must_use]
     pub fn definition(&self) -> String { format!("{} · {}", self.probe, self.objective.name) }
 
-    pub fn rules(&self) -> impl Iterator<Item = &str> { self.alerts.iter().map(|state| state.rule.name.as_str()) }
-
-    pub fn alerts(&self) -> impl Iterator<Item = Alert<&Self>> {
-        self.alerts.iter().map(move |state| Alert { rule: state.rule.name.clone(), subject: self.probe.into(), firing: state.firing, evidence: self })
+    #[must_use]
+    pub fn evaluation(&self) -> Evaluation<&Self> {
+        let alert = |BurnRateState { rule, state, .. }: &BurnRateState| Alert { rule: rule.name.clone(), subject: self.probe.into(), state: *state, severity: rule.severity, evidence: self };
+        Evaluation { rules: self.alerts.iter().map(|state| state.rule.name.clone()).collect(), alerts: self.alerts.iter().map(alert).collect(), coverage: Coverage::default() }
     }
 }
 
 impl fmt::Display for ObjectiveReport<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let verdict = |state, met, missed| match state {
-            Some(true) => met,
-            Some(false) => missed,
-            None => "undetermined",
+        let result = match self.state {
+            AlertState::Clear => "met",
+            AlertState::Undetermined => "undetermined",
+            AlertState::Firing => "missed",
         };
-        let met = verdict(self.met, "met", "missed");
         let ServiceLevelObjective { name, target, window, .. } = self.objective;
-        writeln!(out, "{} through {} · objective {name} of {}% {met} over {}", self.probe, self.through, (Decimal::ONE_HUNDRED * target).normalize(), format_duration(*window))?;
+        writeln!(out, "{} through {} · objective {name} of {}% {result} over {}", self.probe, self.through, (Decimal::ONE_HUNDRED * target).normalize(), format_duration(*window))?;
         writeln!(out, "{} available, {} failed, {} unobserved", self.measured.available, self.measured.failed, self.measured.unobserved)?;
         self.availability.iter().try_for_each(|availability| writeln!(out, "Availability {:.3}%", Decimal::ONE_HUNDRED * availability))?;
         self.outages.iter().try_for_each(|outage| {
@@ -225,8 +222,8 @@ impl fmt::Display for ObjectiveReport<'_> {
             outage.causes.iter().try_for_each(|cause| write!(out, " · {cause}"))?;
             writeln!(out)
         })?;
-        self.alerts.iter().try_for_each(|BurnRateState { rule, burn_rate, firing, .. }| {
-            writeln!(out, "Alert {} over {} and {} · {} · burn {burn_rate:.2}×", rule.name, format_duration(rule.short), format_duration(rule.long), verdict(*firing, "firing", "clear"))
+        self.alerts.iter().try_for_each(|BurnRateState { rule, burn_rate, state, .. }| {
+            writeln!(out, "Alert {} over {} and {} · {state} · burn {burn_rate:.2}×", rule.name, format_duration(rule.condition.short), format_duration(rule.condition.long))
         })
     }
 }

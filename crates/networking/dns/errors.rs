@@ -19,8 +19,8 @@ pub enum DnsError {
     Stale(String),
     #[error("the name servers of {zone} do not answer as published yet{}", fmt::from_fn(|lines| unproven.iter().try_for_each(|seen| write!(lines, "\n{seen}"))))]
     Unconfirmed { zone: String, after: Option<Duration>, unproven: Vec<Propagation> },
-    #[error("the provider made a part of the plan, and another change failed: {source}{}", fmt::from_fn(|lines| standing.iter().try_for_each(|key| write!(lines, "\n{key} is as planned"))))]
-    Partial { standing: Vec<RecordKey>, operations: Vec<Operation>, source: Box<Self> },
+    #[error("the provider made a part of the plan, and another change failed: {source}{}", fmt::from_fn(|lines| completed.iter().try_for_each(|key| write!(lines, "\n{key} is as planned"))))]
+    Partial { completed: Vec<RecordKey>, operations: Vec<Operation>, source: Box<Self> },
 }
 
 impl DnsError {

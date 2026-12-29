@@ -1,5 +1,5 @@
 use core::{fmt, num::NonZero};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bytesize::ByteSize;
 use itertools::{Either, Itertools};
@@ -23,6 +23,8 @@ pub enum PlanError {
     Unbound { owner: Address },
     #[error("{subject} {reason}")]
     Unconnected { subject: Box<Subject>, reason: String },
+    #[error("`{producer}` has yet to issue its {}", values.iter().format(" and "))]
+    Unissued { producer: Address, values: BTreeSet<IssuedValue> },
     #[error("{}", .0.iter().format("\n"))]
     Conflicts(NEVec<PlacementConflict>),
     #[error("{} ended the search before every workload had a machine ({} nodes)", limit(*reason), stats.nodes_solved)]
@@ -39,12 +41,31 @@ impl PlanError {
     pub(crate) fn unconnected(subject: Subject, reason: impl Into<String>) -> Self { Self::Unconnected { subject: Box::new(subject), reason: reason.into() } }
 
     #[must_use]
+    pub fn unissued(producer: Address, value: IssuedValue) -> Self { Self::Unissued { producer, values: BTreeSet::from([value]) } }
+
+    pub(crate) fn both<Left, Right>(left: Result<Left, Self>, right: Result<Right, Self>) -> Result<(Left, Right), Self> {
+        match (left, right) {
+            (Ok(left), Ok(right)) => Ok((left, right)),
+            (Err(Self::Unissued { producer, values }), Err(Self::Unissued { producer: other, values: more })) if producer == other => Err(Self::Unissued { producer, values: &values | &more }),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
+    #[must_use]
     pub fn unrecorded(instance: &Name) -> Self { Self::unconnected(service(instance), "is not recorded as deployed") }
 
     #[must_use]
     pub fn unpublished(instance: &Name, ports: &[NonZero<u16>]) -> Self {
         Self::unconnected(service(instance), format!("publishes no port{}", ports.iter().format_with(",", |port, out| out(&format_args!(" {port}")))))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[display(rename_all = "lowercase")]
+pub enum IssuedValue {
+    Address,
+    Endpoint,
+    Login,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]

@@ -4,6 +4,8 @@
 
 You install and run `cloudflared` yourself. The package needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml). What a Zirbana deployment does with tunnels is in [routes](../../../docs/design/routes.md#05-tunnels).
 
+Providers implement `Supplier<Tunnel>` to manage tunnels and `TunnelProvider` to issue credentials and report which configuration each connected replica runs.
+
 ## [01]-[PUBLISH_A_SERVER]
 
 ```toml
@@ -32,26 +34,27 @@ use zirbana_accounts::cloudflare::{Account, Client};
 use zirbana_accounts::{Lookup, Refusal, Scope, Supplier};
 use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::{Publication, ZoneClient};
-use zirbana_edge::{Connector, Tunnels};
+use zirbana_edge::{Connector, Tunnel, Tunnels, serve};
 
 pub async fn publish(token: &str, owner: Uuid, origin: Url) -> Result<Publication, Box<dyn Error>> {
     let account = Account { client: Client::connect(token)?, id: None };
     let tunnels = Tunnels::open(account.clone()).await?;
-    let tunnel = match tunnels.read(Lookup::Owner(owner)).await? {
+    let supplier: &dyn Supplier<Tunnel> = &tunnels;
+    let tunnel = match supplier.read(Lookup::Owner(owner)).await? {
         Some(tunnel) => tunnel,
         None => {
             tunnels.create((), owner).await?;
-            tunnels.read(Lookup::Owner(owner)).await?.ok_or_else(|| tunnels.provider().refuse(owner, Refusal::Absent))?
+            supplier.read(Lookup::Owner(owner)).await?.ok_or_else(|| tunnels.provider().refuse(owner, Refusal::Absent))?
         }
     };
-    let held = tunnels.record(&tunnel, Some(owner)).await?;
+    let held = supplier.record(&tunnel, Some(owner)).await?;
     let routes = BTreeMap::from([("www.example.com".to_owned(), Some(origin))]);
     let run = async |connector: Connector| -> Result<(), Box<dyn Error>> {
         let environment = connector.environment.iter().map(|(name, value)| (name, value.expose_secret()));
-        Command::new("cloudflared").args(&connector.arguments).envs(environment).spawn()?;
+        Command::new(connector.program).args(&connector.arguments).envs(environment).spawn()?;
         Ok(())
     };
-    let hostname = tunnels.serve(&held, &routes, Duration::from_mins(2), run).await?;
+    let hostname = serve(&tunnels, &held, &routes, Duration::from_mins(2), run).await?;
 
     let zones = Account { id: held.account, ..account };
     let zone = ZoneClient::open(Arc::new(zones), "example.com", None).await?;
@@ -67,17 +70,17 @@ Each run starts another connector, so in your own program let `run` leave a runn
 
 Your token needs `Cloudflare Tunnel Edit` for the account, `Zone Read` and `DNS Edit` for the zone, `Cache Rules Edit` if you set cache rules, and `SSL and Certificates Read` if you check deeper hostnames. If it lists more than one account, `Tunnels::open` refuses it, unless `Account` states the ID. Zone and tunnel must be in one account, and the record must be proxied.
 
-Cloudflare holds the certificate for visitors. Its free one covers the zone and one label below, such as `www.example.com`. Deeper names need a certificate you order or upload at Cloudflare, or visitors get a TLS error. Total TLS [orders none for a tunnel](https://developers.cloudflare.com/ssl/edge-certificates/additional-options/total-tls/#limitations). `check_certificate` reads the active certificates of the zone and refuses a hostname that none covers.
+Cloudflare holds the certificate for visitors. Its free one covers the zone and one label below, such as `www.example.com`. Deeper names need a certificate you order or upload at Cloudflare, or visitors get a TLS error. Total TLS [orders none for a tunnel](https://developers.cloudflare.com/ssl/edge-certificates/additional-options/total-tls/#limitations). `check_certificate` looks for an active certificate in the zone’s certificate packs and uploaded certificates and refuses a hostname that none covers.
 
 ## [02]-[CONNECTOR]
 
-`Connector` holds the arguments and environment of `cloudflared`. Run it where it reaches your server. In a container, `localhost` is that container. It needs outgoing port 7844 over UDP or TCP.
+`Connector` names the program and gives its arguments and environment. Cloudflare uses `cloudflared`. Run it where it reaches your server. In a container, `localhost` is that container. It needs outgoing port 7844 over UDP or TCP.
 
 - Keep `TUNNEL_TOKEN` secret. It does not expire, and whoever has it can receive the requests of your visitors
 - While no connector runs, visitors get an error page. Start it under a service manager that restarts it
 - Run a second one on another machine if the hostname must survive the loss of the first
 
-`serve` limits the time for the route update, connector startup and confirmation by every connected replica. On timeout, the error includes the last pending connector or read failure when available. Cloudflare can finish a submitted update after a timeout, and a started connector can keep running. Call `serve` with the same owner to reuse the connector.
+`serve` gets the connector credentials before changing any route. One deadline covers the change, startup and confirmation by every connected replica. A replica waiting to reconnect cannot confirm a route. During confirmation, `serve` only reads. If another writer changes the tunnel, the new configuration must still serve the requested routes. On timeout, the error includes the last pending connector or read failure when available. Cloudflare can finish a submitted update after a timeout, and a started connector can keep running. Call `serve` with the same owner to reuse the connector.
 
 ## [03]-[ROUTES]
 

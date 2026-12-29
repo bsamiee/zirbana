@@ -28,7 +28,7 @@ Crashes can lose acknowledged `kv()` writes since the last disk sync, about a se
 
 `backup create` and scheduled captures include every prefix on a durable server. [Select an archive](backup-and-movement.md#03-failure_and_retention) and preview [recovery](backup-and-movement.md#05-recovery) with `zirbana backup restore production <instance> --database 0 --archive "$ARCHIVE"`. The preview compares the live key count with the count loaded from the archive using the destination image. Keys retain their expiration times, so counts can change before cutover.
 
-Adding `--apply` restarts the server and replaces every prefix. Recovery requires the reviewed engine, container and mounted data volume. Clients reconnect with their current logins. The [Valkey library](../../crates/databases/valkey/README.md) can reconcile users and copy a live dataset without a project.
+Adding `--apply` restarts the server and replaces every prefix. Recovery requires the reviewed engine and data volume. The container can be a new one that mounts this volume. Clients reconnect with their current logins. The [Valkey library](../../crates/databases/valkey/README.md) can reconcile users and copy a live dataset without a project.
 
 ## [04]-[REMOVAL]
 

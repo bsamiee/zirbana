@@ -39,7 +39,7 @@ pub(super) fn recorded_names<P>(instances: &[Instance<P>], current: impl Fn(&Add
     let held = shares().map(|(instance, share)| (current(&share.owner), instance.name.clone()));
     let declared = instances.iter().filter_map(|instance| Some((current(&Address::from(instance.declared.as_ref()?)), instance.name.clone())));
     let resources = shares().map(|(_, share)| (current(&share.owner), share.native_name.clone())).chain(messages).chain(senders).collect();
-    NativeNames { instances: held.chain(declared).collect(), resources }
+    NativeNames { instances: held.chain(declared).collect(), resources, ..NativeNames::default() }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -119,8 +119,6 @@ fn derived_names_respect_provider_length_limits(#[case] longest: usize, #[case] 
         "resources":{"db":{"adopt":"blog_db"}}}]"#,
     &["`app:shop/database:db` <- `app:blog/database:db`"]
 )]
-#[case::a_database_whose_name_clients_read_differently_in_a_url(&[app("shop", DB)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"a/b"}}}]"#,
-    &["`app:shop/database:db`"])]
 #[case::a_database_whose_name_the_pooler_answers_itself(&[app("shop", DB)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"pgbouncer"}}}]"#, &["`app:shop/database:db`"])]
 #[case::a_database_whose_name_every_client_decodes(&[app("shop", DB)], r#","overrides":[{"app":"app:shop","resources":{"db":{"existing":"50% é b"}}}]"#, &[])]
 #[case::long_names_no_server_reads(&[app("shop", &format!(r#""db":{{"postgres":{{}}}},"{}":{{"cache":{{}}}},"{}":{{"queue":{{}}}}"#, "c".repeat(90), "q".repeat(90)))], "", &[])]

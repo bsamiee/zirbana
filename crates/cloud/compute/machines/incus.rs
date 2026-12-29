@@ -11,8 +11,8 @@ use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
-use zirbana_accounts::incus::{Endpoint, Project, Row, snapshots};
-use zirbana_accounts::{Kind, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Standing, Submission, Supplier};
+use zirbana_accounts::incus::{Endpoint, Native, Project, Row, snapshots};
+use zirbana_accounts::{Comparison, Difference, Kind, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Submission, Supplier, SyncStatus};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request, Size};
 use crate::hardware::{Hardware, architecture};
@@ -60,8 +60,6 @@ impl Instance {
 
     pub(crate) fn devices(&mut self) -> &mut Devices { self.settings.devices.get_or_insert_default() }
 
-    fn immutable(&self) -> Option<String> { self.settings.config.as_ref()?.get("volatile.uuid").cloned() }
-
     const fn power(&self) -> PowerState {
         match self.status_code {
             102 => PowerState::Stopped,
@@ -70,6 +68,14 @@ impl Instance {
             112 => PowerState::Halted,
             _ => PowerState::Unknown,
         }
+    }
+}
+
+impl Native<Machine> for Instance {
+    fn identified(&self, id: &str) -> Result<Observation<()>, ProviderError> {
+        let config = self.settings.config.as_ref();
+        let immutable = config.and_then(|config| config.get("volatile.uuid")).ok_or_else(|| ProviderError::incomplete(PROVIDER, id))?;
+        Ok(Observation { location: member(&self.location), ..Observation::new(id, immutable, marked(config), self.power().is_settled(), ()) })
     }
 }
 
@@ -149,11 +155,12 @@ impl Resource for InstanceSnapshot {
     type Request<'input> = SnapshotRequest<'input>;
     type Change<'input> = Restore;
 
-    fn compare(found: &Observation<Self>, change: &Restore, _: Provider) -> Standing {
-        match change {
-            Restore::Running if !found.observed.stateful => Standing::Refused(Refusal::Unsupported("the snapshot lacks the requested runtime state")),
-            Restore::Disk | Restore::Instance | Restore::Running => Standing::Differs,
-        }
+    fn compare(found: &Observation<Self>, change: &Restore, _: Provider, (): ()) -> Comparison {
+        let status = match change {
+            Restore::Running if !found.observed.stateful => SyncStatus::Refused(Refusal::Unsupported("the snapshot lacks the requested runtime state")),
+            Restore::Disk | Restore::Instance | Restore::Running => SyncStatus::OutOfSync,
+        };
+        Comparison::of(status, Difference::new("restored", change, ()))
     }
 }
 
@@ -183,8 +190,11 @@ impl Kind<Project> for Machine {
     async fn observe(_: &Project, Row { id, native }: Row) -> Result<Observation<Self>, ProviderError> {
         let instance = PROVIDER.decode::<Instance>(native)?;
         (instance.kind == VIRTUAL_MACHINE).ok_or_else(|| PROVIDER.refuse(&id, Refusal::Unsupported("it is a container. Name a virtual machine")))?;
-        let (immutable, power) = (instance.immutable().ok_or_else(|| ProviderError::incomplete(PROVIDER, &id))?, instance.power());
-        let (config, devices, state) = (instance.expanded_config.unwrap_or_default(), instance.expanded_devices.unwrap_or_default(), instance.state.unwrap_or_default());
+        let identified = instance.identified(&id)?;
+        let power = instance.power();
+        let config = instance.expanded_config.unwrap_or_default();
+        let devices = instance.expanded_devices.unwrap_or_default();
+        let state = instance.state.unwrap_or_default();
         let of_kind = |kind| devices.iter().filter(move |(_, device)| field(device, "type") == Some(kind));
         let disks = of_kind("disk").filter_map(|(label, device)| {
             let boot = field(device, "path") == Some("/");
@@ -200,7 +210,7 @@ impl Kind<Project> for Machine {
         let observed = Self {
             state: instance.status,
             power,
-            size: instance.kind,
+            size: Some(instance.kind),
             hardware: Hardware {
                 vcpus: vcpus(field(&config, CPU_LIMIT).unwrap_or("1")),
                 memory_bytes: memory.or_else(|| state.memory?.total.filter(|&bytes| bytes > 0)),
@@ -214,12 +224,11 @@ impl Kind<Project> for Machine {
             private,
             ..
         };
-        let name = Some(instance.settings.description).filter(|text| !text.is_empty()).unwrap_or_else(|| id.clone());
-        let owner = marked(instance.settings.config.as_ref());
-        Ok(Observation { name: Some(name), location: member(&instance.location), ..Observation::new(id, immutable, owner, power.is_settled(), observed) })
+        let name = Some(instance.settings.description).filter(|text| !text.is_empty()).unwrap_or(id);
+        Ok(Observation { name: Some(name), ..identified.map(|()| observed) })
     }
 
-    async fn recover(project: &Project, _: &Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { finished(project, &Owner::name("vm", owner)).await }
+    async fn find_order(project: &Project, _: &Request<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { finished(project, &Owner::name("vm", owner)).await }
 
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let launch = request.launch::<Launch>(PROVIDER)?;
@@ -319,13 +328,13 @@ pub(crate) async fn tasks(project: &Project) -> Result<impl Iterator<Item = Task
 }
 
 pub async fn rebuild(project: &Project, machine: &Observation<Machine>, image: &str, remote: Option<&Url>) -> Result<Option<Operation>, ProviderError> {
-    let (source, current) = join(launch_source(project, image, remote), project.unchanged(machine, Instance::immutable)).await;
+    let (source, current) = join(launch_source(project, image, remote), project.current::<_, Instance>(machine)).await;
     let ((source, _), _) = (source?, current?);
     project.client.submit(Method::POST, &["instances", &machine.identity.id, "rebuild"], None, Some(json!({ "source": source }))).await
 }
 
 pub(crate) async fn edit<Changed>(project: &Project, machine: &Observation<Machine>, change: impl FnOnce(&mut Instance) -> Result<Changed, ProviderError>) -> Result<Option<Operation>, ProviderError> {
-    let (mut instance, etag) = project.unchanged(machine, Instance::immutable).await?;
+    let (mut instance, etag) = project.current::<_, Instance>(machine).await?;
     let held = instance.settings.clone();
     change(&mut instance)?;
     if instance.settings == held { Ok(None) } else { project.client.submit(Method::PUT, &["instances", &machine.identity.id], Some(etag), Some(json!(instance.settings))).await }
@@ -356,13 +365,13 @@ impl Kind<Project> for InstanceSnapshot {
         Ok(Observation { name: Some(name.to_owned()), ..Observation::new(&id, immutable, Owner::named("snapshot", name), true, observed) })
     }
 
-    async fn recover(project: &Project, request: &SnapshotRequest<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { finished(project, &place(request, owner)).await }
+    async fn find_order(project: &Project, request: &SnapshotRequest<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> { finished(project, &place(request, owner)).await }
 
     async fn create(project: &Project, request: SnapshotRequest<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let id = &request.machine.identity.id;
         request.expires_at.is_none_or(|at| at > Timestamp::now()).ok_or_else(|| PROVIDER.refuse(id, "its snapshot would expire before it is taken"))?;
         let body = async {
-            let (held, _) = project.unchanged(request.machine, Instance::immutable).await?;
+            let (held, _) = project.current::<_, Instance>(request.machine).await?;
             let holds_state = held.power() == PowerState::Running && held.expanded_config.as_ref().is_some_and(|config| is_on(config, "migration.stateful"));
             (!request.stateful || holds_state)
                 .ok_or_else(|| PROVIDER.refuse(id, Refusal::State("a stateful snapshot needs a running instance with `migration.stateful`, which is set while it is stopped")))?;

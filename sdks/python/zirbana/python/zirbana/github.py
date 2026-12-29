@@ -30,10 +30,14 @@ class EngineRelease(TypedDict):
 class PreviewPolicy(TypedDict):
     applicationSecrets: NotRequired[zirbana.SecretSource]
     """Application secret source for previews. Keys are scoped to each preview's environment name."""
+    data: NotRequired[zirbana.Environment]
+    """Environment whose newest sanitized archive a new preview starts from. Omit to start with the schema and seeds."""
     environment: zirbana.Environment
     """Named environment to use as the preview template."""
     lifetime: zirbana.Duration
     """Maximum lifetime from pull request creation."""
+    schedules: NotRequired[bool]
+    """Run the schedules of processes and queues in previews that start from `data`. Defaults to `False`, so no preview repeats what the original does by the clock."""
 
 
 type Repository = str
@@ -44,7 +48,6 @@ class Delivery(Declaration):
     """GitHub delivery settings. By default, use the Git repository's origin and default branch."""
 
     __slots__ = ()
-
 
 
 def delivery(

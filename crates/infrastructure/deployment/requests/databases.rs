@@ -5,8 +5,8 @@ use zirbana::reference::LOCAL;
 use super::{Reply, declared};
 use crate::DeploymentError;
 use crate::continuity::Database;
+use crate::definition::target::Target;
 use crate::host::{Host, Run};
-use crate::plan::Target;
 use crate::services::postgres::indexes;
 
 // --- [TYPES] ---------------------------------------------------------------------------

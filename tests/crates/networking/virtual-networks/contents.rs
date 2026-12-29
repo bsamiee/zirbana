@@ -1,5 +1,3 @@
-#![cfg(target_os = "linux")]
-
 use core::assert_matches;
 use core::error::Error;
 use core::time::Duration;
@@ -13,11 +11,12 @@ use reqwest::Method;
 use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{self, Native, Path};
-use zirbana_accounts::{Location, Lookup, ProviderError, Refusal, Supplier, azure, digitalocean, google};
+use zirbana_accounts::{Difference, Location, Lookup, ProviderError, Refusal, Supplier, azure, digitalocean, google};
 use zirbana_accounts_tests::{Internet, Outcome, Shelf, bought, google_key, online, swept};
+use zirbana_virtual_networks::group::{Goal, Members};
 use zirbana_virtual_networks::resources::{IngressRule, Network, Protocol};
-use zirbana_virtual_networks::topology::{NetworkSpec, Source};
-use zirbana_virtual_networks::{Networks, Topology};
+use zirbana_virtual_networks::topology::{NetworkSpec, Observed, Source};
+use zirbana_virtual_networks::{Group, Networks, Topology};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -97,6 +96,43 @@ async fn closes_behind_a_denial(networks: Arc<dyn Networks>, deny: impl AsyncFn(
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+// --- [OWNERSHIP]
+
+#[test]
+fn adoption_preserves_an_unmarked_network_observation() -> Outcome {
+    let shelf = Shelf::digitalocean(|objects| {
+        objects.stock("vpcs", "vpcs/shop", &json!({ "id": "shop", "name": "shop", "region": "fra1", "ip_range": "10.20.0.0/16" }));
+    });
+    online(shelf, async |internet| {
+        let network = NetworkSpec { source: Source::Adopt { id: "shop".to_owned(), mark: None }, ..spec("10.20.0.0/16")? };
+        let account: Arc<dyn Networks> = Arc::new(team()?);
+        let topology = Topology::new([("shop".to_owned(), account, network)], BTreeMap::new())?;
+        let observed = topology.reconcile(None, Duration::from_mins(1)).await?;
+        let native = observed.values().exactly_one().map_err(|_| "expected one network")?;
+        assert_eq!((&native.owner, internet.written()), (&None, 0), "adoption by native ID leaves the supplier's mark alone");
+        assert_eq!(Topology::default().removals(&topology, &Observed::default()).await?, observed, "the recorded adoption permits removal");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_group_reports_the_network_ranges_that_differ() -> Outcome {
+    online(Shelf::azure(|objects| objects.publish("virtualNetworks", &json!({ "location": "westus" }))), async |_| {
+        let account: Arc<dyn Networks> = Arc::new(subscription()?);
+        let original = spec("10.20.0.0/16")?;
+        let topology = |network| Topology::new([("shop".to_owned(), Arc::clone(&account), network)], BTreeMap::new());
+        topology(original.clone())?.reconcile(None, Duration::from_mins(1)).await?;
+        let mut expanded = original.clone();
+        expanded.prefixes.insert("10.30.0.0/16".parse()?);
+        let declared = topology(expanded.clone())?;
+        let group = Group::new(&declared, declared.keys(), Goal::Stated).ok_or("missing network")?;
+        let supplier: &dyn Supplier<Members> = &group;
+        let current = group.current().await?.ok_or("missing observation")?;
+        assert_eq!(supplier.compare(&current, &()).differences, [Difference::new("prefixes", expanded.prefixes, original.prefixes)], "expanding an Azure network");
+        Ok(())
+    })
+}
+
 // --- [CONTENTS]
 
 #[test]
@@ -138,6 +174,24 @@ fn digitalocean_network_names_all_that_is_inside() -> Outcome {
 }
 
 #[test]
+fn an_empty_port_range_is_not_traffic() {
+    assert_matches!("443-22".parse::<zirbana_virtual_networks::resources::Ports>(), Err(_));
+    assert_matches!(<Protocol as serde::Deserialize>::deserialize(json!({ "tcp": { "first": 443, "last": 22 } })), Err(_));
+}
+
+#[test]
+fn a_spent_deadline_prevents_the_first_network_order() -> Outcome {
+    online(Shelf::azure(|_| ()), async |internet| {
+        let account: Arc<dyn Networks> = Arc::new(subscription()?);
+        let topology = Topology::new([("shop".to_owned(), account, spec("10.20.0.0/16")?)], BTreeMap::new())?;
+        let answer = topology.reconcile(None, Duration::ZERO).await;
+        assert_matches!(answer, Err(ProviderError::TimedOut));
+        assert_eq!(internet.written(), 0);
+        Ok(())
+    })
+}
+
+#[test]
 fn azure_network_names_all_that_is_inside() -> Outcome {
     let shelf = Shelf::azure(|objects| {
         objects.publish("virtualNetworks", &json!({ "location": "westus" }));
@@ -157,7 +211,13 @@ fn azure_network_names_all_that_is_inside() -> Outcome {
         let (machine, front) = (format!("{group}/Microsoft.Compute/virtualMachines/web"), format!("{group}/Microsoft.Network/loadBalancers/front/frontendIPConfigurations/public"));
         let used = [format!("{}/ipConfigurations/primary", interface("web")), format!("{}/ipConfigurations/primary", interface("spare")), front].map(|id| json!({ "id": id }));
         for (kind, id, name, properties) in [
-            ("subnets", format!("{group}/Microsoft.Network/virtualNetworks/shop/subnets/shop-apps"), "shop-apps", json!({ "addressPrefix": "10.20.1.0/24", "ipConfigurations": used })),
+            (
+                "subnets",
+                format!("{group}/Microsoft.Network/virtualNetworks/shop/subnets/shop-apps"),
+                "shop-apps",
+                json!({ "addressPrefix": "10.20.1.0/24", "ipConfigurations": used, "natGateway": { "id": format!("{group}/Microsoft.Network/natGateways/exit") } }),
+            ),
+            ("natGateways", format!("{group}/Microsoft.Network/natGateways/exit"), "exit", json!({})),
             ("networkInterfaces", interface("web"), "web", json!({ "virtualMachine": { "id": machine } })),
             ("networkInterfaces", interface("spare"), "spare", json!({})),
             ("virtualMachines", machine, "web", json!({ "vmId": "5f0c" })),
@@ -171,7 +231,29 @@ fn azure_network_names_all_that_is_inside() -> Outcome {
             "/subscriptions/prod/resourceGroups/shop/providers/Microsoft.Network/networkInterfaces/spare",
             "machine /subscriptions/prod/resourceGroups/shop/providers/Microsoft.Compute/virtualMachines/web",
         ])];
-        names_all_inside(internet, &subscription()?, &["shop-apps", "shop-depot"], occupants).await
+        names_all_inside(internet, &subscription()?, &["exit", "shop-apps", "shop-depot"], occupants).await
+    })
+}
+
+#[test]
+fn forwarding_keeps_the_mark_read_from_the_machine() -> Outcome {
+    const OWNER: Uuid = Uuid::from_u128(22);
+    const SUBNET: &str = "projects/prod/regions/europe-west1/subnetworks/shop-apps";
+    const NETWORK: &str = "projects/prod/global/networks/shop";
+    const ZONE: &str = "europe-west1-b";
+    let caller = Uuid::from_u128(23);
+    let shelf = Shelf::google(|objects| {
+        let labels = compute_engine::marks(OWNER).into_iter().collect::<BTreeMap<_, _>>();
+        let interface = json!({ "subnetwork": SUBNET, "network": NETWORK, "networkIP": "10.20.1.15" });
+        let machine = json!({ "id": "7006", "name": "web", "zone": ZONE, "status": "RUNNING", "labels": labels, "networkInterfaces": [interface] });
+        objects.stock("instances", &format!("compute/v1/projects/prod/zones/{ZONE}/instances/web"), &machine);
+    });
+    online(shelf, async |_| {
+        let machine = serde::Deserialize::deserialize(json!({ "identity": { "id": "web", "immutable": "7006" }, "zone": ZONE, "owner": caller }))?;
+        let order = zirbana_virtual_networks::resources::IpForwardingRequest { network: NETWORK, subnet: SUBNET, machine: &machine };
+        let found = Supplier::<zirbana_virtual_networks::resources::IpForwarding>::find_order(&project()?, &order, caller).await?.ok_or("missing interface")?;
+        assert_eq!(found.owning_request(), Some(OWNER), "asking about an interface cannot transfer the machine");
+        Ok(())
     })
 }
 

@@ -8,11 +8,11 @@ use croner::{Cron, CronPattern, Weekday};
 use itertools::{Either, Itertools, iproduct};
 use jiff::tz::TimeZone;
 use nonempty_collections::NEVec;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::errors::{ServiceError, duration};
-use crate::supervision::{Field, Period};
-use crate::{manager::ServiceManager, service::grouped};
+use crate::supervision::Period;
+use crate::{errors::duration, service::grouped};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -20,27 +20,32 @@ const WEEKDAYS: Range<u16> = 0..7;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Schedule {
     pub timing: Timing,
     pub within: Duration,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Timing {
-    Calendar { patterns: NEVec<Cron>, zone: Option<TimeZone> },
+    Calendar {
+        patterns: NEVec<Cron>,
+        #[serde(with = "jiff::fmt::serde::tz::optional")]
+        zone: Option<TimeZone>,
+    },
     Interval(Period),
 }
 
 impl Timing {
-    pub(crate) fn calendar_entries<Entries>(&self, manager: &ServiceManager, name: &str, entry: impl Fn(Recurrence) -> Option<Entries>) -> Result<BTreeSet<Entries::Item>, ServiceError>
+    pub(crate) fn entries<Entries>(&self, name: &str, entry: impl Fn(Recurrence) -> Option<Entries>) -> Result<BTreeSet<Entries::Item>, String>
     where Entries: IntoIterator<Item: Ord> {
-        let render = |recurrences: Vec<Recurrence>| recurrences.into_iter().map(&entry).collect::<Option<Vec<_>>>();
-        let (entries, unsupported): (Vec<_>, Vec<_>) = match self {
-            Self::Calendar { patterns, .. } => patterns.iter().map(|cron| Recurrence::from_cron(cron).and_then(render).ok_or_else(|| cron.to_string())).partition_result(),
-            Self::Interval(period) => iter::once(render(Recurrence::fixed_interval(name, *period)).ok_or_else(|| duration((*period).into()))).partition_result(),
+        let rules = match self {
+            Self::Calendar { patterns, .. } => patterns.iter().map(|cron| (cron.to_string(), Recurrence::from_cron(cron))).collect(),
+            Self::Interval(period) => vec![(duration((*period).into()), Some(Recurrence::fixed_interval(name, *period)))],
         };
-        unsupported.is_empty().ok_or_else(|| manager.unsupported(name, Field::Schedule, unsupported.join(", ")))?;
+        let converted = rules.into_iter().map(|(rule, recurrences)| recurrences.and_then(|parts| parts.into_iter().map(&entry).collect::<Option<Vec<_>>>()).ok_or(rule));
+        let (entries, inexpressible): (Vec<_>, Vec<_>) = converted.partition_result();
+        inexpressible.is_empty().ok_or_else(|| inexpressible.join(", "))?;
         Ok(entries.into_iter().flatten().flatten().collect())
     }
 }

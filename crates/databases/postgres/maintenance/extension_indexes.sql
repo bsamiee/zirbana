@@ -6,8 +6,9 @@ with recursive uses(extension, classid, objid) as (
 ), indexed(index, extension) as (
     select objid, extension from uses where classid = 'pg_class'::regclass
     union select a.attrelid, u.extension from uses u join pg_attribute a on a.atttypid = u.objid where u.classid = 'pg_type'::regclass
+), dependent(index, file, bytes, extension, name, is_outdated) as (
+    select c.oid, c.relfilenode::bigint, c.relpages * current_setting('block_size')::bigint, x.oid, x.extname::text,
+           coalesce(state ->> 'version' <> x.extversion or state -> 'outdated_files' @> to_jsonb(c.relfilenode::bigint), false)
+    from indexed join pg_class c on c.oid = index and c.relkind = 'i' and c.relpersistence <> 't' join pg_extension x on x.oid = extension
+    left join jsonb_each($1) built(extension, state) on built.extension = x.oid::text
 )
-select c.oid::regclass::text as name, array_agg(x.extname::text order by x.extname) as extensions, c.relpages * current_setting('block_size')::bigint as bytes,
-       bool_or(age(c.xmin) > age(x.xmin)) as is_outdated
-from indexed join pg_class c on c.oid = index and c.relkind = 'i' and c.relpersistence <> 't' join pg_extension x on x.oid = extension
-group by c.oid, c.relpages order by is_outdated desc, bytes desc, name

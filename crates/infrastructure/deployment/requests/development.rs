@@ -1,27 +1,75 @@
-use core::pin::pin;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use clap::ValueHint;
+use futures::future::OptionFuture;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
+use zirbana::names::Name;
 use zirbana::project::Document;
+use zirbana::quantities::Duration;
+use zirbana::reference::Address;
 use zirbana_configuration::Written;
+use zirbana_placement::selection::Target;
 
 use super::{Project, Reply, declared, defined};
-use crate::development::edits::Edits;
-use crate::development::{Session, checkouts, cleanup};
-use crate::disclosure::Printable;
+use crate::DeploymentError;
+use crate::definition::Definition;
+use crate::definition::disclosure::Printable;
+use crate::development::environment::Scope;
+use crate::development::{self, checkouts, cleanup, copies};
 use crate::host::paths::EngineHome;
 use crate::host::{Host, Run};
-use crate::{Definition, DeploymentError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[expect(clippy::empty_structs_with_brackets, reason = "Tool arguments decode from a JSON object, which a unit struct refuses")]
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
-pub struct Up {}
+#[serde(deny_unknown_fields)]
+pub struct Up {
+    #[arg(value_name = "ADDRESS", help = "What to start, with everything it needs, such as app:shop, app:shop/process:web, container:search or app:shop/database:db. Everything by default")]
+    #[schemars(description = "Addresses of the apps, processes, containers, daemons and resources to start, with everything they need. Everything by default")]
+    #[serde(default)]
+    pub names: Vec<Address>,
+    #[arg(long, help = "Let scheduled work run in a checkout that holds a copy")]
+    #[schemars(description = "Let scheduled processes, daemons and queues run in a checkout that holds a copy, from their next time on")]
+    #[serde(default)]
+    pub schedules: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema, clap::Args)]
+#[serde(deny_unknown_fields)]
+pub struct CopyData {
+    #[arg(value_name = "SOURCE", value_hint = ValueHint::DirPath, help = "Folder of another checkout of this backend, such as ../main, or an environment with sanitized archives, such as production")]
+    pub source: CopyFrom,
+    #[arg(long, value_name = "ADDRESS", help = "What to copy, such as app:shop/database:db or volume:uploads. Every database, key-value store and bucket by default")]
+    #[schemars(description = "Addresses of the databases, key-value stores, buckets and volumes to copy. Everything but volumes by default")]
+    #[serde(default)]
+    pub resource: Vec<Address>,
+    #[arg(long, help = "Give up the data that this checkout already holds in what is copied")]
+    #[serde(default)]
+    pub replace: bool,
+    #[arg(long, value_name = "TIME", help = "Remove all data of this checkout after this time, such as 7d. Kept by default")]
+    #[schemars(description = "Time after which all data of this checkout is removed. Kept by default")]
+    pub expire: Option<Duration>,
+    #[arg(long, help = "Let scheduled work run in the copy too, which can repeat what the original does")]
+    #[serde(default)]
+    pub schedules: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema, derive_more::Display)]
+#[serde(from = "String")]
+#[schemars(with = "String", description = "Folder of another checkout of this backend, relative to this one, or the name of an environment with sanitized archives")]
+pub enum CopyFrom {
+    #[display("{}", _0.display())]
+    Checkout(PathBuf),
+    Environment(Name),
+}
+
+impl From<String> for CopyFrom {
+    fn from(source: String) -> Self { source.parse().map_or_else(|_| Self::Checkout(source.into()), Self::Environment) }
+}
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 pub struct Config {
@@ -67,18 +115,16 @@ impl Printable for Evaluated<'_> {}
 
 // --- [SESSION]
 
-pub(super) async fn up(_: Up, lifetime: &Run, host: &Host, reply: &mut dyn Reply<Up>) -> Result<(), DeploymentError> {
-    let edits = lifetime.bounded(async || Ok::<_, DeploymentError>(Edits::open(&host.root).await)).await?;
-    declared(lifetime, host, None, async |run, document| {
-        let session = Box::pin(Session::start(run, document, host)).await?;
-        let unlimited = lifetime.unlimited();
-        let mut following = pin!(session.follow(lifetime, host, edits, reply));
-        tokio::select! {
-            result = &mut following => result,
-            () = crate::workloads::drive_local(&unlimited, &document.backend, host, true) => following.await,
-        }
-    })
-    .await
+pub(super) async fn up(Up { names, schedules }: Up, run: &Run, host: &Host, reply: &mut dyn Reply<Up>) -> Result<(), DeploymentError> {
+    let starting = schedules.then(|| declared(run, host, None, async |run, document| copies::start_schedules(run, document, host).await));
+    OptionFuture::from(starting).await.transpose()?;
+    let targets = names.into_iter().map(Target::Component).collect::<BTreeSet<_>>();
+    let scope = Scope::Session(Some(targets).filter(|targets| !targets.is_empty()));
+    Box::pin(development::up(run, host, scope, &mut |update| reply.send(update))).await
+}
+
+pub(super) async fn copy(request: CopyData, run: &Run, host: &Host) -> Result<copies::Copied, DeploymentError> {
+    defined(run, host, async |run, definition| Box::pin(copies::copy(run, definition, host, request)).await).await
 }
 
 // --- [CONFIGURATION]
@@ -92,7 +138,7 @@ pub(super) async fn config(Config { schema }: Config, lifetime: &Run, host: &Hos
 pub(super) const fn config_project(config: &Config) -> Project { if config.schema { Project::Directory } else { Project::Required } }
 
 pub(super) async fn generate(_: Generate, lifetime: &Run, host: &Host) -> Result<Written, DeploymentError> {
-    declared(lifetime, host, None, async |run, document| run.bounded(async || crate::configuration::write(document, &document.apps, host, run.parallel).await).await).await
+    declared(lifetime, host, None, async |run, document| run.bounded(async || crate::definition::configuration::write(document, &document.apps, host, run.parallel).await).await).await
 }
 
 // --- [CHECKOUTS]

@@ -1,12 +1,16 @@
 use std::ffi::OsString;
 
+use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_with::{As, FromInto};
-use zirbana::reference::{Address, Id, Kind, LOCAL};
+use zirbana::reference::{Address, LOCAL};
+use zirbana_terminal::process::ExitStatus;
 
-use super::Moment;
-use crate::plan::Target;
+use super::{Command, Moment, Streams, defined};
+use crate::definition::target::Target;
+use crate::host::{Host, Run};
+use crate::{Cancel, DeploymentError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -30,8 +34,8 @@ pub struct Connect {
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Exec {
-    #[arg(help = "The app whose values the command receives, such as app:shop")]
-    pub app: Id<{ Kind::App }>,
+    #[arg(help = "The app whose values the command receives, such as app:shop, or the process it runs in place of, such as app:shop/process:web")]
+    pub program: Program,
     #[arg(last = true, required = true, help = "The command and its arguments, after `--`")]
     #[schemars(with = "Vec<String>", length(min = 1), description = "The command and its arguments")]
     #[serde(deserialize_with = "As::<Vec<FromInto<String>>>::deserialize")]
@@ -39,6 +43,14 @@ pub struct Exec {
     #[arg(skip)]
     #[schemars(description = "Text sent to the command's standard input")]
     pub stdin: Option<String>,
+}
+
+#[async_trait(?Send)]
+impl Command for Exec {
+    async fn execute(self, run: &Run, host: &Host, streams: Option<Streams<'_>>) -> Result<Result<ExitStatus, Cancel>, DeploymentError> {
+        let Self { program, command, stdin } = &self;
+        defined(run, host, async |run, definition| program.exec(run, definition, host, (command, stdin.as_deref()), streams).await).await
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
@@ -69,3 +81,7 @@ impl Logs {
     #[expect(clippy::unnecessary_wraps, reason = "The default of a field that can also hold no limit")]
     const fn recent() -> Option<usize> { Some(100) }
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use crate::development::access::Program;

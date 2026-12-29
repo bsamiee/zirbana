@@ -1,5 +1,5 @@
 use core::iter;
-use std::{borrow::Cow, ffi::OsString};
+use std::ffi::OsString;
 
 use nix::sys::signal::Signal;
 use russh::Pty;
@@ -9,7 +9,7 @@ use zirbana_terminal::{console::Console, process::ExitStatus, raw_mode::Terminal
 
 use crate::client::Client;
 use crate::errors::SshError;
-use crate::sessions::quote_command;
+use crate::sessions::Program;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -20,30 +20,23 @@ impl Client {
         console: Console<Stdin, Stdout, Stderr>,
         terminal_name: &str,
     ) -> Result<ExitStatus, SshError> {
-        let line = command.map(quote_command).transpose()?;
-        let label = line.as_deref().map_or(Cow::Borrowed("login shell"), String::from_utf8_lossy).into_owned();
+        let program = command.map_or(Ok(Program::Shell), Program::command)?;
         let failed = |source| SshError::ShellIo { host: self.host().to_owned(), source };
-        let pty = console.terminal().map(|terminal| terminal.size().map(|size| (dimensions(size), terminal_modes(terminal)))).transpose().map_err(failed)?;
+        let terminal = console.terminal().map(|terminal| terminal.size().map(|size| (dimensions(size), terminal_modes(terminal)))).transpose().map_err(failed)?;
         let mut session = self.session().await?;
-        if let Some(([cols, rows, width, height], terminal_modes)) = pty {
-            session.write.request_pty(true, terminal_name, cols, rows, width, height, &terminal_modes).await.map_err(|source| self.failure("request a terminal", source))?;
-            session.terminal_pending = true;
+        if let Some((size, modes)) = terminal {
+            session.request_terminal(terminal_name, size, &modes).await.map_err(|reason| session.failure(&program, reason, &[]))?;
         }
-        session
-            .request("request the interactive process", async |write| match line {
-                None => write.request_shell(true).await,
-                Some(line) => write.exec(true, line).await,
-            })
-            .await?;
+        session.start(&program).await?;
         let write = session.write.clone();
         let broken_pipe = Some(ExitStatus::Signalled(Signal::SIGPIPE as i32));
         console
             .interact(
                 write.make_writer(),
-                async |output| session.read_output(output, broken_pipe).await.map_err(failed)?.map_err(|reason| session.missing_status(label, reason, &[])),
+                async |output| session.relay(output, broken_pipe).await.map_err(failed)?.map_err(|reason| session.failure(&program, reason, &[])),
                 async |window| {
-                    let [cols, rows, width, height] = dimensions(window);
-                    drop(write.window_change(cols, rows, width, height).await);
+                    let [columns, rows, width, height] = dimensions(window);
+                    drop(write.window_change(columns, rows, width, height).await);
                     Ok(())
                 },
                 failed,

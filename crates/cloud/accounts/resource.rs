@@ -5,7 +5,7 @@ use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::errors::ProviderError;
+use crate::errors::{ProviderError, Refusal};
 use crate::provider::{Company, Provider};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -24,8 +24,17 @@ pub struct Identity {
     pub immutable: String,
 }
 
+impl Identity {
+    fn matches(&self, provider: Provider, other: &Self) -> bool { is_same(provider, &self.id, &other.id) && is_same(provider, &self.immutable, &other.immutable) }
+
+    pub fn confirm<T>(&self, provider: Provider, current: Option<Observation<T>>) -> Result<Observation<T>, ProviderError> {
+        let current = current.ok_or_else(|| provider.refuse(&self.id, Refusal::Absent))?;
+        current.is(provider, self).then_some(current).ok_or_else(|| provider.refuse(&self.id, Refusal::Replaced))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Recorded {
+pub struct ObjectReference {
     pub identity: Identity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<Uuid>,
@@ -35,11 +44,10 @@ pub struct Recorded {
     pub scope: Option<NativeScope>,
 }
 
-impl Recorded {
+impl ObjectReference {
     #[must_use]
     pub fn same_resource(&self, provider: Provider, other: &Self) -> bool {
-        is_same(provider, &self.identity.id, &other.identity.id)
-            && is_same(provider, &self.identity.immutable, &other.identity.immutable)
+        self.identity.matches(provider, &other.identity)
             && self.account.as_ref().zip(other.account.as_ref()).is_none_or(|(left, right)| is_same(provider, left, right))
             && self.scope.as_ref().zip(other.scope.as_ref()).is_none_or(|(left, right)| left.provider == right.provider && left.contains(provider, &right.location))
     }
@@ -76,8 +84,15 @@ impl Owner {
     pub const NOBODY: Uuid = Uuid::nil();
 
     #[must_use]
-    pub fn among<Key: AsRef<str>, Mark: AsRef<str>>(marks: impl IntoIterator<Item = (Key, Mark)>) -> Option<Self> {
-        marks.into_iter().find(|(key, _)| key.as_ref() == Self::KEY).map(|(_, mark)| mark.as_ref().to_owned().into())
+    pub fn parse(mark: &str) -> Option<Self> { Some(mark.parse().map_or_else(|_| Self::Other(mark.to_owned()), Self::Request)).filter(|owner| !owner.is_nobody()) }
+
+    #[must_use]
+    pub fn among<Key: AsRef<str>, Mark: AsRef<str>>(marks: impl IntoIterator<Item = (Key, Mark)>) -> Option<Self> { Self::among_or(marks, || None) }
+
+    #[must_use]
+    pub fn among_or<Key: AsRef<str>, Mark: AsRef<str>>(marks: impl IntoIterator<Item = (Key, Mark)>, unmarked: impl FnOnce() -> Option<Self>) -> Option<Self> {
+        let mut owners = marks.into_iter().filter(|(key, _)| key.as_ref() == Self::KEY).map(|(_, mark)| Self::parse(mark.as_ref()));
+        owners.next().map_or_else(unmarked, |first| first.or_else(|| owners.flatten().next()))
     }
 
     #[must_use]
@@ -95,8 +110,7 @@ impl Owner {
     #[must_use]
     pub fn named(kind: &str, name: &str) -> Option<Self> { name.strip_prefix(kind)?.strip_prefix('-')?.parse().ok().map(Self::Request) }
 
-    #[must_use]
-    pub fn is_nobody(&self) -> bool { *self == Self::Request(Self::NOBODY) }
+    fn is_nobody(&self) -> bool { *self == Self::Request(Self::NOBODY) }
 
     #[must_use]
     pub const fn request(&self) -> Option<Uuid> {
@@ -105,10 +119,6 @@ impl Owner {
             Self::Other(_) => None,
         }
     }
-}
-
-impl From<String> for Owner {
-    fn from(mark: String) -> Self { mark.parse().map_or(Self::Other(mark), Self::Request) }
 }
 
 // --- [LOOKUPS]
@@ -178,17 +188,31 @@ pub struct Observation<T> {
 impl<T> Observation<T> {
     #[must_use]
     pub fn new(id: impl Into<String>, immutable: impl Into<String>, owner: Option<Owner>, ready: bool, observed: T) -> Self {
-        Self { identity: Identity { id: id.into(), immutable: immutable.into() }, name: None, location: Location::default(), owner, revision: None, ready, failure: None, observed }
+        Self {
+            identity: Identity { id: id.into(), immutable: immutable.into() },
+            name: None,
+            location: Location::default(),
+            owner: owner.filter(|owner| !owner.is_nobody()),
+            revision: None,
+            ready,
+            failure: None,
+            observed,
+        }
     }
 
     #[must_use]
     pub fn map<U>(self, describe: impl FnOnce(T) -> U) -> Observation<U> { Observation { observed: describe(self.observed), ..self } }
 
     #[must_use]
-    pub fn without_released_mark(self) -> Self { Self { owner: self.owner.filter(|owner| !owner.is_nobody()), ..self } }
+    pub fn is(&self, provider: Provider, identity: &Identity) -> bool { self.identity.matches(provider, identity) }
+
+    pub fn confirm<U>(&self, provider: Provider, current: Option<Observation<U>>) -> Result<Observation<U>, ProviderError> {
+        let current = self.identity.confirm(provider, current)?;
+        (current.owner == self.owner).then_some(current).ok_or_else(|| provider.refuse(&self.identity.id, Refusal::Foreign))
+    }
 
     #[must_use]
-    pub fn is(&self, provider: Provider, held: &Identity) -> bool { is_same(provider, &self.identity.id, &held.id) && is_same(provider, &self.identity.immutable, &held.immutable) }
+    pub const fn is_pending(&self) -> bool { !self.ready && self.failure.is_none() }
 
     #[must_use]
     pub fn is_owned_by(&self, owner: Uuid) -> bool { self.owning_request() == Some(owner) }
@@ -199,13 +223,12 @@ impl<T> Observation<T> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+pub(crate) fn azure_name(name: &str) -> impl Iterator<Item = char> { name.chars().filter(|character| *character != ' ').map(|character| character.to_ascii_lowercase()) }
+
 #[must_use]
 pub fn is_same(provider: Provider, left: &str, right: &str) -> bool {
     match provider {
-        Provider::Azure => {
-            let [left, right] = [left, right].map(|text| text.bytes().filter(|byte| *byte != b' ').map(|byte| byte.to_ascii_lowercase()));
-            left.eq(right)
-        }
+        Provider::Azure => azure_name(left).eq(azure_name(right)),
         Provider::Other(Company { ignores_case: true, .. }) => left.eq_ignore_ascii_case(right),
         _ => left == right,
     }

@@ -1,9 +1,14 @@
-use core::{net::IpAddr, num::NonZero, ops::Not};
+use core::net::{IpAddr, SocketAddr};
+use core::{num::NonZero, ops::Not};
 
 use ipnet::IpNet;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
+#[cfg(any(target_os = "linux", feature = "ssh"))]
+use super::linux;
+#[cfg(target_os = "macos")]
+use super::macos;
 use crate::{commands::Privilege, errors::MachineError, machine::Machine};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -125,6 +130,32 @@ impl Route {
         let reply = machine.exec(["ip", "-json", "route", "get", &target], &[], Privilege::User).await?;
         let [Reply { route, via }] = machine.decode(&format!("kernel route to {target}"), &reply)?;
         Ok(Self { gateway: route.gateway.or(via.map(|via| via.host)), ..route })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+pub struct Program {
+    pub pid: u32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Socket {
+    pub address: SocketAddr,
+    pub peer: Option<SocketAddr>,
+    pub program: Option<Program>,
+}
+
+impl Socket {
+    pub async fn observe(machine: &Machine) -> Result<Vec<Self>, MachineError> {
+        let sockets = match machine {
+            #[cfg(target_os = "macos")]
+            Machine::Local => macos::sockets(machine).await?,
+            #[cfg(any(target_os = "linux", feature = "ssh"))]
+            _ => linux::sockets(machine).await?,
+        };
+        let canonical = |address: SocketAddr| SocketAddr::new(address.ip().to_canonical(), address.port());
+        Ok(sockets.into_iter().map(|Self { address, peer, program }| Self { address: canonical(address), peer: peer.map(canonical), program }).collect())
     }
 }
 

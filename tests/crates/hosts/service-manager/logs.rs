@@ -2,12 +2,16 @@ use core::error::Error;
 use core::num::NonZero;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
+use std::path::Path;
 use std::thread;
 
+use futures::TryStreamExt;
 use rstest::rstest;
+use serde_json::json;
 use tempfile::TempDir;
 use zirbana_service_manager::supervision::{Logs, Scope};
-use zirbana_service_manager::{Manager, Service};
+use zirbana_service_manager::{LogItem, LogQuery, LogStart, Manager, Service, ServiceManager};
+use zirbana_ssh_tests::with_host;
 
 use super::fixtures::{PREFIX, first, services, sync, unit};
 
@@ -18,6 +22,28 @@ const FULL: u64 = 1 << 20;
 const fn keeping(archives: u32) -> Logs { Logs { max_size: const { NonZero::new(FULL).unwrap() }, max_files: NonZero::<u32>::MIN.saturating_add(archives) } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[rstest]
+#[case::position_is_there("first", &["unreadable second", "third"])]
+#[case::position_is_gone("rotated", &["gap", "first", "unreadable second", "third"])]
+#[tokio::test]
+async fn reading_goes_on_after_a_saved_position_and_past_an_entry_nobody_can_read(#[case] saved: &str, #[case] expected: &[&str]) -> Result<(), Box<dyn Error>> {
+    let line = |cursor: &str, at: Option<&str>| json!({ "__CURSOR": cursor, "__REALTIME_TIMESTAMP": at, "MESSAGE": cursor });
+    let printed = [line("first", Some("1767000000000000")), line("second", None), line("third", Some("1767000001000000"))].map(|printed| format!("{printed}\n")).concat();
+    let reply = move |command: &str| if command.contains("journalctl") { (0, printed.clone().into()) } else { (0, b"501\n".into()) };
+    let query = LogQuery { source: sync().id.into(), start: LogStart::After(saved.to_owned()), .. };
+    let read = with_host(reply, async |host| {
+        let services = ServiceManager { machine: host.into(), ..services(Manager::Systemd, Path::new("/home/dev")) };
+        Ok(services.logs(&query).await?.try_collect::<Vec<_>>().await?)
+    });
+    let told = read.await?.into_iter().map(|item| match item {
+        LogItem::Entry(entry) => entry.message,
+        LogItem::Gap => "gap".to_owned(),
+        LogItem::Unreadable { cursor, .. } => format!("unreadable {}", cursor.unwrap_or_default()),
+    });
+    assert_eq!(told.collect::<Vec<_>>(), expected);
+    Ok(())
+}
 
 #[rstest]
 #[case::at_its_limit(keeping(0), &[("example.sync.log", FULL)], &[("example.sync.log", FULL)])]

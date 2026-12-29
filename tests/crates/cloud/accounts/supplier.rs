@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use futures::{TryStreamExt, future::OptionFuture};
 use uuid::Uuid;
-use zirbana_accounts::{Identity, Lookup, Observation, Operation, Progress, ProviderError, Recorded, Refusal, Replay, Resource, Submission, Supplier, http};
+use zirbana_accounts::{Identity, Lookup, ObjectReference, Observation, Operation, Progress, ProviderError, Refusal, Replay, Resource, Submission, Supplier, http};
 use zirbana_faults::{Fault, Line, sweep};
 
 use crate::proxy::{Internet, Loss, Outcome};
@@ -30,16 +30,31 @@ where
         Ok(initial)
     }
 
+    async fn locate(&self, request: &T::Request<'_>, owner: Uuid) -> Outcome<Option<Observation<T>>> {
+        match self.supplier.recover(request, owner).await {
+            Ok(found) => {
+                assert!(found.as_ref().is_none_or(|item| item.is_owned_by(owner)), "a name alone cannot prove ownership");
+                Ok(found)
+            }
+            Err(ProviderError::Refused { resource, refusal: Refusal::Invalid(_), .. }) if !self.supplier.marks() => {
+                let candidate = self.supplier.read(Lookup::Id(&resource)).await?.ok_or("the named candidate is missing")?;
+                assert_eq!(candidate.owner, None, "only an unmarked candidate can be adopted on this account");
+                Ok(Some(candidate))
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
     async fn create_and_recover(&self, line: &Arc<Line>, loss: Loss) -> Outcome {
         let (supplier, replay, owner) = (self.supplier, self.supplier.replay(), Uuid::new_v4());
         let ((held, before), case) = (self.prepare().await?, format!("{} create, {line} {loss}", type_name::<T>()));
         let answer = self.internet.losing(line, loss, supplier.create((self.request)(&held), owner)).await;
-        let (made, left) = (supplier.made(&(self.request)(&held), owner).await?, census(supplier).await?);
+        let (made, left) = (self.locate(&(self.request)(&held), owner).await?, census(supplier).await?);
         let count = left.len() - before.len();
         assert!(count <= 1 && Self::is_consistent(&answer, count == 1, self.internet.written() > 0, loss), "{case} answered {answer:?} and left {count}");
         assert!(count == 0 || made.is_some() || replay == Replay::Never, "{case} created an unrecoverable resource");
         self.follow_operation(&answer).await?;
-        let other = supplier.made(&(self.request)(&held), Uuid::new_v4()).await;
+        let other = supplier.recover(&(self.request)(&held), Uuid::new_v4()).await;
         assert_matches!(other, Ok(None) | Err(_), "{case} recovered a resource for another owner");
         if replay.repeats(Duration::ZERO) || answer.is_err_and(|error| error.is_rejected()) {
             let repeated = supplier.create((self.request)(&held), owner).await;
@@ -54,9 +69,9 @@ where
         let ((held, _), case) = (self.prepare().await?, format!("{} read, {line} {loss}", type_name::<T>()));
         let (sent, request) = (supplier.create((self.request)(&held), owner).await?, (self.request)(&held));
         let id = read_created(supplier, &sent, owner).await?.identity.id;
-        let (is_found, listed) = (supplier.made(&request, owner).await?.is_some(), census(supplier).await?.len());
+        let (is_found, listed) = (self.locate(&request, owner).await?.is_some(), census(supplier).await?.len());
         let followed = OptionFuture::from(sent.operation.as_ref().map(|operation| supplier.status(operation)));
-        let reads = async { (supplier.read(Lookup::Id(&id)).await, supplier.made(&request, owner).await, census(supplier).await, followed.await) };
+        let reads = async { (supplier.read(Lookup::Id(&id)).await, supplier.recover(&request, owner).await, census(supplier).await, followed.await) };
         let (read, made, discovered, progress) = self.internet.losing(line, loss, reads).await;
         let is_absent = matches!(read, Ok(None)) || (is_found && matches!(made, Ok(None))) || discovered.as_ref().is_ok_and(|left| left.len() != listed);
         assert!(!is_absent, "{case} is absent from {read:?}, {made:?} or {discovered:?}");
@@ -68,9 +83,9 @@ where
         let (supplier, request, owner) = (self.supplier, Uuid::new_v4(), Uuid::new_v4());
         let ((held, before), case) = (self.prepare().await?, format!("{} remove, {line} {loss}", type_name::<T>()));
         let found = bought(supplier, (self.request)(&held), owner).await?;
-        let recorded = Recorded { identity: found.identity.clone(), owner: Some(owner), account: None, scope: None };
-        let replaced = Recorded { identity: Identity { immutable: "earlier".to_owned(), ..found.identity }, owner: Some(owner), account: None, scope: None };
-        let foreign = found.owner.map(|_| (Refusal::Foreign, Recorded { owner: Some(Uuid::new_v4()), ..recorded.clone() }));
+        let recorded = ObjectReference { identity: found.identity.clone(), owner: Some(owner), account: None, scope: None };
+        let replaced = ObjectReference { identity: Identity { immutable: "earlier".to_owned(), ..found.identity }, owner: Some(owner), account: None, scope: None };
+        let foreign = found.owner.map(|_| (Refusal::Foreign, ObjectReference { owner: Some(Uuid::new_v4()), ..recorded.clone() }));
         self.internet.written();
         for (refusal, other) in foreign.into_iter().chain([(Refusal::Replaced, replaced)]) {
             let refused = [supplier.adopt(&other, None).await, supplier.remove(&other, request).await].map(|answer| answer.err().and_then(|error| error.refusal()));
@@ -85,10 +100,10 @@ where
         supplier.remove(&recorded, request).await?;
         assert_eq!((census(supplier).await?, self.internet.written()), (before, 0), "{case} repeated removal changed other resources");
         if let Some(account) = supplier.account().await? {
-            let elsewhere = Recorded { account: Some(format!("not-{account}")), ..recorded.clone() };
+            let elsewhere = ObjectReference { account: Some(format!("not-{account}")), ..recorded.clone() };
             let answers = [supplier.recorded(&elsewhere).await.map(drop), supplier.remove(&elsewhere, request).await.map(drop)];
             assert_matches!(answers, [Err(_), Err(_)], "{case} accepted a different account from {account}");
-            assert_eq!(supplier.recorded(&Recorded { account: Some(account), ..recorded }).await?, None, "{case} in the original account");
+            assert_eq!(supplier.recorded(&ObjectReference { account: Some(account), ..recorded }).await?, None, "{case} in the original account");
         }
         Ok(())
     }
@@ -96,7 +111,7 @@ where
     async fn adopt(&self, line: &Arc<Line>, loss: Loss) -> Outcome {
         let (supplier, owner, case) = (self.supplier, Uuid::new_v4(), format!("{} adopt, {line} {loss}", type_name::<T>()));
         let unmarked = self.prepare().await?.1.into_iter().find(|found| found.owner.is_none()).ok_or("unmarked resource is missing")?;
-        let held = Recorded { identity: unmarked.identity, owner: Some(owner), account: None, scope: None };
+        let held = ObjectReference { identity: unmarked.identity, owner: Some(owner), account: None, scope: None };
         let refused = supplier.remove(&held, owner).await.err().and_then(|error| error.refusal());
         assert_eq!((refused, self.internet.written()), (Some(Refusal::Foreign), 0), "{case} before its owner is recorded");
         let answer = self.internet.losing(line, loss, supplier.adopt(&held, None)).await;
@@ -108,7 +123,7 @@ where
         supplier.adopt(&held, None).await?;
         let taken = supplier.require(&held).await?;
         assert_eq!((taken.owning_request(), taken.observed, self.internet.written()), (Some(owner), unmarked.observed, 0), "{case} repeated adoption");
-        let next = Recorded { owner: Some(Uuid::new_v4()), ..held };
+        let next = ObjectReference { owner: Some(Uuid::new_v4()), ..held };
         let foreign = supplier.adopt(&next, None).await.err().and_then(|error| error.refusal());
         assert_eq!((foreign, self.internet.written()), (Some(Refusal::Foreign), 0), "{case} by another owner");
         Ok(())
@@ -122,7 +137,7 @@ where
         self.internet.written();
         let answer = self.internet.losing(line, loss, supplier.release(&recorded)).await;
         let has_written = self.internet.written() > 0;
-        let unowned = Recorded { owner: None, ..recorded.clone() };
+        let unowned = ObjectReference { owner: None, ..recorded.clone() };
         let left = supplier.require(&unowned).await?;
         let consistent = match &left.owner {
             Some(_) if has_written => answer.is_err(),
@@ -135,10 +150,10 @@ where
         supplier.release(&recorded).await?;
         let free = supplier.require(&unowned).await?;
         assert_eq!((free.owner, free.observed, self.internet.written()), (None, found.observed, 0), "{case} repeated release");
-        let next = Recorded { owner: Some(Uuid::new_v4()), ..recorded };
+        let next = ObjectReference { owner: Some(Uuid::new_v4()), ..recorded };
         self.follow_operation(&supplier.adopt(&next, None).await).await?;
         assert_eq!(supplier.require(&next).await?.owning_request(), next.owner, "{case} adoption by a new owner");
-        let last = Recorded { owner: Some(Uuid::new_v4()), ..next };
+        let last = ObjectReference { owner: Some(Uuid::new_v4()), ..next };
         self.internet.written();
         let unproven = supplier.adopt(&last, last.owner).await.err().and_then(|error| error.refusal());
         assert_eq!((unproven, self.internet.written()), (Some(Refusal::Foreign), 0), "{case} adoption with a mismatched owner");

@@ -14,14 +14,19 @@ use crate::schema::{builder, record};
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[record(Default)]
-#[schemars(rename = "SecretSources", description = "Independent sources for application values, supplier credentials and state credentials. Omitted environment fields inherit the backend's choice.")]
+#[schemars(
+    rename = "SecretSources",
+    description = "Independent sources for application values and for the credentials of suppliers, state and exchange. Omitted environment fields inherit the backend's choice."
+)]
 pub struct Sources {
     #[schemars(description = "Program settings, build inputs, telemetry headers and alert destinations.")]
     pub application: Option<Source> = None,
     #[schemars(description = "Machine keys, cloud and registry logins, archive and deletion credentials.")]
     pub suppliers: Option<Source> = None,
-    #[schemars(description = "State store credentials and the ZIRBANA_ROOT_KEY identity.")]
+    #[schemars(description = "State store credentials and the `ZIRBANA_ROOT_KEY` identity.")]
     pub state: Option<Source> = None,
+    #[schemars(description = "Credentials of the store in `exchange`. Omit to use those of `state`.")]
+    pub exchange: Option<Source> = None,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -29,6 +34,7 @@ pub struct Resolved<'source> {
     pub application: &'source Source,
     pub suppliers: &'source Source,
     pub state: &'source Source,
+    pub exchange: &'source Source,
 }
 
 impl Document {
@@ -37,10 +43,12 @@ impl Document {
         let selected = environment.map(|named| &named.secrets);
         let application = selected.map_or(self.local.secrets.as_ref(), |named| named.application.as_ref());
         let ambient = &Source::Environment(ProcessEnvironment);
+        let state = selected.and_then(|named| named.state.as_ref()).or(self.secrets.state.as_ref()).unwrap_or(ambient);
         Resolved {
             application: application.or(self.secrets.application.as_ref()).unwrap_or(ambient),
             suppliers: selected.and_then(|named| named.suppliers.as_ref()).or(self.secrets.suppliers.as_ref()).unwrap_or(ambient),
-            state: selected.and_then(|named| named.state.as_ref()).or(self.secrets.state.as_ref()).unwrap_or(ambient),
+            state,
+            exchange: selected.and_then(|named| named.exchange.as_ref()).or(self.secrets.exchange.as_ref()).unwrap_or(state),
         }
     }
 }
@@ -59,7 +67,7 @@ pub enum Source {
     Doppler {
         project: ProviderName,
         config: ProviderName,
-        #[schemars(description = "Variable holding the Doppler token. Omit to read DOPPLER_TOKEN.")]
+        #[schemars(description = "Variable holding the Doppler token. Omit to read `DOPPLER_TOKEN`.")]
         token: Option<VariableName>,
     },
     #[serde(rename = "aws.secretsManager")]
@@ -106,7 +114,7 @@ pub enum Source {
         version: Option<NonZero<u64>>,
         #[schemars(description = "Namespace containing the mount.")]
         namespace: Option<ProviderName>,
-        #[schemars(description = "Variable holding the OpenBao token. Omit to read BAO_TOKEN.")]
+        #[schemars(description = "Variable holding the OpenBao token. Omit to read `BAO_TOKEN`.")]
         token: Option<VariableName>,
     },
 }

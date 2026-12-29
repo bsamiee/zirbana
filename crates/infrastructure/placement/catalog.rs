@@ -25,7 +25,7 @@ pub(crate) struct Images {
     engines: BTreeMap<ServiceEngine, ImageDigest>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display, strum::IntoStaticStr, schemars::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize, derive_more::Display, strum::EnumString, strum::IntoStaticStr, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 #[display(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]

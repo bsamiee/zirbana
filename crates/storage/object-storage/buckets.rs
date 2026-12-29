@@ -8,19 +8,22 @@ use aws_sdk_s3::types::{
 };
 use aws_sdk_s3::{config::Builder, operation::create_bucket::CreateBucketError, operation::head_bucket::HeadBucketError};
 use futures::{StreamExt, TryStreamExt, future, stream};
+use http::StatusCode;
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
 use serde::{Deserialize, Serialize, Serializer};
 use uuid::Uuid;
 use validated::Validated;
 use zirbana_accounts::aws_sdk::SafeMutationRetries;
-use zirbana_accounts::{Discovery, Identity, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Scope, Standing, Submission, Supplier, present};
+use zirbana_accounts::{
+    Comparison, Difference, Discovery, Identity, Location, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Scope, Submission, Supplier, present,
+};
 
 use self::access::{Access, CONTESTED, allows_anonymous, merge_public_access_block, merge_public_read};
 use self::cors::merge_browser_rule;
 use self::lifecycle::{RELEASED_DAYS, expiration_days, is_released, merge_expiration_rule};
 use self::retention::pairs;
-use crate::objects::Capability;
+use crate::objects::ObjectProperty;
 use crate::s3::{ObjectStorage, is_unsupported};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -39,6 +42,66 @@ const CONCURRENT_READS: usize = 8;
 const UNREPRESENTABLE: Refusal = Refusal::Invalid("the store cannot represent the settings");
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub versioning: Versioning = Versioning::Optional,
+    pub object_lock: bool = true,
+    pub longest_retention_days: u32 = 36_500,
+    pub conditional_writes: Enforcement = Enforcement::Requested,
+    pub conditional_deletes: Enforcement = Enforcement::Requested,
+    pub missing_properties: &'static [ObjectProperty] = &[],
+}
+
+impl Capabilities {
+    #[must_use]
+    pub const fn keeps_versions(self) -> bool { !matches!(self.versioning, Versioning::Never) }
+
+    #[must_use]
+    pub fn keeps(self, property: ObjectProperty) -> bool {
+        let has_history = match property {
+            ObjectProperty::VersionId => self.keeps_versions(),
+            ObjectProperty::Retention | ObjectProperty::LegalHold => self.object_lock,
+            ObjectProperty::ContentType
+            | ObjectProperty::ContentEncoding
+            | ObjectProperty::ContentDisposition
+            | ObjectProperty::ContentLanguage
+            | ObjectProperty::CacheControl
+            | ObjectProperty::Expires
+            | ObjectProperty::WebsiteRedirect
+            | ObjectProperty::UserMetadata
+            | ObjectProperty::Tags
+            | ObjectProperty::LastModified
+            | ObjectProperty::EventHold => true,
+        };
+        has_history && !self.missing_properties.contains(&property)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, strum::Display)]
+#[serde(rename_all = "camelCase")]
+pub enum Enforcement {
+    #[strum(to_string = "supported by the selected store")]
+    Supported,
+    #[strum(to_string = "requested, server enforcement unconfirmed")]
+    Requested,
+    #[strum(to_string = "unsupported, restore blocked")]
+    Unsupported,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Versioning {
+    Never,
+    Optional,
+    Always,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holder {
+    Expected,
+    Another,
+    Unknown,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -60,8 +123,8 @@ pub enum BucketChange {
     AllowOrigins(BTreeSet<String>),
 }
 
-#[derive(Debug, Default)]
-#[cfg_attr(feature = "transfers", derive(schemars::JsonSchema), schemars(with = "Description<'static>"))]
+#[derive(Debug, Default, schemars::JsonSchema)]
+#[schemars(with = "Description<'static>")]
 pub struct Bucket {
     pub access: Result<Access, ProviderError> = Ok(Access::Policy(None)),
     pub public_access_block: Result<Option<PublicAccessBlockConfiguration>, ProviderError> = Ok(None),
@@ -73,8 +136,7 @@ pub struct Bucket {
     pub encryption: Result<BTreeSet<String>, ProviderError> = Ok(BTreeSet::new()),
 }
 
-#[derive(Serialize)]
-#[cfg_attr(feature = "transfers", derive(schemars::JsonSchema))]
+#[derive(Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct Description<'bucket> {
     versioning: Option<&'bucket str>,
@@ -87,8 +149,7 @@ struct Description<'bucket> {
     unresolved: Vec<String>,
 }
 
-#[derive(Serialize)]
-#[cfg_attr(feature = "transfers", derive(schemars::JsonSchema))]
+#[derive(Serialize, schemars::JsonSchema)]
 struct Lock<'bucket> {
     enabled: bool,
     mode: Option<&'bucket str>,
@@ -96,8 +157,7 @@ struct Lock<'bucket> {
     years: Option<i32>,
 }
 
-#[derive(Default, Serialize)]
-#[cfg_attr(feature = "transfers", derive(schemars::JsonSchema))]
+#[derive(Default, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct PublicAccess {
     #[serde(flatten)]
@@ -106,8 +166,7 @@ struct PublicAccess {
     restrict_public_buckets: bool,
 }
 
-#[derive(Default, Serialize)]
-#[cfg_attr(feature = "transfers", derive(schemars::JsonSchema))]
+#[derive(Default, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct AclBlock {
     block_public_acls: bool,
@@ -117,18 +176,30 @@ struct AclBlock {
 impl Resource for Bucket {
     type Change<'input> = BucketSpec;
     type Request<'input> = (&'input str, &'input BucketSpec);
+    type Capabilities = Capabilities;
 
-    fn compare(found: &Observation<Self>, change: &BucketSpec, provider: Provider) -> Standing {
-        match found.observed.changes(&found.identity.id, Some(change), provider) {
-            Ok(changes) if changes.is_empty() => Standing::Settled,
-            Ok(_) => Standing::Differs,
-            Err(errors) => Standing::Refused(errors.first().refusal().unwrap_or(UNREPRESENTABLE)),
+    fn compare(found: &Observation<Self>, change: &BucketSpec, provider: Provider, capabilities: Capabilities) -> Comparison {
+        match found.observed.changes(&found.identity.id, Some(change), provider, capabilities) {
+            Ok(changes) => Comparison { differences: changes.iter().map(|needed| found.observed.difference(needed)).collect(), ..Comparison::default() },
+            Err(errors) => Comparison { refusal: Some(errors.first().refusal().unwrap_or(UNREPRESENTABLE)), ..Comparison::default() },
         }
     }
 }
 
 impl Bucket {
-    pub fn changes(&self, name: &str, spec: Option<&BucketSpec>, provider: Provider) -> Result<Vec<BucketChange>, NEVec<ProviderError>> {
+    fn difference(&self, change: &BucketChange) -> Difference {
+        let retention = self.retention.as_ref().ok();
+        match change {
+            BucketChange::SetPublic(public) => Difference::new("public", public, self.is_public()),
+            BucketChange::PutVersioning(status) => Difference::new("versioning", status.as_str(), self.version_status()),
+            BucketChange::PutObjectLock { retention_days } => Difference::new("objectLock", retention_days, retention.and_then(|held| held.default_days)),
+            BucketChange::RetainVersions { days } => Difference::new("retainedDays", days, retention.and_then(|held| held.version_days)),
+            BucketChange::Expire { days, .. } => Difference::new("expirationDays", days, self.expiration_days()),
+            BucketChange::AllowOrigins(origins) => Difference::new("origins", origins, self.origins()),
+        }
+    }
+
+    pub fn changes(&self, name: &str, spec: Option<&BucketSpec>, provider: Provider, capabilities: Capabilities) -> Result<Vec<BucketChange>, NEVec<ProviderError>> {
         let access = self.access_change(name, spec).map_err(|refusal| match &self.access {
             Ok(Access::Served(domain)) => provider.refuse(format_args!("{name} at {domain}"), refusal),
             _ => provider.refuse(name, refusal),
@@ -137,7 +208,7 @@ impl Bucket {
             let beyond = |_| format!("{name} cannot expire its objects after {days} days, as a store counts at most {} days", i32::MAX);
             NonZero::<i32>::try_from(days).map_err(beyond).map_err(ProviderError::sdk(provider, "write the bucket's lifecycle rules"))
         });
-        let settings = days.transpose().and_then(|days| self.setting_changes(spec, days, provider).map_err(|refusal| provider.refuse(name, refusal)));
+        let settings = days.transpose().and_then(|days| self.setting_changes(spec, days, capabilities).map_err(|refusal| provider.refuse(name, refusal)));
         Validated::from(access).map2(settings.into(), |access, settings| iter::chain(access, settings).collect()).ok()
     }
 
@@ -158,13 +229,13 @@ impl Bucket {
         Ok(is_changed.then_some(BucketChange::SetPublic(public)))
     }
 
-    fn setting_changes(&self, spec: Option<&BucketSpec>, days: Option<NonZero<i32>>, provider: Provider) -> Result<Vec<BucketChange>, Refusal> {
+    fn setting_changes(&self, spec: Option<&BucketSpec>, days: Option<NonZero<i32>>, capabilities: Capabilities) -> Result<Vec<BucketChange>, Refusal> {
         let settings = BucketSpec::default();
         let BucketSpec { versioned, append_only, origins, .. } = spec.unwrap_or(&settings);
         let (versioned, append_only) = (*versioned, *append_only);
-        (!append_only || provider != Provider::Digitalocean).ok_or(Refusal::Unsupported("Spaces cannot hold object versions"))?;
-        (versioned.is_none() || provider != Provider::Cloudflare).ok_or(Refusal::Unsupported("R2 keeps one version of each object"))?;
-        let longest = if provider == Provider::Backblaze { 3_000 } else { 36_500 };
+        (!append_only || capabilities.object_lock).ok_or(Refusal::Unsupported("it cannot lock an object version"))?;
+        (versioned.is_none() || capabilities.keeps_versions()).ok_or(Refusal::Unsupported("it keeps one version of each object"))?;
+        let longest = capabilities.longest_retention_days;
         let retention_days = append_only.then(|| days.map_or(longest, |days| days.get().cast_unsigned().min(longest)));
         let lock = readable(&self.object_lock, append_only)?;
         let retention = readable(&self.retention, append_only)?;
@@ -176,7 +247,7 @@ impl Bucket {
         let wanted = match append_only.then_some(true).or(versioned) {
             None => None,
             Some(true) => Some(BucketVersioningStatus::Enabled),
-            Some(false) if provider == Provider::Backblaze => return Err(Refusal::Unsupported("the store keeps the versions of every bucket")),
+            Some(false) if capabilities.versioning == Versioning::Always => return Err(Refusal::Unsupported("the store keeps the versions of every bucket")),
             Some(false) if is_locked => return Err(Refusal::State("its object lock keeps every version")),
             Some(false) => status.and_then(Option::as_ref).map(|_| BucketVersioningStatus::Suspended),
         };
@@ -198,8 +269,8 @@ impl Bucket {
         Ok([switched, expired, allowed].into_iter().chain(protection.into_iter().flatten()).flatten().collect())
     }
 
-    fn required(&self, name: &str, spec: &BucketSpec, provider: Provider) -> Result<Vec<BucketChange>, ProviderError> {
-        self.changes(name, Some(spec), provider).map_err(|refused| refused.into_nonempty_iter().next().0)
+    fn required(&self, name: &str, spec: &BucketSpec, provider: Provider, capabilities: Capabilities) -> Result<Vec<BucketChange>, ProviderError> {
+        self.changes(name, Some(spec), provider, capabilities).map_err(|refused| refused.into_nonempty_iter().next().0)
     }
 
     #[must_use]
@@ -303,6 +374,25 @@ impl ObjectStorage {
         Ok(Some(Observation { name: Some(name.to_owned()), location: storage.location, ..Observation::new(name, name, owner, true, observed) }))
     }
 
+    pub async fn holder(&self, name: &str, account: &str) -> Result<Holder, ProviderError> {
+        match (&self.account, self.provider) {
+            (Some(held), _) => Ok(if held == account { Holder::Expected } else { Holder::Another }),
+            (None, Provider::Aws) => {
+                let is_denied = |error: &ProviderError| error.status() == Some(StatusCode::FORBIDDEN);
+                let located = match self.locate_bucket(name).await {
+                    Err(error) if is_denied(&error) => return Ok(Holder::Unknown),
+                    located => located?.ok_or_else(|| self.provider.refuse(name, Refusal::Absent))?,
+                };
+                let owned = located.s3.head_bucket().bucket(name).expected_bucket_owner(account).send().await;
+                match owned.map_err(self.read_error("compare the account of the bucket")) {
+                    Err(error) if is_denied(&error) => Ok(Holder::Another),
+                    owned => owned.map(|_| Holder::Expected),
+                }
+            }
+            (None, _) => Ok(Holder::Unknown),
+        }
+    }
+
     pub async fn delete_bucket(&self, name: &str) -> Result<(), ProviderError> { present(self.write("delete the bucket", self.s3.delete_bucket().bucket(name).send()).await).map(drop) }
 
     pub async fn change_bucket(&self, name: &str, change: &BucketChange) -> Result<(), ProviderError> {
@@ -337,7 +427,7 @@ impl ObjectStorage {
         }
     }
 
-    async fn versioning(&self, name: &str) -> Result<Option<BucketVersioningStatus>, ProviderError> {
+    pub(crate) async fn versioning(&self, name: &str) -> Result<Option<BucketVersioningStatus>, ProviderError> {
         self.s3.get_bucket_versioning().bucket(name).send().await.map(|answer| answer.status).map_err(self.read_error("read the bucket's versioning"))
     }
 
@@ -378,6 +468,8 @@ impl Scope for ObjectStorage {
 
 #[async_trait]
 impl Supplier<Bucket> for ObjectStorage {
+    fn capabilities(&self) -> Capabilities { self.capabilities }
+
     fn list(&self) -> Discovery<'_, Bucket> {
         let buckets = stream::once(self.list_buckets(None)).map_ok(|buckets| stream::iter(buckets).map(|native| self.read_listed(native)).buffered(CONCURRENT_READS));
         buckets.try_flatten().try_filter_map(async |found| Ok(found)).boxed()
@@ -397,12 +489,12 @@ impl Supplier<Bucket> for ObjectStorage {
         }
     }
 
-    async fn recover(&self, (name, _): &<Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
+    async fn find_order(&self, (name, _): &<Bucket as Resource>::Request<'_>, _: Uuid) -> Result<Option<Observation<Bucket>>, ProviderError> { self.find(Lookup::Id(name)).await }
 
     async fn create(&self, (name, spec): <Bucket as Resource>::Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         const CREATE: &str = "create the bucket";
-        (spec.versioned.is_none() || self.supports(Capability::Versions)).ok_or_else(|| self.provider.refuse(name, Refusal::Unsupported("it keeps no object versions")))?;
-        (!spec.append_only || self.supports(Capability::ObjectLock)).ok_or_else(|| self.provider.refuse(name, Refusal::Unsupported("it cannot lock an object version")))?;
+        (spec.versioned.is_none() || self.capabilities.keeps_versions()).ok_or_else(|| self.provider.refuse(name, Refusal::Unsupported("it keeps no object versions")))?;
+        (!spec.append_only || self.capabilities.object_lock).ok_or_else(|| self.provider.refuse(name, Refusal::Unsupported("it cannot lock an object version")))?;
         if self.locate_bucket(name).await?.is_some() && has_owned_bucket(self, name, owner).await? {
             return Ok(Submission::new(name, None));
         }
@@ -426,7 +518,7 @@ impl Supplier<Bucket> for ObjectStorage {
 
     async fn apply(&self, found: &Observation<Bucket>, spec: &<Bucket as Resource>::Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let (name, storage) = (&found.identity.id, self.at(found.location.region.as_deref()));
-        apply_in_order(&found.observed.required(name, spec, self.provider)?, |change| storage.change_bucket(name, change)).await.map(|()| None)
+        apply_in_order(&found.observed.required(name, spec, self.provider, self.capabilities)?, |change| storage.change_bucket(name, change)).await.map(|()| None)
     }
 
     async fn delete(&self, found: &Observation<Bucket>, _: Uuid) -> Result<Option<Operation>, ProviderError> {

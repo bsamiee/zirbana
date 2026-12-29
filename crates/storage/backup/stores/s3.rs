@@ -1,29 +1,33 @@
 use core::num::NonZero;
-use std::fs::File;
+use std::{fs::File, sync::Arc};
 
 use async_trait::async_trait;
 use aws_sdk_s3::types::{ObjectLockEventHold, ObjectLockLegalHoldStatus, ObjectLockRetentionMode};
 use aws_sdk_s3::{operation::head_object::HeadObjectOutput, primitives::DateTime};
 use aws_smithy_types_convert::date_time::DateTimeExt;
 use futures::TryStreamExt;
-use http::StatusCode;
 use jiff::Timestamp;
-use zirbana_accounts::{Provider, ProviderError, Refusal, Scope};
-use zirbana_object_storage::transfers::{Upload, Uploaded};
-use zirbana_object_storage::{Capability, ObjectStorage};
+use zirbana_accounts::{Provider, ProviderError, Refusal, Scope, Supplier};
+use zirbana_object_storage::transfers::{self, Uploaded};
+use zirbana_object_storage::{ObjectStorage, buckets::Bucket};
 
-use super::{ArchiveUpload, Hold, ObjectMetadata, Store};
+use super::{Backend, Hold, Object, Store, Upload};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct S3 {
-    pub storage: ObjectStorage,
-    pub bucket: String,
+#[derive(Debug)]
+struct S3 {
+    storage: ObjectStorage,
+    bucket: String,
+}
+
+impl Store {
+    #[must_use]
+    pub fn s3(storage: ObjectStorage, bucket: String) -> Self { Self(Arc::new(S3 { storage, bucket })) }
 }
 
 #[async_trait]
-impl Store for S3 {
+impl Backend for S3 {
     fn provider(&self) -> Provider { self.storage.provider() }
 
     async fn has_object_lock(&self) -> Result<bool, ProviderError> { self.storage.has_object_lock(&self.bucket).await }
@@ -42,7 +46,7 @@ impl Store for S3 {
     }
 
     async fn versions(&self, prefix: &str) -> Result<Vec<(String, Option<String>)>, ProviderError> {
-        if self.storage.supports(Capability::Versions) {
+        if Supplier::<Bucket>::capabilities(&self.storage).keeps_versions() {
             self.storage
                 .list_object_versions(&self.bucket, prefix)
                 .try_filter_map(async |entry| {
@@ -62,24 +66,24 @@ impl Store for S3 {
         }
     }
 
-    async fn find(&self, key: &str, version: Option<&str>) -> Result<Option<ObjectMetadata>, ProviderError> {
+    async fn find(&self, key: &str, version: Option<&str>) -> Result<Option<Object>, ProviderError> {
         self.storage
             .head_object(&self.bucket, key, version)
             .await?
-            .map(|HeadObjectOutput { version_id, content_length, content_type, metadata, object_lock_legal_hold_status, object_lock_event_hold, object_lock_retain_until_date, .. }| {
+            .map(|HeadObjectOutput { version_id, content_length, metadata, object_lock_legal_hold_status, object_lock_event_hold, object_lock_retain_until_date, .. }| {
                 let bytes = content_length.and_then(|length| u64::try_from(length).ok()).ok_or_else(|| ProviderError::incomplete(self.provider(), key))?;
                 let hold = match (object_lock_legal_hold_status, object_lock_event_hold) {
                     (Some(ObjectLockLegalHoldStatus::On), _) | (_, Some(ObjectLockEventHold::On)) => Some(Hold::Indefinite),
                     _ => object_lock_retain_until_date.map(|until| until.to_jiff().map_or(Hold::Indefinite, Hold::Until)),
                 };
-                Ok(ObjectMetadata { version: version_id, bytes, content_type, metadata: metadata.unwrap_or_default(), hold })
+                Ok(Object { version: version_id, bytes, metadata: metadata.unwrap_or_default(), hold })
             })
             .transpose()
     }
 
-    async fn create(&self, key: &str, ArchiveUpload { file, content_type, metadata, retain_until }: ArchiveUpload<'_>) -> Result<Uploaded, ProviderError> {
+    async fn create(&self, key: &str, Upload { file, content_type, metadata, retain_until }: Upload<'_>) -> Result<Uploaded, ProviderError> {
         let lock = retain_until.map(|until| (ObjectLockRetentionMode::Compliance, DateTime::from_jiff(until)));
-        self.storage.upload(&self.bucket, key, file, Upload { content_type, metadata, create_only: true, lock }).await
+        self.storage.upload(&self.bucket, key, file, transfers::Upload { content_type, metadata, create_only: true, lock }).await
     }
 
     async fn retain_until(&self, key: &str, version: Option<&str>, until: Timestamp) -> Result<(), ProviderError> {
@@ -98,8 +102,8 @@ impl Store for S3 {
         concurrency: NonZero<usize>,
     ) -> Result<Vec<(String, ProviderError)>, ProviderError> {
         let is_selected = |key: &str, received: DateTime| received.to_jiff().is_ok_and(|received| select(key, received));
-        let failed = self.storage.abort_uploads(&self.bucket, prefix, is_selected, concurrency).await?;
-        failed
+        let failures = self.storage.abort_uploads(&self.bucket, prefix, is_selected, concurrency).await?;
+        failures
             .into_iter()
             .map(|(upload, error)| match upload.key {
                 Some(key) => Ok((key, error)),
@@ -108,13 +112,5 @@ impl Store for S3 {
             .collect()
     }
 
-    async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> {
-        match self.storage.delete_object(&self.bucket, key, version).await {
-            Err(refused) if matches!(refused.status(), Some(StatusCode::FORBIDDEN | StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED)) => match self.find(key, version).await {
-                Ok(Some(held)) if held.hold.is_some_and(|hold| hold.is_active(Timestamp::now())) => Err(self.provider().refuse(key, Refusal::State("a lock keeps it"))),
-                _ => Err(refused),
-            },
-            answer => answer,
-        }
-    }
+    async fn remove(&self, key: &str, version: Option<&str>) -> Result<(), ProviderError> { self.storage.delete_object(&self.bucket, key, version).await }
 }

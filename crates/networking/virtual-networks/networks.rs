@@ -7,9 +7,9 @@ use ipnet::IpNet;
 use itertools::Itertools;
 #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
 use zirbana_accounts::Owner;
-use zirbana_accounts::{Discovery, Observation, Provider, ProviderError, Refusal, Supplier};
+use zirbana_accounts::{Discovery, Observation, ProviderError, Refusal, Supplier};
 
-use crate::resources::{Firewall, IngressRule, IpForwarding, NatGateway, Network, Occupant, Peering, Protocol, Resource, RouteTable, Subnet};
+use crate::resources::{Firewall, INTERNET, IngressRule, IpForwarding, NatGateway, Network, NetworkCapabilities, Occupant, Peering, Resource, RouteTable, RouteTarget, Subnet};
 use crate::topology::{NatSpec, NetworkSpec, Source, SubnetSpec};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -30,21 +30,6 @@ const NAME: &str = "network";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Reach {
-    Nothing,
-    Network,
-    Peers,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct Capabilities {
-    pub routes_nat_gateways: bool = true,
-    pub routes_peerings: bool = false,
-    pub assigns_ipv6: bool = false,
-    pub admits: Reach = Reach::Peers,
-}
-
 #[derive(Debug, Clone, Copy, derive_more::Display)]
 pub enum Claim<'spec> {
     #[display("a new network of {}", _0.iter().format(", "))]
@@ -61,14 +46,19 @@ pub enum Claim<'spec> {
 
 #[async_trait]
 pub trait Networks: Supplier<Network> + Supplier<Subnet> + Supplier<Firewall> + Supplier<NatGateway> + Supplier<Peering> + Supplier<RouteTable> + Supplier<IpForwarding> {
-    fn capabilities(&self) -> Capabilities { Capabilities { .. } }
-
     fn fault(&self, spec: &NetworkSpec, claim: Claim<'_>) -> Option<Refusal>;
 
     async fn occupants(&self, network: &str, subnet: &str) -> Result<Vec<Occupant>, ProviderError>;
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl NetworkCapabilities {
+    pub fn routes<T>(self, declared: impl IntoIterator<Item = (IpNet, T)>, gateway: Option<T>, peers: impl IntoIterator<Item = (IpNet, T)>) -> impl Iterator<Item = (IpNet, T)> {
+        let translated = gateway.filter(|_| self.routes.contains(&RouteTarget::Gateway)).map(|hop| (INTERNET[0], hop));
+        declared.into_iter().chain(translated).chain(self.routes.contains(&RouteTarget::Peer).then_some(peers).into_iter().flatten())
+    }
+}
 
 impl dyn Networks + '_ {
     pub fn check(&self, spec: &NetworkSpec) -> Result<(), ProviderError> {
@@ -79,9 +69,9 @@ impl dyn Networks + '_ {
         });
         let made = (spec.source == Source::Create).then_some(Claim::Network(&spec.prefixes));
         let mut claims = made.into_iter().chain(subnet_claims).chain(spec.ingress.iter().flatten().map(Claim::Ingress));
+        let NetworkCapabilities { exempts_next_hops, .. } = Supplier::<Network>::capabilities(self);
         let invalid = |claim: Claim<'_>| match claim {
-            Claim::Ingress(IngressRule { protocol: Protocol::Tcp(ports) | Protocol::Udp(ports), .. }) if ports.first > ports.last => Some(Refusal::Invalid("the first port exceeds the last port")),
-            Claim::Route { subnet, destination, via: Some(machine) } if self.provider() != Provider::Digitalocean && destination.prefix_len() == 0 => {
+            Claim::Route { subnet, destination, via: Some(machine) } if !exempts_next_hops && destination.prefix_len() == 0 => {
                 let is_inside = spec.subnets.get(&subnet).is_some_and(|held| held.machines.contains(machine));
                 is_inside.then_some(Refusal::Invalid("it leads to a machine inside the subnet, whose own traffic would come back to it"))
             }

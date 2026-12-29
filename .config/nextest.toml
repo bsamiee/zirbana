@@ -1,8 +1,11 @@
+experimental = ["setup-scripts"]
+
 # --- [PROFILES] -------------------------------------------------------------------------
 
 # --- [DEFAULT]
 
 [profile.default]
+default-filter = "not (binary(host) | test(/^host::/))"
 fail-fast      = false
 slow-timeout   = { period = "60s", terminate-after = 3 }
 leak-timeout   = { period = "200ms", result = "fail" }
@@ -10,30 +13,57 @@ status-level   = "slow"
 failure-output = "final"
 
 [[profile.default.overrides]]
-filter       = "test(/^commands::/)"
+filter       = "binary(commands) & test(/_(csharp|rust)$/)"
+slow-timeout = { period = "60s", terminate-after = 2 }
+
+[[profile.default.overrides]]
+filter       = "binary(commands)"
 slow-timeout = { period = "10s", terminate-after = 2 }
 
 # --- [HOST]
 
 [profile.host]
-default-filter = "binary(host)"
+default-filter = "binary(host) | test(/^host::/)"
+slow-timeout   = { period = "120s", terminate-after = 5 }
 test-threads   = 14
 
 [[profile.host.overrides]]
-filter       = "test(/^(app|database|image|nat_gateways|remote|replacement|runtime::interruption)::/)"
-slow-timeout = { period = "120s", terminate-after = 5 }
-
-[[profile.host.overrides]]
-filter           = "test(/^((runtime|remote)::interruption::|remote::disposal::a_removal_killed|replacement::|helpers::interrupted_readiness_probes)/)"
+filter           = "test(/^((runtime|remote)::interruption::|remote::disposal::a_removal_killed|host::(replacement::|helpers::interrupted_readiness_probes))/)"
 threads-required = 4
 
 [[profile.host.overrides]]
-filter           = "test(/^remote::/)"
+filter           = "binary(host)"
 threads-required = 2
 
 [[profile.host.overrides]]
-filter     = "test(/^remote::entrances::|killed_delivery_was_publishing$|who_reaches_a_route/)"
+filter     = "test(/^remote::entrances::|killed_delivery_was_publishing$|proxy_of_the_others_leaves_it$/)"
 test-group = "public-ports"
+
+[[profile.host.scripts]]
+filter = "binary(host) & not test(/^platform::/)"
+setup  = "images"
+
+[[profile.host.scripts]]
+filter = "package(zirbana-build) | test(/^remote::builds::/)"
+setup  = "toolchains"
+
+[[profile.host.scripts]]
+filter = "package(zirbana-postgres) | package(zirbana-jobs-tests) | package(zirbana-state-tests) | test(/^(database::jobs_sdk|remote::(controllers|monitoring|tasks)|runtime::stores)::/)"
+setup  = "postgres"
+
+# --- [SCRIPTS] --------------------------------------------------------------------------
+
+[scripts.setup.images]
+command      = { command-line = "tests/crates/containers/docker/images.sh", relative-to = "workspace-root" }
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[scripts.setup.toolchains]
+command      = { command-line = "tests/crates/containers/docker/images.sh crates/containers/build/images.toml", relative-to = "workspace-root" }
+slow-timeout = { period = "60s", terminate-after = 10 }
+
+[scripts.setup.postgres]
+command      = { command-line = "tests/crates/databases/postgres/server.sh", relative-to = "workspace-root" }
+slow-timeout = { period = "60s", terminate-after = 2 }
 
 # --- [GROUPS] ---------------------------------------------------------------------------
 

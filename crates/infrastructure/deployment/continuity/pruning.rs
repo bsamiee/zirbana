@@ -1,20 +1,21 @@
 use core::{fmt, num::NonZero};
 use std::collections::BTreeSet;
 
-use futures::{StreamExt, future::OptionFuture, stream};
+use futures::{StreamExt, TryStreamExt, future::OptionFuture, stream};
 use jiff::Timestamp;
 use schemars::JsonSchema;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::environment::{BackupSchedule, Environment};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Duration;
 use zirbana::reference::{Address, Segment};
-use zirbana_backup::{Archive, Repository, RepositoryError, Subject, Unread};
+use zirbana_backup::{Archive, Listing, Repository, Subject, Unread};
 use zirbana_placement::services::{Instance, ServicePlacement};
 
-use super::{Archives, data, databases, lost_machine, removal, service_restore};
+use super::data::{self, Data, Database};
+use super::{Archives, Folder, lost_machine, recovery, removal, sanitized};
 use crate::{
     DeploymentError,
     accounts::requirements::Scope,
@@ -33,6 +34,13 @@ pub struct Pruned {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unread: Vec<Unread>,
     pub failures: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Kept {
+    pub(super) folder: Folder,
+    schedule: BackupSchedule,
+    pub(super) subjects: BTreeSet<Subject>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -69,35 +77,42 @@ impl fmt::Display for Pruned {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(crate) fn subjects(instances: &[Instance<impl ServicePlacement>], named: &Environment, state: &Snapshot, pending: &BTreeSet<Address>) -> BTreeSet<Subject> {
-    let scheduled = zirbana::errors::grouped::<_, _, BTreeSet<_>>(databases(instances).map(|(database, share)| (database, [&share.owner])));
-    let databases = scheduled
-        .into_iter()
-        .filter(|(database, owners)| owners.iter().all(|owner| !pending.contains(*owner)) && removal::protection(state, &database.instance, &database.name).is_none())
-        .map(|(database, _)| database.subject());
-    let data = data::subjects(instances, named.volumes.iter().map(|volume| (&volume.id).into()))
-        .filter(|data| !pending.contains(data.owner()) && data.covered(state) && removal::resource_protection(state, data.owner()).is_none())
-        .map(|data| data::subject(&data::archived_owner(state, data.owner())));
-    databases.chain(data).collect()
+pub(crate) fn kept(document: &Document, instances: &[Instance<impl ServicePlacement>], named: &Environment, state: &Snapshot, pending: &BTreeSet<Address>) -> Vec<Kept> {
+    let policy = named.backup.as_ref();
+    let archives = policy.and_then(|policy| policy.schedule).map(|schedule| Kept { folder: Folder::Backups, schedule, subjects: subjects(instances, named, state, pending) });
+    let sanitized = policy.and_then(|policy| policy.sanitized).map(|schedule| Kept { folder: Folder::Sanitized, schedule, subjects: sanitized::subjects(document, named) });
+    archives.into_iter().chain(sanitized).collect()
+}
+
+fn subjects(instances: &[Instance<impl ServicePlacement>], named: &Environment, state: &Snapshot, pending: &BTreeSet<Address>) -> BTreeSet<Subject> {
+    let sources = data::sources(data::declared(instances, super::volumes(named)));
+    let kept = |data: &Data| match data {
+        Data::Database(Database { instance, name }) | Data::Keys { instance, namespace: name } => removal::protection(state, instance, name),
+        Data::Bucket { owner, .. } | Data::Volume(owner) => removal::resource_protection(state, owner),
+    };
+    let expiring = sources.into_iter().filter(|(data, owners)| owners.is_disjoint(pending) && data.covered(state) && kept(data).is_none());
+    expiring.map(|(data, _)| data.subject(state)).collect()
 }
 
 pub(crate) async fn prune(run: &Run, document: &Document, environment: &Name, host: &Host, apply: bool) -> Result<Pruned, DeploymentError> {
     let archives = Archives::open_for(run, document, environment, host, Scope::Prune).await?;
-    let schedule = archives.policy.schedule.ok_or_else(|| zirbana::errors::Site::from(&archives.named.id).key("backup").refuse("archive retention needs a schedule with a retention period"))?;
+    let has_schedule = archives.policy.schedule.or(archives.policy.sanitized).is_some();
+    has_schedule.ok_or_else(|| zirbana::errors::Site::from(&archives.named.id).key("backup").refuse("archive retention needs a schedule with a retention period"))?;
     let read = async |state: &Snapshot, claim: Option<&Claim>| {
-        let instances = crate::plan::placement(document, archives.named, &state.native())?.resources.instances;
-        let pending = service_restore::affected(state)?.into_iter().chain(data::affected(state)?).chain(lost_machine::awaiting(state)?).collect();
-        let subjects = subjects(&instances, archives.named, state, &pending);
-        let deletion = run.bounded(async || archives.deletion().await).await?;
-        let mut report = expire(run, &deletion, &subjects, schedule, claim.is_some()).await?;
+        let instances = crate::definition::target::placement(document, archives.named, &state.native())?.resources.instances;
+        let pending = recovery::affected(state)?.into_iter().chain(lost_machine::awaiting(state)?).collect();
+        let opening = stream::iter(kept(document, &instances, archives.named, state, &pending)).then(async |kept| Ok::<_, DeploymentError>((archives.deletion(kept.folder).await?, kept)));
+        let kept = run.bounded(async || opening.try_collect::<Vec<_>>().await).await?;
+        let mut report = expire(run, &kept, claim.is_some()).await?;
         let retiring = claim.filter(|_| state.declared.is_some()).map(async |held| {
-            let active = [service_restore::reservation(state)?, data::reservation(state)?].into_iter().flatten().chain(lost_machine::reservations(state)?).collect::<BTreeSet<_>>();
-            let retiring = stream::iter(&subjects).map(async |subject| {
+            let active = recovery::reservation(state)?.into_iter().chain(lost_machine::reservations(state)?).collect::<BTreeSet<_>>();
+            let reserved = kept.iter().filter(|(_, kept)| matches!(kept.folder, Folder::Backups)).flat_map(|(deletion, kept)| kept.subjects.iter().map(move |subject| (deletion, subject)));
+            let retiring = stream::iter(reserved).map(async |(deletion, subject)| {
                 run.bounded(async || {
-                    let reservations = deletion.pending(subject).await?;
+                    let reservations = deletion.reservations(subject).await?;
                     let abandoned = stream::iter(reservations.difference(&active)).then(async |&request| {
                         held.admit().await?;
-                        Ok::<_, DeploymentError>(deletion.discard_reservation(subject, request).await?)
+                        Ok::<_, DeploymentError>(deletion.release(subject, request).await?)
                     });
                     DeploymentError::all(abandoned.filter_map(async |result| result.err()).collect::<Vec<_>>().await)
                 })
@@ -116,22 +131,28 @@ pub(crate) async fn prune(run: &Run, document: &Document, environment: &Name, ho
     }
 }
 
-pub(crate) async fn expire(run: &Run, storage: &Repository, subjects: &BTreeSet<Subject>, schedule: BackupSchedule, apply: bool) -> Result<Pruned, DeploymentError> {
+pub(super) async fn expire(run: &Run, kept: &[(Repository, Kept)], apply: bool) -> Result<Pruned, DeploymentError> {
     let now = Timestamp::now();
-    let before = now.checked_sub(*Duration::from(schedule.every).as_ref()).unwrap_or(Timestamp::MIN);
-    let can_cleanup = storage.can_discard_unfinished();
-    let pruning = stream::iter(subjects).map(async |subject| {
-        let scheduled = async || storage.prune(subject, schedule.keep.into(), NonZero::<usize>::MIN, data::former_until, apply).await.map_err(DeploymentError::from);
+    let longest = kept.iter().map(|(_, kept)| Duration::from(kept.schedule.every)).max();
+    let before = longest.and_then(|every| now.checked_sub(*every.as_ref()).ok()).unwrap_or(Timestamp::MIN);
+    let can_cleanup = kept.iter().any(|(storage, _)| storage.can_discard_unfinished());
+    let expiring = kept.iter().flat_map(|(storage, Kept { schedule, subjects, .. })| subjects.iter().map(move |subject| (storage, schedule, subject)));
+    let pruning = stream::iter(expiring).map(async |(storage, schedule, subject)| {
+        let scheduled = async || {
+            let keep = schedule.keep.into();
+            Ok::<_, DeploymentError>(if apply {
+                let zirbana_backup::Pruned { archives, failures, unread } = storage.prune(subject, keep, NonZero::<usize>::MIN).await?;
+                (archives, unread, failures)
+            } else {
+                let Listing { archives, unread } = storage.expired(subject, keep, NonZero::<usize>::MIN).await?;
+                (archives, unread, Vec::new())
+            })
+        };
         let cleanup =
             (apply && can_cleanup).then(|| run.bounded(async || storage.discard_unfinished(subject, |_, received| received < before, NonZero::<usize>::MIN).await.map_err(DeploymentError::from)));
         let (expired, cleanup) = tokio::join!(run.bounded(scheduled), OptionFuture::from(cleanup));
         let (archives, unread, failed) = match expired {
-            Ok((expired, unread)) => (expired, unread, Vec::new()),
-            Err(DeploymentError::Repository(RepositoryError::Unremoved { removed, left, unsettled, unread })) => {
-                let failures = left.into_iter().map(|(owner, id, error)| format!("{owner} {id}: {error}"));
-                let markers = unsettled.into_iter().map(|(owner, id, error)| format!("{owner} {id} was deleted but its markers are unfinished: {error}"));
-                (removed, unread, failures.chain(markers).collect())
-            }
+            Ok((archives, unread, failures)) => (archives, unread, failures.into_iter().map(|(archive, error)| format!("{} {}: {error}", archive.subject, archive.id)).collect()),
             Err(source) => (Vec::new(), Vec::new(), vec![source.to_string()]),
         };
         let failures = failed.into_iter().chain(cleanup.into_iter().filter_map(Result::err).map(|error| error.to_string()));

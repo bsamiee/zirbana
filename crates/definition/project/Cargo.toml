@@ -15,6 +15,7 @@ doctest = false
 bench   = false
 
 [dependencies]
+base64.workspace = true
 bytesize.workspace = true
 croner.workspace = true
 derive_more = { workspace = true, features = ["as_ref", "debug", "display", "from", "from_str"] }
@@ -42,13 +43,16 @@ serde_with = { workspace = true, features = ["schemars_1"] }
 sha2.workspace = true
 strum.workspace = true
 thiserror.workspace = true
+toml = { workspace = true, features = ["display"] }
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde"] }
+validated.workspace = true
 zirbana-jobs = { workspace = true, features = ["schema"] }
 zirbana-monitoring = { workspace = true, features = ["schema"] }
 zirbana-postgres = { workspace = true, features = ["schema"] }
 zirbana-service-manager = { workspace = true, features = ["schema"] }
 zirbana-telemetry = { workspace = true, features = ["schema"] }
+zirbana-valkey.workspace = true
 
 [lints]
 workspace = true

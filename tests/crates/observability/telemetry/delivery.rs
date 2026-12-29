@@ -29,9 +29,10 @@ use tonic_prost::ProstEncoder;
 use tonic_types::{ErrorDetails, StatusExt};
 use zirbana_faults::{Fault, sweep, wire::served};
 use zirbana_telemetry::export::{Delivery, DeliveryError, Destination, Destinations};
-use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, Signal, receive::Limits, storage::Query};
+use zirbana_telemetry::storage::BatchFilter;
+use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, Signal, receive::Limits};
 
-use crate::fixtures::{Failure, PROTOBUF, at, destinations, exporter, gauge, line, logs, temporary_store};
+use crate::fixtures::{Failure, PROTOBUF, at, destinations, everything, exporter, gauge, line, logs, temporary_store};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -229,7 +230,7 @@ async fn a_delivery_cut_at_any_request_loses_no_batch(#[values(Fault::Unsent, Fa
         let whole = exporter(&sound, Protocol::HttpProtobuf, &[])?;
         store.deliver(&whole, "collector", at(10) + LATER).await?;
         assert_eq!(store.deliver(&whole, "collector", at(10) + LATER).await?.accepted, 0, "a settled batch is not sent again");
-        let held = collected.batches(&Query { since: Some(at(0)), ..Query::default() }, Timestamp::now()).await?.records;
+        let held = collected.read(&everything(BatchFilter::default()), Timestamp::now()).await?.records;
         let mut arrived = held.iter().rev().map(|stored| format!("{:?}", stored.batch)).collect::<Vec<_>>();
         arrived.dedup();
         assert_eq!(arrived, sent.map(|batch| format!("{batch:?}")), "batches in the order they were owed after {ended:?}");

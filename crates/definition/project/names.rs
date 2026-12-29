@@ -11,13 +11,15 @@ use strum::VariantArray;
 use url::{Position, Url};
 
 use crate::resource::connection::{Interface, Property};
-use crate::{errors::InvalidValue, quantities::Duration, reference::Kind};
+use crate::{errors::InvalidValue, reference::Kind};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub(crate) const NAME: &str = "[a-z](?:-?[a-z0-9])*";
 
 const KEY: &str = "[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)*";
+
+pub const DOTNET_MEMBERS: &[&str] = &["Clone", "Deconstruct", "EqualityContract", "Equals", "Finalize", "GetHashCode", "GetType", "MemberwiseClone", "PrintMembers", "ReferenceEquals", "ToString"];
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -82,11 +84,6 @@ text! {
         where |platform: &str| platform.split('/').all(|part| part.parse::<Kind>().is_err());
     VariableName(withheld "a variable name such as `LOG_LEVEL`: ASCII letters, digits and `_`, with no digit first", "[A-Za-z_][A-Za-z0-9_]*");
     HeaderName(named "an HTTP header name such as `x-api-key`: ASCII letters, digits, `-` and `_`", "[A-Za-z0-9_-]+");
-    Threshold(
-        named "a rule such as `disk=above:0.9:10m:3m` or `heartbeat=absent:5m`: a name, then `above` or `below` with a limit, a duration and a freshness, or `absent` with a duration",
-        r"[^=:\s]+=(?:(?:above|below):-?[0-9]+(?:\.[0-9]+)?(?::[^:]+){2}|absent:[^:]+)"
-    ) like "disk=above:0.9:10m:3m"
-        where |rule: &str| rule.split(':').skip(1 + usize::from(!rule.contains("=absent:"))).all(|length| length.parse::<Duration>().is_ok());
     ContainerVariable(withheld "a container's variable name such as `LOG_LEVEL`: any text without `=` and NUL", r"[^=\x00]+");
     Folder(withheld "a path such as `./apps/web`: relative, with no `..`, `://` or NUL")
         where |path: &str| !path.contains('\0') && !path.contains("://") && Path::new(path).components().all(|component| matches!(component, Component::Normal(_) | Component::CurDir));
@@ -109,10 +106,9 @@ impl Default for UserName {
 impl Key {
     #[must_use]
     pub fn is_dotnet_member(&self) -> bool {
-        const MEMBERS: &[&str] =
-            &["Clone", "Deconstruct", "EqualityContract", "Equals", "GetHashCode", "GetType", "Load", "MemberwiseClone", "PrintMembers", "ReferenceEquals", "ResourceValues", "Resources", "ToString"];
+        const GENERATED: &[&str] = &["Load", "ResourceValues", "Resources"];
         let name = AsUpperCamelCase(&self.0).to_string();
-        MEMBERS.contains(&name.as_str()) || Interface::VARIANTS.iter().any(|interface| name == format!("{interface}Connection"))
+        [DOTNET_MEMBERS, GENERATED].iter().any(|members| members.contains(&name.as_str())) || Interface::VARIANTS.iter().any(|interface| name == format!("{interface}Connection"))
     }
 
     #[must_use]
@@ -131,6 +127,11 @@ impl From<&Key> for Label {
 }
 
 impl VariableName {
+    pub const APP_PREFIX: &str = "ZIRBANA_APP_";
+
+    #[must_use]
+    pub(crate) fn scoped(app: &Name, key: &Key) -> Self { Self(format!("{}{}__{}", Self::APP_PREFIX, AsShoutySnakeCase(&app.0), AsShoutySnakeCase(&key.0))) }
+
     #[must_use]
     pub(crate) fn suffixed(&self, property: Property) -> Self { Self(format!("{self}_{property}")) }
 }

@@ -29,7 +29,6 @@ class Vps(Declaration):
     __slots__ = ()
 
 
-
 def vps(
     *,
     plan: str,

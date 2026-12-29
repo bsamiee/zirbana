@@ -21,6 +21,14 @@ fn field<'document>(document: &'document Value, path: &[Segment]) -> Option<&'do
     })
 }
 
+fn is_tree(path: &[Segment]) -> bool {
+    match path {
+        [.., Segment::Key(format), Segment::Key(value)] if value == "value" => matches!(format.as_str(), "json" | "toml"),
+        [within @ .., Segment::Key(kind), _] if matches!(kind.as_str(), "object" | "array") => is_tree(within),
+        _ => false,
+    }
+}
+
 fn is_record(value: &Value) -> bool { value.as_object().is_some_and(|fields| !fields.keys().any(|key| is_entry(key))) }
 
 fn assert_refused_at(document: &Value, places: &Places, sources: &SourceMap, path: &Pointer, invalid: &Value) -> Result<(), Box<dyn Error>> {
@@ -99,7 +107,8 @@ fn invalid_types_and_unknown_fields_point_to_their_record() -> Result<(), Box<dy
             if seen.insert((option.collect_vec(), value.is_string())) {
                 let nul = value.as_str().map(|text| Value::String(format!("{text}\0")));
                 let extra = value.as_object().filter(|_| is_record(value)).map(|fields| Value::from_iter(fields.clone().into_iter().chain([("undeclared".to_owned(), json!(1))])));
-                let invalid = [Some(json!(-0.5)), value.is_object().then(|| json!([])), nul, extra];
+                let mistyped = if is_tree(&path.0) { json!([]) } else { json!(-0.5) };
+                let invalid = [Some(mistyped), value.is_object().then(|| json!([])), nul, extra];
                 invalid.iter().flatten().try_for_each(|wrong| assert_refused_at(&stated, &places, &sources, path, wrong))?;
             }
         }
@@ -129,12 +138,30 @@ fn a_second_document_is_a_syntax_error_at_the_root() -> Result<(), Box<dyn Error
 #[case::mount(json!({"mounts":{"/cache":"disk:cache"}}), json!(["mounts", "/cache"]), &["disk:cache"])]
 #[case::schedule(json!({"run":{"schedule":{"cron":"75 0 * * *"}}}), json!(["run", "schedule", "cron"]), &["75 0 * * *"])]
 #[case::join(json!({"env":{"NAME":{"join":{"parts":["prefix",{"join":{"parts":["value\0"]}}]}}}}), json!(["env", "NAME", "join", "parts", 1, "join", "parts", 0]), &[])]
-fn malformed_process_values_report_the_exact_source(#[case] process: Value, #[case] path: Value, #[case] reported: &[&str]) -> Result<(), Box<dyn Error>> {
+#[case::structured_data(
+    json!({"env":{"NAME":{"json":{"value":{"object":{"hosts":{"array":["db",{"base64":{"value":"value\0"}}]}}}}}}}),
+    json!(["env", "NAME", "json", "value", "object", "hosts", "array", 1, "base64", "value"]), &[]
+)]
+#[case::structured_data_without_a_format(json!({"env":{"NAME":{"port":3000}}}), json!(["env", "NAME"]), &["json", "toml"], Some("port"))]
+fn malformed_process_values_report_the_exact_source(#[case] process: Value, #[case] path: Value, #[case] reported: &[&str], #[case(default(None))] nested: Option<&str>) -> Result<(), Box<dyn Error>> {
     let document = json!({"schema":Version::VERSION, "backend":"shop", "apps":[{"id":"app:shop", "processes":{"worker":process}}]});
     let worker: Pointer = deserialize(json!(["apps", 0, "processes", "worker"]))?;
     let at = worker.join(deserialize::<_, Vec<Segment>>(path)?);
-    let reason = data_error(&document.to_string(), &at, None)?;
+    let reason = data_error(&document.to_string(), &at, nested)?;
     assert_reported(&reason, reported);
+    Ok(())
+}
+
+#[rstest]
+#[case::misspelled_content(r#""mode":"0440""#, r#""contents":"x""#)]
+#[case::value_beside_an_option(r#""owner":"shop""#, r#""secret":{"name":"KEY"}"#)]
+fn a_file_is_refused_for_the_same_reason_in_either_order_of_its_fields(#[case] option: &str, #[case] content: &str) -> Result<(), Box<dyn Error>> {
+    let reason = |fields: [&str; 2]| {
+        let daemon = format!(r#"{{"id":"daemon:net","command":["net"],"files":{{"/etc/net.conf":{{{}}}}}}}"#, fields.join(","));
+        let refusal = Document::decode(format!(r#"{{"schema":"{}","backend":"shop","local":{{"daemons":[{daemon}]}}}}"#, Version::VERSION).as_bytes()).err();
+        refusal.map(|error| error.into_inner().to_string()).ok_or("accepted a file of two forms")
+    };
+    assert_eq!(reason([content, option])?, reason([option, content])?);
     Ok(())
 }
 
@@ -168,7 +195,7 @@ fn invalid_numbers_report_the_received_integer_and_allowed_range(#[case] stated:
 )]
 #[case::message_of_any_fields(
     r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"object"}}}}}]"#,
-    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["properties"]
+    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["properties", "additionalProperties"]
 )]
 #[case::message_of_two_types(
     r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"string","items":{"type":"string"}}}}}}]"#,
@@ -181,6 +208,26 @@ fn invalid_numbers_report_the_received_integer_and_allowed_range(#[case] stated:
 #[case::message_without_a_required_field(
     r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"object","properties":{},"required":["id"]}}}}}]"#,
     json!(["apps", 0, "resources", "sent", "queue", "message"]), &["required", "properties"]
+)]
+#[case::message_of_a_definition_it_lacks(
+    r##""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"$defs":{"Item":{"type":"string"}},"type":"array","items":{"$ref":"#/$defs/Line"}}}}}}]"##,
+    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["Line", "$defs"]
+)]
+#[case::message_that_stands_for_itself(
+    r##""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"$defs":{"Line":{"anyOf":[{"type":"null"},{"$ref":"#"}]}},"$ref":"#/$defs/Line"}}}}}]"##,
+    json!(["apps", 0, "resources", "sent", "queue", "message"])
+)]
+#[case::message_reference_to_another_document(
+    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"array","items":{"$ref":"line.json"}}}}}}]"#,
+    json!(["apps", 0, "resources", "sent", "queue", "message", "items", "$ref"]), &["#", "line.json"]
+)]
+#[case::message_definitions_out_of_reach(
+    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"array","items":{"$defs":{"Line":{"type":"string"}},"type":"string"}}}}}}]"#,
+    json!(["apps", 0, "resources", "sent", "queue", "message", "items"]), &["$defs"]
+)]
+#[case::message_whose_type_has_no_fields(
+    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"string","additionalProperties":false}}}}}]"#,
+    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["type"]
 )]
 #[case::unknown_word(r#""state":"aws.s4""#, json!(["state"]), &["aws.s4", "aws.s3"])]
 #[case::address_in_place_of_a_store(r#""state":"postgresql://studio:hush@state.internal/studio""#, json!(["state"]), &["aws.s3"])]
@@ -212,8 +259,8 @@ fn invalid_numbers_report_the_received_integer_and_allowed_range(#[case] stated:
     json!(["apps", 0, "source", "dotnet", "path"])
 )]
 #[case::value_beside_the_name_of_a_build_secret(
-    r#""apps":[{"id":"app:web","source":{"python":{"path":"web","secrets":["TOKEN=hush"]}}}]"#,
-    json!(["apps", 0, "source", "python", "secrets", 0])
+    r#""apps":[{"id":"app:web","source":{"python":{"path":"web","secrets":{"TOKEN=hush":{"secret":{}}}}}}]"#,
+    json!(["apps", 0, "source", "python", "secrets"])
 )]
 #[case::credential_in_place_of_its_prefix(r#""state":{"aws.s3":{"bucket":"b","credential":"hush/7"}}"#, json!(["state", "aws.s3", "credential"]))]
 #[case::value_in_the_name_of_a_variable(

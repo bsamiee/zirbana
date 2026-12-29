@@ -1,11 +1,16 @@
 """Declarations a type checker refuses, each beside the rule it breaks."""
 
 from parts import bills, host, store
-from zirbana import app_setting, backend, connection_field, container, daemon, instance, join, queue, route
+from zirbana import backend, cache, container, daemon, instance, local_value, postgres, queue, route, secret
 
-daemon("sync", command=["sync"], env={"URL": join([connection_field("db", "poolUrl", app=store), "/", app_setting("region", app=store)])})
-daemon("sync", command=["sync"], env={"URL": join(["db=", join([connection_field("db", "poolUrl")])])})  # ty: ignore[invalid-argument-type]
-container("search", image="busybox:1.37.0", env={"REGION": app_setting("region")})  # ty: ignore[invalid-argument-type]
+db = postgres()
+
+container("search", image="busybox:1.37.0", env={"URL": store.resource(db).pool_url, "LABEL": t"{db.host}:{db.port}", "TOKEN": local_value(secret("TOKEN"), "none")})
+container("search", image="busybox:1.37.0", env={"URL": db})  # ty: ignore[invalid-argument-type]
+REFUSED = (
+    cache().read_url,  # ty: ignore[missing-attribute]
+    db.structure,  # ty: ignore[missing-attribute]
+)
 
 route({"port": 3000})  # ty: ignore[invalid-argument-type]
 queue(database=bills)  # ty: ignore[invalid-argument-type]

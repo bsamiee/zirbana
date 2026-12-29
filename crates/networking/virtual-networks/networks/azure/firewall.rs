@@ -80,7 +80,8 @@ impl SecurityRule {
             mark: self.mark(),
             precedence: self.priority.into(),
             denies,
-            traffic: IngressRule::read(&self.protocol, ports.iter().copied(), sources.iter().copied()).filter(|rules| is_whole && !rules.is_empty()),
+            traffic: IngressRule::read(&self.protocol, ports.iter().copied(), sources.iter().map(|&source| if source == "Internet" { "*" } else { source }))
+                .filter(|rules| is_whole && !rules.is_empty()),
             text: format!("{name}: {} {} {} from {} to {}", self.access, self.protocol, ports.join(","), named(&sources), named(&destinations)),
             ..
         }
@@ -98,13 +99,13 @@ impl Kind<Subscription> for Firewall {
 
     async fn observe(account: &Subscription, native: azure::Resource<Value>) -> Result<Observation<Self>, ProviderError> { firewall(account, native, None).await }
 
-    async fn recover(account: &Subscription, wanted: &FirewallRequest<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn find_order(account: &Subscription, wanted: &FirewallRequest<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         let Some(native) = account.fetch(NETWORKS, wanted.network).await? else { return Ok(None) };
         firewall(account, native, Some((sibling_resource_id(account, GROUPS, owner)?, wanted))).await.map(Some)
     }
 
-    async fn apply(account: &Subscription, found: &Observation<Self>, wanted: &FirewallRequest<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let owner = PROVIDER.owner(found)?;
+    async fn apply(account: &Subscription, _: &Observation<Self>, wanted: &FirewallRequest<'_>, attempt: Uuid) -> Result<Option<Operation>, ProviderError> {
+        let owner = wanted.owner;
         let group = sibling_resource_id(account, GROUPS, owner)?;
         let Some(native) = account.client.resource::<SecurityGroup>(&account.url(GROUPS, &group)?).await? else {
             let body = account.tracked(owner, json!({ "properties": { "securityRules": security_rules(wanted, owner, Vec::new())? } }))?;
@@ -174,7 +175,7 @@ async fn firewall(account: &Subscription, native: azure::Resource<Value>, asked:
     });
     let undecoded = undecoded.collect();
     let (ingress, blocked) = group.map_or_default(|(held, _)| (held.ingress.clone(), held.blocked.clone()));
-    let firewall = Firewall { subnets: Some(covered.iter().flat_map(|subnet| subnet.prefixes()).collect()), ingress, blocked, unmanaged, undecoded };
+    let firewall = Firewall { subnets: Some(covered.iter().flat_map(|subnet| subnet.prefixes()).collect()), ingress, blocked, unmanaged, undecoded, ..Firewall::default() };
     let ready = group.is_none_or(|(_, state)| *state == Some(PollerStatus::Succeeded)) && !covered.iter().any(|subnet| subnet.provisioning_state.as_ref().is_some_and(is_pending));
     let foreign = |range: &IpNet| {
         let (guard, _) = subnets.iter().find(|(_, subnet)| subnet.prefixes().contains(range))?;

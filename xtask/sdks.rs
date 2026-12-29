@@ -5,12 +5,12 @@ use std::{collections::BTreeSet, io};
 use cargo_metadata::MetadataCommand;
 use itertools::Itertools;
 use zirbana::project::{Document, Version};
-use zirbana::{app::App, decoding::read};
 use zirbana_bindings::operations::{Operations, ResultParameter, Sources};
-use zirbana_bindings::{Bindings, Language};
-use zirbana_configuration::{Target, csharp, rust};
+use zirbana_bindings::{Builders, Language};
+use zirbana_configuration::{csharp, python, rust, typescript};
+use zirbana_deployment::host::progress::Progress;
 use zirbana_deployment::requests::queues::{DatabaseReport, QueueReport};
-use zirbana_deployment::requests::{Command, Failure, OperationResult, PROGRESS_PREFIX, Progress, Request, Visitor, each};
+use zirbana_deployment::requests::{Command, Failure, OperationResult, PROGRESS_PREFIX, Request, Visitor, each};
 use zirbana_filesystem::existing;
 use zirbana_jobs::bindings::protocol;
 
@@ -29,17 +29,21 @@ impl Visitor for Contracts {
 pub(super) fn generate() -> Result<(), Box<dyn Error>> {
     let root = MetadataCommand::new().no_deps().exec()?.workspace_root.into_std_path_buf();
     let schema = Document::schema();
-    let bindings = Bindings::compile(&schema).map_err(|errors| errors.iter().join("\n"))?;
-    let fixture = read::<App>(br#"{ "id": "app:fixture", "source": { "node": { "path": "." } }, "resources": { "database": { "postgres": {} } } }"#)?;
-    let packages = [(Language::TYPESCRIPT, "sdks/typescript/zirbana", Target::TypeScript, "database.ts"), (Language::PYTHON, "sdks/python/zirbana", Target::Python, "python/zirbana/database.py")];
-    packages.into_iter().try_for_each(|(language, folder, target, database)| {
+    let builders = Builders::compile(&schema).map_err(|errors| errors.iter().join("\n"))?;
+    let packages = [
+        (Language::TypeScript, "sdks/typescript/zirbana", "zirbana"),
+        (Language::Python, "sdks/python/zirbana", "zirbana"),
+        (Language::CSharp, "sdks/dotnet/Zirbana.Definition", "Zirbana.Definition"),
+        (Language::Rust, "crates/definition/declarations", "zirbana-declarations"),
+    ];
+    packages.into_iter().try_for_each(|(language, folder, name)| {
         let package = root.join(folder);
-        let files = bindings.render(language, "zirbana", Version::VERSION).into_iter().chain([(database.into(), target.render(&fixture))]);
-        let writes = files.map(|(path, source)| {
+        let files = builders.render(language, name, Version::VERSION);
+        let writes = files.into_iter().map(|(path, source)| {
             let file = package.join(path);
             write_if_changed(&file, &source).map(|()| file)
         });
-        remove_obsolete(language.header, &writes.collect::<io::Result<_>>()?)
+        remove_obsolete(language.header(), &writes.collect::<io::Result<_>>()?)
     })?;
     let protocol_id = protocol();
     let mut contracts = Contracts(Operations::new::<OperationResult<ResultParameter>, Progress>(PROGRESS_PREFIX));
@@ -47,14 +51,16 @@ pub(super) fn generate() -> Result<(), Box<dyn Error>> {
     contracts.0.template::<DatabaseReport<ResultParameter>>();
     contracts.0.template::<QueueReport<ResultParameter>>();
     each(&mut contracts);
-    let Sources { typescript, python, dotnet } = contracts.0.render();
+    let Sources { typescript, python, csharp } = contracts.0.render()?;
     let header = "Worker protocol of this package, written by `cargo xtask generate` from `crates/messaging/jobs/bindings.rs`.";
     let files = [
         ("crates/definition/resources/connections.rs", rust::library()),
         ("sdks/dotnet/Zirbana/Connections.g.cs", csharp::library()),
+        ("sdks/typescript/zirbana/connections.ts", typescript::library()),
+        ("sdks/python/zirbana/python/zirbana/connections.py", python::library()),
         ("sdks/typescript/zirbana/operations.ts", typescript),
         ("sdks/python/zirbana/python/zirbana/operations.py", python),
-        ("sdks/dotnet/Zirbana.Engine/Operations.g.cs", dotnet),
+        ("sdks/dotnet/Zirbana.Engine/Operations.g.cs", csharp),
         ("sdks/typescript/zirbana/protocol.ts", format!("// {header}\nexport const protocol = '{protocol_id}';\n")),
         ("sdks/python/zirbana/python/zirbana/_protocol.py", format!("\"\"\"{header}\"\"\"\n\nPROTOCOL = \"{protocol_id}\"\n")),
         (

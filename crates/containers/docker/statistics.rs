@@ -2,10 +2,10 @@ use core::{fmt, time::Duration};
 use std::{collections::BTreeMap, error::Report};
 
 use bollard::models::{
-    ContainerBlkioStatEntry, ContainerCpuUsage, ContainerInspectResponse, ContainerNetworkStats, ContainerStateStatusEnum, ContainerStatsResponse, ContainerThrottlingData, HealthStatusEnum,
-    HostConfig,
+    ContainerBlkioStatEntry, ContainerCpuUsage, ContainerInspectResponse, ContainerMemoryStats, ContainerNetworkStats, ContainerStateStatusEnum, ContainerStatsResponse, ContainerThrottlingData,
+    HealthStatusEnum, HostConfig,
 };
-use bollard::query_parameters::StatsOptions;
+use bollard::{errors::Error, query_parameters::StatsOptions};
 use bytesize::ByteSize;
 use futures::{Stream, TryFutureExt, TryStreamExt, future, stream};
 use itertools::Itertools;
@@ -16,7 +16,8 @@ use tokio::time::{Instant, sleep, sleep_until};
 use zirbana_machine::facts;
 
 use crate::client::{Docker, within};
-use crate::{containers::instant, errors::DockerError};
+use crate::containers::instant;
+use crate::errors::{DockerError, allow_missing};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -144,6 +145,19 @@ pub struct Measurements {
     pub disk_bytes: Option<Vec<ContainerBlkioStatEntry>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Memory {
+    pub working_set: Option<u64>,
+    pub limit: Option<u64>,
+}
+
+impl From<&ContainerMemoryStats> for Memory {
+    fn from(memory: &ContainerMemoryStats) -> Self {
+        let working_set = memory.usage.zip(counted(memory, "inactive_file")).map(|(usage, inactive)| usage.saturating_sub(inactive));
+        Self { working_set, limit: memory.limit }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, JsonSchema)]
 pub struct Cores {
     #[schemars(with = "String")]
@@ -161,10 +175,7 @@ impl Measurements {
             let cpu = processor.cpu_usage.filter(|spent| spent.total_usage > Some(0)).unwrap_or_default();
             let started = container.and_then(|held| held.started);
             let memory = frame.memory_stats.filter(|memory| memory.usage.is_some()).unwrap_or_default();
-            let count = |name: &str| {
-                let counts = memory.stats.as_ref()?;
-                counts.get(&format!("total_{name}")).or_else(|| counts.get(name)).copied()
-            };
+            let count = |name| counted(&memory, name);
             let major_faults = count("pgmajfault");
             let owns_network = container.and_then(|held| held.network_mode.as_deref()).is_some_and(|mode| !mode.starts_with("container:"));
             let cores = started.zip(previous).and_then(|(started, earlier)| Cores::between(started, earlier, time, &cpu));
@@ -175,7 +186,7 @@ impl Measurements {
                 online_cpus: processor.online_cpus,
                 throttling: processor.throttling_data.filter(|data| data.periods > Some(0)),
                 memory_bytes: memory.usage,
-                working_set_bytes: memory.usage.zip(count("inactive_file")).map(|(usage, inactive)| usage.saturating_sub(inactive)),
+                working_set_bytes: Memory::from(&memory).working_set,
                 rss_bytes: count("anon").or_else(|| count("rss")),
                 memory_limit_hits: memory.usage.map(|_| memory.failcnt.unwrap_or_default()),
                 minor_faults: count("pgfault").zip(major_faults).and_then(|(faults, major)| faults.checked_sub(major)),
@@ -255,14 +266,25 @@ impl Docker {
         ContainerUsage { container, sample }
     }
 
+    pub async fn memory(&self, id: &str) -> Result<Option<Memory>, DockerError> {
+        let frame = allow_missing(self.sample(id).await)?.flatten();
+        Ok(frame.and_then(|frame| frame.memory_stats).as_ref().map(Memory::from))
+    }
+
     async fn frame(&self, id: &str, deadline: Instant) -> Result<ContainerStatsResponse, DockerError> {
-        let mut frames = self.api().stats(id, Some(StatsOptions { stream: false, one_shot: true }));
-        let frame = within(deadline.saturating_duration_since(Instant::now()), id, frames.try_next()).await?;
+        let frame = within(deadline.saturating_duration_since(Instant::now()), id, self.sample(id)).await?;
         frame.ok_or_else(|| DockerError::missing(format!("statistics of container {id}")))
     }
+
+    async fn sample(&self, id: &str) -> Result<Option<ContainerStatsResponse>, Error> { self.api().stats(id, Some(StatsOptions { stream: false, one_shot: true })).try_next().await }
 }
 
 // --- [DECODING]
+
+fn counted(memory: &ContainerMemoryStats, name: &str) -> Option<u64> {
+    let counts = memory.stats.as_ref()?;
+    counts.get(&format!("total_{name}")).or_else(|| counts.get(name)).copied()
+}
 
 fn limit(value: Option<i64>) -> Option<u64> { u64::try_from(value?).ok().filter(|value| *value > 0) }
 

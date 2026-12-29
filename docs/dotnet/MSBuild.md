@@ -1,98 +1,112 @@
 # [MSBUILD]
 
-MSBuild evaluates the app project to find a place for the generated reader. It also builds the [.NET libraries](../architecture/CSharp.md) and selects the engine executable for a consuming app. These decisions use different inputs.
+MSBuild builds and packs our [.NET libraries](../../sdks/dotnet/), tells the generator whether an app compiles its reader, and selects the engine for an app's output. This guide is for whoever changes those project files, targets and queries. [Architecture](../architecture/CSharp.md) says what belongs in which assembly.
 
-## [01]-[PROJECTS]
+## [01]-[EVALUATION]
 
-[`Directory.Build.props`](../../sdks/dotnet/Directory.Build.props) supplies the root namespace, implicit imports, nullable annotations, Native AOT compatibility and shared package metadata. Each project states its own target framework, description, references and files to pack.
+MSBuild [evaluates](https://learn.microsoft.com/en-us/visualstudio/msbuild/build-process-overview) a project completely before it runs a target. Each pass sees what the passes before it left.
 
-- [`Zirbana.csproj`][app] adds `Reading.cs` from outside the project folder to `Compile`
-- [`Zirbana.Engine.csproj`][engine] references the app library with `ProjectReference`. The package depends on that library
-- Both projects use the SDK's default `Compile` items for C# files inside their folders, including generated declarations
-- `IsAotCompatible` declares library compatibility. The executable project chooses [Native AOT][aot] with `PublishAot`
+| [INDEX] | [PASS]                 | [SEES]                                                               |
+| :-----: | :--------------------- | :------------------------------------------------------------------- |
+|  [01]   | Properties and imports | Properties above, in file order with every import opened in place    |
+|  [02]   | Item definitions       | Last value of every property                                         |
+|  [03]   | Items                  | Last value of every property, items above                            |
+|  [04]   | Targets                | Values at the moment a task runs, items that earlier targets changed |
 
-[app]: ../../sdks/dotnet/Zirbana/Zirbana.csproj
-[engine]: ../../sdks/dotnet/Zirbana.Engine/Zirbana.Engine.csproj
-[aot]: https://learn.microsoft.com/en-us/dotnet/core/deploying/native-aot/
+- Global properties (`-p:Name=value`) win over every assignment in a file. Each distinct set of them is a project instance of its own
+- Environment variables become properties too, and any assignment replaces them
+- Properties hold text. `@(Compile)` in one stays literal until a target reads it
+- Leave out every line that restates a default of the SDK
+- `Import` paths start at the importing file and item paths at the project. `$(MSBuildThisFileDirectory)` names a file beside an import
+- Properties and targets of the SDK that begin with `_` are private to it. Where we need one, expect a new SDK to rename it
 
-### [01.1]-[EVALUATION]
+MSBuild imports the nearest [`Directory.Build.props`](https://learn.microsoft.com/en-us/visualstudio/msbuild/customize-by-directory) above a project before the project's own lines, and the nearest `Directory.Build.targets` after them. A nested file has to import the outer one itself.
 
-MSBuild processes [properties and imports](https://learn.microsoft.com/en-us/visualstudio/msbuild/build-process-overview) in file order. An import uses the property values at its location. Item definitions follow, then items outside targets. Those items use the final property values and can refer to earlier items. Tasks inside a target see the values available when they run.
+| [INDEX] | [DECLARATION]                                              | [FILE]                                |
+| :-----: | :--------------------------------------------------------- | :------------------------------------ |
+|  [01]   | Default both packages share                                | `Directory.Build.props`               |
+|  [02]   | Framework, description, references, packed files           | Project file                          |
+|  [03]   | Value derived from the framework or another project line   | `Directory.Build.targets`             |
+|  [04]   | Work in the build of every consumer                        | `buildTransitive/<PackageId>.targets` |
+|  [05]   | Value of one run, such as a version or a folder of engines | Global property on the command line   |
 
-- Put shared defaults in the nearest [`Directory.Build.props`](https://learn.microsoft.com/en-us/visualstudio/msbuild/customize-by-directory)
-- Import an outer props file explicitly when a nested file needs its defaults. Discovery stops at the first match
-- Put a property that depends on a project setting after that setting. A project can override a default from props
-- Global properties normally take precedence over project assignments. Each set of global properties can produce a distinct project instance
-- Resolve relative imports from the importing file and item paths from the project directory
-- Use `$(MSBuildThisFileDirectory)` to refer to a file beside an import, including in a package consumed outside this checkout
+`TargetFramework`, `OutputType` and `Configuration` are still empty in `Directory.Build.props`, unless a global property sets them.
 
-### [01.2]-[ITEMS]
+## [02]-[ITEMS]
 
-[Items](https://learn.microsoft.com/en-us/visualstudio/msbuild/msbuild-items) keep both their identity and metadata. For a source file, `%(FullPath)` identifies the absolute path, `%(Filename)` omits the extension and `%(RecursiveDir)` identifies the portion of a directory matched by `**`.
+[Items](https://learn.microsoft.com/en-us/visualstudio/msbuild/msbuild-items) have an identity and metadata. `%(FullPath)` is the absolute path, `%(Filename)` leaves out the extension and `%(RecursiveDir)` is the part of the folder that `**` matched.
 
-| [INDEX] | [ATTRIBUTE] | [EFFECT]                             | [USE]                                      |
-| :-----: | :---------- | :----------------------------------- | :----------------------------------------- |
-|  [01]   | `Include`   | Adds matching items                  | Link source outside the project            |
-|  [02]   | `Exclude`   | Narrows the accompanying `Include`   | Omit part of a glob                        |
-|  [03]   | `Remove`    | Drops matching items already present | Remove a file from the default compile set |
-|  [04]   | `Update`    | Changes metadata on existing items   | Set package paths on files the SDK found   |
+| [INDEX] | [ATTRIBUTE] | [EFFECT]                              | [USE]                                  |
+| :-----: | :---------- | :------------------------------------ | :------------------------------------- |
+|  [01]   | `Include`   | Adds matching items                   | Source from outside the project folder |
+|  [02]   | `Exclude`   | Narrows the `Include` beside it       | Part of a pattern                      |
+|  [03]   | `Remove`    | Drops items that earlier lines added  | File the SDK compiles by default       |
+|  [04]   | `Update`    | Sets metadata on items already listed | Package path of a file the SDK found   |
 
-For example, `<None Update="$(PackageReadmeFile)" Pack="true" PackagePath="" />` puts the existing README at the package root. An unmatched `Update` adds nothing. An explicit `Include` for a C# file that the SDK already includes can cause a duplicate compile item.
+- Every `.cs` file below the project folder compiles by default, generated ones included. A second `Include` of one fails the build
+- `Update` that matches nothing reports nothing
+- `Include` with a literal path adds the item even when the file does not exist. Patterns add files that exist at evaluation
+- Empty properties at the start of a pattern make it search from the root of the disk. Put a condition on the item
+- Keep files as items. Joined into a property they lose their metadata, and a `;` in a name splits them
 
-## [02]-[APP_READERS]
+## [03]-[QUERIES]
 
-[C# discovery](../../crates/definition/configuration/discovery/dotnet.rs) reads the declared `.csproj`. MSBuild's [property and item queries](https://learn.microsoft.com/en-us/visualstudio/msbuild/evaluate-items-and-properties) run without a build target. A file added by a task just before compilation can still be invisible to discovery.
+### [03.1]-[READERS]
 
-1. When `TargetFramework` is empty, evaluate each distinct entry in `TargetFrameworks` separately
-2. For an existing reader, find its path among `Compile` items. Discovery can also match the same file through a resolved path
-3. Before the first write, match an explicit item or a `Compile` pattern from `MSBuildItemGlob` after its exclusions and removals
-4. Require the reader to compile for every target framework. One exclusion stops generation for that project
+Before it writes a reader, the [generator](../../crates/definition/configuration/) asks MSBuild whether the app's project compiles that path and which of our libraries it references. It uses [`-getProperty` and `-getItem`](https://learn.microsoft.com/en-us/visualstudio/msbuild/evaluate-items-and-properties) without a target, so MSBuild evaluates and builds nothing. `MSBuildProvideItemGlobs=Compile` adds the [patterns](https://github.com/dotnet/msbuild/blob/main/documentation/Built-in-Properties.md) of the project as `MSBuildItemGlob` items, for a file that does not exist yet.
 
-To share library types, each framework needs a direct reference to `Zirbana` or `Zirbana.Engine`. Discovery matches the package ID in `PackageReference` or the project file stem in `ProjectReference`. A transitive dependency alone does not declare either item in the app. If any framework lacks the reference, the generator embeds the reader types for the whole project.
+- One property prints as text. More properties or any items print as JSON
+- Files that a target generates are missing, and so are imports from packages nobody restored yet
+- `MSBuildItemGlob` holds one item per pattern, with its `Include`, its `Exclude` and every later `Remove` as metadata
+- Paths without a wildcard are left out there. The `Compile` items hold them, also before the file exists
+- Write `%3B` for a `;` inside a value of `-p:`, as MSBuild splits the argument there
 
-Embedded records belong to the app namespace. A worker or fixture expecting a shared library type cannot accept an embedded record with the same fields. Add the dependency to the project that compiles the reader and regenerate it. See [generated source](../architecture/CSharp.md#02-generated_source) for how the app reader uses the library.
+Evaluate each framework of a project apart. With `TargetFrameworks`, the outer evaluation has an empty `TargetFramework` and the items of no framework. Pass `-p:TargetFramework=<name>` for each entry, and accept the reader only when all of them compile it.
 
-### [02.1]-[PROJECT_GRAPH]
+References count when the project states them for every framework, as a package identifier or as the file name of a project. Packages that another package brings along are in no item before a restore. When one framework lacks the reference, the reader embeds its types for all.
 
-[`init`](../design/development.md#031-initialization) finds app candidates from unconditional properties and SDK names. [Build discovery](../design/builds.md#01-sources) follows the app project and its dependencies. Neither decides whether a particular C# reader belongs to `Compile`.
+- Pass secrets of a private feed as environment variables, and keep evaluated values out of diagnostics
+- Turn off node reuse for a query, so that no process stays behind
 
-[Project graph evaluation](../../crates/containers/build/ecosystems/project-graph.ps1) sets `Configuration=Release` when following `ProjectReference` dependencies. Reader discovery uses the project's default configuration. A reference conditional on `Release` can therefore appear in the build graph while the generated reader still embeds its types.
+### [03.2]-[PROJECT_GRAPH]
 
-[Build recipes](../../crates/containers/build/ecosystems/dotnet.rs) use project paths, imports, linked inputs and `PublishAot` to choose files and images. Keep local packages, imported files and referenced projects inside the captured tree.
+[Image builds](../../crates/containers/build/) load `ProjectGraph` of the app's own SDK to find the projects, imports and linked files an image needs. The graph follows `ProjectReference` items of the evaluation. References that a target adds are missing.
 
-## [03]-[PACKAGES]
-
-NuGet [pack metadata](https://learn.microsoft.com/en-us/nuget/reference/msbuild-targets) selects the files in a package. The engine project uses the `EngineRuntimes` property to find staged executables. Its recursive glob preserves the runtime identifier and `native` directory under `runtimes`. When the property is empty, the project omits that glob.
-
-| [INDEX] | [PACKAGE_PATH]                           | [CONSUMER]                                                     |
-| :-----: | :--------------------------------------- | :------------------------------------------------------------- |
-|  [01]   | `lib/<tfm>/<assembly>.dll`               | Managed project for a compatible framework                     |
-|  [02]   | `runtimes/<rid>/native/zirbana`          | Application for the selected operating system and architecture |
-|  [03]   | `buildTransitive/Zirbana.Engine.targets` | MSBuild in direct and transitive package consumers             |
-
-NuGet uses the [native asset layout](https://learn.microsoft.com/en-us/nuget/create-packages/native-files-in-net-packages) to select the executable that the app starts as a child process. Keep each executable under its own runtime identifier. The SDK can flatten paths beneath `native/` when copying files.
-
-Referencing the project in a checkout supplies the assembly without installing the package's runtime assets or [transitive build imports](https://learn.microsoft.com/en-us/nuget/concepts/msbuild-props-and-targets). Set [`Engine.Executable`](../../sdks/dotnet/Zirbana.Engine/README.md#041-checkout) to the local executable.
+- Image builds evaluate `Release` and reader queries the project's default configuration. A reference under a condition on `Release` is in one alone
+- Read values through the project instance (`GetPropertyValue`, `Items`, `ImportPaths`). The text of the file holds conditions and imports unresolved
+- `init` reads project files as XML, without an SDK. It can trust unconditional lines alone and leaves the rest to the user
+- Members of `Microsoft.Build` and `NuGet` come from the SDK in the image. Use those its oldest supported version has
 
 ## [04]-[TARGETS]
 
-[`SelectBuildEngine`](../../sdks/dotnet/Zirbana.Engine/Zirbana.Engine.targets) runs after `ResolvePackageAssets` produces `RuntimeTargetsCopyLocalItems`. The filter needs item metadata that exists only at execution time.
+`AfterTargets` attaches work behind a target of the SDK, and `DependsOnTargets` states what has to run first. [Targets](https://learn.microsoft.com/en-us/visualstudio/msbuild/target-build-order) run once per project instance.
 
-- For a build with no `RuntimeIdentifier`, the target keeps engine assets matching `NETCoreSdkPortableRuntimeIdentifier`
-- Filtering by `NuGetPackageId` leaves assets from other packages alone
-- For an explicit runtime identifier or a publish, the target leaves platform selection to the SDK
-- Deploy the publish output for the destination. An ordinary build can contain just the engine for the build machine
+- Give each target a name of its own. A later target of the same name replaces the first, also when a package brings one of them
+- MSBuild checks a target's `Condition` first, then runs its dependencies. Values they compute come too late for it
+- `AfterTargets` runs when the other target was skipped by its condition, too
+- Items a target changes reach other targets once it has finished
+- Conditions on item metadata (`'%(NuGetPackageId)' == '…'`) work inside targets, where MSBuild batches the element by that metadata
 
-[`Engine.cs`](../../sdks/dotnet/Zirbana.Engine/Engine.cs) looks for the executable in the runtime's native search directories and then `AppContext.BaseDirectory`. Keep the runtime-specific asset and the managed files together when moving the output.
+Our engine package adds a target to the build of every app that uses it. It runs after `ResolvePackageAssets`, which lists the native files of all platforms, and keeps the engine of the build machine.
 
-### [04.1]-[ORDER_AND_BATCHING]
+- Filter by the identifier of our package, and leave the files of all others alone
+- Leave the list whole for a publish or a stated `RuntimeIdentifier`, where the SDK selects the platform
+- Editors run it on every design-time build. Write no file there and start no process
 
-Give work that consumes a target's output its own name and attach it with `AfterTargets`. Use `DependsOnTargets` when the caller needs the prerequisite to run. A later target with the same name replaces the previous definition.
+## [05]-[PACKAGES]
 
-- Keep files as items through selection. Converting them to a property loses per-file metadata
-- Use a transform such as `@(Compile->'%(FullPath)')` to read each item's metadata without splitting the task into batches
-- Metadata in a task parameter can [batch the task](https://learn.microsoft.com/en-us/visualstudio/msbuild/msbuild-batching) by distinct values
-- Metadata on a target attribute can batch the entire target. Give each batch its own output path
-- For [incremental work](https://learn.microsoft.com/en-us/visualstudio/msbuild/incremental-builds), derive each `Outputs` path from its `Inputs` item
+[`dotnet pack`](https://learn.microsoft.com/en-us/nuget/reference/msbuild-targets) takes the assembly and every item with `Pack="true"`. A folder in `PackagePath` keeps the `%(RecursiveDir)` of a pattern below it. The SDK [flattens](https://learn.microsoft.com/en-us/nuget/create-packages/native-files-in-net-packages) folders below `native/` when it copies them.
 
-Timestamp comparison considers the current inputs. Removing an input can leave an old output on disk. Package the selected items so a file that no longer belongs to the project stays out of the package.
+| [INDEX] | [PACKAGE_PATH]                        | [READ_BY]                                                          |
+| :-----: | :------------------------------------ | :----------------------------------------------------------------- |
+|  [01]   | `lib/<framework>/`                    | Projects of that framework or a later one                          |
+|  [02]   | `runtimes/<platform>/native/`         | Apps on that operating system and architecture                     |
+|  [03]   | `buildTransitive/<PackageId>.targets` | Builds of direct and indirect consumers. No other name is imported |
+
+- References to a project bring its assembly alone. Files under `runtimes/` and `buildTransitive/` reach consumers of the package
+- Pass `Version` as a global property. The referenced library then packs with it and becomes a dependency on that version or a later one
+- `DeterministicTimestamp`, which our `Directory.Build.props` takes from `SOURCE_DATE_EPOCH`, makes archives reproducible. An empty one turns that off
+- Programs in a package can arrive without execute permission. Set `UnixFileMode.UserExecute` before the start
+- Find a packed program through `NATIVE_DLL_SEARCH_DIRECTORIES` of `AppContext`, and beside the app after a publish
+- Doc comments reach users of a package through `GenerateDocumentationFile`, which also reports public members without one (CS1591)
+- Targets of a package cannot add references or change frameworks, as restore runs without them

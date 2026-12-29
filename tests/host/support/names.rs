@@ -1,5 +1,6 @@
 use core::error::Error;
 use core::net::Ipv4Addr;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::io;
 use std::process::Stdio;
@@ -25,8 +26,6 @@ use crate::support::{home, own, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-const NAME_SERVER: &str = "registry.k8s.io/coredns/coredns:v1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26";
-
 const ENTER: &str = r#"mount --bind "$0" /etc/resolv.conf && exec "$@""#;
 
 const TOKEN: &str =
@@ -45,6 +44,7 @@ pub(crate) struct Names {
     folder: Arc<TempDir>,
     address: Ipv4Addr,
     zone: &'static str,
+    withheld: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -81,7 +81,7 @@ impl Names {
     pub(crate) fn new(zone: &'static str, shelf: Shelf) -> io::Result<Self> {
         let [first, second, third] = UnwrapErr(SysRng).random::<[u8; 3]>();
         let address = Ipv4Addr::new(127, first, second, third.clamp(2, 254));
-        Ok(Self { shelf: Arc::new(shelf), serial: Arc::default(), folder: Arc::new(home()?), address, zone })
+        Ok(Self { shelf: Arc::new(shelf), serial: Arc::default(), folder: Arc::new(home()?), address, zone, withheld: Arc::default() })
     }
 
     pub(crate) async fn start(&self, docker: &Docker) -> Result<(), Box<dyn Error>> {
@@ -94,7 +94,10 @@ impl Names {
         files.iter().try_for_each(|(file, text)| fs_err::write(self.folder.path().join(file), text))?;
         own(docker, &[Object::Named(&name)])?;
         let volume = format!("{}:/names:ro", self.folder.path().display());
-        zirbana_docker_tests::docker(&["run", "--detach", "--name", &name, "--network", "host", "--user", "0", "--volume", &volume, "--workdir", "/names", NAME_SERVER], "")?;
+        zirbana_docker_tests::docker(
+            &["run", "--detach", "--name", &name, "--network", "host", "--user", "0", "--volume", &volume, "--workdir", "/names", &zirbana_docker_tests::image("coredns")?],
+            "",
+        )?;
         listening(*address, 53, WITHIN).await.map_err(|error| format!("no name server answers at {address}: {error}: {}", zirbana_docker_tests::docker(&["logs", &name], "").unwrap_or_default()))?;
         Ok(())
     }
@@ -115,7 +118,17 @@ impl Names {
         read::<Map<String, Value>>(answer.body()).ok().and_then(|mut object| object.remove("result")).unwrap_or_default()
     }
 
+    pub(crate) fn withhold(&self) { self.withheld.store(true, Ordering::Relaxed); }
+
+    pub(crate) async fn spread(&self) -> io::Result<()> {
+        self.withheld.store(false, Ordering::Relaxed);
+        self.serve().await
+    }
+
     async fn serve(&self) -> io::Result<()> {
+        if self.withheld.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let mut serial = self.serial.lock().await;
         let records = self.records().await;
         let served = records.iter().format_with("", |record, output| {
@@ -128,7 +141,7 @@ impl Names {
         });
         *serial += 1;
         let contents = format!("$TTL 300\n@ SOA ns.test. hostmaster {} 3600 600 86400 60\n@ NS ns.test.\n\n{served}", *serial);
-        replace(&self.folder.path().join("zone"), 0o644, contents.as_bytes())
+        replace(&self.folder.path().join("zone"), Some(0o644), contents.as_bytes())
     }
 }
 

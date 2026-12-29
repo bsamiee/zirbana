@@ -16,7 +16,7 @@ warnings    = "deny"
 rustflags = ["-Crelocation-model=static"]
 
 [target.'cfg(target_vendor = "apple")']
-rustflags = ["-Zuse-sync-unwind=yes"]
+rustflags = ["-Alinker-messages", "-Zuse-sync-unwind=yes"]
 
 # --- [ENV] ------------------------------------------------------------------------------
 
@@ -40,7 +40,7 @@ aws-sdk-iam          = { hint-mostly-unused = true }
 aws-sdk-pricing      = { hint-mostly-unused = true }
 aws-sdk-route53      = { hint-mostly-unused = true }
 aws-sdk-sso          = { hint-mostly-unused = true }
-zirbana-deployment   = { rustflags = ["-Zunstable-options", "--jobs-frontend=8"] }
+zirbana-deployment   = { rustflags = ["-Zunstable-options", "--jobs-frontend=1"] }
 
 # --- [DIST]
 

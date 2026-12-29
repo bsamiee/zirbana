@@ -1,22 +1,19 @@
-use core::{future::ready, net::IpAddr, num::NonZero};
-use std::{collections::HashMap, sync::Arc};
+use core::{net::IpAddr, num::NonZero};
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-use futures::StreamExt;
-use futures::future::{OptionFuture, join_all};
-use futures::stream::BoxStream;
+use futures::{TryStreamExt, future::OptionFuture};
 use google_cloud_compute_v1::model::{
     self, AccessConfig, AttachedDisk, AttachedDiskInitializeParams, InstancesSetMachineTypeRequest, MachineType, Metadata, Scheduling, access_config, attached_disk, instances, metadata,
 };
-use google_cloud_compute_v1::{client::Projects, model::instance::Status, model::machine_type::Accelerators, model::scheduling::OnHostMaintenance};
+use google_cloud_compute_v1::{client, model::instance::Status, model::machine_type::Accelerators, model::scheduling::OnHostMaintenance};
 use google_cloud_oslogin_common::model::SshPublicKey;
 use google_cloud_oslogin_v1::client::OsLoginService;
 use itertools::Itertools;
-use tokio::sync::OnceCell;
 use uuid::Uuid;
-use zirbana_accounts::compute_engine::{Native, current, last, marks, resource_path, zone_of};
-use zirbana_accounts::google::{Mutation, Project, optional};
-use zirbana_accounts::{Discovery, Kind, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Scope, Submission, Supplier};
+use zirbana_accounts::compute_engine::{Native, Path, current, last, marks, resource_path, zone_of};
+use zirbana_accounts::google::{Mutation, Project, items, optional};
+use zirbana_accounts::{Kind, MutationBatch, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, STEP_LIMIT, Scope, Submission};
 
 use super::{Change, DiskRetention, Machine, MachineDisk, NetworkInterface, Power, PowerState, Request};
 use crate::disks::google::{id_from_link, performance};
@@ -43,33 +40,35 @@ pub struct Launch {
     pub user: String,
 }
 
-#[derive(Debug, Clone, Default)]
-pub(crate) struct InstanceLookup(Arc<OnceCell<HashMap<String, model::Instance>>>);
+#[derive(Default)]
+pub(crate) struct Instances(BTreeMap<String, model::Instance>);
 
-impl InstanceLookup {
-    pub(crate) fn direct() -> Self { Self(Arc::new(OnceCell::from(HashMap::new()))) }
-
-    pub(crate) fn discover<'scope, N: Native, T: Send + 'scope, Read>(rows: BoxStream<'scope, Result<N, ProviderError>>, observe: impl Fn(N, Self) -> Read + Send + 'scope) -> Discovery<'scope, T>
-    where Read: Future<Output = Result<Observation<T>, ProviderError>> + Send + 'scope {
-        let instances = Self::default();
-        zirbana_accounts::observed(rows, move |native| observe(native, instances.clone()))
-    }
-
-    pub(crate) async fn attachments(&self, project: &Project, users: &[String], interface_of: impl Fn(&model::Instance) -> Option<String>) -> Result<Vec<Attachment>, ProviderError> {
-        let keyed = |instance: model::Instance| Some((resource_path(instance.self_link.as_deref()?).to_owned(), instance));
-        let listed = || model::Instance::list(project, None).filter_map(move |found| ready(found.ok().and_then(keyed))).collect();
-        let held = users.iter().map(async |user| match model::Instance::path(project, &project.location, user) {
-            Ok(path) if project.location.zone.as_deref() == Some(path.place.name()) => {
-                let interface = match self.0.get_or_init(listed).await.get(resource_path(user)) {
-                    Some(instance) => interface_of(instance),
-                    None => model::Instance::read(project, path).await?.as_ref().and_then(&interface_of),
-                };
-                Ok(Attachment { machine: path.name.to_owned(), interface })
+impl Instances {
+    pub(crate) async fn read(project: &Project, users: Vec<String>) -> Result<Self, ProviderError> {
+        let names = users.iter().filter_map(|user| local_name(project, user)).collect::<BTreeSet<_>>();
+        let instances = match Vec::from_iter(names).as_slice() {
+            [] => Vec::new(),
+            [only] => model::Instance::read(project, model::Instance::path(project, &project.location, only)?).await?.into_iter().collect(),
+            _ => {
+                let listed = project.client.open(client::Instances::builder()).await?.list().set_project(&project.id).set_zone(zone_of(project, &project.location)?);
+                items(listed.by_item()).try_collect().await.map_err(ProviderError::sdk(PROVIDER, "list the Compute Engine instances of the zone"))?
             }
-            Ok(_) | Err(_) => Ok(Attachment { machine: resource_path(user).to_owned(), .. }),
-        });
-        join_all(held).await.into_iter().collect()
+        };
+        Ok(Self(instances.into_iter().filter_map(|instance| Some((instance.name.clone()?, instance))).collect()))
     }
+
+    pub(crate) fn attachments(&self, project: &Project, users: &[String], interface_of: impl Fn(&model::Instance) -> Option<String>) -> Vec<Attachment> {
+        let attachment = |user: &String| match local_name(project, user) {
+            Some(name) => Attachment { machine: name.to_owned(), interface: self.0.get(name).and_then(&interface_of), .. },
+            None => Attachment { machine: resource_path(user).to_owned(), .. },
+        };
+        users.iter().map(attachment).collect()
+    }
+}
+
+fn local_name<'user>(project: &'user Project, user: &'user str) -> Option<&'user str> {
+    let path = model::Instance::path(project, &project.location, user).ok()?;
+    (project.location.zone.as_deref() == Some(path.place.name())).then_some(path.name)
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -79,6 +78,57 @@ impl Kind<Project> for Machine {
     type Native = model::Instance;
 
     const ENDPOINT: &'static str = "vm";
+
+    async fn observe(project: &Project, native: model::Instance) -> Result<Observation<Self>, ProviderError> {
+        let missing = || ProviderError::incomplete(PROVIDER, native.name.as_deref().unwrap_or("a Compute Engine instance"));
+        let size = last(native.machine_type.as_deref()).ok_or_else(missing)?;
+        let status = native.status.as_ref().ok_or_else(missing)?;
+        let interfaces = &native.network_interfaces;
+        let listed = offers::google::machine_type(project, &last(native.zone.as_deref()).unwrap_or_default(), &size).await;
+        let unlisted = || PROVIDER.refuse(&size, "the zone lists no such machine type");
+        let specification = listed.and_then(|listed| listed.ok_or_else(unlisted));
+        let cards = native
+            .guest_accelerators
+            .iter()
+            .map(|card| Accelerators::new().set_or_clear_guest_accelerator_type(last(card.accelerator_type.as_deref())).set_or_clear_guest_accelerator_count(card.accelerator_count));
+        let equipped = specification.map(|kind| if kind.accelerators.is_empty() { kind.set_accelerators(cards) } else { kind });
+        let hardware = equipped.as_ref().map_or_else(Hardware::unknown, offers::google::hardware);
+        let vcpus = match native.advanced_machine_features.as_ref().map(|features| (features.visible_core_count, features.threads_per_core)) {
+            None | Some((None, None)) => hardware.vcpus,
+            Some((cores, threads)) => cores.zip(threads).and_then(|(cores, threads)| u32::try_from(cores.checked_mul(threads)?).ok()).and_then(NonZero::new).map(NonZero::get),
+        };
+        let disks = native.disks.iter().filter(|disk| disk.r#type != Some(attached_disk::Type::Scratch)).map(|disk| MachineDisk {
+            id: id_from_link(disk.source.as_deref()),
+            interface: disk.device_name.clone(),
+            retention: if disk.auto_delete == Some(true) { DiskRetention::Delete } else { DiskRetention::Retain },
+            boot: disk.boot == Some(true),
+        });
+        let power = match status {
+            Status::Pending | Status::Provisioning | Status::Staging | Status::Repairing => PowerState::Starting,
+            Status::Running => PowerState::Running,
+            Status::PendingStop | Status::Stopping | Status::Suspending => PowerState::Stopping,
+            Status::Stopped | Status::Terminated => PowerState::Stopped,
+            Status::Suspended => PowerState::Suspended,
+            Status::Deprovisioning => PowerState::Deleting,
+            _ => PowerState::Unknown,
+        };
+        let public = interfaces.iter().flat_map(|held| held.access_configs.iter().chain(&held.ipv_6_access_configs)).flat_map(|config| [&config.nat_ip, &config.external_ipv_6]);
+        let private = interfaces.iter().flat_map(|held| [&held.network_ip, &held.ipv_6_address]);
+        let observed = Self {
+            state: status.name().unwrap_or_default().to_owned(),
+            power,
+            size: Some(size),
+            hardware: Hardware { vcpus, ..hardware },
+            disks: disks.collect(),
+            ephemeral_data: native.disks.iter().any(|disk| disk.r#type == Some(attached_disk::Type::Scratch)),
+            interfaces: interfaces.iter().filter_map(|held| Some(NetworkInterface { id: held.name.clone()?, primary: held.name.as_deref() == Some("nic0") })).collect(),
+            public: addresses(public)?,
+            private: addresses(private)?,
+            ..
+        };
+        let found = native.observation(power.is_settled(), observed)?;
+        Ok(Observation { name: native.description.filter(|text| !text.is_empty()).or(found.name), ..found })
+    }
 
     async fn create(project: &Project, request: Request<'_>, owner: Uuid) -> Result<Submission, ProviderError> {
         let (launch, zone, size) = (request.launch::<Launch>(PROVIDER)?, zone_of(project, &project.location)?, request.size.name(PROVIDER)?);
@@ -120,18 +170,16 @@ impl Kind<Project> for Machine {
     }
 
     async fn mark(project: &Project, found: &Observation<Self>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let (disks, supplier) = (owned_disks(project, found).await?, project as &dyn Supplier<Disk>);
-        for (place, disk) in disks.iter().enumerate() {
-            let sent = supplier.mark(disk, owner).await.map_err(|error| if place == 0 { error } else { error.unconfirmed() })?;
-            OptionFuture::from(sent.as_ref().map(|sent| project.finish(sent, "mark the disk of the instance"))).await.transpose()?;
-        }
-        let marked = Natives::<model::Instance>::tag(project, <Self as Kind<Project>>::ENDPOINT, found, owner).await;
-        if disks.is_empty() { marked } else { marked.map_err(ProviderError::unconfirmed) }
+        let disks = owned_disks(project, found).await?;
+        let marking = disks.iter().map(|disk| mark_disk(project, disk, owner)).collect::<Vec<_>>();
+        let marked = MutationBatch::default().then_each(marking).await?;
+        marked.then([Natives::<model::Instance>::tag(project, <Self as Kind<Project>>::ENDPOINT, found, owner)]).await.map(|sent| sent.operation)
     }
 
     async fn apply(project: &Project, found: &Observation<Self>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let path = model::Instance::at(project, found)?;
-        let (zone, name) = (path.place.name(), path.name);
+        let zone = path.place.name();
+        let name = path.name;
         match change {
             Change::Power(_) if found.observed.power == PowerState::Suspended => instances::ResumeRequest::new().set_zone(zone).set_instance(name).submit(project).await,
             Change::Power(Power::On) => instances::StartRequest::new().set_zone(zone).set_instance(name).submit(project).await,
@@ -145,67 +193,27 @@ impl Kind<Project> for Machine {
             }
             Change::Retain(disposition) => {
                 check_exclusive(project, found, Some(*disposition)).await?;
-                let disk = found.observed.disks.iter().find(|disk| disk.retention != disposition.for_disk(disk));
-                let (device, wanted) = disk.and_then(|disk| Some((disk.interface.as_deref()?, disposition.for_disk(disk)))).ok_or_else(|| ProviderError::incomplete(PROVIDER, name))?;
-                let call = instances::SetDiskAutoDeleteRequest::new().set_zone(zone).set_instance(name).set_device_name(device).set_auto_delete(wanted == DiskRetention::Delete);
-                call.submit(project).await
+                let changed = found.observed.disks.iter().filter(|disk| disk.retention != disposition.for_disk(disk));
+                let changes = changed.map(|disk| retain(project, path, disk, disposition.for_disk(disk))).collect::<Vec<_>>();
+                return MutationBatch::default().then_each(changes).await.map(|sent| sent.operation);
             }
         }
         .map(Some)
     }
 
     async fn check_removal(project: &Project, found: &Observation<Self>) -> Result<(), ProviderError> { check_exclusive(project, found, None).await }
+}
 
-    async fn observe(project: &Project, native: model::Instance) -> Result<Observation<Self>, ProviderError> {
-        let missing = || ProviderError::incomplete(PROVIDER, native.name.as_deref().unwrap_or("a Compute Engine instance"));
-        let size = last(native.machine_type.as_deref()).ok_or_else(missing)?;
-        let status = native.status.as_ref().ok_or_else(missing)?;
-        let interfaces = &native.network_interfaces;
-        let listed = offers::google::machine_type(project, &last(native.zone.as_deref()).unwrap_or_default(), &size).await;
-        let unlisted = || PROVIDER.refuse(&size, "the zone lists no such machine type");
-        let specification = listed.and_then(|listed| listed.ok_or_else(unlisted));
-        let cards = native
-            .guest_accelerators
-            .iter()
-            .map(|card| Accelerators::new().set_or_clear_guest_accelerator_type(last(card.accelerator_type.as_deref())).set_or_clear_guest_accelerator_count(card.accelerator_count));
-        let equipped = specification.map(|kind| if kind.accelerators.is_empty() { kind.set_accelerators(cards) } else { kind });
-        let hardware = equipped.as_ref().map_or_else(Hardware::unknown, offers::google::hardware);
-        let vcpus = match native.advanced_machine_features.as_ref().map(|features| (features.visible_core_count, features.threads_per_core)) {
-            None | Some((None, None)) => hardware.vcpus,
-            Some((cores, threads)) => cores.zip(threads).and_then(|(cores, threads)| u32::try_from(cores.checked_mul(threads)?).ok()).and_then(NonZero::new).map(NonZero::get),
-        };
-        let disks = native.disks.iter().filter(|disk| disk.r#type != Some(attached_disk::Type::Scratch)).map(|disk| MachineDisk {
-            id: id_from_link(disk.source.as_deref()),
-            interface: disk.device_name.clone(),
-            retention: if disk.auto_delete == Some(true) { DiskRetention::Delete } else { DiskRetention::Retain },
-            boot: disk.boot == Some(true),
-        });
-        let power = match status {
-            Status::Pending | Status::Provisioning | Status::Staging | Status::Repairing => PowerState::Starting,
-            Status::Running => PowerState::Running,
-            Status::PendingStop | Status::Stopping | Status::Suspending => PowerState::Stopping,
-            Status::Stopped | Status::Terminated => PowerState::Stopped,
-            Status::Suspended => PowerState::Suspended,
-            Status::Deprovisioning => PowerState::Deleting,
-            _ => PowerState::Unknown,
-        };
-        let public = interfaces.iter().flat_map(|held| held.access_configs.iter().chain(&held.ipv_6_access_configs)).flat_map(|config| [&config.nat_ip, &config.external_ipv_6]);
-        let private = interfaces.iter().flat_map(|held| [&held.network_ip, &held.ipv_6_address]);
-        let observed = Self {
-            state: status.name().unwrap_or_default().to_owned(),
-            power,
-            size,
-            hardware: Hardware { vcpus, ..hardware },
-            disks: disks.collect(),
-            ephemeral_data: native.disks.iter().any(|disk| disk.r#type == Some(attached_disk::Type::Scratch)),
-            interfaces: interfaces.iter().filter_map(|held| Some(NetworkInterface { id: held.name.clone()?, primary: held.name.as_deref() == Some("nic0") })).collect(),
-            public: addresses(public)?,
-            private: addresses(private)?,
-            ..
-        };
-        let found = native.observation(power.is_settled(), observed)?;
-        Ok(Observation { name: native.description.filter(|text| !text.is_empty()).or(found.name), ..found })
-    }
+async fn retain(project: &Project, path: Path<'_>, disk: &MachineDisk, retention: DiskRetention) -> Result<Option<Operation>, ProviderError> {
+    let device = disk.interface.as_deref().ok_or_else(|| ProviderError::incomplete(PROVIDER, path.name))?;
+    let call = instances::SetDiskAutoDeleteRequest::new().set_zone(path.place.name()).set_instance(path.name).set_device_name(device);
+    let sent = call.set_auto_delete(retention == DiskRetention::Delete).submit(project).await?;
+    project.finish(Some(&sent), "change what happens to the disk of the instance", STEP_LIMIT).await.map(|()| None)
+}
+
+async fn mark_disk(project: &Project, disk: &Observation<Disk>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
+    let sent = <Disk as Kind<Project>>::mark(project, disk, owner).await?;
+    project.finish(sent.as_ref(), "mark the disk of the instance", STEP_LIMIT).await.map(|()| None)
 }
 
 // --- [LOGIN]
@@ -239,7 +247,7 @@ pub(crate) async fn place_key(project: &Project, machine: &Observation<Machine>,
             held.items.retain(|item| item.key.as_deref() != Some(SSH_KEYS));
             held.items.push(metadata::Items::new().set_key(SSH_KEYS).set_value(retained));
             let operation = instances::SetMetadataRequest::new().set_zone(path.place.name()).set_instance(path.name).set_body(held).submit(project).await?;
-            project.finish(&operation, "update the VM SSH keys").await
+            project.finish(Some(&operation), "update the VM SSH keys", STEP_LIMIT).await
         }
     }
 }
@@ -278,7 +286,7 @@ fn key_entry(line: &str, key: LoginKey<'_>) -> Option<KeyAuthority> {
 }
 
 async fn shared_metadata(project: &Project) -> Result<Option<Metadata>, ProviderError> {
-    let found = project.client.open(Projects::builder()).await?.get().set_project(&project.id).send().await;
+    let found = project.client.open(client::Projects::builder()).await?.get().set_project(&project.id).send().await;
     found.map(|native| native.common_instance_metadata).map_err(ProviderError::sdk(PROVIDER, "read the metadata of the project"))
 }
 

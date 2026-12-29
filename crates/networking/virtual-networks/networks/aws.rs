@@ -14,8 +14,8 @@ use zirbana_accounts::aws::{Account, write_error};
 use zirbana_accounts::ec2::{self, Native, Regional, filter, made, owner_tags};
 use zirbana_accounts::{Identity, Kind, Location, Lookup, MutationBatch, Natives, Observation, Operation, Owner, Provider, ProviderError, Refusal, Replay, Scope, Submission, Supplier};
 
-use super::{Capabilities, Claim, Networks, Reach};
-use crate::resources::{INTERNET, Network, Occupant, Peering, PeeringRequest, State, Subnet, SubnetRequest, TimeoutSeconds, overlap};
+use super::{Claim, Networks};
+use crate::resources::{INTERNET, Network, NetworkCapabilities, Occupant, Peering, PeeringRequest, Reach, RouteTarget, State, Subnet, SubnetRequest, TimeoutSeconds, overlap};
 use crate::topology::{NetworkSpec, Source};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -32,8 +32,6 @@ const PROVIDER: Provider = Provider::Aws;
 
 #[async_trait]
 impl Networks for Account {
-    fn capabilities(&self) -> Capabilities { Capabilities { routes_peerings: true, assigns_ipv6: true, admits: Reach::Network, .. } }
-
     fn fault(&self, spec: &NetworkSpec, claim: Claim<'_>) -> Option<Refusal> {
         let leads_out = |uplink: &IpNet| spec.subnets.get(uplink).is_some_and(|held| held.nat.is_none() && !matches!(held.routes.get(&INTERNET[0]), Some(Some(_))));
         Some(match claim {
@@ -99,6 +97,8 @@ impl Kind<Account> for Network {
 
     const ENDPOINT: &'static str = "vpc-id";
     const REPLAY: Replay = Replay::Mark;
+
+    fn capabilities() -> NetworkCapabilities { NetworkCapabilities { routes: &[RouteTarget::Gateway, RouteTarget::Peer], assigns_ipv6: true, admits: Reach::Network, internet_gateway: true, .. } }
 
     async fn observe(_: &Account, native: Regional<types::Vpc>) -> Result<Observation<Self>, ProviderError> {
         let ipv4 = native.cidr_block_association_set().iter().map(|held| (held.cidr_block(), held.cidr_block_state()));
@@ -224,7 +224,7 @@ impl Kind<Account> for Peering {
         Ok(Observation { failure, ..native.observation(code(&native) == Some(&VpcPeeringConnectionStateReasonCode::Active), Self { network: requester?, remote: accepter?, state })? })
     }
 
-    async fn recover(account: &Account, wanted: &PeeringRequest<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
+    async fn find_order(account: &Account, wanted: &PeeringRequest<'_>, owner: Uuid) -> Result<Option<Observation<Self>>, ProviderError> {
         let ends = ["requester-vpc-info.vpc-id", "accepter-vpc-info.vpc-id"].map(|end| Filter::builder().name(end).values(wanted.network).values(wanted.remote).build());
         let natives = VpcPeeringConnection::list(&Client::new(account.config()), Some(ends.into())).try_collect::<Vec<_>>().await?;
         let is_visible = |native: &VpcPeeringConnection| !wanted.accepts || code(native) != Some(&VpcPeeringConnectionStateReasonCode::InitiatingRequest);

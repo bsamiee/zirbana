@@ -12,8 +12,8 @@ use zirbana::reference::Address;
 use zirbana_deployment::host::Run;
 use zirbana_deployment::retirement::report::Settlement;
 use zirbana_deployment::retirement::{Selection, plan};
-use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::Action;
+use zirbana_provisioning::outputs::Outputs;
 use zirbana_provisioning::record::Record;
 
 use crate::environments::{Checkout, runtime};
@@ -49,7 +49,8 @@ impl Request {
             Self::Refused => record.reject("peering limit".to_owned()),
             Self::Removed => {
                 record.complete(made);
-                record = Record { standing: None, latest: record.standing, .. };
+                record.intend(address, Action::Remove, Value::Null, Value::Null, None)?;
+                record.complete(Outputs::default());
             }
         }
         Ok(record)

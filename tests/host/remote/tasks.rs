@@ -1,8 +1,10 @@
 use core::assert_matches;
 use core::error::Error;
 use core::pin::pin;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::collections::{BTreeSet, HashMap};
+use std::process::Stdio;
 use std::sync::Arc;
 
 use bollard::query_parameters::{EventsOptions, LogsOptions};
@@ -13,8 +15,9 @@ use rstest::rstest;
 use rustix::process::Signal;
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use tokio::process::Command;
+use tokio::sync::Semaphore;
 use tokio::time::{interval, timeout};
 use uuid::Uuid;
 use zirbana::app::process::Trigger;
@@ -24,19 +27,19 @@ use zirbana::schedule::{Overlap, Schedule};
 use zirbana::{literal, quantities};
 use zirbana_deployment::accounts::credentials::ROOT_KEY;
 use zirbana_deployment::requests::workloads::{Skip, Status, WorkloadHistory, WorkloadReceipt, WorkloadRun};
+use zirbana_deployment::rotation::{Phase, Rotated};
 use zirbana_deployment::state::ClaimStore;
 use zirbana_docker::Label;
 use zirbana_faults::{Fault, Line};
 use zirbana_jobs::MissedTimes;
 use zirbana_placement::catalog::{Generated, ServiceEngine};
 use zirbana_postgres::installation::PORT;
+use zirbana_postgres_tests::{PASSWORD, SharedServer, login};
 use zirbana_state::{Postgres, Scope, StateKey};
 use zirbana_state_tests::holder;
 
-use crate::database::server::login;
 use crate::support::machine::{Machine, WITHIN, answering, app, internet};
 use crate::support::services::{recorded_port, secret};
-use crate::support::shared::{PASSWORD, postgres};
 use crate::support::{Report, interrupt_worker, succeeded};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -47,6 +50,12 @@ const HISTORY: [&str; 5] = ["workload", "runs", EXPORT, "production", "--json"];
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn last_run(machine: &Machine, task: &str) -> Result<Value, Box<dyn Error>> { Ok(read(succeeded(machine.engine(&["repeat", task, "production", "--json"]).output().await?)?.as_bytes())?) }
+
+fn until_started(machine: &Machine) -> Result<Arc<Line>, Box<dyn Error>> {
+    let line = Arc::new(Line::new(Fault::Dropped, 0));
+    machine.through(&line, |method, uri| matches!((method, uri.path().rsplitn(4, '/').collect::<Vec<_>>().as_slice()), (&Method::POST, ["start", _, "containers", _])))?;
+    Ok(line)
+}
 
 fn until_awaited(machine: &Machine) -> Result<Arc<Line>, Box<dyn Error>> {
     let line = Arc::new(Line::new(Fault::Dropped, 0));
@@ -118,14 +127,14 @@ fn outcome(run: &WorkloadRun) -> Result<(u32, bool, Uuid), Box<dyn Error>> {
     }
 }
 
-async fn register_export(store: &ClaimStore, at: Timestamp) -> Result<(), Box<dyn Error>> {
+pub(super) async fn register(store: &ClaimStore, at: Timestamp) -> Result<(), Box<dyn Error>> {
     let release = "app:web/release".parse::<Address>()?;
     let claim = store.open(&literal!(Name, "production"), Scope::write([&release]), &holder("scheduler")).await?;
     let changed = claim
         .update(|state| {
             let stored = state.records.get_mut(&release).and_then(|record| record.outputs_mut()?.secrets.get_mut("workloads")).ok_or("no registered app workloads")?;
             let mut registrations: Value = read(stored.expose_secret().as_bytes())?;
-            *registrations.pointer_mut("/export/registered").ok_or("no export registration")? = json!(at);
+            registrations.as_object_mut().into_iter().flat_map(|processes| processes.values_mut()).for_each(|process| process["registered"] = json!(at));
             *stored = registrations.to_string().into();
             Ok::<_, Box<dyn Error>>(())
         })
@@ -164,14 +173,14 @@ impl Calendar<'_> {
 }
 
 async fn missed_exports(pattern: &str, slots: i64, overlap: Overlap, resume: impl AsyncFnOnce(Calendar<'_>) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("calendar").await?;
+    let machine = Machine::with_engine("calendar").await?;
     let month = TimeZone::UTC.to_datetime(Timestamp::now()).date().checked_sub(1.months())?;
     let zone = "Europe/Vienna";
     let first = format!("{}-{:02}-01T02:00[{zone}]", month.year(), month.month()).parse::<ZonedDateTime>()?.timestamp();
     let cron = format!("{pattern} {} * [{zone}]", month.month()).parse()?;
     let schedule = Schedule { cron, missed: MissedTimes::All, overlap };
     let apps = exports(&Trigger::Schedule(schedule), None, 0);
-    let state = postgres().await?;
+    let state = SharedServer::of_this_run()?;
     state
         .with_database("calendar", async |database| {
             let key = StateKey::generate();
@@ -193,7 +202,7 @@ async fn missed_exports(pattern: &str, slots: i64, overlap: Overlap, resume: imp
             succeeded(command(&["controller", "install", "production", "machine:web", "--credentials", &format!("/srv/{credentials}")]).output().await?)?;
             machine.docker.stop(&machine.container).await?;
             let store = ClaimStore::new(Postgres::open(state.login(database)).await?, &machine.backend, Some(key.expose_secret().parse()?));
-            register_export(&store, first - SignedDuration::from_mins(1)).await?;
+            register(&store, first - SignedDuration::from_mins(1)).await?;
             let snapshot = store.read(&literal!(Name, "production")).await?;
             let server = snapshot.services.instances.values().find(|held| held.ports.contains_key(&PORT)).ok_or("no PostgreSQL server for the export")?;
             let mut gate = login(recorded_port(server, PORT)?, "postgres", secret(server, Generated::Password)?, "web_db").await?;
@@ -213,13 +222,45 @@ async fn missed_exports(pattern: &str, slots: i64, overlap: Overlap, resume: imp
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+#[tokio::test]
+async fn a_rotation_waits_for_a_run_with_a_former_login_and_holds_no_claim_meanwhile() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::with_engine("rotate-run").await?;
+    machine.define(&exports(&Trigger::Manual, None, 0), &json!({}))?;
+    machine.converge().await?;
+    let mut gate = machine.postgres("web_db").await?;
+    sqlx::query("select pg_advisory_lock(1)").execute(&mut gate).await?;
+    let since = Timestamp::now();
+    let mut export = machine.engine(&["workload", "run", EXPORT, "production"]).spawn()?;
+    let (_, receipt) = exported(&machine, since).await?;
+
+    let rotation = machine.engine(&["rotate", "production", "app:web/database:db", "--apply", "--json"]).envs(internet()).stdout(Stdio::piped()).spawn()?;
+    let waiting = async {
+        let mut reads = interval(Duration::from_millis(500));
+        loop {
+            reads.tick().await;
+            let state: Value = read(succeeded(machine.engine(&["state", "inspect", "production", "--json"]).output().await?)?.as_bytes())?;
+            if (state.pointer("/state/rotation/phase"), state.get("holders")) == (Some(&json!("moving")), Some(&json!([]))) {
+                return Ok::<_, Box<dyn Error>>(());
+            }
+        }
+    };
+    timeout(WITHIN, waiting).await??;
+    gate.close().await?;
+    let finished: Rotated = read(succeeded(timeout(WITHIN, rotation.wait_with_output()).await??)?.as_bytes())?;
+    timeout(WITHIN, export.wait()).await??;
+    let runs = history(&mut machine.engine(&HISTORY)).await?;
+    let outcomes = runs.iter().map(outcome).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!((finished.phase, outcomes), (Phase::Complete, vec![(0, false, receipt)]), "the run ends with the login it started with");
+    Ok(())
+}
+
 #[rstest]
 #[case::manual(None, None)]
 #[case::scheduled(Some("0 2 * * * [Europe/Vienna]"), Some(Duration::from_secs(10)))]
 #[tokio::test]
 async fn retry_after_client_loss_and_container_removal_recovers_the_original_export(#[case] cron: Option<&str>, #[case] limit: Option<Duration>) -> Result<(), Box<dyn Error>> {
     let trigger = cron.map(str::parse).transpose()?.map_or(Trigger::Manual, |cron| Trigger::Schedule(Schedule { cron, .. }));
-    let machine = Machine::start("export").await?;
+    let machine = Machine::with_engine("export").await?;
     let code = 37;
     machine.define(&exports(&trigger, limit.map(quantities::Duration::try_from).transpose()?, code), &json!({}))?;
     machine.converge().await?;
@@ -248,6 +289,44 @@ async fn retry_after_client_loss_and_container_removal_recovers_the_original_exp
     assert_eq!((run.id, run.due, outcome(&run)?), expected, "retry of {id}");
     let receipts = sqlx::query_scalar::<_, Uuid>("select receipt from exports").fetch_all(&mut machine.postgres("web_db").await?).await?;
     assert_eq!(receipts, [receipt], "committed exports for {id}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_removal_waits_for_a_command_that_docker_has_yet_to_start() -> Result<(), Box<dyn Error>> {
+    const LOOKS: u32 = 10;
+    let machine = Machine::with_engine("starting").await?;
+    let export = json!({ "entry": ["sleep", "infinity"], "run": "manual", "keep": { "stop": { "signal": "KILL" } } });
+    machine.define(&json!([app("web", &json!({}), &json!({ "export": export }))]), &json!({}))?;
+    machine.converge().await?;
+    let (line, looks) = (Arc::new(Line::new(Fault::Held, 0)), Arc::new(Semaphore::new(0)));
+    let inspections = Arc::clone(&looks);
+    machine.through(&line, move |method, uri| match (method, uri.path().rsplitn(4, '/').collect::<Vec<_>>().as_slice()) {
+        (&Method::GET, ["json", _, "containers", _]) => {
+            inspections.add_permits(1);
+            false
+        }
+        (&Method::POST, ["start", _, "containers", _]) => true,
+        _ => false,
+    })?;
+    let mut client = machine.engine(&["workload", "run", EXPORT, "production"]).spawn()?;
+    tokio::select! {
+        status = client.wait() => return Err(format!("workload client exited before Docker was asked to start its command: {}", status?).into()),
+        () = line.intercepted_request() => (),
+    }
+    client.kill().await?;
+    looks.forget_permits(Semaphore::MAX_PERMITS);
+
+    let mut removal = machine.engine(&["destroy", "production", "--workloads", "--apply"]);
+    let mut removing = pin!(removal.envs(internet()).output());
+    tokio::select! {
+        ended = &mut removing => return Err(format!("the removal ended before Docker started the command: {:?}", ended?).into()),
+        reached = timeout(WITHIN, looks.acquire_many(LOOKS)) => reached.map_err(|_| format!("the removal looked at the command fewer than {LOOKS} times"))??.forget(),
+    }
+    line.release();
+    succeeded(timeout(WITHIN, removing).await??)?;
+    let runs = history(&mut machine.engine(&HISTORY)).await?;
+    assert_matches!(runs.as_slice(), [WorkloadRun { status: Status::Exited { .. }, .. }], "the command that the removal stopped");
     Ok(())
 }
 
@@ -308,8 +387,35 @@ async fn a_long_export_keeps_its_receipt_after_later_overlaps_fill_history() -> 
 }
 
 #[tokio::test]
+async fn an_app_can_be_deployed_while_its_command_runs() -> Result<(), Box<dyn Error>> {
+    const LOOK: usize = 6;
+    let machine = Machine::with_engine("running").await?;
+    let export = json!({ "entry": ["sleep", "infinity"], "run": "manual", "keep": { "stop": { "signal": "KILL" } } });
+    machine.define(&json!([app("web", &json!({}), &json!({ "export": export }))]), &json!({}))?;
+    machine.converge().await?;
+    let (line, started) = (Arc::new(Line::new(Fault::Held, LOOK)), Arc::new(AtomicBool::new(false)));
+    machine.through(&line, move |method, uri| match (method, uri.path().rsplitn(4, '/').collect::<Vec<_>>().as_slice()) {
+        (&Method::GET, ["json", _, "containers", _]) => started.load(Ordering::Relaxed),
+        (&Method::POST, ["start", _, "containers", _]) => {
+            started.store(true, Ordering::Relaxed);
+            false
+        }
+        _ => false,
+    })?;
+    let mut client = machine.engine(&["workload", "run", EXPORT, "production"]).spawn()?;
+    tokio::select! {
+        status = client.wait() => return Err(format!("workload client exited while its command ran: {}", status?).into()),
+        looked = timeout(WITHIN, line.intercepted_request()) => looked.map_err(|_| format!("the client looked at its running command fewer than {LOOK} times"))?,
+    }
+    machine.converge().await?;
+    line.release();
+    client.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_migration_runs_once_for_its_release_and_a_seed_once_for_its_database_also_when_the_controller_is_killed() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("tasks").await?;
+    let machine = Machine::with_engine("tasks").await?;
     let release = |version: &str| {
         let inserting = |word: &str| {
             let statements = ["create table if not exists ran (word text)", &format!("insert into ran values ('{word}')"), "select pg_advisory_lock(1)"];
@@ -330,7 +436,7 @@ async fn a_migration_runs_once_for_its_release_and_a_seed_once_for_its_database_
     for (killed, next, expected) in [("second", "second", &["die"][..]), ("third", "fourth", &["die", "start", "die"][..])] {
         sqlx::query("select pg_advisory_lock(1)").execute(&mut gate).await?;
         release(killed)?;
-        assert!(interrupt_worker(until_awaited(&machine)?.as_ref(), &mut machine.engine(&["apply", "production"]), Signal::KILL).await?, "the worker is killed during migration of {killed}");
+        assert!(interrupt_worker(until_started(&machine)?.as_ref(), &mut machine.engine(&["apply", "production"]), Signal::KILL).await?, "the worker is killed during migration of {killed}");
 
         release(next)?;
         let line = until_awaited(&machine)?;
@@ -352,7 +458,7 @@ async fn a_migration_runs_once_for_its_release_and_a_seed_once_for_its_database_
 
 #[tokio::test]
 async fn a_migration_that_failed_or_is_lost_is_not_run_again_and_the_released_version_keeps_serving() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("refused").await?;
+    let machine = Machine::with_engine("refused").await?;
     let release = |word: &str, migration: &str, limit: &str| {
         let processes = json!({ "serve": answering(word), "migrate": { "entry": ["sh", "-c", migration], "run": "release", "timeout": limit } });
         machine.define(&json!([app("web", &json!({}), &processes)]), &machine.routed("app:web/process:serve"))
@@ -376,12 +482,20 @@ async fn a_migration_that_failed_or_is_lost_is_not_run_again_and_the_released_ve
     assert!(overdue.iter().any(|failure| failure.contains("it passed its `timeout`")), "{overdue:?}");
 
     release("lost", "mkfifo /gate && read _ < /gate", "5m")?;
-    assert!(interrupt_worker(until_awaited(&machine)?.as_ref(), &mut machine.engine(&["apply", "production"]), Signal::KILL).await?, "the worker is killed during migration");
+    assert!(interrupt_worker(until_started(&machine)?.as_ref(), &mut machine.engine(&["apply", "production"]), Signal::KILL).await?, "the worker is killed during migration");
     let migration = machine.running().await?.into_values().find(|id| released.values().all(|held| held != id)).ok_or("no migration runs")?;
+    let task = "app:web/process:migrate".parse::<Address>()?;
+    let open = async || Ok::<_, Box<dyn Error>>(machine.state().await?.record(&task).and_then(|record| record.open()).map(|request| request.id));
+    let request = open().await?.ok_or("the migration has no open request")?;
+    let giving_up = async || machine.engine(&["state", "settle", "production", &request.to_string(), "--absent"]).output().await;
+    let early = giving_up().await?;
+    assert_eq!((early.status.success(), open().await?), (false, Some(request)), "a migration that still runs is not given up: {early:?}");
     machine.docker.remove(&migration).await?;
     repeats("a migration whose container was removed before its exit was read").await?;
     let lost = last_run(&machine, "app:web/process:migrate").await?;
     assert_eq!((lost.pointer("/last/container"), lost.pointer("/last/exit"), lost.get("output")), (Some(&json!(migration)), Some(&Value::Null), None), "{lost}");
+    succeeded(giving_up().await?)?;
+    assert_eq!(open().await?, None, "a lost migration can be given up");
     Ok(())
 }
 
@@ -390,7 +504,7 @@ async fn a_migration_that_failed_or_is_lost_is_not_run_again_and_the_released_ve
 #[case::release(json!("release"))]
 #[tokio::test]
 async fn a_failed_task_holds_its_app_back_until_it_is_repeated(#[case] run: Value) -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("repeated").await?;
+    let machine = Machine::with_engine("repeated").await?;
     let define = |script: &str| machine.define(&json!([app("web", &json!({ "db": { "postgres": {} } }), &json!({ "work": { "entry": ["sh", "-c", script], "run": run } }))]), &json!({}));
     let ran = async |arguments: &[&str], expected: (bool, usize, bool), case: &str| -> Result<(), Box<dyn Error>> {
         let (report, changes) = machine.changes(async { Report::read(&machine.engine(arguments).arg("--json").envs(internet()).output().await?) }).await?;
@@ -424,9 +538,9 @@ async fn a_failed_task_holds_its_app_back_until_it_is_repeated(#[case] run: Valu
 #[case::running("sleep 8")]
 #[tokio::test]
 async fn a_task_of_an_app_that_moved_ends_where_it_started_before_the_next_release_runs_its_own(#[case] script: &str) -> Result<(), Box<dyn Error>> {
-    let (web, edge) = tokio::join!(Machine::start("leaving"), Machine::start("entering"));
+    let (web, edge) = tokio::join!(Machine::with_engine("leaving"), Machine::with_engine("entering"));
     let (web, edge) = (web?, edge?);
-    edge.exec(&["sh", "-ec", "cat /proc/sys/kernel/random/uuid > /etc/boot && mount --bind /etc/boot /proc/sys/kernel/random/boot_id"])?;
+    edge.boot_apart()?;
     let define = |command: &str, on: &str| {
         let environment = json!({ "machines": [web.named("machine:web"), edge.named("machine:edge")], "place": [{ "workload": "app:web/process:work", "on": on }] });
         web.define(&json!([app("web", &json!({}), &json!({ "work": { "entry": ["sh", "-c", command], "run": "release" } }))]), &environment)
@@ -437,7 +551,7 @@ async fn a_task_of_an_app_that_moved_ends_where_it_started_before_the_next_relea
         command
     };
     define(script, "machine:web")?;
-    assert!(interrupt_worker(until_awaited(&web)?.as_ref(), &mut applying(), Signal::KILL).await?, "the worker is killed during the task");
+    assert!(interrupt_worker(until_started(&web)?.as_ref(), &mut applying(), Signal::KILL).await?, "the worker is killed during the task");
     web.reconnect()?;
 
     let entered = Arc::new(Line::intact());

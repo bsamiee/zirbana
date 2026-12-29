@@ -1,6 +1,6 @@
 # [ZIRBANA]
 
-`zirbana` lets teams declare apps, PostgreSQL databases, caches, buckets, queues and Linux machines in Python. Apps use the SDK to send and handle jobs. Tests can lease a PostgreSQL database.
+`zirbana` lets teams declare apps, PostgreSQL databases, caches, buckets, queues and Linux machines in Python. Apps use the SDK to send and handle jobs. Tests lease the real services of an app, or the app itself.
 
 `zirbana up` runs apps and their dependencies locally. `zirbana apply` keeps local services, containers and daemons running after the command ends. `zirbana apply production` deploys the example backend over SSH.
 
@@ -31,13 +31,14 @@ To develop the SDK itself, [install it from a checkout](#051-checkout).
 Write `backend.py` in the folder of your project. `project` is the backend, here with one app and its database.
 
 ```python
-from zirbana import app, backend, connection_field, environment, machine, postgres, python, ssh
+from zirbana import app, backend, environment, machine, postgres, python, ssh
 
+db = postgres()
 shop = app(
     "shop",
     python("./shop"),
-    resources={"db": postgres()},
-    env={"DATABASE_URL": connection_field("db", "poolUrl")},
+    resources={"db": db},
+    env={"DATABASE_URL": db.pool_url},
     processes={"web": {"entry": ["python", "-m", "shop"], "port": 8080}},
 )
 host = machine("web", ssh(host="203.0.113.7"))
@@ -45,11 +46,14 @@ host = machine("web", ssh(host="203.0.113.7"))
 project = backend("studio", shop, environment("production", host))
 ```
 
-Database clients can read `DATABASE_URL` from the environment. Field names use the document spelling (`poolUrl`) even when an app reader uses `pool_url`.
+Database clients can read `DATABASE_URL` from the environment. Builders return handles, and a handle has a property for each [value](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#041-program_values) its object supplies, such as `db.host` or `shop.processes["web"].url`. Give the handle to other builders where they take the object itself.
 
-For a container or daemon, supply `app=shop` on each `connection_field` and `app_setting`, even inside nested [program values](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#041-program_values). For example, `join([connection_field("db", "host", app=shop), ":", connection_field("db", "port", app=shop)])` builds the database address. The annotations track whether the selector names an app. The engine resolves the keys and fields.
+- Join values with a t-string, as in `t"{db.host}:{db.port}"`. An f-string raises `TypeError`, as the values are unknown until the program runs
+- Give a setting a handle with `setting("Guestbook")` to use its value elsewhere
+- When several apps hold one handle, select it from one of them outside these apps, as in `shop.resource(db).pool_url` or `shop.setting(title)`
+- Read a secret with `secret("STRIPE_KEY")`. In the settings of an app, `secret()` reads the entry named after the app and the key
 
-`zirbana up` writes the module `app_resources` into the package of the app, and so does `zirbana generate`. `shop/shop/__main__.py` reads its connection from this module:
+`zirbana up` writes the package `app_resources` into that of the app, and so does `zirbana generate`. `shop/shop/__main__.py` reads its connection from there:
 
 ```python
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -70,18 +74,17 @@ class Handler(BaseHTTPRequestHandler):
 HTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
 ```
 
-`shop` is a uv project that depends on `psycopg[binary]`, and `uv.lock` stands in its folder or above. Start everything, and ask the app from a second terminal:
+`shop` is a uv project that depends on `psycopg[binary]`, and `uv.lock` stands in its folder or above. Start everything:
 
 ```sh
 zirbana up
-curl http://127.0.0.1:8080/
 ```
 
-It answers `shop_db`. To [deploy](https://github.com/bsamiee/zirbana/blob/main/README.md#04-deploy), replace `203.0.113.7` with your Linux host and set `ZIRBANA_MACHINE_WEB_KEY` to the SSH private key. Run `zirbana plan production` to preview changes. `zirbana apply production` plans again and deploys.
+It prints the URL of each app in this checkout, as in `app:shop/process:web ready at http://web.shop.studio-1ea034288973.localhost:21877`. Open it in a browser or with `curl`, and it answers `shop_db`. To [deploy](https://github.com/bsamiee/zirbana/blob/main/README.md#04-deploy), replace `203.0.113.7` with your Linux host and set `ZIRBANA_MACHINE_WEB_KEY` to the SSH private key. Run `zirbana plan production` to preview changes. `zirbana apply production` plans again and deploys.
 
 Databases start empty under a new name unless you state the old one in [`aliases`](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#021-aliases). By default, deployment records stay in `~/.zirbana/store` on this computer. To share an existing deployment, finish [`zirbana state move`](https://github.com/bsamiee/zirbana/blob/main/cli/README.md#047-teammate_needs_access) before changing `state`. An empty store can cause duplicate orders for managed machines.
 
-Ordinary database readers work without `zirbana`. Install it in the app for jobs, fixtures or engine calls. [Shape](https://github.com/bsamiee/zirbana/blob/main/docs/SHAPE.md) explains the whole definition and lists [unsupported choices](https://github.com/bsamiee/zirbana/blob/main/docs/SHAPE.md#02-unsupported_choices).
+Database readers work without `zirbana`. Install it in the app for jobs, fixtures, engine calls or a library that takes connections. Once the project depends on it, its readers return the records of `zirbana.connections`, so the library imports `RelationalDatabase` or `Sender` from there and needs no other package. [Shape](https://github.com/bsamiee/zirbana/blob/main/docs/SHAPE.md) explains the whole definition and lists [unsupported choices](https://github.com/bsamiee/zirbana/blob/main/docs/SHAPE.md#02-unsupported_choices).
 
 ## [02]-[JOBS]
 
@@ -121,14 +124,15 @@ On an `AsyncConnection`, await `send`. On a connection with `autocommit`, open a
 
 Queues reserve `key` while a job is unfinished. Set `key_retention` to preserve the reservation after success, failure or cancellation, even past payload expiry. Duplicate sends return the original job ID in the receiving database. Forwarded sends return the outbox ID before the receiver checks for duplicates. Streams use keys for ordering and reject `key_retention`.
 
-Set `message` on a queue or stream to a JSON Schema that defines the payload type for `send` and `Job`. Without a schema the type is `object`. Previously stored messages can differ from the current schema.
+Set `message` on a queue or stream to a JSON Schema that defines the payload type for `send` and `Job`. A payload that the schema refuses raises a `ValueError` with its path and reason in `send`, before PostgreSQL sees it. One that was stored under another schema fails before your handler runs and is retried. Without a schema the type is `object`.
 
 `work` runs an async handler for each job of a queue the app receives. Here `deliver` is a function of the app.
 
 ```python
 import asyncio
 from datetime import timedelta
-from shop.app_resources import ReceiptsMessage, get_receipts
+from shop.app_resources import get_receipts
+from shop.app_resources.messages import ReceiptsMessage
 from shop.delivery import deliver
 from zirbana.jobs import Job, work
 
@@ -146,13 +150,17 @@ Jobs run at least once, and attempts of one job can overlap. Pass `job.id` to a 
 - After 5 failed attempts, which can take only 15 seconds, a job is a dead letter. Set `retry` to survive longer outages
 - When you catch the error of a failed `job.step`, return `Failed` or `Retry`, as the attempt can no longer complete
 - Set `handler_timeout` to limit each attempt. Let `asyncio.CancelledError` propagate after cleanup
+- What a handler records and returns within `grace` after its timeout still counts
+- Durations are sent as whole microseconds. `timedelta()` is a wait of zero, and `None` leaves the option to the engine
+- `slots` counts handlers. Requests that one handler makes at once share its slot, so limit them yourself
+- `job.enqueued` is the time the job arrived, also on a later attempt. Compare it with an age limit to skip stale jobs
 - Seeking a stream back replaces delivery history and can repeat effects
 
 ### [02.1]-[SHUTDOWN]
 
 By default, the first SIGTERM drains workers and restores the default signal action. Outside the main thread or with your own SIGTERM handler, pass an `asyncio.Event` as `shutdown` to `work` or `subscribe` and set it to drain.
 
-Draining stops new leases and gives active handlers `grace` to finish (eight seconds by default). Cancelling the worker task requests a drain. Cancelling it again kills the engine. The worker still waits for handler cleanup before raising `CancelledError`. A handler that suppresses cancellation can delay shutdown indefinitely and overlap a retry.
+Draining stops new leases and gives active handlers `grace` to finish (eight seconds by default). The drain itself cancels them only after that. For a longer wait use `sleep` or `wait`, which suspend the job and let the worker go. Cancelling the worker task requests a drain. Cancelling it again kills the engine. The worker still waits for handler cleanup before raising `CancelledError`. A handler that suppresses cancellation can delay shutdown indefinitely and overlap a retry.
 
 ### [02.2]-[WORKFLOWS]
 
@@ -175,6 +183,7 @@ async def handle(job: Job[ReceiptsMessage]) -> None:
 - Retries restart the handler and read recorded results. Ordinary steps can repeat if the worker dies before recording them
 - Calls of the same kind and name count within their enclosing step. Replaying a recorded parent skips its children
 - Unfinished parents must read their recorded children again before finishing
+- Handlers that branch on the time or another reading can take another branch on a retry. Record the reading in a step
 - `sleep` and `wait` suspend the job once the steps before them are recorded. Inside an effect they are refused
 - When a step fails, completed steps stay recorded and the attempt blocks later steps, sleeps and waits
 
@@ -185,7 +194,8 @@ Give each operation an idle Psycopg `AsyncConnection`. The SDK opens a top-level
 ```python
 import asyncio
 from psycopg import AsyncConnection
-from shop.app_resources import ReceiptsMessage, get_db, get_receipts
+from shop.app_resources import get_db, get_receipts
+from shop.app_resources.messages import ReceiptsMessage
 from shop.payments import charge_order, find_charge
 from zirbana.jobs import Job, work
 from zirbana.operations import JsonValue
@@ -240,29 +250,82 @@ After a lost commit reply, the SDK reads back the recorded step or completion. I
 
 ## [03]-[TEST]
 
-`fixture` creates a PostgreSQL database for one scope and deletes it at the end of the scope.
+`fixture` leases the services of an app for one scope. Each lease has data and logins of its own, which go when the scope ends. This test sends a job in the transaction of its order:
 
 ```python
 import psycopg
-from zirbana import postgres
+from shop.app_resources import fixtures
+from zirbana.jobs import send
 from zirbana.testing import fixture
 
 
-def test_finds_a_similar_word() -> None:
-    with fixture(postgres(extensions=["pg_trgm"])) as db, psycopg.connect(db.pool_url) as connection:
-        assert connection.execute("SELECT similarity('guest', 'guests') > 0.5").fetchone() == (True,)
+class Shop:
+    db = fixtures.db
+    receipts = fixtures.receipts
+
+
+def test_an_order_waits_for_its_receipt() -> None:
+    with fixture(Shop) as shop, psycopg.connect(shop.db.pool_url) as connection:
+        connection.execute("INSERT INTO orders (id) VALUES ('a')")
+        assert send(connection, shop.receipts, {"order": "a"}).id
 ```
 
-For the tables, extensions and settings of an app, pass `fixtures.db` from its `app_resources` in place of `postgres(...)`. [Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) lists what a fixture contains and what it cannot test.
+| [INDEX] | [SOURCE]                      | [FIXTURE]                                                        |
+| :-----: | :---------------------------- | :--------------------------------------------------------------- |
+|  [01]   | `fixtures.db`                 | Connection as the app reads it, with the app's tables            |
+|  [02]   | Class of resources            | Instance with a connection for each                              |
+|  [03]   | `fixtures.app.resources`      | Everything the app uses                                          |
+|  [04]   | `fixtures.app`                | App that runs, with `resources` and the addresses in `processes` |
+|  [05]   | `postgres(…)`, `bucket(…)`, … | Connection to what a builder describes, for tests of a library   |
 
-- Fixtures hold no rows and no queue. Test jobs and other services under `zirbana exec app:shop -- <command>`
-- `instance="own"` starts a server for one fixture, to count connections or change logins
+Write `async with` in an async test. Tests run at once, in threads, tasks and processes. They share servers and see their own data alone. When a timeout ends the wait, the lease is released as soon as it is there. Open clients after the fixture, so they close before their services go. On a new computer, the first fixture starts Docker and downloads the images of its servers, which can take minutes.
+
+With pytest, make it a fixture of the runner. `scope="module"` gives all tests of a file one database.
+
+```python
+from collections.abc import Iterator
+import pytest
+
+
+@pytest.fixture
+def shop() -> Iterator[Shop]:
+    with fixture(Shop) as shop:
+        yield shop
+```
+
+`variables` of the lease has the environment variables that the app reads those resources from, for code that calls `get_db()` itself or for a program you start:
+
+```python
+@pytest.fixture
+def app_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    lease = fixture(fixtures.app.resources)
+    with lease:
+        for name, value in lease.variables.items():
+            monkeypatch.setenv(name, value)
+        yield
+```
+
+`get_db(lease.variables)` reads the same values without `os.environ`, so threads of one process can each have their own.
+
+Servers of your own can go away and come back. `stop`, `crash` and `start` keep their address, logins and data.
+
+```python
+with fixture(fixtures.db, instance="own") as (db, server):
+    server.crash()
+    server.start()
+```
+
+- In a fixture of more than one resource, pass the one to act on, as in `controls.crash(shop.db)`
+- Running apps have these operations themselves, as in `api.crash(api.processes.worker)`
+- Await them in an `async with` statement
+- `FixtureError` names what the engine refused, with the path of an invalid field in `data`
 - Tests that start outside the project pass `engine=Engine(directory="/srv/studio")`
-- `fixture` blocks while the database starts, also in an async test
+- `Engine(environment={"STRIPE_KEY": "sk_test"})` sets a variable for a leased app, which otherwise has those of your first fixture
+- [Development](https://github.com/bsamiee/zirbana/blob/main/docs/design/development.md#05-fixtures) says what a fixture contains and what it cannot test
 
 ## [04]-[COMMANDS]
 
-Each `Operation[Input, Output]` in `zirbana.operations` pairs the arguments of `Engine.invoke` with its report type. Project commands search upward from `directory` for the nearest definition.
+Each `Operation[Input, Output]` in `zirbana.operations` pairs the arguments of `Engine.invoke` with its report type. Project commands search upward from `directory` for the nearest definition. To use a [compiled definition](https://github.com/bsamiee/zirbana/blob/main/docs/design/definition.md#011-compiled_definitions) in its place, pass `definition=` with the result of `CONFIG`.
 
 ### [04.1]-[RUNS]
 
@@ -307,7 +370,7 @@ To read the remaining events of a finished run, pass `cursor` as `after` while `
 
 Live progress can extend beyond the report page. Return an awaitable from `on_progress` for asynchronous work. The SDK awaits each callback before advancing `after` to the `runEvent` sequence. Save that sequence with `id` and `environment` when processing the event.
 
-Gaps in the run sequence or malformed progress stop further callbacks. The SDK still returns a complete final reply. If a callback raises or you cancel the await, the exception propagates. Reconnect from the position you saved.
+Events the SDK does not know arrive as the engine sent them. If an event is unreadable, later ones still arrive, and `OperationError.follow` stays before it. The SDK still returns a complete final reply. If a callback raises or you cancel the await, the exception propagates. Reconnect from the position you saved.
 
 When `RUN_FOLLOW`, `RUN_CANCEL` or `RUN_RESUME` loses its reply, `OperationError.follow` keeps the original position or the last processed one. Pass it to `RUN_FOLLOW`. On `APPLY`, `on_progress` lets the SDK capture the run ID and environment from a `run` event. If the receipt is lost, use `OperationError.follow` when available. Resubmitting can start another run.
 
@@ -326,7 +389,8 @@ Read the replay outcome in the database entry's `result`. A `queued` job starts 
 ### [04.3]-[PROCESSES]
 
 - For `EXEC`, `CONNECT` and `LOGS`, inspect `result["exitCode"]`, `result["signal"]` and `result["interruption"]` even on a completed call
-- While `UP` follows local edits, a `session` event reports the current processes and ports in `event["value"]`
+- While `UP` follows local edits, a `current` event reports each process with its ports in `event["current"]`
+- `settled` events say that all processes run from your latest edit, or failed on it
 - `run` returns the exit status and bytes of a [command](https://github.com/bsamiee/zirbana/blob/main/cli/README.md)
 - `start` returns a `Popen`, for `logs --follow` and commands that need a terminal
 

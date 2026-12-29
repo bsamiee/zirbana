@@ -1,11 +1,11 @@
 use core::num::NonZero;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sqlx::{
-    PgExecutor, Transaction,
+    PgConnection, PgExecutor, Transaction,
     postgres::PgBindIterExt,
     types::{Json, Text},
 };
@@ -24,6 +24,7 @@ use crate::job::{DeadLetter, DeadLetterCause, DeadLetterFilter, GroupChange, Job
 pub struct Statistics {
     #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub at: Timestamp,
+    pub runs_schedules: bool,
     pub queues: Vec<QueueStatistics>,
     pub streams: Vec<StreamStatistics>,
     pub consumer_groups: Vec<GroupStatistics>,
@@ -93,7 +94,6 @@ pub struct DrainingWorker {
     pub handling: Vec<Uuid>,
     pub settling: Vec<Uuid>,
     pub leasing: bool,
-    pub cancellations: u64,
     #[cfg_attr(feature = "schema", schemars(with = "String"))]
     pub handling_remaining: SignedDuration,
     #[cfg_attr(feature = "schema", schemars(with = "String"))]
@@ -163,6 +163,7 @@ scalar_queries! {
     discard_dead(queue: &str, id: Uuid, finished: Timestamp => occurrence) -> bool = "SELECT jobs.discard_dead($1, $2, $3)";
     pause(queue: &str, paused: bool) -> bool = "SELECT jobs.pause($1, $2)";
     retire(queue: &str) -> bool = "SELECT jobs.retire($1)";
+    run_schedules(run: bool) -> bool = "SELECT jobs.run_schedules($1)";
     route_to_version(queue: &str, version: &str, group: Option<&str>) -> i64 = "SELECT jobs.route_to_version($1, $2, $3)";
     delete_group(stream: &str, group: &str) -> GroupChange = "SELECT jobs.move_group($1, $2, NULL)";
     forget_destination(queue: &str) -> () = "SELECT jobs.forget_destination($1)";
@@ -212,7 +213,24 @@ impl Schema {
         Ok(letters.into_iter().map(|Json(letter)| letter).collect())
     }
 
-    pub async fn dead_letter_events(&self, executor: impl PgExecutor<'_>, limit: NonZero<u16>, after: Option<&DeadLetterEvent>) -> Result<Vec<DeadLetterEvent>, JobsError> {
+    pub async fn release_dead_letters<E>(
+        &self,
+        connection: &mut PgConnection,
+        page: NonZero<u16>,
+        accept: impl AsyncFn(&[DeadLetterEvent]) -> Result<BTreeSet<Uuid>, E>,
+    ) -> Result<Result<(), E>, JobsError> {
+        let mut events = self.dead_letter_events(&mut *connection, page, None).await?;
+        while let Some(last) = events.last() {
+            match accept(&events).await {
+                Ok(accepted) => self.release_dead_batch(&mut *connection, events.iter().filter(|event| accepted.contains(&event.id))).await?,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            events = self.dead_letter_events(&mut *connection, page, Some(last)).await?;
+        }
+        Ok(Ok(()))
+    }
+
+    async fn dead_letter_events(&self, executor: impl PgExecutor<'_>, limit: NonZero<u16>, after: Option<&DeadLetterEvent>) -> Result<Vec<DeadLetterEvent>, JobsError> {
         let letters = sqlx::query_scalar(self.sql("SELECT * FROM jobs.dead_letter_events($1, $2, $3, $4)"))
             .bind(NonZero::<i32>::from(limit))
             .bind(after.map(|event| event.queue.as_str()))
@@ -221,7 +239,7 @@ impl Schema {
         Ok(letters.fetch_all(executor).await?.into_iter().map(|Json(letter)| letter).collect())
     }
 
-    pub async fn release_dead_batch<'row>(&self, executor: impl PgExecutor<'_>, events: impl Iterator<Item = &'row DeadLetterEvent> + Clone + 'row) -> Result<i64, JobsError> {
+    async fn release_dead_batch<'row>(&self, executor: impl PgExecutor<'_>, events: impl Iterator<Item = &'row DeadLetterEvent> + Clone + 'row) -> Result<i64, JobsError> {
         let query = self.sql("SELECT jobs.release_dead_batch($1, $2, $3)");
         let release = sqlx::query_scalar(query)
             .bind(events.clone().map(|event| event.queue.as_str()).bind_iter())

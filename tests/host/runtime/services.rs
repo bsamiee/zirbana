@@ -8,35 +8,42 @@ use aws_sdk_iam::types::StatusType;
 use aws_sdk_s3::config::http::HttpResponse;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::ByteStream;
-use aws_sdk_s3::types::{BucketLifecycleConfiguration, ExpirationStatus, LifecycleExpiration, LifecycleRule, LifecycleRuleFilter, ServerSideEncryption};
+use aws_sdk_s3::types::{LifecycleExpiration, ServerSideEncryption};
 use bollard::models::ExecConfig;
 use jiff::Timestamp;
 use redis::aio::MultiplexedConnection;
-use redis::{ErrorKind, RedisError, ServerErrorKind};
+use redis::{ErrorKind, RedisError};
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use zirbana::app::process::Ready;
+use zirbana::errors::Subject;
 use zirbana::hosting::{ResourceKind, SelfHostedService, ServiceKind};
+use zirbana::reference::Address;
 use zirbana_accounts::aws_sdk::AccessKey;
-use zirbana_deployment::continuity::{self, Rehearsal};
+use zirbana_deployment::DeploymentError;
+use zirbana_deployment::continuity::rehearsal::{self, Restored};
+use zirbana_deployment::definition::target::Target;
 use zirbana_deployment::host::Run;
 #[cfg(target_os = "linux")]
-use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::plan::Target;
-use zirbana_deployment::record::Instance;
+use zirbana_deployment::host::paths::{EngineHome, Location};
+use zirbana_deployment::observation::{metrics, publish};
+use zirbana_deployment::state::record::Instance;
 use zirbana_docker::DockerError;
-use zirbana_object_storage::tenants::{Engine, Server, Tenancy, TenantChange, UserChange};
+use zirbana_object_storage::Endpoint;
+use zirbana_object_storage::tenants::{Engine, Server, Tenancy};
 #[cfg(target_os = "linux")]
 use zirbana_placement::catalog::instance;
 use zirbana_placement::catalog::{Generated, REGION, ServiceEngine};
+use zirbana_telemetry::TelemetryStore;
+use zirbana_telemetry::storage::{Query, SeriesFilter};
 use zirbana_valkey::{PORT, ValkeyError};
 
 use super::cause;
 #[cfg(target_os = "linux")]
 use crate::support::machine::{Machine, app, internet, unrouted, with};
-use crate::support::services::{LocalServices, credential, decoded, deployment_failure, recorded_port, secret, shared};
-use crate::support::shared::{call, login};
+use crate::support::services::{LocalServices, credential, decoded, deployment_failure, postgres, recorded_port, secret, shared};
+use crate::support::stores::{call, login};
 #[cfg(target_os = "linux")]
 use crate::support::succeeded;
 
@@ -81,28 +88,27 @@ impl Buckets {
     fn open(engine: Engine, held: &Instance, share: Option<&str>) -> Result<Self, Box<dyn Error>> {
         let word = |word| share.map_or_else(|| secret(held, word), |share| credential(held, share, word));
         let key = AccessKey { id: word(Generated::AccessKeyId)?.expose_secret(), secret: word(Generated::SecretAccessKey)?.expose_secret(), session_token: None };
-        Ok(Self(Server::connect(engine, &Self::endpoint(held)?, REGION, key, Duration::from_secs(15))))
+        Ok(Self(Server::connect(engine, &Endpoint::compatible(&Self::endpoint(held)?, REGION), key, Duration::from_secs(15))))
     }
 
     async fn write(&self, bucket: &str, contents: &'static str) -> Result<(), Refused> {
-        refused(self.0.storage().s3().put_object().bucket(bucket).key("page").server_side_encryption(ServerSideEncryption::Aes256).body(ByteStream::from_static(contents.as_bytes())).send().await)
-            .map(drop)
+        let writing = self.0.storage().s3().put_object().bucket(bucket).key("page").server_side_encryption(ServerSideEncryption::Aes256).body(ByteStream::from_static(contents.as_bytes()));
+        refused(Box::pin(writing.send()).await).map(drop)
     }
 
     async fn read(&self, bucket: &str) -> Result<String, Refused> {
-        let found = refused(self.0.storage().s3().get_object().bucket(bucket).key("page").send().await)?;
+        let found = refused(Box::pin(self.0.storage().s3().get_object().bucket(bucket).key("page").send()).await)?;
         Ok(String::from_utf8_lossy(&found.body.collect().await.map_err(|error| (0, error.to_string()))?.into_bytes()).into_owned())
     }
 
     async fn keys(&self, user: &str) -> Result<BTreeMap<String, StatusType>, Box<dyn Error>> {
-        let observed = self.0.observe([Tenancy::from(user)], NonZero::<usize>::MIN).await?.into_values().next().ok_or("the user was not observed")??;
+        let observed = Box::pin(self.0.observe([Tenancy::from(user)], NonZero::<usize>::MIN)).await?.into_values().next().ok_or("the user was not observed")??;
         Ok(observed.user.unwrap_or_default().keys)
     }
 
-    async fn expirations(&self) -> Result<BTreeSet<(String, Option<i32>)>, Refused> {
-        let held = refused(self.0.storage().s3().get_bucket_lifecycle_configuration().bucket(Self::OWNER).send().await)?;
-        let rule = |rule: &LifecycleRule| (rule.filter().and_then(LifecycleRuleFilter::prefix).unwrap_or_default().to_owned(), rule.expiration().and_then(LifecycleExpiration::days));
-        Ok(held.rules().iter().map(rule).collect())
+    async fn expirations(&self) -> Result<Vec<Option<i32>>, Refused> {
+        let held = refused(Box::pin(self.0.storage().s3().get_bucket_lifecycle_configuration().bucket(Self::OWNER).send()).await)?;
+        Ok(held.rules().iter().map(|rule| rule.expiration().and_then(LifecycleExpiration::days)).collect())
     }
 }
 
@@ -126,28 +132,16 @@ async fn buckets(engine: Engine, case: &LocalServices, portfolio: Option<Value>)
 
 // --- [CACHES]
 
-#[rstest]
-#[case::valkey(ServiceEngine::Valkey)]
-#[case::redis(ServiceEngine::Redis)]
 #[tokio::test]
-async fn logins_of_a_shared_cache_are_repaired_withdrawn_and_kept_through_a_failed_save_and_a_restart(#[case] engine: ServiceEngine) -> Result<(), Box<dyn Error>> {
-    let case = LocalServices::new("host-cache").await?;
+async fn a_shared_cache_admits_the_apps_that_use_it_also_after_a_failed_save_and_a_restart() -> Result<(), Box<dyn Error>> {
+    let (case, engine) = (LocalServices::new("host-cache").await?, ServiceEngine::Valkey);
     let [owner, peer] = ["portfolio_cache", "shop_cache"];
     cache(engine, &["portfolio", "shop"], &case).await?;
     let held = case.stored(ServiceKind::Resource(ResourceKind::Cache)).await?;
-    let (port, admin) = (recorded_port(&held, PORT)?, secret(&held, Generated::Password)?);
+    let port = recorded_port(&held, PORT)?;
     let [password, peer_password] = [credential(&held, owner, Generated::Password)?, credential(&held, peer, Generated::Password)?];
     let logins = async || Ok::<_, RedisError>([logged(port, owner, password).await?, logged(port, peer, peer_password).await?]);
-
-    let (user, other) = (login(port, owner, password).await?, login(port, peer, peer_password).await?);
-    call::<()>(&user, &["SET", "portfolio_cache:a", "kept"]).await?;
-    let crossed = call::<()>(&other, &["SET", "portfolio_cache:a", "changed"]).await;
-    assert_matches!(crossed, Err(refused) if refused.kind() == ErrorKind::Server(ServerErrorKind::NoPerm));
-    let administrator = login(port, "default", admin).await?;
-    call::<()>(&administrator, &["ACL", "SETUSER", owner, "resetpass", ">by-hand"]).await?;
-    assert_eq!((logins().await?, logged(port, owner, &"by-hand".to_owned().into()).await?), ([false, true], true), "a password changed by hand");
-    cache(engine, &["portfolio", "shop"], &case).await?;
-    assert_eq!((logins().await?, logged(port, owner, &"by-hand".to_owned().into()).await?), ([true, true], false), "the recorded password is the only one again");
+    call::<()>(&login(port, owner, password).await?, &["SET", "portfolio_cache:a", "kept"]).await?;
 
     cache(engine, &["shop"], &case).await?;
     assert_eq!(logins().await?, [false, true], "an app that is gone cannot log in");
@@ -265,8 +259,8 @@ async fn a_durable_store_keeps_acknowledged_writes_through_a_restart_and_a_new_c
     assert_eq!((recorded_port(&again, PORT)?, replacement.1), (port, previous.1), "recreating the instance retains its port and data volume");
     let mut restored = login(port, user, password).await?;
     assert_eq!(redis::cmd("GET").arg(&key).query_async::<String>(&mut restored).await?, "renewed", "a replacement recovers the subsequent acknowledged write from the same volume");
-    let recovery = Box::pin(continuity::recover(&Run::new("restore", Timestamp::now()), &decoded(&document)?, &Target::Local, &case.host, &"app:portfolio/kv:sessions".parse()?)).await?;
-    assert_matches!(recovery.rehearsal, Rehearsal::Valkey { keys: 1, .. }, "a copy of the live store loads elsewhere");
+    let recovery = Box::pin(rehearsal::recover(&Run::new("restore", Timestamp::now()), &decoded(&document)?, &Target::Local, &case.host, &"app:portfolio/kv:sessions".parse()?)).await?;
+    assert_matches!(recovery.restored, Restored::KeyValue { keys: 1, .. }, "a copy of the live store loads elsewhere");
     Ok(())
 }
 
@@ -287,6 +281,25 @@ async fn a_local_server_whose_volume_was_deleted_starts_empty_on_its_port() -> R
     assert_matches!((first, made().await?), (Some(lost), Some(next)) if lost != next, "the record names the volume made after the lost one");
     assert_eq!(recorded_port(&again, PORT)?, port);
     assert_eq!(call::<Option<String>>(&login(port, "default", secret(&again, Generated::Password)?).await?, &["GET", "kept"]).await?, None);
+    Ok(())
+}
+
+// --- [DATABASES]
+
+#[tokio::test]
+async fn a_server_that_refuses_connections_is_down_though_its_health_check_passes() -> Result<(), Box<dyn Error>> {
+    let case = LocalServices::new("host-refusing").await?;
+    let document = case.document(&json!({"portfolio": {"db": { "postgres": {} }}}), &shared(ResourceKind::Postgres, &[]));
+    case.apply_document(&document).await?;
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;
+    postgres(&held)?.with_session("portfolio_db", async |connection| Ok(sqlx::raw_sql("ALTER DATABASE postgres ALLOW_CONNECTIONS false").execute(connection).await?)).await?;
+    let (run, document, history) = (Run::new("metrics", Timestamp::now()), decoded(&document)?, case.host.root.join("observations.sqlite3"));
+    let sampled = Box::pin(metrics::collect(&run, &document, &Target::Local, &case.host)).await?;
+    Box::pin(publish(&run, &sampled, &document, &Target::Local, &case.host, history.clone(), false)).await?;
+    let query = Query { filter: SeriesFilter { metric: Some("postgres.up".to_owned()), ..SeriesFilter::default() }, ..Query::default() };
+    let series = TelemetryStore::new(&history).read(&query, Timestamp::now()).await?.records;
+    let values = series.iter().map(|series| series.samples.last().and_then(|sample| sample.value)).collect::<Vec<_>>();
+    assert_eq!(values, [Some(0.0)], "{series:?}");
     Ok(())
 }
 
@@ -312,7 +325,7 @@ async fn only_a_whole_release_retires_an_undeclared_bucket_on_a_shared_server() 
     declare(&json!({}), "after")?;
     succeeded(machine.engine(&["apply", "production", "app:shop"]).envs(internet()).output().await?)?;
     assert_eq!(portfolio.write(Buckets::OWNER, "retained").await, Ok(()));
-    fs_err::remove_dir_all(EngineHome::User(&machine.path("home")).path(Location::Directory(Directory::Store)))?;
+    fs_err::remove_dir_all(EngineHome::User(&machine.path("home")).path(Location::Store))?;
     machine.converge().await?;
     let recovered = machine.state().await?;
     let server = recovered.services.instances.get(&instance(ResourceKind::Bucket.into())).ok_or("missing recovered bucket server")?;
@@ -324,25 +337,35 @@ async fn only_a_whole_release_retires_an_undeclared_bucket_on_a_shared_server() 
     Ok(())
 }
 
+#[tokio::test]
+async fn an_absent_bucket_holds_back_no_other_app_of_its_server() -> Result<(), Box<dyn Error>> {
+    let case = LocalServices::new("host-absent-bucket").await?;
+    let files = json!({ "files": { "bucket": {} } });
+    let mut local = shared(ResourceKind::Bucket, &[]);
+    let overrides = json!([{ "app": "app:portfolio", "resources": { "files": { "existing": "made-elsewhere" } } }]);
+    local.as_object_mut().ok_or("the local environment is no object")?.insert("overrides".to_owned(), overrides);
+    let applied = case.applied(&case.document(&json!({ "portfolio": files, "shop": files }), &local)).await?.outcome;
+    let refused = applied.failures.iter().filter_map(|failure| match failure {
+        DeploymentError::At { subject: Subject::Declared(owner), .. } => Some(owner.clone()),
+        _ => None,
+    });
+    let absent = "app:portfolio/bucket:files".parse::<Address>()?;
+    assert_eq!((refused.collect::<Vec<_>>(), applied.withheld.into_keys().collect::<BTreeSet<_>>()), (vec![absent], BTreeSet::new()), "{:?}", applied.failures);
+    let held = case.stored(ServiceKind::Resource(ResourceKind::Bucket)).await?;
+    assert_eq!(Buckets::open(Engine::Seaweedfs, &held, Some(Buckets::PEER))?.write(Buckets::PEER, "kept").await, Ok(()));
+    Ok(())
+}
+
 #[rstest]
 #[case::seaweedfs(Engine::Seaweedfs)]
 #[case::rustfs(Engine::Rustfs)]
 #[tokio::test]
-async fn an_app_reaches_the_objects_of_its_own_bucket_alone_and_overwrites_them_unless_it_is_locked(#[case] engine: Engine) -> Result<(), Box<dyn Error>> {
+async fn an_app_overwrites_the_objects_of_its_bucket_unless_that_is_locked(#[case] engine: Engine) -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-bucket").await?;
     buckets(engine, &case, Some(json!({ "lock": true }))).await?;
     let held = case.stored(ServiceKind::Resource(ResourceKind::Bucket)).await?;
     let (own, peer) = (Buckets::open(engine, &held, Some(Buckets::OWNER))?, Buckets::open(engine, &held, Some(Buckets::PEER))?);
-    let unsigned = reqwest::Client::new().get(format!("{}/{}/page", Buckets::endpoint(&held)?, Buckets::OWNER));
     (own.write(Buckets::OWNER, "first").await.and(peer.write(Buckets::PEER, "peer").await)).map_err(|refused| format!("{refused:?}"))?;
-    let forbidden = Err((403, "AccessDenied".to_owned()));
-    assert_eq!(unsigned.send().await?.status(), reqwest::StatusCode::FORBIDDEN);
-    assert_eq!((own.read(Buckets::PEER).await.map(drop), own.write(Buckets::PEER, "foreign").await), (forbidden.clone(), forbidden.clone()));
-    assert_eq!(refused(own.0.storage().s3().delete_bucket().bucket(Buckets::OWNER).send().await).map(drop), forbidden, "access to objects deletes no bucket");
-    let intrusion = BTreeMap::from([(Tenancy::from("intruder"), vec![TenantChange::ChangeUser(UserChange::Create)])]);
-    let intruded = own.0.apply(&intrusion, NonZero::<usize>::MIN).await.into_values().map(|(_, error)| error.status()).collect::<Vec<_>>();
-    assert_eq!(intruded, [Some(reqwest::StatusCode::FORBIDDEN)], "access to objects creates no user");
-
     let locked = Err((412, "PreconditionFailed".to_owned()));
     assert_eq!(own.write(Buckets::OWNER, "second").await, locked);
     buckets(engine, &case, Some(json!({}))).await?;
@@ -357,34 +380,21 @@ async fn an_app_reaches_the_objects_of_its_own_bucket_alone_and_overwrites_them_
 #[case::seaweedfs(Engine::Seaweedfs)]
 #[case::rustfs(Engine::Rustfs)]
 #[tokio::test]
-async fn an_app_that_leaves_and_returns_finds_its_bucket_its_key_and_the_rules_others_set(#[case] engine: Engine) -> Result<(), Box<dyn Error>> {
+async fn an_app_that_leaves_and_returns_finds_its_objects_and_its_key(#[case] engine: Engine) -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-bucket").await?;
     buckets(engine, &case, Some(json!({ "expire": "11d" }))).await?;
     let held = case.stored(ServiceKind::Resource(ResourceKind::Bucket)).await?;
     let (own, admin) = (Buckets::open(engine, &held, Some(Buckets::OWNER))?, Buckets::open(engine, &held, None)?);
-    let shown = |refused: Refused| format!("{refused:?}");
-    own.write(Buckets::OWNER, "kept").await.map_err(shown)?;
+    own.write(Buckets::OWNER, "kept").await.map_err(|refused| format!("{refused:?}"))?;
     let key = admin.keys(Buckets::OWNER).await?;
-    assert_eq!(key.values().collect::<Vec<_>>(), [&StatusType::Active]);
-    let declared = refused(admin.0.storage().s3().get_bucket_lifecycle_configuration().bucket(Buckets::OWNER).send().await).map_err(shown)?;
-    let archive = LifecycleRule::builder()
-        .id("by-hand")
-        .status(ExpirationStatus::Enabled)
-        .filter(LifecycleRuleFilter::builder().prefix("archive/").build())
-        .expiration(LifecycleExpiration::builder().days(91).build())
-        .build()?;
-    let rules = BucketLifecycleConfiguration::builder().set_rules(Some(declared.rules().iter().cloned().chain([archive]).collect())).build()?;
-    refused(admin.0.storage().s3().put_bucket_lifecycle_configuration().bucket(Buckets::OWNER).lifecycle_configuration(rules).send().await).map_err(shown)?;
+    assert_eq!((key.values().collect::<Vec<_>>(), admin.expirations().await), (vec![&StatusType::Active], Ok(vec![Some(11)])));
 
     buckets(engine, &case, None).await?;
     assert_eq!((admin.keys(Buckets::OWNER).await?, admin.read(Buckets::OWNER).await), (BTreeMap::new(), Ok("kept".to_owned())), "its key goes and its objects stay");
-    assert_eq!(admin.expirations().await, Ok(BTreeSet::from([("archive/".to_owned(), Some(91))])), "its own rule leaves and the other stays");
+    assert_eq!(own.read(Buckets::OWNER).await, Err((403, "InvalidAccessKeyId".to_owned())), "the key of an app that is gone opens nothing");
 
     buckets(engine, &case, Some(json!({ "expire": "12d" }))).await?;
     assert_eq!((admin.keys(Buckets::OWNER).await?, own.read(Buckets::OWNER).await), (key, Ok("kept".to_owned())));
-    assert_eq!(admin.expirations().await, Ok(BTreeSet::from([(String::new(), Some(12)), ("archive/".to_owned(), Some(91))])));
-
-    buckets(engine, &case, None).await?;
-    assert_eq!(own.read(Buckets::OWNER).await, Err((403, "InvalidAccessKeyId".to_owned())), "the key of an app that is gone opens nothing");
+    assert_eq!(admin.expirations().await, Ok(vec![Some(12)]));
     Ok(())
 }

@@ -2,10 +2,12 @@
 
 import asyncio
 from collections.abc import Callable
-from contextlib import AbstractContextManager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, suppress
 from functools import cache
 from itertools import product
 import json
+from multiprocessing import get_context
 import os
 from pathlib import Path
 import shutil
@@ -13,8 +15,10 @@ import signal
 import subprocess
 import sys
 from uuid import UUID, uuid4
+import warnings
 import pytest
-from zirbana import postgres
+from zirbana import postgres, queue
+from zirbana.connections import App, Endpoint, Fixture, Program, RelationalDatabase, Unconnected
 from zirbana.engine import Engine, OperationError
 from zirbana.operations import (
     APPLY,
@@ -78,8 +82,8 @@ match operation:
         from zirbana.engine import OperationError
         from zirbana.operations import APPLY, RUN_FOLLOW
         async def change(event):
-            if event["kind"] in ("change", "runEvent"):
-                print(json.dumps(event["phase"]["needs"]))
+            if event.get("phase", {}).get("status") == "waiting":
+                print(json.dumps([*event["phase"]["needs"]]))
         async def deploy():
             receipt = await engine.invoke(APPLY, {"detach": True}, on_progress=change)
             run = receipt["result"]["value"]
@@ -89,6 +93,13 @@ match operation:
                 return await engine.invoke(RUN_FOLLOW, error.follow)
         failure = asyncio.run(deploy())["result"]["status"]["failure"]
         print(json.dumps([failure["class"], failure["partial"]["value"]["backend"], failure["diagnostics"][0]["position"]]))
+        sys.exit()
+    case "config":
+        from zirbana.operations import CONFIG
+        async def repeat():
+            evaluated = await engine.invoke(CONFIG, {})
+            return await engine.invoke(CONFIG, {}, definition=evaluated["result"])
+        print(asyncio.run(repeat())["result"]["backend"])
         sys.exit()
     case "start":
         sys.exit(engine.start(*arguments).wait())
@@ -112,7 +123,7 @@ const engine = new Engine({ directory, environment: { MODE: 'production' } });
 if (operation === 'apply') {
     const { OperationError } = await import('zirbana/engine');
     const onProgress = async event => {
-        if (event.kind === 'change' || event.kind === 'runEvent') console.log(JSON.stringify([...event.phase.needs]));
+        if (event.phase?.status === 'waiting') console.log(JSON.stringify(Object.keys(event.phase.needs)));
     };
     const { result } = await engine.invoke('apply', { detach: true }, { onProgress });
     const id = result.value.id.replaceAll('-', '').toUpperCase();
@@ -129,6 +140,10 @@ if (operation === 'apply') {
     const [{ database, result: [{ id, finished }] }] = found.result.databases;
     const replay = await engine.invoke('queue replay', { address, environment, database, job: id, finished });
     if (replay.status === 'completed' && replay.result.databases[0].result === 'key_in_use') console.log(id);
+} else if (operation === 'config') {
+    const evaluated = await engine.invoke('config', {});
+    const repeated = await engine.invoke('config', {}, { definition: evaluated.result });
+    console.log(repeated.result.backend);
 } else if (operation === 'start') {
     [process.exitCode] = await once(engine.start(rest, { stdio: 'inherit' }), 'close');
 } else {
@@ -184,6 +199,12 @@ if (args[1] == "apply")
     }
     return 0;
 }
+if (args[1] == "config")
+{
+    if (await engine.InvokeAsync(Requests.Config, new()) is not OperationResultCompleted<Backend> { Result: var definition }) return 1;
+    if (await engine.InvokeAsync(Requests.Config, new(), definition: definition) is OperationResultCompleted<Backend> { Result: var repeated }) Console.WriteLine(repeated.Backend2);
+    return 0;
+}
 if (args[1] == "start")
 {
     using System.Diagnostics.Process process = System.Diagnostics.Process.Start(engine.Command(args[2..]))!;
@@ -209,8 +230,8 @@ sealed class Changes : IProgress<Progress>
 {
     public void Report(Progress change)
     {
-        if (change is ProgressRunEvent { Phase: PhaseWaiting wait }) Console.WriteLine(JsonSerializer.Serialize(wait.Needs));
-        if (change is ProgressChange { Phase: PhaseWaiting pending }) Console.WriteLine(JsonSerializer.Serialize(pending.Needs));
+        if (change is ProgressRunEvent { Phase: PhaseWaiting wait }) Console.WriteLine(JsonSerializer.Serialize(wait.Needs.Keys));
+        if (change is ProgressChange { Phase: PhaseWaiting pending }) Console.WriteLine(JsonSerializer.Serialize(pending.Needs.Keys));
     }
 }
 """
@@ -247,14 +268,22 @@ def scripted(folder: Path, *lines: str) -> Engine:
     return Engine(directory=folder, executable=program)
 
 
-SETTINGS = {"HOST": "127.0.0.1", "PORT": "5432", "USER": "owner", "PASSWORD": "hush", "DATABASE": "studio", "URL": "hush", "POOL_URL": "hush", "READ_URL": "hush", "TLS": "false"}
-HELD = reply(0, result="workbench")
-LEASE = {"request": {"postgres": {}}, "instance": "shared"}
-RELEASE = {"handle": 19}
-READABLE = reply(1, result={**RELEASE, "values": SETTINGS})
-UNREADABLE = reply(1, result={**RELEASE, "values": {**SETTINGS, "PORT": "0"}})
+DATABASE = {"HOST": "127.0.0.1", "PORT": "5432", "USER": "owner", "PASSWORD": "hush", "DATABASE": "studio", "URL": "hush", "POOL_URL": "hush", "READ_URL": "hush", "TLS": "false"}
+LEASE = {"resources": [{"key": "resource", "request": {"postgres": {}}}], "instance": "shared"}
 UNAVAILABLE = {"code": -32603, "message": "database unavailable"}
 INVALID_HANDLE = {"code": -32602, "message": "Invalid params", "data": "handle"}
+
+
+def leased(request: int, handle: int = 19, **parts: object) -> str:
+    """Return the shell command that answers with one database, or with the parts given."""
+    return reply(request, result={"handle": handle, "values": {"resources": {"resource": DATABASE}, "variables": {}, **parts}})
+
+
+def noted(folder: Path, *turns: str) -> tuple[Engine, Callable[[], list[object]]]:
+    """Script the replies of an engine that notes each request, and return it with a reader of the notes."""
+    note = """printf '%s\n' "$line" >>requests"""
+    engine = scripted(folder, *(f"read -r line && {note}\n{turn}" for turn in turns), "cat >>requests")
+    return engine, lambda: [json.loads(line)["params"] for line in (folder / "requests").read_text(encoding="utf-8").splitlines()]
 
 
 @pytest.fixture(scope="module")
@@ -296,7 +325,7 @@ def call(tmp_path_factory: pytest.TempPathFactory) -> Callable[..., tuple[int, s
 
 @pytest.fixture
 def waiting() -> ProgressRunEvent:
-    """A dependency still missing after an event sequence beyond JavaScript's safe integers."""
+    """A dependency still missing, in text with Unicode line separators, after an event sequence beyond JavaScript's safe integers."""
     return {
         "kind": "runEvent",
         "id": "bd29c09b-e029-4809-8da6-67044b012aba",
@@ -305,21 +334,11 @@ def waiting() -> ProgressRunEvent:
         "at": "2026-12-26T12:00:00Z",
         "sequence": 2**64 - 2,
         "address": "app:shop",
-        "phase": {"status": "waiting", "needs": ["machine:web"], "retryIn": None},
+        "phase": {"status": "waiting", "needs": {"machine:web": {"values": ["address"]}, "one\u2028two\u2029three": "success"}, "retryIn": None},
     }
 
 
 # --- [TESTS] ----------------------------------------------------------------------------
-
-
-def test_lost_reply_delivers_the_last_complete_event(tmp_path: Path, waiting: ProgressRunEvent) -> None:
-    """Keep the last complete progress record when the engine stops before its newline."""
-    engine = scripted(tmp_path, "cat >/dev/null", f"printf '\\036%s' '{json.dumps(waiting)}' >&2", "exit 75")
-    seen: list[Progress] = []
-    with pytest.raises(OperationError) as lost:
-        asyncio.run(engine.invoke(APPLY, {"environment": waiting["environment"]}, on_progress=seen.append))
-
-    assert (seen, lost.value.follow) == ([waiting], {"id": waiting["id"], "environment": waiting["environment"], "after": waiting["sequence"]})
 
 
 @pytest.mark.parametrize("operation", [RUN_FOLLOW, RUN_CANCEL, RUN_RESUME])
@@ -334,20 +353,8 @@ def test_lost_reply_keeps_the_dispatched_run(tmp_path: Path, waiting: ProgressRu
     assert lost.value.follow == json.loads((tmp_path / "follow").read_bytes())
 
 
-def test_foreign_progress_cannot_redirect_a_local_run(tmp_path: Path, waiting: ProgressRunEvent) -> None:
-    """A run in another environment can have the same UUID and next sequence."""
-    request: RunFollowInput = {"id": waiting["id"], "after": waiting["sequence"] - 1}
-    foreign = {**waiting, "environment": "production"}
-    engine = scripted(tmp_path, "cat >/dev/null", f"printf '\\036%s\\n' '{json.dumps(foreign)}' '{json.dumps(waiting)}' >&2")
-    seen: list[Progress] = []
-    with pytest.raises(OperationError) as lost:
-        asyncio.run(engine.invoke(RUN_RESUME, request, on_progress=seen.append))
-
-    assert (seen, lost.value.follow) == ([], request)
-
-
 def test_missing_event_preserves_the_delivered_prefix(tmp_path: Path, waiting: ProgressRunEvent) -> None:
-    """A callback can edit its notification without changing which event it received."""
+    """Events behind a gap still arrive, and the run is followed from before it. A callback can edit its notification meanwhile."""
     request: RunFollowInput = {"id": waiting["id"], "after": waiting["sequence"] - 3}
     first = {**waiting, "sequence": waiting["sequence"] - 2}
     engine = scripted(tmp_path, "cat >/dev/null", f"printf '\\036%s\\n' '{json.dumps(first)}' '{json.dumps(waiting)}' >&2")
@@ -361,15 +368,14 @@ def test_missing_event_preserves_the_delivered_prefix(tmp_path: Path, waiting: P
     with pytest.raises(OperationError) as lost:
         asyncio.run(engine.invoke(RUN_FOLLOW, request, on_progress=consume))
 
-    assert (seen, lost.value.follow) == ([first["sequence"]], {"id": waiting["id"], "environment": waiting["environment"], "after": first["sequence"]})
+    assert (seen, lost.value.follow) == ([first["sequence"], waiting["sequence"]], {"id": waiting["id"], "after": first["sequence"]})
 
 
-@pytest.mark.parametrize("interrupted", ["{", "null", '{"kind":"runEvent"}', '{"kind":null}', '{"kind":"waiting"}', '{"kind":"run","environment":"local","id":"bd29c09b"}'])
-def test_progress_gap_does_not_hide_an_accepted_submission(tmp_path: Path, waiting: ProgressRunEvent, interrupted: str) -> None:
+def test_progress_gap_does_not_hide_an_accepted_submission(tmp_path: Path, waiting: ProgressRunEvent) -> None:
     """Keep the run receipt even when a progress frame was cut short."""
     run = {"id": waiting["id"], "environment": waiting["environment"]}
     receipt = {"kind": "receipt", "value": run}
-    engine = scripted(tmp_path, "cat >/dev/null", f"printf '\\036%s\\n' '{interrupted}' >&2", f"echo '{json.dumps({'status': 'completed', 'result': receipt})}'")
+    engine = scripted(tmp_path, "cat >/dev/null", "printf '\\036{\\n' >&2", f"echo '{json.dumps({'status': 'completed', 'result': receipt})}'")
     seen: list[Progress] = []
     result = asyncio.run(engine.invoke(APPLY, {"detach": True}, on_progress=seen.append))
 
@@ -378,7 +384,7 @@ def test_progress_gap_does_not_hide_an_accepted_submission(tmp_path: Path, waiti
 
 def test_retry_progress_keeps_the_alert_report(tmp_path: Path, waiting: ProgressRunEvent) -> None:
     """Retrying a pending Slack delivery can accompany an empty alert report."""
-    retry = {"kind": "slackRetry", "receiver": "ops", "delivery": waiting["id"], "occurrence": waiting["at"], "part": waiting["attempt"]}
+    retry = {"kind": "resend", "receiver": "ops", "delivery": waiting["id"], "occurrence": waiting["at"], "part": waiting["attempt"]}
     answer = {"status": "completed", "result": []}
     engine = scripted(tmp_path, "cat >/dev/null", f"printf '\\036%s\\n' '{json.dumps(retry)}' >&2", f"echo '{json.dumps(answer)}'")
     seen: list[Progress] = []
@@ -419,15 +425,29 @@ def test_replay_identifies_the_blocked_occurrence(call: Callable[..., tuple[int,
     assert (query, replay) == ({**target, "key": key}, {**target, "database": database, "job": str(job), "finished": letter["finished"]})
 
 
+@pytest.mark.parametrize("language", PROGRAMS)
+def test_an_evaluated_definition_is_the_definition_of_a_later_call(call: Callable[..., tuple[int, str, str]], tmp_path: Path, language: str) -> None:
+    """Pass the document behind the arguments of the call, with nothing of it lost in the types of the language."""
+    local = {"containers": [], "daemons": [], "docker": {}, "instances": [], "overrides": [], "postgres": {}, "selfHosted": [], "volumes": []}
+    document = {"schema": "0.0.0", "backend": "studio", "timeout": "90s", "apps": [], "environments": [], "hosted": [], "local": local, "registries": {"registry.lan": {"authority": "root"}}, "secrets": {}}
+    (tmp_path / "invoke").write_text("cat >>calls; echo >>calls; cat answer\n", encoding="utf-8")
+    (tmp_path / "answer").write_text(json.dumps({"status": "completed", "result": document}), encoding="utf-8")
+    answer = call(language, "config", tmp_path)
+
+    assert answer == (0, "studio\n", "")
+    first, second, passed = (json.loads(line) for line in (tmp_path / "calls").read_text(encoding="utf-8").splitlines())
+    assert (first, second, {**passed, "local": local}) == ({}, {}, document)
+
+
 @pytest.mark.parametrize(("language", "depth"), [*product(PROGRAMS, [0]), ("typescript", 10_000)])
 def test_follow_after_disconnect_resumes_after_the_delivered_event(call: Callable[..., tuple[int, str, str]], tmp_path: Path, language: str, depth: int, waiting: ProgressRunEvent) -> None:
-    """Recover at the last delivered event when malformed progress precedes an empty failure."""
+    """Recover at the last delivered event, also when progress before it could not be read."""
     (tmp_path / "invoke").write_text(
         r"""case "$5" in
     apply) cat >>submission; printf '\036%s\n' "$CHANGE" >&2; echo "$RECEIPT" ;;
     "run follow")
         case "$2" in
-            json) cat >>follow; printf 'starting\n' >&2; printf '\036%s\n' "$RUN" "$EVENT" "$GAP" "$LATER" >&2; echo '{"status":"failed","failure":{}}' ;;
+            json) cat >>follow; printf 'starting\n' >&2; printf '\036%s\n' "$RUN" "$EVENT" >&2 ;;
             none) cat >>resume; echo "$ANSWER" ;;
         esac ;;
 esac
@@ -445,17 +465,50 @@ esac
     report = {**run, "cursor": later["sequence"], "end": later["sequence"], "events": [stored], "supersedes": None, "updatedAt": waiting["at"], "status": {"state": "failed", "failure": failure}}
     after = waiting["sequence"] - 1
     answer = {"status": "completed", "result": report}
-    change = {"kind": "change", "address": waiting["address"], "phase": {"status": "waiting", "retryIn": None}}
-    gap = {**later, "phase": {"status": "waiting", "retryIn": None, "needs": None}}
-    frames = {"CHANGE": change, "RUN": {"kind": "run", **run}, "EVENT": waiting, "GAP": gap, "LATER": later, "RECEIPT": receipt, "ANSWER": answer}
-    payloads = {key: json.dumps(value) for key, value in frames.items()}
+    change = {"kind": "change", "address": waiting["address"], "phase": {"status": "completed"}}
+    frames = {"CHANGE": change, "RUN": {"kind": "run", **run}, "EVENT": waiting, "RECEIPT": receipt, "ANSWER": answer}
+    payloads = {key: json.dumps(value, ensure_ascii=False) for key, value in frames.items()}
     payloads["CHANGE"] = "[" * depth + payloads["CHANGE"] + "]" * depth
     status, output, errors = call(language, "apply", tmp_path, str(after), **payloads)
 
-    expected = [waiting["phase"].get("needs"), [failure["class"], plan["backend"], position]]
-    assert (status, [json.loads(line) for line in output.splitlines()]) == (0, expected), errors
+    expected = [list(waiting["phase"].get("needs") or ()), [failure["class"], plan["backend"], position]]
+    assert (status, [json.loads(line) for line in output.strip().split("\n")]) == (0, expected), errors
     submission, follow, resume = (json.loads((tmp_path / name).read_bytes()) for name in ("submission", "follow", "resume"))
     assert (submission, {**follow, "id": str(UUID(follow["id"]))}, resume) == ({"detach": True}, {**run, "after": after}, {**run, "after": waiting["sequence"]})
+
+
+@pytest.mark.parametrize("language", PROGRAMS)
+def test_a_call_follows_its_run_past_events_of_a_newer_engine(call: Callable[..., tuple[int, str, str]], tmp_path: Path, language: str, waiting: ProgressRunEvent) -> None:
+    """Send a kind and a status no SDK names before an event of the run, lose the reply, and reconnect."""
+    (tmp_path / "invoke").write_text(
+        r"""case "$5" in
+    apply) cat >submission; echo "$RECEIPT" ;;
+    *) if [ -e follow ]; then cat >resume; echo "$ANSWER"; else cat >follow; printf '\036%s\n' "$RUN" "$KIND" "$STATUS" "$EVENT" >&2; fi ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    run = {"environment": waiting["environment"], "id": waiting["id"]}
+    position = {"file": "project.ts", "line": 18}
+    plan = {"scope": "local", "backend": "shop", "environment": "local", "changes": None, "applications": {}, "instances": {}, "containers": [], "daemons": [], "exec": {}, "observed": None}
+    diagnostic = {"message": "machine unavailable", "position": position, "related": []}
+    failure = {"class": "retry", "message": "machine unavailable", "cancelled": False, "diagnostics": [diagnostic], "next": None, "partial": {"kind": "partialPlan", "value": plan}}
+    report = {**run, "cursor": waiting["sequence"], "end": waiting["sequence"], "events": [], "supersedes": None, "updatedAt": waiting["at"], "status": {"state": "failed", "failure": failure}}
+    frames = {
+        "RECEIPT": {"status": "completed", "result": {"kind": "receipt", "value": run}},
+        "RUN": {"kind": "run", **run},
+        "KIND": {"kind": str(uuid4()), "address": waiting["address"]},
+        "STATUS": {"kind": "change", "address": waiting["address"], "phase": {"status": str(uuid4())}},
+        "EVENT": waiting,
+        "ANSWER": {"status": "completed", "result": report},
+    }
+    after = waiting["sequence"] - 1
+    status, output, errors = call(language, "apply", tmp_path, str(after), **{name: json.dumps(frame, ensure_ascii=False) for name, frame in frames.items()})
+
+    expected = [list(waiting["phase"].get("needs") or ()), [failure["class"], plan["backend"], position]]
+    assert (status, [json.loads(line) for line in output.strip().split("\n")]) == (0, expected), errors
+    follow, resume = (json.loads((tmp_path / name).read_bytes()) for name in ("follow", "resume"))
+    assert ({**follow, "id": str(UUID(follow["id"]))}, resume) == ({**run, "after": after}, {**run, "after": waiting["sequence"]})
 
 
 @pytest.mark.parametrize(("language", "operation"), [*product(PROGRAMS, ("run", "start")), ("python", "start_async")])
@@ -504,67 +557,165 @@ def test_an_engine_evaluates_a_definition_with_the_sdk_that_started_it(call: Cal
 
 
 @pytest.mark.parametrize(
-    ("turns", "divisor", "outcome", "requests"),
+    ("turns", "divisor", "outcome", "released"),
     [
+        pytest.param([reply(1, error=UNAVAILABLE)], 1, pytest.raises(FixtureError, check=lambda error: (error.code, error.data) == (UNAVAILABLE["code"], None)), [], id="refused-fixture"),
+        pytest.param([leased(1, resources={"resource": {**DATABASE, "PORT": "0"}}), reply(2, result=None)], 1, pytest.raises(LookupError), [{"handle": 19}], id="invalid-port"),
         pytest.param(
-            [HELD, reply(1, error=UNAVAILABLE)],
-            1,
-            pytest.raises(FixtureError, check=lambda error: (error.code, error.data) == (UNAVAILABLE["code"], None)),
-            [LEASE, "closed"],
-            id="refused-fixture",
-        ),
-        pytest.param([HELD, UNREADABLE], 1, pytest.raises(LookupError, check=lambda error: type(error) is LookupError), [LEASE, "closed"], id="invalid-port"),
-        pytest.param(
-            [HELD, f"exit {os.EX_UNAVAILABLE}"],
-            1,
-            pytest.raises(subprocess.CalledProcessError, check=lambda error: error.returncode == os.EX_UNAVAILABLE),
-            [LEASE],
-            id="engine-ending-before-its-reply",
-        ),
-        pytest.param(
-            [HELD, READABLE, reply(1, error=INVALID_HANDLE)],
+            [leased(1), reply(2, error=INVALID_HANDLE)],
             1,
             pytest.raises(FixtureError, check=lambda error: (error.code, error.data) == (INVALID_HANDLE["code"], INVALID_HANDLE["data"])),
-            [LEASE, RELEASE, "closed"],
+            [{"handle": 19}],
             id="refused-release",
         ),
-        pytest.param(
-            [HELD, READABLE, f"exit {os.EX_TEMPFAIL}"],
-            1,
-            pytest.raises(subprocess.CalledProcessError, check=lambda error: error.returncode == os.EX_TEMPFAIL),
-            [LEASE, RELEASE],
-            id="engine-ending-before-its-release",
-        ),
-        pytest.param([HELD, READABLE], 0, pytest.raises(ZeroDivisionError), [LEASE, "closed"], id="failing-test"),
-        pytest.param([HELD, f"{READABLE}; exit {os.EX_TEMPFAIL}"], 0, pytest.raises(ZeroDivisionError), [LEASE], id="failing-test-of-a-dead-engine"),
+        pytest.param([leased(1), reply(2, result=None)], 0, pytest.raises(ZeroDivisionError), [{"handle": 19}], id="failing-test"),
+        pytest.param([leased(1), reply(2, error=INVALID_HANDLE)], 0, pytest.raises(ZeroDivisionError), [{"handle": 19}], id="failing-test-and-refused-release"),
     ],
 )
-def test_a_failed_fixture_reports_its_cause_and_leaves_no_database_or_engine(tmp_path: Path, turns: list[str], divisor: int, outcome: AbstractContextManager[object], requests: list[object]) -> None:
-    """Script the replies of an engine, which notes each request and then the end of its input."""
-    note = """printf '%s\n' "$line" >>requests"""
-    engine = scripted(tmp_path, f"\nread -r line && {note}\n".join(turns), "cat >>requests", """echo '{"params": "closed"}' >>requests""")
+def test_a_failed_fixture_reports_its_cause_and_leaves_its_engine_to_the_next(tmp_path: Path, turns: list[str], divisor: int, outcome: AbstractContextManager[object], released: list[object]) -> None:
+    """Fail once in a scripted engine, and lease again from the same one."""
+    last = len(turns) + 1
+    engine, requests = noted(tmp_path, *turns, leased(last, 20), reply(last + 1, result=None))
     with outcome, fixture(postgres(), engine=engine):
         divmod(1, divisor)
-
-    assert [json.loads(line)["params"] for line in (tmp_path / "requests").read_text(encoding="utf-8").splitlines()] == requests
-
-
-def test_fixtures_share_an_idle_engine_and_replace_one_that_died(tmp_path: Path) -> None:
-    """Start an engine for the first fixture, for one inside another, and after the idle ones were killed."""
-    engine = scripted(tmp_path, "echo $$ >>started", HELD, f"while read -r line; do {READABLE}; read -r line && {reply(1, result=None)}; done")
-    started = tmp_path / "started"
-    with fixture(postgres(), engine=engine) as database:
-        assert database.port == int(SETTINGS["PORT"])
-    with fixture(postgres(), engine=engine), fixture(postgres(), engine=engine):
-        pass
-    pids = [int(pid) for pid in started.read_text(encoding="utf-8").split()]
-    for pid in pids:
-        os.kill(pid, signal.SIGKILL)
-        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
     with fixture(postgres(), engine=engine):
         pass
 
-    assert (len(pids), len(started.read_text(encoding="utf-8").split())) == (2, 3)
+    assert requests() == [LEASE, *released, LEASE, {"handle": 20}]
+
+
+@pytest.mark.parametrize(
+    ("turns", "divisor", "outcome"),
+    [
+        pytest.param([f"exit {os.EX_UNAVAILABLE}"], 1, pytest.raises(subprocess.CalledProcessError, check=lambda error: error.returncode == os.EX_UNAVAILABLE), id="before-its-reply"),
+        pytest.param([leased(1), f"exit {os.EX_TEMPFAIL}"], 1, pytest.raises(subprocess.CalledProcessError, check=lambda error: error.returncode == os.EX_TEMPFAIL), id="before-its-release"),
+        pytest.param([f"{leased(1)}; exit {os.EX_TEMPFAIL}"], 0, pytest.raises(ZeroDivisionError), id="under-a-failing-test"),
+    ],
+)
+def test_an_engine_that_ends_fails_its_fixture_by_its_status(tmp_path: Path, turns: list[str], divisor: int, outcome: AbstractContextManager[object]) -> None:
+    """End the engine in the middle of an exchange."""
+    engine, _ = noted(tmp_path, *turns)
+    with outcome, fixture(postgres(), engine=engine):
+        divmod(1, divisor)
+
+
+def test_threads_and_tasks_share_one_engine_and_replace_one_that_died(tmp_path: Path) -> None:
+    """Lease from many threads and tasks at once, and again after the engine was killed."""
+    answer = json.dumps({"jsonrpc": "2.0", "id": 0, "result": {"handle": 19, "values": {"resources": {"resource": DATABASE}, "variables": {}}}}).replace('"id": 0', r'"id": \1')
+    engine = scripted(tmp_path, "echo $$ >>started", rf"""exec sed -u 's/.*"id": \([0-9]*\).*/{answer}/'""")
+    started = tmp_path / "started"
+
+    def lease(_: int) -> int:
+        with fixture(postgres(), engine=engine) as database, fixture(postgres(), engine=engine):
+            return database.port
+
+    async def lease_async() -> int:
+        async with fixture(postgres(), engine=engine) as database:
+            return database.port
+
+    async def lease_together() -> list[int]:
+        return await asyncio.gather(*(lease_async() for _ in range(50)))
+
+    with ThreadPoolExecutor(20) as threads:
+        ports = [*threads.map(lease, range(50)), *asyncio.run(lease_together())]
+    (pid,) = map(int, started.read_text(encoding="utf-8").split())
+    os.kill(pid, signal.SIGKILL)
+    with suppress(subprocess.CalledProcessError):
+        lease(0)
+    lease(0)
+
+    assert (set(ports), len(started.read_text(encoding="utf-8").split())) == ({5432}, 2)
+
+
+def test_a_cancelled_test_stops_waiting_and_its_lease_is_released_once_it_is_there(tmp_path: Path) -> None:
+    """Let a timeout pass before the engine answers, and lease again in the meantime."""
+    engine, requests = noted(tmp_path, f"sleep 0.3; {leased(1)}", leased(2, 20), reply(3, result=None), reply(4, result=None))
+
+    async def lease() -> None:
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05), fixture(postgres(), engine=engine):
+                pass
+        async with fixture(postgres(), engine=engine):
+            pass
+
+    asyncio.run(lease())
+
+    assert requests()[2:] == [{"handle": 19}, {"handle": 20}]
+
+
+def test_a_class_of_resources_becomes_an_instance_with_their_connections(tmp_path: Path) -> None:
+    """Lease a queue in the database beside it on servers of their own, and take one of them down."""
+
+    class Shop:
+        db = postgres(extensions=["pg_trgm"])
+        receipts = queue(database=db, message={"type": "object"})
+
+    messages = {"STORE": "postgres", "URL": "hush", "POOL_URL": "hush", "NAME": "receipts", "TLS": "false"}
+    engine, requests = noted(tmp_path, leased(1, resources={"db": DATABASE, "receipts": messages}), *(reply(turn, result=None) for turn in (2, 3, 4)))
+    with pytest.raises(ValueError, check=lambda error: type(error) is ValueError), fixture(Shop.receipts, engine=engine):
+        pass
+    with fixture(Shop, engine=engine, instance="own") as (shop, controls):
+        assert (shop.db.database, shop.receipts.name, shop.receipts.message) == ("studio", "receipts", {"type": "object"})
+        controls.crash(shop.db)
+        controls.start(shop.db)
+        with pytest.raises(LookupError):
+            controls.stop()
+
+    entries = [{"key": "db", "request": {"postgres": {"extensions": ["pg_trgm"]}}}, {"key": "receipts", "request": {"queue": {"database": "db", "message": {"type": "object"}}}}]
+    assert requests() == [
+        {"resources": entries, "instance": "own"},
+        {"handle": 19, "action": {"resource": "db", "operation": "crash"}},
+        {"handle": 19, "action": {"resource": "db", "operation": "start"}},
+        {"handle": 19},
+    ]
+
+
+def test_a_forked_child_leaves_the_lease_to_its_parent_and_takes_its_own(tmp_path: Path) -> None:
+    """End a scope in a child that has none of its parent's threads, and lease there from an engine of its own."""
+    engine, requests = noted(tmp_path, leased(1), reply(2, result=None))
+    waiting = fixture(postgres(), engine=engine)
+
+    def visit(inherited: AbstractContextManager[object]) -> None:
+        with pytest.raises(RuntimeError):
+            inherited.__exit__(None, None, None)
+        with waiting:
+            pass
+
+    entered = fixture(postgres(), engine=engine)
+    with entered, warnings.catch_warnings(action="ignore", category=DeprecationWarning):
+        child = get_context("fork").Process(target=visit, args=(entered,))
+        child.start()
+        child.join(10)
+        child.kill()
+
+    assert (child.exitcode, requests()) == (0, [LEASE, LEASE, {"handle": 19}, {"handle": 19}])
+
+
+def test_a_running_app_gives_its_connections_addresses_and_variables(tmp_path: Path) -> None:
+    """Read what an app uses and runs under names Python can write, and crash a process that has no port."""
+    program = Program("shop", {})
+
+    class Resources:
+        main_db = Fixture(key="mainDb", program=program, record=RelationalDatabase, variable="ZIRBANA_MAIN_DB", request={"postgres": {}})
+
+    class Processes:
+        web = Fixture(key="web", program=program, record=Endpoint)
+        order_worker = Fixture(key="order-worker", program=program, record=Unconnected)
+
+    address = {"HOST": "127.0.0.1", "PORT": "8080", "URL": "http://127.0.0.1:8080/", "PUBLIC_URL": "http://web.shop.f1.localhost:8080/"}
+    environment = {"ZIRBANA_MAIN_DB_DATABASE": "studio"}
+    answer = leased(1, resources={"mainDb": DATABASE}, processes={"web": address, "order-worker": {}}, variables=environment)
+    engine, requests = noted(tmp_path, answer, reply(2, result=None), reply(3, result=None))
+
+    async def visit() -> None:
+        lease = fixture(App(app="shop", resources=Resources, processes=Processes), engine=engine)
+        async with lease as api:
+            assert (api.resources.main_db.database, api.processes.web.url, lease.variables) == ("studio", address["URL"], environment)
+            await api.crash(api.processes.order_worker)
+
+    asyncio.run(visit())
+
+    assert requests() == [{"app": "shop", "instance": "shared"}, {"handle": 19, "action": {"process": "order-worker", "operation": "crash"}}, {"handle": 19}]
 
 
 def test_a_missing_engine_requires_an_explicit_executable(tmp_path: Path) -> None:

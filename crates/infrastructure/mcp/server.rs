@@ -23,9 +23,13 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, LocalSet};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zirbana::{project::Document, quantities::Duration};
+use zirbana_deployment::definition::{Language, Source};
+use zirbana_deployment::development::Update;
+use zirbana_deployment::host::progress::{Progress, Session};
 use zirbana_deployment::host::{Host, Run};
-use zirbana_deployment::requests::{Failure, Progress, Project, Reply, Request, ToolCall, defined};
-use zirbana_deployment::{Cancel, DeploymentError, Language};
+use zirbana_deployment::requests::development::Up;
+use zirbana_deployment::requests::{Failure, Operation, Project, Reply, Request, ToolCall, defined};
+use zirbana_deployment::{Cancel, DeploymentError};
 use zirbana_service_manager::supervision::Stop;
 
 use crate::results::{ToolOutcome, failed, failure, resource_failure};
@@ -42,8 +46,10 @@ const SESSIONS: &str = "zirbana://sessions";
 const INSTRUCTIONS: &str = "Operate a backend from its definition. `directory` selects a project by path. \
     `plan`, `rollback`, `repeat` and `destroy` change nothing deployed: save their plan with `out` and pass that file to `apply` as `plan`. \
     `up` answers once the apps run, also when a terminal already runs them, follows your edits, and `down` ends what it holds. \
-    zirbana://sessions holds the ports of each session `up` holds, with the `failures` of the last edit and the `earlier` processes that still serve, \
-    or the failure that ended it. Call `up` again to restore one. \
+    Read zirbana://sessions after an edit. Under `running`, `settled` is true once the edit is through and `revision` names it. \
+    Each of the `components` has under `current` what runs, with the digest of its `source`, ports and URLs. \
+    Its `update` says what it waits for or the failure that keeps the earlier version serving. \
+    `failure` is what stopped the whole edit, such as a definition that does not evaluate. `lost` has the failure that ended a session. Call `up` again to restore one. \
     Results include a completion or failure status. Progress notifications carry the change under `zirbana/progress` in `_meta`. \
     Disconnecting requests cancellation of an attached apply. With `detach` or `handoff`, save the receipt's environment and run ID for `run-follow`, `run-resume` or `run-cancel`. \
     A completed `run-follow` reports the run's outcome in `result.status.state`. Disconnecting a follower leaves the worker running. \
@@ -95,7 +101,7 @@ struct ConnectionState {
 
 struct DevelopmentSession {
     stop: CancellationToken,
-    status: watch::Receiver<Result<Value, Failure<Value, ToolCall>>>,
+    status: watch::Receiver<Result<Session, Failure<Value, ToolCall>>>,
     running: JoinHandle<Result<(), DeploymentError>>,
 }
 
@@ -121,11 +127,11 @@ pub(crate) struct Stopped {
     ended: bool,
 }
 
-struct SessionReply(watch::Sender<Result<Value, Failure<Value, ToolCall>>>);
+struct SessionReply(watch::Sender<Result<Session, Failure<Value, ToolCall>>>);
 
-impl<R: Request> Reply<R> for SessionReply {
-    fn send(&mut self, value: &R::Item<'_>) -> Result<(), DeploymentError> {
-        drop(self.0.send(Ok(serde_json::to_value(value)?)));
+impl Reply<Up> for SessionReply {
+    fn send(&mut self, Update { session, .. }: &Update<'_>) -> Result<(), DeploymentError> {
+        drop(self.0.send_replace(Ok((*session).clone())));
         Ok(())
     }
 }
@@ -199,7 +205,7 @@ impl Connection {
         &self,
         command: &'static str,
         project: Project,
-        Call { scope: Scope { directory, within }, stop, progress }: Call,
+        Call { scope: Scope { directory, within, definition }, stop, progress }: Call,
     ) -> Result<(Run, Host, Option<PathBuf>), DeploymentError> {
         let ConnectionState { host, within: limit, .. } = self.0.as_ref();
         let started = Timestamp::now();
@@ -212,8 +218,12 @@ impl Connection {
             }),
         };
         let folder = directory.as_ref().map(|path| host.root.join(path));
-        let root = run.bounded(async || project.resolve(folder.as_deref().unwrap_or(&host.root)).await).await?;
-        Ok((run, Host { root, started, ..host.clone() }, directory))
+        let source = match definition {
+            Some(document) => Source::Document(serde_json::to_vec(&document)?.into()),
+            None => host.definition.clone(),
+        };
+        let root = run.bounded(async || project.resolve(folder.as_deref().unwrap_or(&host.root), &source).await).await?;
+        Ok((run, Host { root, definition: source, started, ..host.clone() }, directory))
     }
 
     pub(crate) async fn call(
@@ -269,29 +279,29 @@ impl Connection {
 
     // --- [SESSIONS]
 
-    pub(crate) async fn start_session<R: Request>(self, call: Call, request: R) -> ToolOutcome {
+    pub(crate) async fn start_session(self, call: Call, up: Up) -> ToolOutcome {
         let stop = call.stop.clone();
         let ConnectionState { children, sessions, .. } = self.0.as_ref();
         let startup = async {
-            let (run, host, directory) = self.prepare_run(R::NAME, request.project(), call).await?;
+            let (run, host, directory) = self.prepare_run(Up::NAME, up.project(), call).await?;
             let root = host.root.clone();
-            let (updates, mut status) = watch::channel(Ok(Value::Null));
+            let (updates, mut status) = watch::channel(Ok(Session::default()));
             let running = children.spawn_local(async move {
                 let mut reply = SessionReply(updates);
-                request.answer(&run, &host, &mut reply).await.inspect_err(|error| {
-                    tracing::warn!(command = R::NAME, error = %Report::new(error), "session ended");
+                up.answer(&run, &host, &mut reply).await.inspect_err(|error| {
+                    tracing::warn!(command = Up::NAME, error = %Report::new(error), "session ended");
                     drop(reply.0.send(Err(failure(error, None, directory.as_deref()))));
                 })
             });
             sessions.borrow_mut().entry(root.clone()).or_default().push(DevelopmentSession { stop: stop.clone(), status: status.clone(), running });
-            let first = status.changed().await.ok().and_then(|()| status.borrow().as_ref().ok().cloned());
-            let cancelled = || DeploymentError::Ended { command: R::NAME, cancel: Cancel::Requested };
+            let settled = status.wait_for(|status| status.as_ref().map_or(true, |session| session.settled)).await.ok().and_then(|status| status.as_ref().ok().cloned());
+            let cancelled = || DeploymentError::Ended { command: Up::NAME, cancel: Cancel::Requested };
             let (response, removed) = {
                 let mut sessions = sessions.borrow_mut();
                 let held = sessions.get_mut(&root).ok_or_else(cancelled)?;
                 let (index, session) = held.iter().enumerate().find(|(_, session)| session.status.same_channel(&status)).ok_or_else(cancelled)?;
-                match first {
-                    Some(value) if !stop.is_cancelled() && !session.running.is_finished() => (Some(value), held.drain(..index).collect()),
+                match settled {
+                    Some(settled) if !stop.is_cancelled() && !session.running.is_finished() => (Some(settled), held.drain(..index).collect()),
                     _ => {
                         let ended = held.try_remove(index).ok_or_else(cancelled)?;
                         drop(held.is_empty().then(|| sessions.remove(&root)));
@@ -302,10 +312,10 @@ impl Connection {
             let interrupted = stop.is_cancelled();
             let ended = DevelopmentSession::finish(removed).await;
             match response {
-                Some(value) if !stop.is_cancelled() => Ok(value),
+                Some(settled) if !stop.is_cancelled() => Ok(settled),
                 response => {
                     ended?;
-                    Err((interrupted || response.is_some()).then(cancelled).unwrap_or_else(|| DeploymentError::Reported(format!("{} ended before reporting its session", R::NAME))))
+                    Err((interrupted || response.is_some()).then(cancelled).unwrap_or_else(|| DeploymentError::Reported(format!("{} ended before its session settled", Up::NAME))))
                 }
             }
         };
@@ -315,7 +325,7 @@ impl Connection {
     pub(crate) async fn stop_session(self, Call { scope, .. }: Call, _: IgnoredAny) -> ToolOutcome {
         let directory = self.0.host.root.join(scope.directory.unwrap_or_default());
         let project = Project::Directory
-            .resolve(&directory)
+            .resolve(&directory, &self.0.host.definition)
             .and_then(async |folder| {
                 let (root, language) = Language::project_at(&folder).await?;
                 Ok((folder, language.map(|_| root)))
@@ -348,9 +358,9 @@ impl Connection {
             .borrow()
             .iter()
             .filter_map(|(root, held)| {
-                let session = held.iter().rev().find(|session| !session.stop.is_cancelled() && !matches!(&*session.status.borrow(), Ok(Value::Null)))?;
+                let session = held.iter().rev().find(|session| !session.stop.is_cancelled())?;
                 let status = match &*session.status.borrow() {
-                    Ok(response) => json!({ "running": response }),
+                    Ok(session) => json!({ "running": session }),
                     Err(failure) => json!({ "lost": failure }),
                 };
                 Some((root.display().to_string(), status))
@@ -387,7 +397,7 @@ impl ServerHandler for Connection {
                 Resource::new(DOCUMENT, "document").with_mime_type("application/json").with_description("The evaluated definition of the server's project"),
                 Resource::new(SESSIONS, "sessions")
                     .with_mime_type("application/json")
-                    .with_description("Each directory `up` holds, with its ports, endpoints and what its last edit failed on, or the failure that ended its session"),
+                    .with_description("Each directory `up` holds, with what runs at which address, what an edit still waits for or failed on, or the failure that ended the session"),
             ])
         }))
     }

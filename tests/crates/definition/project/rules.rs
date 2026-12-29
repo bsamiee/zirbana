@@ -24,6 +24,6 @@ fn compilation_reports_all_refusals_and_related_declarations_at_their_source_lin
     let refused = located.iter().filter_map(|found| places.found(found.position.as_ref())).sorted_unstable().collect_vec();
     let related = located.iter().flat_map(|found| &found.related).sorted_unstable().dedup().filter_map(|position| places.found(Some(position))).sorted_unstable().collect_vec();
     let expected = (places.refused.iter().sorted_unstable().collect_vec(), places.related.iter().sorted_unstable().collect_vec());
-    assert_eq!((refused, related), expected, "refused and related declarations in\n{}", located.iter().map(|found| &found.refusal).format("\n"));
+    assert_eq!((refused, related), expected, "refused and related declarations in\n{}", located.iter().map(|found| &found.message).format("\n"));
     Ok(())
 }

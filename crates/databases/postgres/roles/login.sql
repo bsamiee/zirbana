@@ -1,4 +1,4 @@
-with settings as materialized (
+settings as materialized (
     select rolname::text as login, setdatabase, option_name as name, option_value as value
     from pg_catalog.pg_db_role_setting join pg_catalog.pg_roles on oid = setrole
     cross join lateral pg_catalog.pg_options_to_table(setconfig) where rolname::text in ($1, $2)
@@ -11,8 +11,8 @@ with settings as materialized (
         select from pg_catalog.pg_auth_members
         where member = to_regrole(quote_ident($2)) and roleid = to_regrole(quote_ident($1)) and inherit_option and set_option
     )
-    union all select distinct format('REVOKE ALL ON DATABASE %I FROM %I GRANTED BY %I CASCADE', datname, $2, pg_get_userbyid(grantor))
-    from pg_catalog.pg_database cross join aclexplode(datacl)
+    union all select distinct format(template, quote_ident(pg_get_userbyid(grantor)), format('REVOKE ALL ON DATABASE %I FROM %I', datname, $2))
+    from pg_catalog.pg_database cross join aclexplode(datacl) cross join revoking
     where grantee = to_regrole(quote_ident($2)) and grantee <> datdba and pg_has_role(grantor, 'USAGE')
     union all select format('ALTER ROLE %I CONNECTION LIMIT %s', $2, $3::int) from pg_catalog.pg_roles where rolname::text = $2 and rolconnlimit <> $3
     union all select case

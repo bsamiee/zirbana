@@ -1,12 +1,12 @@
 use core::num::NonZero;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use bytesize::GIB;
 use futures::future::join_all;
 use jiff::Timestamp;
 use oci_spec::image::Arch;
 use serde::{Deserialize, Serialize};
-use zirbana_accounts::{Fixed, Identity, Location, Lookup, Observation, Provider, ProviderError, Recorded, Refusal, Resource, Standing, Supplier, is_same};
+use zirbana_accounts::{Comparison, Difference, Fixed, Identity, Location, Lookup, ObjectReference, Observation, Provider, ProviderError, Refusal, Resource, Supplier, SyncStatus, is_same};
 
 use crate::machines::{DiskDisposition, DiskRetention, Machine, MachineDisk};
 
@@ -15,7 +15,7 @@ use crate::machines::{DiskDisposition, DiskRetention, Machine, MachineDisk};
 #[cfg(feature = "aws")]
 mod aws;
 #[cfg(feature = "azure")]
-mod azure;
+pub(crate) mod azure;
 #[cfg(feature = "digitalocean")]
 mod digitalocean;
 #[cfg(feature = "google")]
@@ -27,23 +27,33 @@ pub mod incus;
 
 // --- [DISKS]
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub allocation_unit: NonZero<u64> = const { NonZero::new(GIB).unwrap() },
+}
+
+impl Capabilities {
+    const fn fits(self, bytes: u64, limit: NonZero<u64>) -> bool { bytes.div_ceil(self.allocation_unit.get()) <= limit.get().div_ceil(self.allocation_unit.get()) }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Disk {
     pub bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<DiskKind>,
     pub attached: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_interface: Option<String> = None,
 }
 
 impl Disk {
     #[must_use]
-    pub fn growth(&self, bytes: NonZero<u64>, provider: Provider) -> Standing {
-        let unit = if provider == Provider::Incus { 1 } else { GIB };
+    pub const fn growth(&self, bytes: NonZero<u64>, capabilities: Capabilities) -> SyncStatus {
         match self.bytes {
-            None => Standing::Refused(Refusal::State("growing a disk requires its current capacity")),
-            Some(held) if held.div_ceil(unit) > bytes.get().div_ceil(unit) => Standing::Refused(Refusal::Unsupported("a disk cannot shrink")),
-            Some(held) if held >= bytes.get() => Standing::Settled,
-            Some(_) => Standing::Differs,
+            None => SyncStatus::Refused(Refusal::State("growing a disk requires its current capacity")),
+            Some(held) if !capabilities.fits(held, bytes) => SyncStatus::Refused(Refusal::Unsupported("a disk cannot shrink")),
+            Some(held) if held >= bytes.get() => SyncStatus::Synced,
+            Some(_) => SyncStatus::OutOfSync,
         }
     }
 }
@@ -65,6 +75,8 @@ impl DiskKind {
 pub struct Attachment {
     pub machine: String,
     pub interface: Option<String> = None,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<GuestDevice> = None,
 }
 
 impl Attachment {
@@ -72,56 +84,33 @@ impl Attachment {
     pub fn is_at(&self, provider: Provider, machine: &str, interface: Option<&str>) -> bool {
         is_same(provider, &self.machine, machine) && interface.is_none_or(|wanted| self.interface.as_deref().is_some_and(|held| is_same(provider, wanted, held)))
     }
-
-    #[must_use]
-    pub fn guest_device(&self, provider: Provider, disk: &Identity, name: Option<&str>, kind: Option<&DiskKind>) -> Option<GuestDevice> {
-        let interface = self.interface.as_deref();
-        let by_id = |link: String| Path::new("/dev/disk/by-id").join(link);
-        let (links, serials) = match (provider, kind) {
-            (Provider::Aws, _) => {
-                let xen = interface.and_then(|device| device.strip_prefix("/dev/sd").or_else(|| device.strip_prefix("/dev/xvd")));
-                let links = xen.into_iter().flat_map(|slot| ["/dev/xvd", "/dev/sd"].map(|prefix| format!("{prefix}{slot}").into())).collect();
-                (links, vec![disk.id.replace('-', ""), disk.id.clone()])
-            }
-            (Provider::Azure, _) => {
-                let lun = interface?;
-                (["/dev/disk/azure/data/by-lun/", "/dev/disk/azure/scsi1/lun"].map(|prefix| format!("{prefix}{lun}").into()).into(), Vec::new())
-            }
-            (Provider::Digitalocean, _) => (vec![by_id(format!("scsi-0DO_Volume_{}", name?))], Vec::new()),
-            (Provider::Google, _) => (vec![by_id(format!("google-{}", interface?))], Vec::new()),
-            #[cfg(feature = "incus")]
-            (Provider::Incus, Some(kind)) => return incus::guest_device(interface?, kind),
-            _ => return None,
-        };
-        Some(GuestDevice { links, serials })
-    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct GuestDevice {
     pub links: Vec<PathBuf>,
-    pub serials: Vec<String>,
+    pub serials: Vec<String> = Vec::new(),
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'input> {
     pub bytes: NonZero<u64>,
     pub kind: Option<&'input DiskKind>,
-    pub snapshot: Option<&'input Recorded>,
+    pub snapshot: Option<&'input ObjectReference>,
 }
 
 impl Request<'_> {
-    pub async fn source(&self, snapshots: &dyn Supplier<Snapshot>) -> Result<Option<Identity>, ProviderError> {
+    pub async fn source(&self, account: &(impl Supplier<Disk> + Supplier<Snapshot>)) -> Result<Option<Identity>, ProviderError> {
         let Some(source) = self.snapshot else { return Ok(None) };
+        let (snapshots, provider): (&dyn Supplier<Snapshot>, _) = (account, account.provider());
         let found = snapshots.require(source).await?;
-        let reason = if is_pending(&found) { "the source snapshot is still being created" } else { "the source snapshot failed" };
-        let provider = snapshots.provider();
+        let reason = if found.is_pending() { "the source snapshot is still being created" } else { "the source snapshot failed" };
         (found.ready && found.failure.is_none()).ok_or_else(|| provider.refuse(&source.identity.id, Refusal::State(reason)))?;
-        let unit = if provider == Provider::Incus { 1 } else { GIB };
+        let capabilities = Supplier::<Disk>::capabilities(account);
         found
             .observed
             .bytes
-            .is_none_or(|size| size.div_ceil(unit) <= self.bytes.get().div_ceil(unit))
+            .is_none_or(|size| capabilities.fits(size, self.bytes))
             .ok_or_else(|| provider.refuse(&source.identity.id, Refusal::Unsupported("a disk cannot be smaller than its source snapshot")))?;
         Ok(Some(found.identity))
     }
@@ -144,14 +133,24 @@ pub struct Placement<'input> {
     pub interface: Option<&'input str>,
 }
 
-impl Placement<'_> {
-    pub fn accepts(&self, provider: Provider, disk: &Identity, location: &Location) -> Result<(), Refusal> {
-        let is_this = |held: &MachineDisk| held.id.as_deref().is_some_and(|id| is_same(provider, id, &disk.id));
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct Slot<'attachment> {
+    machine: &'attachment str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    interface: Option<&'attachment str>,
+}
+
+impl<'input> Placement<'input> {
+    pub(crate) fn slot(&self) -> Slot<'input> { Slot { machine: &self.machine.identity.id, interface: self.interface } }
+
+    pub(crate) fn occupied<'held>(&self, attached: &'held [Attachment]) -> Vec<Slot<'held>> {
+        attached.iter().map(|held| Slot { machine: &held.machine, interface: held.interface.as_deref().filter(|_| self.interface.is_some()) }).collect()
+    }
+
+    pub fn accepts(&self, provider: Provider, disk: &Disk, identity: &Identity, location: &Location) -> Result<(), Refusal> {
+        let is_this = |held: &MachineDisk| held.id.as_deref().is_some_and(|id| is_same(provider, id, &identity.id));
         let attached = &self.machine.observed.disks;
-        let interface = self.interface.or_else(|| match provider {
-            Provider::Google | Provider::Incus if !attached.iter().any(is_this) => disk.id.rsplit('/').next(),
-            _ => None,
-        });
+        let interface = self.interface.or_else(|| disk.default_interface.as_deref().filter(|_| !attached.iter().any(is_this)));
         let is_rival = |held: &MachineDisk| !is_this(held) && interface.zip(held.interface.as_deref()).is_some_and(|(wanted, held)| is_same(provider, wanted, held));
         location.contains(provider, &self.machine.location).ok_or(Refusal::Unsupported("it is in another location than the machine"))?;
         (!attached.iter().any(|held| held.boot && is_this(held))).ok_or(Refusal::Unsupported("the machine boots from it"))?;
@@ -162,26 +161,37 @@ impl Placement<'_> {
 impl Resource for Disk {
     type Request<'input> = Request<'input>;
     type Change<'input> = Change<'input>;
+    type Capabilities = Capabilities;
 
     const MANAGED: &'static [&'static str] = <Change<'static> as strum::VariantNames>::VARIANTS;
 
-    fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider) -> Standing {
-        let standing = match (change, found.observed.attached.as_slice()) {
-            (Change::Grow(bytes), _) => found.observed.growth(*bytes, provider),
-            (Change::Detach(_), []) => Standing::Settled,
-            (Change::Detach(place), [held]) if !held.is_at(provider, &place.machine.identity.id, None) => Standing::Settled,
-            (_, [_, _, ..]) => Standing::Refused(Refusal::State("it has several attachments")),
-            (Change::Attach(place) | Change::Detach(place), _) if let Err(reason) = place.accepts(provider, &found.identity, &found.location) => Standing::Refused(reason),
+    fn compare(found: &Observation<Self>, change: &Change<'_>, provider: Provider, capabilities: Capabilities) -> Comparison {
+        let attached = &found.observed.attached;
+        let status = match (change, attached.as_slice()) {
+            (Change::Grow(bytes), _) => found.observed.growth(*bytes, capabilities),
+            (Change::Detach(_), []) => SyncStatus::Synced,
+            (Change::Detach(place), [held]) if !held.is_at(provider, &place.machine.identity.id, None) => SyncStatus::Synced,
+            (_, [_, _, ..]) => SyncStatus::Refused(Refusal::State("it has several attachments")),
+            (Change::Attach(place) | Change::Detach(place), _) if let Err(reason) = place.accepts(provider, &found.observed, &found.identity, &found.location) => SyncStatus::Refused(reason),
             (Change::Attach(place) | Change::Detach(place), [held]) if !held.is_at(provider, &place.machine.identity.id, place.interface) =>
-                Standing::Refused(Refusal::State("it is attached to another machine or interface")),
-            (Change::Attach(_), [_]) => Standing::Settled,
-            (Change::Attach(_), []) | (Change::Detach(_), [_]) => Standing::Differs,
+                SyncStatus::Refused(Refusal::State("it is attached to another machine or interface")),
+            (Change::Attach(_), [_]) => SyncStatus::Synced,
+            (Change::Attach(_), []) | (Change::Detach(_), [_]) => SyncStatus::OutOfSync,
         };
-        defer_while_pending(found, standing)
+        let difference = match change {
+            Change::Grow(bytes) => Difference::new("bytes", bytes, found.observed.bytes),
+            Change::Attach(place) => Difference::new("attached", [place.slot()], place.occupied(attached)),
+            Change::Detach(place) => Difference::new("attached", Vec::<Slot<'_>>::new(), place.occupied(attached)),
+        };
+        Comparison { is_changing: found.is_pending(), ..Comparison::of(status, difference) }
     }
 
-    fn removal(found: &Observation<Self>) -> Standing {
-        defer_while_pending(found, if found.observed.attached.is_empty() { Standing::Differs } else { Standing::Refused(Refusal::State("it is attached to a machine")) })
+    fn removal(found: &Observation<Self>) -> SyncStatus {
+        match found.observed.attached.as_slice() {
+            [_, ..] => SyncStatus::Refused(Refusal::State("it is attached to a machine")),
+            [] if found.is_pending() => SyncStatus::Progressing,
+            [] => SyncStatus::OutOfSync,
+        }
     }
 }
 
@@ -199,7 +209,7 @@ impl Resource for Snapshot {
     type Request<'input> = &'input Observation<Disk>;
     type Change<'input> = Fixed;
 
-    fn compare(_: &Observation<Self>, _: &Fixed, _: Provider) -> Standing { Standing::Settled }
+    fn compare(_: &Observation<Self>, _: &Fixed, _: Provider, (): ()) -> Comparison { Comparison::default() }
 }
 
 // --- [IMAGES]
@@ -217,19 +227,10 @@ impl Resource for Image {
     type Request<'input> = &'input Observation<Machine>;
     type Change<'input> = Fixed;
 
-    fn compare(_: &Observation<Self>, _: &Fixed, _: Provider) -> Standing { Standing::Settled }
+    fn compare(_: &Observation<Self>, _: &Fixed, _: Provider, (): ()) -> Comparison { Comparison::default() }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(crate) const fn is_pending<T>(found: &Observation<T>) -> bool { !found.ready && found.failure.is_none() }
-
-pub(crate) const fn defer_while_pending<T>(found: &Observation<T>, standing: Standing) -> Standing {
-    match standing {
-        Standing::Settled | Standing::Differs if is_pending(found) => Standing::Underway,
-        standing => standing,
-    }
-}
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
 fn bytes(gibibytes: Option<impl TryInto<u64>>) -> Option<u64> { gibibytes?.try_into().ok()?.checked_mul(GIB) }

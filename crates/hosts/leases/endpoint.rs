@@ -1,39 +1,46 @@
-use core::{mem::DropGuard, time::Duration};
+use core::{mem::DropGuard, pin::pin, time::Duration};
+use std::error::Report;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::{os::fd::OwnedFd, os::unix::fs::FileTypeExt};
 
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
+use serde::de::IgnoredAny;
 use tokio::net::unix::pipe;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Child;
 use tokio::time::{sleep, timeout};
 use tokio_stream::wrappers::UnixListenerStream;
+use tokio_util::sync::CancellationToken;
 use zirbana_filesystem::existing;
-use zirbana_filesystem::locks::{Access, Lock};
+use zirbana_filesystem::locks::{Access, Condition, Lock};
 
-use crate::server::{self, Outcome, Policy};
-use crate::{Client, LeaseError, LeaseKey};
+use crate::server::{self, Broker};
+use crate::{Client, LeaseError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
     pub socket: PathBuf,
-    pub socket_lock: PathBuf,
-    pub session_lock: PathBuf,
 }
 
 impl Endpoint {
+    fn start_lock(&self) -> PathBuf { self.socket.with_added_extension("start.lock") }
+
+    fn server_lock(&self) -> PathBuf { self.socket.with_added_extension("server.lock") }
+
     pub fn claim(&self) -> Result<Claim, LeaseError> {
-        let session = try_lock(&self.session_lock)?.ok_or_else(|| LeaseError::Locked { path: self.session_lock.clone() })?;
-        Ok(Claim { endpoint: self.clone(), _session: session })
+        let path = self.server_lock();
+        let server = try_lock(&path)?.ok_or(LeaseError::Locked { path })?;
+        Ok(Claim { endpoint: self.clone(), _server: server })
     }
 
     pub fn try_reclaim(&self) -> Result<Option<[Lock; 2]>, LeaseError> {
-        match try_lock(&self.socket_lock)? {
-            Some(socket) => try_lock(&self.session_lock)?.map(|session| unlink_socket(&self.socket).map(|()| [socket, session])).transpose(),
-            None => Ok(None),
-        }
+        let Some(start) = try_lock(&self.start_lock())? else { return Ok(None) };
+        let Some(server) = try_lock(&self.server_lock())? else { return Ok(None) };
+        unlink_socket(&self.socket).map(|()| Some([start, server]))
     }
 
     pub async fn connect(&self) -> Result<Option<Client<UnixStream>>, LeaseError> {
@@ -44,32 +51,33 @@ impl Endpoint {
         }
     }
 
-    pub async fn hold_or_start(&self, key: &LeaseKey, startup: Duration, start: impl AsyncFnOnce(OwnedFd) -> io::Result<Child>) -> Result<Client<UnixStream>, LeaseError> {
-        let held = async {
+    pub async fn connect_or_start(&self, limit: Duration, start: impl AsyncFnOnce(OwnedFd) -> io::Result<Child>) -> Result<Client<UnixStream>, LeaseError> {
+        let connecting = async {
             loop {
-                match self.try_hold(key).await? {
+                match self.admitted().await? {
                     Some(client) => break Ok(client),
-                    None if let Some(_vacant) = self.try_reclaim()?.map(|[socket, _session]| socket) => break self.start(key, start).await,
+                    None if let Some(_starting) = self.try_reclaim()?.map(|[starting, _server]| starting) => break self.start(start).await,
                     None => sleep(Duration::from_millis(20)).await,
                 }
             }
         };
-        timeout(startup, held).await.unwrap_or(Err(LeaseError::Timeout { operation: "waiting for a lease server to start or stop", limit: startup }))
+        timeout(limit, connecting).await.unwrap_or(Err(LeaseError::Timeout { limit }))
     }
 
-    async fn try_hold(&self, key: &LeaseKey) -> Result<Option<Client<UnixStream>>, LeaseError> {
-        let _shared = Lock::acquire_async(&self.socket_lock, Access::Shared).await.map_err(at(&self.socket_lock))?;
+    async fn admitted(&self) -> Result<Option<Client<UnixStream>>, LeaseError> {
+        let (start, server) = (self.start_lock(), self.server_lock());
+        let _coming = Lock::acquire_async(&start, Access::Shared).await.map_err(at(&start))?;
         match self.connect().await? {
-            Some(mut client) if Lock::is_held(&self.session_lock).map_err(at(&self.session_lock))? => match client.hold(key, None).await {
-                Ok(()) => Ok(Some(client)),
+            Some(mut client) if Lock::is_held(&server).map_err(at(&server))? => match client.status::<IgnoredAny>().await {
+                Ok(_) => Ok(Some(client)),
                 Err(LeaseError::Closed | LeaseError::Io(_)) => Ok(None),
-                Err(refused) => Err(LeaseError::Admission(Box::new(refused))),
+                Err(refused) => Err(refused),
             },
             _ => Ok(None),
         }
     }
 
-    async fn start(&self, key: &LeaseKey, start: impl AsyncFnOnce(OwnedFd) -> io::Result<Child>) -> Result<Client<UnixStream>, LeaseError> {
+    async fn start(&self, start: impl AsyncFnOnce(OwnedFd) -> io::Result<Child>) -> Result<Client<UnixStream>, LeaseError> {
         let (writer, reader) = pipe::pipe()?;
         let child = start(writer.into_blocking_fd()?).await.map_err(LeaseError::Start)?;
         let mut child = DropGuard::new(child, |mut child| drop(child.start_kill()));
@@ -80,12 +88,15 @@ impl Endpoint {
             let actual = stream.peer_cred().map_err(at(&self.socket))?.pid().and_then(|pid| u32::try_from(pid).ok());
             (actual == Some(started)).ok_or(LeaseError::Peer { started, actual })?;
             let mut client = Client::new(stream);
-            client.hold(key, None).await.map_err(|refused| LeaseError::Admission(Box::new(refused)))?;
+            client.status::<IgnoredAny>().await?;
             Ok::<_, LeaseError>(client)
         }
         .await;
         match started {
-            Ok(client) => Ok(client).inspect(|_| drop(DropGuard::dismiss(child))),
+            Ok(client) => {
+                drop(DropGuard::dismiss(child));
+                Ok(client)
+            }
             Err(failure) => {
                 drop(child.start_kill());
                 Err(match (failure, child.wait().await) {
@@ -100,7 +111,7 @@ impl Endpoint {
 #[derive(Debug)]
 pub struct Claim {
     endpoint: Endpoint,
-    _session: Lock,
+    _server: Lock,
 }
 
 impl Claim {
@@ -122,11 +133,37 @@ pub struct Listener {
 }
 
 impl Listener {
-    pub async fn serve<C: core::error::Error>(self, policy: Policy, clean: impl AsyncFn(&LeaseKey) -> Result<(), C>, shutdown: impl Future<Output = ()>) -> (Outcome<C>, Claim) {
+    pub async fn serve(self, broker: &impl Broker, idle: Duration, shutdown: impl Future<Output = ()>) -> Claim {
         let Self { socket, claim } = self;
-        let is_awaited = || matches!(try_lock(&claim.endpoint.socket_lock), Ok(None));
-        let outcome = server::serve(UnixListenerStream::new(socket), policy, clean, is_awaited, shutdown).await;
-        (outcome, claim)
+        let accepted = UnixListenerStream::new(socket).filter_map(async |accepted| match accepted {
+            Ok(stream) => Some(stream),
+            Err(error) => {
+                tracing::warn!(%error, "could not accept a lease connection");
+                sleep(Duration::from_secs(1)).await;
+                None
+            }
+        });
+        let mut accepted = pin!(accepted);
+        let mut shutdown = pin!(shutdown);
+        let closing = CancellationToken::new();
+        let mut connections = FuturesUnordered::new();
+        let is_awaited = || matches!(try_lock(&claim.endpoint.start_lock()), Ok(None));
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut shutdown => break,
+                Some(stream) = accepted.next() => connections.push(async {
+                    let (served, unreleased) = server::answer(stream, broker, closing.cancelled()).await;
+                    served.unwrap_or_else(|error| tracing::warn!(error = %Report::new(error), "a lease connection failed"));
+                    unreleased.into_iter().for_each(|error| tracing::warn!(error = %Report::new(error), "could not release a lease of a closed connection"));
+                }),
+                Some(()) = connections.next() => (),
+                () = sleep(idle) => if connections.is_empty() && broker.is_settled() && !is_awaited() { break },
+            }
+        }
+        closing.cancel();
+        connections.collect::<()>().await;
+        claim
     }
 }
 
@@ -134,7 +171,7 @@ impl Listener {
 
 fn at(path: &Path) -> impl FnOnce(io::Error) -> LeaseError + '_ { |source| LeaseError::Endpoint { path: path.to_owned(), source } }
 
-fn try_lock(path: &Path) -> Result<Option<Lock>, LeaseError> { Lock::try_acquire(path, Access::Exclusive).map_err(at(path)) }
+fn try_lock(path: &Path) -> Result<Option<Lock>, LeaseError> { Lock::acquire_if(path, Access::Exclusive, Condition::Free).map_err(at(path)) }
 
 fn unlink_socket(path: &Path) -> Result<(), LeaseError> {
     match existing(fs_err::symlink_metadata(path)).map_err(at(path))? {

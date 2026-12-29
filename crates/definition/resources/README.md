@@ -27,6 +27,8 @@ In a Zirbana project, `zirbana generate` writes these constants for each app tha
 - `DB.read_from(|name| values.remove(name))` moves values in declaration order. Failed reads still consume all available values
 - Ports, whole numbers and flags have one spelling, so `080`, `+80` and `True` are malformed. An empty text is a value
 
+`DB.request()` is what [`zirbana-fixtures`](../fixtures/README.md) leases for a test. Generated constants have it for each resource with a server, and `with_request` adds it to one of your own. When the app only sends to a queue or only receives from it, `RECEIPTS.queue()` is the resource whose connection does both, for a test.
+
 After `read`, the error advises to start the program with `zirbana exec`. Outside of a Zirbana project, call `read_from(|name| std::env::var_os(name))`, which leaves this out.
 
 ## [01]-[RECORDS_OF_YOUR_OWN]
@@ -64,3 +66,30 @@ fn main() -> Result<(), Unset> {
 `SEARCH` reads `SEARCH_DATABASE_HOST`, `SEARCH_TOKEN` and `SEARCH_TIMEOUT`. Import `Value` and `Variables` beside `record`, as the macro names them. Every field is required.
 
 Read each credential as `Secret`, which prints as `<hidden>` with `{:?}`. Values of other types appear in logs, and in the error when they are malformed. `Secret` derefs to `str` for a driver, and its memory is not erased.
+
+PostgreSQL URLs are a `DatabaseUrl`, which hides and derefs like a `Secret`. A URL that ends in `sslrootcert=system` trusts the public certificate authorities, and SQLx would open a file of that name. `DatabaseUrl` writes `sslmode=verify-full` instead, which SQLx checks against its own copy of these authorities. Without the parameter libpq looks for a file in the home folder, so add it again for a driver on libpq, such as Diesel.
+
+## [02]-[MESSAGES]
+
+`Channel` is a queue or stream whose messages have a type. The reader of an app returns one wherever the definition declares `message`, and implements `Message` for the generated type.
+
+```rust
+use zirbana_resources::{Channel, Message, QueueSender, Resource, Unset};
+
+pub struct Receipt {
+    pub order: String,
+}
+
+impl Message for Receipt {
+    const SCHEMA: &'static str = r#"{"type":"object","properties":{"order":{"type":"string"}},"required":["order"]}"#;
+}
+
+const RECEIPTS: Resource<Channel<QueueSender, Receipt>> = Resource::new("shop", "ZIRBANA_RECEIPTS");
+
+fn main() -> Result<(), Unset> {
+    println!("{}", RECEIPTS.read()?.name);
+    Ok(())
+}
+```
+
+It derefs to its connection. Send and handle its messages with [`zirbana-jobs`](../../messaging/jobs/README.md#012-message_schemas), which checks each one against `SCHEMA`.

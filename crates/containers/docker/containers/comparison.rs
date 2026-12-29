@@ -3,15 +3,16 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, HostConfig, RestartPolicy, RestartPolicyNameEnum};
+use bollard::models::{
+    ContainerCreateBody, ContainerInspectResponse, ContainerStateStatusEnum, ContainerUpdateBody, EndpointSettings, HostConfig, NetworkingConfig, RestartPolicy, RestartPolicyNameEnum,
+};
 use itertools::Itertools;
-use oci_spec::image::Digest;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use zirbana_registry::canonical_digest;
+use zirbana_registry::sha256;
 
 use crate::containers::ports::{PublishedPort, requested};
-use crate::containers::{ContainerSpec, labels};
+use crate::containers::{ContainerSpec, labels, status};
 use crate::errors::{DockerError, decode};
 use crate::projects::Label;
 
@@ -27,6 +28,8 @@ pub enum Difference {
     PendingRestart,
     #[display("a member it starts after is replaced")]
     Dependency,
+    #[display("its files changed")]
+    Files,
 }
 
 impl Difference {
@@ -52,9 +55,9 @@ impl ContainerSpec {
         let ports = |host: &HostConfig| requested(Some(host)).collect::<BTreeSet<_>>();
         let [asked, bound] = [wanted, current].map(ports);
         let ports_changed = asked.len() != bound.len()
-            || !asked.iter().all(|port| match (self.fixed_ports, port.port) {
-                (true, None) => bound.iter().any(|binding| binding.port.is_some() && *port == PublishedPort { port: None, ..*binding }),
-                _ => bound.contains(port),
+            || !asked.iter().all(|port| match port.port {
+                None => bound.iter().any(|binding| *port == PublishedPort { port: None, ..*binding }),
+                Some(_) => bound.contains(port),
             });
         let changed = self
             .record_changes(held)?
@@ -63,7 +66,7 @@ impl ContainerSpec {
             .chain(self.changes_environment(held)?.then(|| "Config.Env".to_owned()))
             .chain(ports_changed.then(|| "HostConfig.PortBindings".to_owned()))
             .chain(fixed);
-        let is_dead = held.state.as_ref().and_then(|state| state.status) == Some(ContainerStateStatusEnum::DEAD);
+        let is_dead = status(held) == Some(ContainerStateStatusEnum::DEAD);
         let differences = changed.map(|field| Difference::Field(field.into())).chain(is_dead.then_some(Difference::Dead));
         Ok(Comparison { differences: differences.unique().collect(), update })
     }
@@ -71,7 +74,7 @@ impl ContainerSpec {
     // --- [RECORD]
 
     fn record_changes(&self, held: &ContainerInspectResponse) -> Result<Vec<String>, DockerError> {
-        const DERIVED: [Label; 7] = [Label::Name, Label::Folder, Label::Readiness, Label::Uploads, Label::Home, Label::Session, Label::Engine];
+        const DERIVED: [Label; 6] = [Label::Name, Label::Folder, Label::Readiness, Label::Home, Label::Session, Label::Engine];
         let namespace = &self.project.namespace;
         let (wanted, actual) = (self.labels()?, labels(held));
         let deadline = namespace.key(Label::Deadline);
@@ -89,7 +92,7 @@ impl ContainerSpec {
     // --- [LIVE_SETTINGS]
 
     fn setting_changes(&self, held: &ContainerInspectResponse) -> Result<Vec<String>, DockerError> {
-        let stated = fields(&self.image.digest, &self.request())?;
+        let stated = self.fields()?;
         let live = serialized_settings(held.image.as_deref(), &held.config, held.host_config.as_ref())?;
         let inherits_command = self.body.entrypoint.as_ref().is_none_or(Vec::is_empty);
         let differs = |field: &str| {
@@ -120,14 +123,20 @@ impl ContainerSpec {
 
 // --- [FIELDS]
 
-pub(super) fn fingerprint(value: &impl Serialize) -> Result<String, DockerError> { Ok(canonical_digest(value)?.digest().to_owned()) }
+pub(super) fn fingerprint(value: &impl Serialize) -> Result<String, DockerError> { Ok(sha256(&serde_jcs::to_vec(value)?).digest().to_owned()) }
 
-pub(super) fn fields(image: &Digest, body: &ContainerCreateBody) -> Result<BTreeMap<String, Value>, DockerError> {
-    let mut config = ContainerCreateBody { image: None, labels: None, host_config: None, ..body.clone() };
-    config.networking_config.iter_mut().flat_map(|config| config.endpoints_config.iter_mut().flat_map(HashMap::values_mut)).for_each(|endpoint| endpoint.network_id = None);
-    let labelled = body.labels.iter().flat_map(HashMap::keys).collect::<BTreeSet<_>>();
-    let labelled = (!labelled.is_empty()).then(|| ("Config.Labels".to_owned(), json!(labelled)));
-    Ok(serialized_settings(Some(image.as_ref()), &config, body.host_config.as_ref())?.into_iter().chain(labelled).collect())
+impl ContainerSpec {
+    pub(super) fn fields(&self) -> Result<BTreeMap<String, Value>, DockerError> {
+        let body = self.request();
+        let shared = self.shared.iter().map(|network| network.name(&self.project.namespace)).collect::<BTreeSet<_>>();
+        let endpoints = self.networks().filter(|(network, _)| !shared.contains(*network));
+        let endpoints = endpoints.map(|(network, endpoint)| (network.clone(), EndpointSettings { network_id: None, ..endpoint.clone() })).collect::<HashMap<_, _>>();
+        let networking_config = (!endpoints.is_empty()).then_some(NetworkingConfig { endpoints_config: Some(endpoints) });
+        let config = ContainerCreateBody { image: None, labels: None, host_config: None, networking_config, ..body.clone() };
+        let labelled = body.labels.iter().flat_map(HashMap::keys).collect::<BTreeSet<_>>();
+        let labelled = (!labelled.is_empty()).then(|| ("Config.Labels".to_owned(), json!(labelled)));
+        Ok(serialized_settings(Some(self.image.digest.as_ref()), &config, body.host_config.as_ref())?.into_iter().chain(labelled).collect())
+    }
 }
 
 fn serialized_settings(image: Option<&str>, config: &impl Serialize, host: Option<&HostConfig>) -> Result<BTreeMap<String, Value>, DockerError> {
@@ -210,6 +219,8 @@ fn limits(host: &HostConfig) -> ContainerUpdateBody {
         blkio_weight_device: host.blkio_weight_device,
         cpu_period: host.cpu_period,
         cpu_quota: host.cpu_quota,
+        cpu_realtime_period: host.cpu_realtime_period,
+        cpu_realtime_runtime: host.cpu_realtime_runtime,
         cpu_shares: host.cpu_shares,
         cpuset_cpus: host.cpuset_cpus,
         cpuset_mems: host.cpuset_mems,

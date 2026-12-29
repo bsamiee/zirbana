@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
 use serde::Serialize;
+#[cfg(feature = "bindings")]
+use serde::{Deserialize, Deserializer};
 #[cfg(feature = "postgres")]
 use sqlx::error::DatabaseError;
 use tokio::task::JoinError;
@@ -8,7 +10,9 @@ use uuid::Uuid;
 #[cfg(feature = "postgres")]
 use zirbana_postgres::errors::Cause;
 
-use crate::{job::Lease, workflow::OperationKind};
+use crate::job::{CancellationReason, Lease};
+use crate::message::{MessageSchemaError, Mismatch};
+use crate::{schedule::Schedule, worker::workflow::Operation};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -27,20 +31,33 @@ pub enum ErrorCode {
 }
 
 #[cfg(feature = "postgres")]
+impl ErrorCode {
+    fn from_state(state: &str) -> Option<Self> {
+        match state {
+            "JB001" => Some(Self::LeaseExpired),
+            "JB002" => Some(Self::UnknownQueue),
+            "JB003" => Some(Self::InvalidArgument),
+            "JB004" => Some(Self::NonDeterministic),
+            "JB005" => Some(Self::WrongQueueKind),
+            "JB006" => Some(Self::QueueRetired),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "bindings")]
+    pub(crate) fn deserialize_state<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Self>, D::Error> {
+        Option::<String>::deserialize(deserializer).map(|state| state.as_deref().and_then(Self::from_state))
+    }
+}
+
+#[cfg(feature = "postgres")]
 impl From<&sqlx::Error> for ErrorCode {
     fn from(source: &sqlx::Error) -> Self {
-        match source.as_database_error().and_then(DatabaseError::code).as_deref() {
-            Some("JB001") => Self::LeaseExpired,
-            Some("JB002") => Self::UnknownQueue,
-            Some("JB003") => Self::InvalidArgument,
-            Some("JB004") => Self::NonDeterministic,
-            Some("JB005") => Self::WrongQueueKind,
-            Some("JB006") => Self::QueueRetired,
-            _ => match Cause::from(source) {
-                Cause::Unreachable | Cause::Busy => Self::Unavailable,
-                _ => Self::Refused,
-            },
-        }
+        let state = source.as_database_error().and_then(DatabaseError::code);
+        state.as_deref().and_then(Self::from_state).unwrap_or_else(|| match Cause::from(source) {
+            Cause::Unreachable | Cause::Busy => Self::Unavailable,
+            _ => Self::Refused,
+        })
     }
 }
 
@@ -61,14 +78,22 @@ pub enum JobsError {
     ExternalUnknown { key: Uuid, receipt: Option<String>, source: Option<Arc<Self>> },
     #[error("the supplier did not apply effect {key}")]
     ExternalAbsent { key: Uuid },
-    #[error("the effect of step `{step}` asks for a {kind}. Ask for it after the step")]
-    PauseInStep { step: String, kind: OperationKind },
+    #[error("effect {key} was not dispatched, as its attempt ends ({reason})")]
+    Undispatched { key: Uuid, reason: CancellationReason },
+    #[error("the effect of step `{step}` asks for a {operation}. Ask for it after the step")]
+    PauseInStep { step: String, operation: Operation },
     #[error("the worker task ended before answering")]
     WorkerStopped { source: Option<Arc<JoinError>> },
     #[error("the worker stopped with {} outstanding deliveries and {} unconfirmed delivery IDs", leases.len(), unconfirmed.len())]
     IncompleteShutdown { leases: Vec<Lease>, unconfirmed: Vec<Uuid> },
     #[error("this store cannot {operation}")]
     UnsupportedOperation { operation: &'static str },
+    #[error(transparent)]
+    Mismatch(#[from] Mismatch),
+    #[error(transparent)]
+    MessageSchema(#[from] Arc<MessageSchemaError>),
+    #[error("schedule `{}` sends its due time as text, which the schema of its queue refuses", schedule.cron)]
+    RefusedSchedule { schedule: Box<Schedule>, source: Mismatch },
     #[error("a payload is not the JSON it stands for")]
     Payload { source: Arc<serde_path_to_error::Error<serde_json::Error>> },
     #[cfg(feature = "postgres")]
@@ -78,11 +103,17 @@ pub enum JobsError {
     #[error("no login reaches {destination}, which receives {}", queues.join(", "))]
     UnknownDestination { destination: String, queues: Vec<String> },
     #[cfg(feature = "postgres")]
+    #[error("{destination} stores no queue or stream {} of the kind its sender declares", queues.join(", "))]
+    MissingQueues { destination: String, queues: Vec<String> },
+    #[cfg(feature = "postgres")]
     #[error("the store answered {code}: {cause}")]
     Store { code: ErrorCode, cause: Arc<sqlx::Error> },
     #[cfg(feature = "postgres")]
     #[error("could not reconcile job schema {schema}")]
     Schema { schema: String, source: Arc<zirbana_postgres::PostgresError> },
+    #[cfg(feature = "postgres")]
+    #[error("another session uses job schema {schema}")]
+    SchemaInUse { schema: String, source: Arc<zirbana_postgres::PostgresError> },
 }
 
 impl JobsError {
@@ -91,16 +122,27 @@ impl JobsError {
         match self {
             Self::UnreadSteps { .. } | Self::ChangedStep { .. } => Some(ErrorCode::NonDeterministic),
             Self::LeaseLost { .. } => Some(ErrorCode::LeaseExpired),
-            Self::InvalidStep { .. } | Self::UnfinishedStep { .. } | Self::PauseInStep { .. } | Self::UnsupportedOperation { .. } | Self::Payload { .. } => Some(ErrorCode::InvalidArgument),
+            Self::InvalidStep { .. }
+            | Self::UnfinishedStep { .. }
+            | Self::PauseInStep { .. }
+            | Self::UnsupportedOperation { .. }
+            | Self::Mismatch(_)
+            | Self::MessageSchema(_)
+            | Self::RefusedSchedule { .. }
+            | Self::Payload { .. } => Some(ErrorCode::InvalidArgument),
             #[cfg(feature = "postgres")]
             Self::UnknownDestination { .. } => Some(ErrorCode::Refused),
+            #[cfg(feature = "postgres")]
+            Self::MissingQueues { .. } => Some(ErrorCode::UnknownQueue),
             #[cfg(feature = "postgres")]
             Self::Store { code, .. } => Some(*code),
             #[cfg(feature = "postgres")]
             Self::Schema { source, .. } => Some(source.query().map_or(ErrorCode::Refused, ErrorCode::from)),
             #[cfg(feature = "postgres")]
+            Self::SchemaInUse { .. } => Some(ErrorCode::Unavailable),
+            #[cfg(feature = "postgres")]
             Self::CommitUnknown { .. } => None,
-            Self::WorkerStopped { .. } | Self::IncompleteShutdown { .. } | Self::ExternalUnknown { .. } | Self::ExternalAbsent { .. } => None,
+            Self::WorkerStopped { .. } | Self::IncompleteShutdown { .. } | Self::ExternalUnknown { .. } | Self::ExternalAbsent { .. } | Self::Undispatched { .. } => None,
         }
     }
 

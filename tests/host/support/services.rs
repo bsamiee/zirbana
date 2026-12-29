@@ -12,17 +12,19 @@ use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::{self, Document};
 use zirbana::reference::LOCAL;
+use zirbana_deployment::definition::Source;
+use zirbana_deployment::definition::target::Target;
+use zirbana_deployment::host::engine::Engine;
+use zirbana_deployment::host::ownership::checkout;
 use zirbana_deployment::host::paths::{EngineHome, Location};
-use zirbana_deployment::host::{Engine, Host, Run};
-use zirbana_deployment::ownership::checkout;
-use zirbana_deployment::plan::Target;
-use zirbana_deployment::record::Instance;
+use zirbana_deployment::host::{Host, Run};
+use zirbana_deployment::state::record::Instance;
 use zirbana_deployment::state::{ClaimStore, Snapshot};
-use zirbana_deployment::{DeploymentError, rollout};
+use zirbana_deployment::{DeploymentError, releases, releases::Applied};
 use zirbana_docker::{Docker, Project};
 use zirbana_placement::catalog::{Generated, instance};
-use zirbana_postgres::Endpoints;
 use zirbana_postgres::installation::{POOLER_PORT, PORT};
+use zirbana_postgres::{Connection, Hosting, Server};
 use zirbana_state::Files;
 
 use super::endpoint::local_docker;
@@ -48,7 +50,7 @@ impl LocalServices {
         let project = checkout(&backend, &root);
         own_project(&docker, &project.name)?;
         let engine = Engine::read(ENGINE.into())?;
-        let host = Host { root, secret_root: None, sql: None, home, path: std::env::var_os("PATH").unwrap_or_default(), engine, started: Timestamp::now() };
+        let host = Host { root, definition: Source::Project, secret_root: None, sql: None, home, path: std::env::var_os("PATH").unwrap_or_default(), engine, started: Timestamp::now() };
         Ok(Self { docker, backend, project, host, _folder: folder })
     }
 
@@ -59,11 +61,14 @@ impl LocalServices {
         json!({"schema": env!("CARGO_PKG_VERSION"), "backend": self.backend, "local": local, "apps": apps.collect::<Vec<_>>()})
     }
 
-    pub(crate) async fn apply_document(&self, document: &Value) -> Result<(), Box<dyn Error>> {
+    pub(crate) async fn applied(&self, document: &Value) -> Result<Applied, Box<dyn Error>> {
         let document = decoded(document)?;
         let host = Host { started: Timestamp::now(), ..self.host.clone() };
-        let applied = Box::pin(rollout::apply(&Run::new("apply", host.started).with_parallel(NonZero::new(2)), &document, (&Target::Local, &BTreeSet::new()), &host)).await?;
-        applied.outcome.failures.into_iter().next().map_or(Ok(()), |failure: DeploymentError| Err(failure.into()))
+        Ok(Box::pin(releases::apply(&Run::new("apply", host.started).with_parallel(NonZero::new(2)), &document, (&Target::Local, &BTreeSet::new()), &host)).await?)
+    }
+
+    pub(crate) async fn apply_document(&self, document: &Value) -> Result<(), Box<dyn Error>> {
+        self.applied(document).await?.outcome.failures.into_iter().next().map_or(Ok(()), |failure: DeploymentError| Err(failure.into()))
     }
 
     pub(crate) async fn stored(&self, category: ServiceKind) -> io::Result<Instance> {
@@ -101,8 +106,10 @@ pub(crate) fn credential<'record>(held: &'record Instance, share: &str, word: Ge
     held.share_secret(share, word).ok_or_else(|| io::Error::other(format!("no {word} recorded for {share}")))
 }
 
-pub(crate) fn endpoints(held: &Instance) -> io::Result<Endpoints<'_>> {
-    Ok(Endpoints { server: recorded_port(held, PORT)?, pooler: Some(recorded_port(held, POOLER_PORT)?), password: secret(held, Generated::Password)?, .. })
+pub(crate) fn postgres(held: &Instance) -> io::Result<Server<'_>> {
+    let administrator = Connection { port: recorded_port(held, PORT)?, password: secret(held, Generated::Password)?, .. };
+    let hosting = Hosting::SelfHosted { pooler: Some(recorded_port(held, POOLER_PORT)?), former_administrator: None, container: None };
+    Ok(Server { administrator, hosting, owner: "tests", concurrency: const { NonZero::new(4).unwrap() }, .. })
 }
 
 pub(crate) fn deployment_failure(outcome: Result<(), Box<dyn Error>>) -> Option<DeploymentError> { outcome.err()?.downcast::<DeploymentError>().ok().map(|failure| *failure) }

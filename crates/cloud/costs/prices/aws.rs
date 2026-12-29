@@ -1,24 +1,28 @@
+use core::future::ready;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use aws_types::SdkConfig;
+use async_trait::async_trait;
 use futures::TryStreamExt;
+use jiff::Timestamp;
 use rust_decimal::Decimal;
 use serde::Deserialize;
-use zirbana_accounts::{Provider, aws::products, http::gather};
+use zirbana_accounts::aws::{Account, products};
+use zirbana_accounts::{Provider, ProviderError};
 
-use super::{Listing, Price, Product};
+use super::{Measure, Price, PriceList, Product, Query};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-struct PriceListEntry {
-    product: ProductDescription,
+struct Entry {
+    product: Description,
     #[serde(default)]
     terms: Terms,
 }
 
 #[derive(Deserialize)]
-struct ProductDescription {
+struct Description {
     #[serde(default)]
     attributes: BTreeMap<String, String>,
 }
@@ -32,12 +36,12 @@ struct Terms {
 #[derive(Deserialize)]
 struct Term {
     #[serde(rename = "priceDimensions")]
-    dimensions: BTreeMap<String, PriceDimension>,
+    dimensions: BTreeMap<String, Dimension>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PriceDimension {
+struct Dimension {
     description: String,
     unit: String,
     begin_range: String,
@@ -47,17 +51,26 @@ struct PriceDimension {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub async fn on_demand<'scope>(config: &'scope SdkConfig, service_code: &'scope str, terms: impl IntoIterator<Item = (&'scope str, &'scope str)>) -> Listing {
-    let (products, failure) = gather(products::<PriceListEntry>(config, service_code, terms).map_ok(product)).await;
-    Listing { products: products.into_iter().filter(|product| product.attributes.get("marketoption").is_none_or(|market| market == "OnDemand")).collect(), failure }
+#[async_trait]
+impl PriceList for Account {
+    async fn products(&self, query: Query<'_>, _: Timestamp) -> Result<Arc<[Product]>, ProviderError> {
+        let read = async || {
+            let terms = query.terms.iter().copied().chain(query.region.map(|region| ("regionCode", region)));
+            let entries = products::<Entry>(self.config(), query.service, terms).map_ok(product);
+            let on_demand = entries.try_filter(|product| ready(product.attribute("marketoption").is_none_or(|market| market == "OnDemand")));
+            on_demand.try_collect::<Vec<_>>().await.map(Arc::from)
+        };
+        self.cache.get(&format!("{query:?}"), read).await
+    }
 }
 
-fn product(PriceListEntry { product: ProductDescription { attributes }, terms }: PriceListEntry) -> Product {
+fn product(Entry { product: Description { attributes }, terms }: Entry) -> Product {
     let dimensions = terms.on_demand.into_values().flat_map(|term| term.dimensions);
-    let rates = dimensions.flat_map(|(code, PriceDimension { description, unit, begin_range, end_range, price_per_unit })| {
+    let rates = dimensions.flat_map(|(code, Dimension { description, unit, begin_range, end_range, price_per_unit })| {
         let product = format!("{description} ({code})");
         let limits = if (&*begin_range, &*end_range) == ("0", "Inf") { String::new() } else { format!(" from {begin_range} to {end_range}") };
-        price_per_unit.into_iter().map(move |(currency, amount)| Price::from_rate(Provider::Aws, product.clone(), (amount, currency), &unit, &limits))
+        price_per_unit.into_iter().map(move |(currency, amount)| Price::from_rate(Provider::Aws, Measure::Gibibyte, product.clone(), (amount, currency), &unit, &limits))
     });
-    Product { attributes, rates: rates.collect() }
+    let regions = attributes.get("regionCode").map(|region| [region.clone()].into());
+    Product { attributes, regions, rates: rates.collect() }
 }

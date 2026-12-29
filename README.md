@@ -1,6 +1,6 @@
 # [ZIRBANA]
 
-Zirbana (زیربنا, infrastructure) runs a backend from one TypeScript or Python definition. Apps name the services they need. Each environment chooses where to run them. `zirbana up` starts the apps and services in Docker on your computer. `zirbana apply production` deploys them to your Linux machines.
+Zirbana (زیربنا, infrastructure) runs a backend from one definition in TypeScript, Python, C# or Rust. Apps name the services they need. Each environment chooses where to run them. `zirbana up` starts the apps and services in Docker on your computer. `zirbana apply production` deploys them to your Linux machines.
 
 - Each app runs with its real services on a laptop, without a Zirbana account
 - Node, Python, .NET and Rust apps read their connections through generated typed code
@@ -22,14 +22,22 @@ gh run download "$run" --repo bsamiee/zirbana --name "install-$version" --dir "$
 export ZIRBANA_ENGINE_ASSETS="$bundle/engines"
 ```
 
-For `backend.py`, [install the Python wheel](sdks/python/zirbana/README.md) from `wheels/engine-<platform>/`. It includes the command. For `backend.ts`, use Node 26 or later and the standalone evaluator from the bundle.
+Put the command on your path. For a Python definition, install the [wheel](sdks/python/zirbana/README.md) from `wheels/engine-<platform>/` instead, which includes it.
 
 ```sh
-platform=$(node -p 'process.platform + "-" + process.arch')
+platform=$(uname -sm | sed 's/Linux /linux-/; s/Darwin /darwin-/; s/x86_64/x64/; s/aarch64/arm64/')
 install -m 755 "$bundle/engines/zirbana-$platform" "$bundle/zirbana"
 export PATH="$bundle:$PATH"
-export ZIRBANA_EVALUATOR="$bundle/typescript/dist/evaluation.js"
 ```
+
+Definitions run with the tools of their language, which the command starts.
+
+| [INDEX] | [DEFINITION] | [NEEDS]                     | [FROM_THE_BUNDLE]                                                  |
+| :-----: | :----------- | :-------------------------- | :----------------------------------------------------------------- |
+|  [01]   | `backend.ts` | Node 26 or later            | `export ZIRBANA_EVALUATOR="$bundle/typescript/dist/evaluation.js"` |
+|  [02]   | `backend.py` | Python 3.15 or later        | Wheel named above                                                  |
+|  [03]   | `backend.cs` | .NET SDK 10 or later        | `export RestoreAdditionalProjectSources="$bundle/nuget"`           |
+|  [04]   | `backend.rs` | [rustup](https://rustup.rs) | `export ZIRBANA_DEFINITION_CRATE="$bundle/rust"`                   |
 
 Apps that import an SDK need its packages in the [build context](docs/design/builds.md#01-sources). Use the bundle's [npm tarballs](sdks/typescript/zirbana/README.md), [Python wheels](sdks/python/zirbana/README.md) or [NuGet packages](sdks/dotnet/Zirbana.Engine/README.md). Include the Linux packages for your deployment machines.
 
@@ -42,7 +50,7 @@ zirbana init --port 8080 --host 203.0.113.7 --domain shop.example.com
 zirbana up
 ```
 
-[`init`](docs/design/development.md#031-initialization) writes `backend.py` when all selected apps use Python and `backend.ts` otherwise. Set `--language python` or `--language typescript` to match your installation. To select a particular app, pass its folder or manifest path to `--app`. Run project commands in the definition's folder or a child folder. The engine can [install Docker](docs/design/development.md#06-docker).
+[`init`](docs/design/development.md#031-initialization) writes `backend.py`, `backend.cs` or `backend.rs` when all selected apps are in that language, and `backend.ts` otherwise. Set `--language` to match your installation. To select a particular app, pass its folder or manifest path to `--app`. Run project commands in the definition's folder or a child folder. The engine can [install Docker](docs/design/development.md#06-docker).
 
 To deploy, stop `up` with Ctrl+C. Point the DNS name at the machine and open port 80 for HTTP. The generated machine is named `server` and defaults to the SSH login `root`. Supply its private key and review the plan before applying.
 
@@ -82,7 +90,8 @@ Files in `api/sql` state the tables the database should have, and the engine bri
 
 ```ts
 import postgres from 'postgres';
-import { getDb, queries } from './zirbana/resources.ts';
+import { queries } from './zirbana/queries.ts';
+import { getDb } from './zirbana/resources.ts';
 
 await using sql = postgres(getDb().poolUrl);
 const entries = await queries.db.search(sql, 'guestbook');
@@ -105,16 +114,17 @@ cd examples/guestbook
 zirbana up
 ```
 
-When `zirbana up` prints `app:api/process:web ready at 127.0.0.1:8080`, add an entry from a second terminal and search for it.
+`zirbana up` prints the URL of the app in this checkout, as in `app:api/process:web ready at http://web.api.guestbook-1ea034288973.localhost:21877`. Use yours to add an entry from a second terminal and search for it.
 
 ```sh
-curl --data-binary 'Hello from the guestbook' http://127.0.0.1:8080/
-curl 'http://127.0.0.1:8080/?q=guestbook'
+url=http://web.api.guestbook-1ea034288973.localhost:21877
+curl --data-binary 'Hello from the guestbook' "$url"
+curl "$url/?q=guestbook"
 ```
 
 Press Ctrl+C to stop. After the last [session](docs/design/development.md#02-what_stays) ends, Zirbana removes temporary containers and keeps the database for the next run.
 
-`zirbana up` also writes `api/zirbana/resources.ts`, the file `server.ts` imports. After a change to a table or a query, write it again and check the types without starting the app. Run these commands in the same shell, in `examples/guestbook`.
+`zirbana up` also writes `api/zirbana/resources.ts` and `api/zirbana/queries.ts`, the files `server.ts` imports. After a change to a table or a query, write it again and check the types without starting the app. Run these commands in the same shell, in `examples/guestbook`.
 
 ```sh
 pnpm --dir api install --frozen-lockfile --ignore-workspace
@@ -178,16 +188,19 @@ zirbana backup restore production main-app-api-db --database api_db --archive '<
 
 Rust applications can use each library as a Git dependency. In the package guides, replace `<revision>` with the commit of your installation bundle. Get it with `gh run view "$run" --repo bsamiee/zirbana --json headSha --jq .headSha`. Use nightly Rust.
 
-| [INDEX] | [PATH]                                                  | [HOLDS]                                      |
-| :-----: | :------------------------------------------------------ | :------------------------------------------- |
-|  [01]   | [`examples/guestbook/`](examples/guestbook)             | Example of this page                         |
-|  [02]   | [`sdks/typescript/`](sdks/typescript/zirbana/README.md) | TypeScript definitions, jobs and tests       |
-|  [03]   | [`sdks/python/`](sdks/python/zirbana/README.md)         | Python definitions, jobs and tests           |
-|  [04]   | [`sdks/dotnet/`](sdks/dotnet/Zirbana.Engine/README.md)  | .NET connections, jobs and tests             |
-|  [05]   | [`cli/`](cli/README.md)                                 | `zirbana` command                            |
-|  [06]   | [`crates/`](crates)                                     | Engine and its libraries                     |
-|  [07]   | [`docs/BRIEF.md`](docs/BRIEF.md)                        | Purpose, companies and scope                 |
-|  [08]   | [`docs/SHAPE.md`](docs/SHAPE.md)                        | Definitions, app access and tests            |
-|  [09]   | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)          | Path from definition to effect, and packages |
-|  [10]   | [`docs/design/`](docs/design)                           | Behavior of each subject                     |
-|  [11]   | [`docs/ROADMAP.md`](docs/ROADMAP.md)                    | Unfinished work                              |
+| [INDEX] | [PATH]                                                                        | [HOLDS]                                      |
+| :-----: | :---------------------------------------------------------------------------- | :------------------------------------------- |
+|  [01]   | [`examples/guestbook/`](examples/guestbook)                                   | Example of this page                         |
+|  [02]   | [`sdks/typescript/`](sdks/typescript/zirbana/README.md)                       | TypeScript definitions, jobs and tests       |
+|  [03]   | [`sdks/python/`](sdks/python/zirbana/README.md)                               | Python definitions, jobs and tests           |
+|  [04]   | [`sdks/dotnet/Zirbana.Definition/`](sdks/dotnet/Zirbana.Definition/README.md) | C# definitions                               |
+|  [05]   | [`sdks/dotnet/Zirbana/`](sdks/dotnet/Zirbana/README.md)                       | Connections and sent jobs of .NET apps       |
+|  [06]   | [`sdks/dotnet/Zirbana.Engine/`](sdks/dotnet/Zirbana.Engine/README.md)         | .NET workers, operations and tests           |
+|  [07]   | [`cli/`](cli/README.md)                                                       | `zirbana` command                            |
+|  [08]   | [`crates/definition/declarations/`](crates/definition/declarations/README.md) | Rust definitions                             |
+|  [09]   | [`crates/`](crates)                                                           | Engine and its libraries                     |
+|  [10]   | [`docs/BRIEF.md`](docs/BRIEF.md)                                              | Purpose, companies and scope                 |
+|  [11]   | [`docs/SHAPE.md`](docs/SHAPE.md)                                              | Definitions, app access and tests            |
+|  [12]   | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)                                | Path from definition to effect, and packages |
+|  [13]   | [`docs/design/`](docs/design)                                                 | Behavior of each subject                     |
+|  [14]   | [`docs/ROADMAP.md`](docs/ROADMAP.md)                                          | Unfinished work                              |

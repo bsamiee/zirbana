@@ -1,4 +1,4 @@
-use core::{fmt, num::NonZero};
+use core::fmt;
 use std::collections::BTreeSet;
 use std::error::Report;
 use std::path::Path;
@@ -7,14 +7,22 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shlex::Quoter;
-use zirbana::diagnostics::SourcePosition;
+use zirbana::diagnostics::Diagnostic;
 use zirbana::names::Name;
+use zirbana_backup::RepositoryError;
+use zirbana_provisioning::errors::{ChangeError, Fault};
+use zirbana_state::StateFailure;
 use zirbana_terminal::capture::{Capture, Contents};
 
-use super::{Answers, Progress, Reply, Request, SuggestedCall};
+use super::backups::BackupList;
+use super::releases::{self, Destroy};
+use super::state::{Inspect, Repair, Revisions};
+use super::{Answers, Reply, Request, SuggestedCall};
+use crate::definition::EvaluationError;
 use crate::host::{Host, Run};
-use crate::retirement::Selection;
-use crate::runs::RunHandle;
+use crate::releases::rollback::RestoreError;
+use crate::releases::runs::RunHandle;
+use crate::retirement::{RemovalError, Selection};
 use crate::{Cancel, DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -38,7 +46,7 @@ pub struct Failure<T, C = SuggestedCall> {
     pub partial: Option<T>,
     pub cancelled: bool,
     #[serde(default)]
-    pub diagnostics: Vec<Diagnostic>,
+    pub diagnostics: Vec<Diagnostic<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display, derive_more::From)]
@@ -96,35 +104,55 @@ impl fmt::Display for SuggestedRemoval {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Position {
-    pub file: String,
-    pub line: NonZero<u32>,
-}
-
-impl From<&SourcePosition> for Position {
-    fn from(position: &SourcePosition) -> Self { Self { file: position.0.display().to_string(), line: position.1 } }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Diagnostic {
-    pub message: String,
-    pub position: Option<Position>,
-    pub related: Vec<Position>,
-}
-
-impl From<&zirbana::diagnostics::Diagnostic> for Diagnostic {
-    fn from(diagnostic: &zirbana::diagnostics::Diagnostic) -> Self {
-        Self { message: diagnostic.refusal.to_string(), position: diagnostic.position.as_ref().map(Position::from), related: diagnostic.related.iter().map(Position::from).collect() }
-    }
-}
-
 impl<T, C> Failure<T, C> {
     #[must_use]
     pub const fn diagnostic(class: FailureClass, message: String) -> Self { Self { message, class, next: None, run: None, partial: None, cancelled: false, diagnostics: Vec::new() } }
 
     #[must_use]
     pub fn map_next<D>(self, map: impl FnOnce(C) -> D) -> Failure<T, D> { Failure { next: self.next.map(map), ..self } }
+}
+
+impl DeploymentError {
+    #[must_use]
+    pub fn diagnostics(&self) -> Vec<Diagnostic<String>> {
+        self.leaves(None)
+            .flat_map(|(_, leaf)| match leaf {
+                Self::Definition(EvaluationError::Failed { stderr, .. }) if !stderr.is_empty() => vec![Diagnostic { message: stderr.trim_end().to_owned(), position: None, related: Vec::new() }],
+                Self::Definition(EvaluationError::Malformed { source, position }) => vec![Diagnostic { message: source.to_string(), position: position.clone(), related: Vec::new() }],
+                Self::Definition(EvaluationError::Refused(refusals)) => refusals.iter().map(|refusal| Diagnostic { message: refusal.message.to_string(), ..refusal.clone() }).collect(),
+                Self::PartialPlan(plan) => plan.failures().flat_map(Self::diagnostics).collect(),
+                Self::RunFailed { failure, .. } => failure.diagnostics.clone(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    #[must_use]
+    pub fn advice(&self) -> Option<SuggestedCall> { self.advice_within(None) }
+
+    fn advice_within(&self, outer: Option<&Name>) -> Option<SuggestedCall> {
+        let named = |text: &str| text.parse::<Name>().ok();
+        self.leaves(outer).find_map(|(target, leaf)| {
+            let advised = |advice: fn(Name) -> SuggestedCall| target.cloned().map(advice);
+            match leaf {
+                Self::RunFailed { failure, .. } => failure.next.clone(),
+                Self::PartialPlan(plan) if plan.inventory().is_some() => plan.failures().find_map(|failure| failure.advice_within(Some(&plan.environment))),
+                Self::Store(StateFailure::Held { environment, .. }) => named(environment).map(Inspect::suggest),
+                Self::Store(StateFailure::Changed { environment, .. }) => named(environment).map(releases::Plan::suggest),
+                Self::Stale { environment, .. } => Some(releases::Plan::suggest(environment.clone())),
+                Self::Foreign(foreign) if let Some(RestoreError::Changed(environment)) = foreign.downcast_ref() => Some(Revisions::suggest(environment.clone())),
+                Self::Change(ChangeError { fault: Fault::Stale, .. }) => advised(releases::Plan::suggest),
+                Self::Change(ChangeError { fault: Fault::Open, .. }) => advised(Repair::suggest),
+                Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) | Self::Retirement(RemovalError::Deploying(_)) => advised(Inspect::suggest),
+                Self::Retirement(RemovalError::Stale { selection, .. }) => target.cloned().map(|environment| Destroy::suggest(SuggestedRemoval::new(environment, selection))),
+                Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Damaged { .. } | RepositoryError::Description { .. })
+                | Self::Unread(_)
+                | Self::NoArchive(_)
+                | Self::IncompleteBackup => advised(BackupList::suggest),
+                _ => None,
+            }
+        })
+    }
 }
 
 impl<T> Failure<T> {
@@ -199,20 +227,17 @@ impl From<Cancel> for Interruption {
     }
 }
 
-enum Replies<'run> {
+enum Replies {
     Each(Vec<Value>),
-    Latest { value: Option<Value>, session: Option<&'run Run> },
+    Latest(Option<Value>),
 }
 
-impl<R: Request> Reply<R> for Replies<'_> {
+impl<R: Request> Reply<R> for Replies {
     fn send(&mut self, value: &R::Item<'_>) -> Result<(), DeploymentError> {
         let value = serde_json::to_value(value)?;
         match self {
             Self::Each(values) => values.push(value),
-            Self::Latest { value: latest, session } => {
-                session.iter().for_each(|run| run.progressed(Progress::Session { value: value.clone() }));
-                *latest = Some(value);
-            }
+            Self::Latest(latest) => *latest = Some(value),
         }
         Ok(())
     }
@@ -223,13 +248,12 @@ impl<R: Request> Reply<R> for Replies<'_> {
 pub async fn invoke<R: Request>(request: R, run: &Run, host: &Host) -> Result<Value, (Box<DeploymentError>, Option<Value>)> {
     let mut replies = match R::ANSWERS {
         Answers::Each => Replies::Each(Vec::new()),
-        Answers::Once => Replies::Latest { value: None, session: None },
-        Answers::Held => Replies::Latest { value: None, session: Some(run) },
+        Answers::Once | Answers::Held => Replies::Latest(None),
     };
     let outcome = request.answer(run, host, &mut replies).await;
     let value = match replies {
         Replies::Each(values) => (outcome.is_ok() || !values.is_empty()).then_some(Value::Array(values)),
-        Replies::Latest { value, .. } => value,
+        Replies::Latest(value) => value,
     };
     match outcome {
         Ok(()) => value.ok_or_else(|| (Box::new(DeploymentError::Reported(format!("{} ended before reporting its result", R::NAME))), None)),

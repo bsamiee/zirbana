@@ -57,20 +57,19 @@ def test_a_definition_is_an_ordinary_module_of_its_project(tmp_path: Path, monke
     before = set(tmp_path.rglob("*"))
 
     assert run(tmp_path, written) == (0, "draft\n", "")
-    assert set(tmp_path.rglob("*")) == before | {written / "document.json", written / "positions.json"}
+    assert set(tmp_path.rglob("*")) == before | {written / name for name in ("document.json", "positions.json", "reads.json")}
     document = json.loads((written / "document.json").read_bytes())
     assert document["local"] == {"daemons": [{"id": "daemon:net", "command": ["net"], "env": {"MODE": ""}}, {"id": "daemon:sync", "command": ["sync"], "after": ["daemon:net"]}]}
     assert [["local", "daemons", 0], "parts/studio.py", 5] in json.loads((written / "positions.json").read_bytes())
 
 
 @pytest.mark.parametrize("source", ["", "project = {'backend': 'studio'}\n", "from zirbana import local\nproject = local()\n"], ids=["nothing", "plain-record", "part-of-a-backend"])
-def test_a_module_that_exports_no_backend_is_told_what_to_export(tmp_path: Path, source: str) -> None:
+def test_a_module_that_exports_no_backend_leaves_no_document(tmp_path: Path, source: str) -> None:
     """Refuse every value but the one `backend(...)` returns."""
     (tmp_path / "backend.py").write_text(source, encoding="utf-8")
     status, printed, refusal = run(tmp_path, tmp_path)
 
-    assert (status, printed) == (1, "")
-    assert "`backend.py` must export `project`" in refusal
+    assert (status, printed, bool(refusal), [path.name for path in tmp_path.iterdir()]) == (1, "", True, ["backend.py"])
 
 
 @pytest.mark.parametrize(

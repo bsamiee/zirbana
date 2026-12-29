@@ -10,12 +10,12 @@ use sysexits::ExitCode;
 use tokio::process::Command;
 use uuid::Uuid;
 use zirbana::reference::{Address, Segment};
-use zirbana_accounts::{Identity, Recorded};
+use zirbana_accounts::{Identity, ObjectReference};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, connected, reply};
 use zirbana_deployment::FailureClass;
 use zirbana_deployment::requests::backups::BackupRestore;
 use zirbana_deployment::requests::{Failure, Operation, OperationResult};
-use zirbana_provisioning::{execution::Outputs, graph::Action, record::Record};
+use zirbana_provisioning::{graph::Action, outputs::Outputs, record::Record};
 
 use super::{CommandOutput, Project};
 
@@ -81,24 +81,36 @@ fn an_invalid_restore_is_refused_before_evaluating_the_project(#[case] field: &s
 }
 
 #[test]
+fn a_limit_on_a_saved_removal_is_refused_before_its_run_is_recorded() -> io::Result<()> {
+    let project = Project::declaring(&json!({ "environments": [{ "id": "environment:production" }] }))?;
+    let saved = CommandOutput::capture(&mut project.engine(&["destroy", "production", "--out", "removal.json"]))?;
+    assert_eq!(saved.status, Ok(ExitCode::Ok), "{saved:?}");
+    let limited = project.invoke::<Value>("apply", json!({ "plan": "removal.json", "parallel": 2 }))?;
+    assert_matches!(limited, OperationResult::Failed { failure: deref!(Failure { class: FailureClass::Refused, run: None, .. }) });
+    Ok(())
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS trusts the authorities of its keychain alone")]
 fn a_hosted_restore_reuses_its_order_and_keeps_the_original_until_administrator_access() -> Outcome {
     let provider = json!({ "digitalocean.postgres": { "region": "nyc3", "size": "db-s-2vcpu-4gb" } });
-    let project = Project::declaring(&format!("...{}", declared(&provider)))?;
+    let project = Project::declaring(&declared(&provider))?;
     let instance = "instance:rows".parse::<Address>()?;
     let [runtime, order] = [Segment::Runtime, Segment::Backup].map(|part| instance.child(part));
-    let source = Recorded { identity: Identity { id: SERVER.to_string(), immutable: SERVER.to_string() }, owner: Some(OWNER), account: None, scope: None };
-    project.update_state("production", |state| {
+    let source = ObjectReference { identity: Identity { id: SERVER.to_string(), immutable: SERVER.to_string() }, owner: Some(OWNER), account: None, scope: None };
+    let recording = project.update_state("production", |state| {
         let held = state.records.entry(runtime.clone()).or_default();
         held.intend(&runtime, Action::Create, json!({ "instance": "rows", "resource": "db-rows", "provider": provider, "major": 18, "machines": [], "origin": {} }), Value::Null, None)?;
         held.complete(Outputs::default().with("object", &source)?);
         Ok(())
-    })?;
+    });
     let servers = Shelf::digitalocean(|objects| {
         objects.publish("databases", &json!({ "region": "nyc3", "status": "online", "version": "18", "rules": [] }));
         objects.stock("databases", &format!("databases/{SERVER}"), &json!({ "id": SERVER, "tags": [format!("owning-request:{OWNER}")] }));
         objects.stock("backups", &format!("databases/{SERVER}/backups/1"), &json!({ "created_at": "2026-12-24T03:00:00Z", "size_gigabytes": 1.5 }));
     });
     connected(RestrictedCluster(servers), |internet, serving| {
+        serving.block_on(recording)?;
         let trusted = env::var_os("SSL_CERT_FILE").ok_or("the internet states its authority")?;
         let run = |operation: &[&str], arguments: &[&str]| -> Outcome<_> {
             let mut command = Command::from(project.engine(operation));
@@ -125,9 +137,9 @@ fn a_hosted_restore_reuses_its_order_and_keeps_the_original_until_administrator_
         let (again, repeated) = run(&["apply"], &["--plan", "restore.json"])?;
         let retried = state()?;
         let former = retried.record(&order).and_then(|record| record.outputs()?.values.get("former")).ok_or("missing former server")?;
-        let former: Recorded = serde_path_to_error::deserialize(former)?;
+        let former: ObjectReference = serde_path_to_error::deserialize(former)?;
         let refused = Ok(ExitCode::NoPerm);
-        assert_eq!((&first.status, ordered, &again.status, repeated), (&refused, 2, &refused, 0), "{first:?}, then {again:?}");
+        assert_eq!((&first.status, ordered, &again.status, repeated), (&refused, 1, &refused, 0), "{first:?}, then {again:?}");
         assert_eq!((retried.held(&runtime)?.as_ref(), retried.held(&order)?, &former), (Some(&source), Some(replacement), &source));
         Ok(())
     })
