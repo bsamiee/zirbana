@@ -55,9 +55,11 @@ Hints confine nobody:
 
 ## [02]-[RUNNING_WORK]
 
-Pass a progress token to receive changes under `_meta["zirbana/progress"]`. A `run` event names the environment and run ID. Each `runEvent` includes a persistent `sequence`. If notifications fall behind or delivery fails, the tool result sets `_meta["zirbana/progressIncomplete"]` to `true`. Call `run-follow` with `after` set to your last sequence to replay missed events.
+Pass a progress token to receive changes under `_meta["zirbana/progress"]`. A `run` event names the environment and run ID. Each `runEvent` includes a persistent `sequence`. If notifications fall behind or delivery fails, the tool result sets `_meta["zirbana/progressIncomplete"]` to `true`. To replay missed events, call `run-follow` with `after` set to the last sequence before the gap, or zero if you received none.
 
-Closing the connection requests cancellation of an attached `apply`. Use `detach: true` to get the run identity immediately or `handoff: true` to leave the run for the controller. Use that identity with `run-follow`, `run-resume` or [`run-cancel`](../../../docs/design/releases.md#03-interruption). A run can continue after its follower disconnects.
+Closing the connection requests cancellation of an attached `apply`. Use `detach: true` to start a worker on the submitting machine or `handoff: true` to leave the run for the controller. Both return a receipt. Save `result.value.environment` and `result.value.id` before closing the connection.
+
+On another connection, call `run-follow` with the receipt's `environment` and `id` and the project's `directory`. Closing this connection ends only the watch. Read `result.status.state` for the outcome of the run. The watch can complete even when the run fails. In that case `result.status.failure` holds the cause and any partial result. Use `run-resume` or [`run-cancel`](../../../docs/design/releases.md#03-interruption) with the same identity to continue interrupted work or ask the worker to stop.
 
 `up` answers once an app serves. Inspect `failures` for any apps that failed to start. The server owns the [session](../../../docs/design/development.md#01-sessions) until `down`, a successful replacement `up` or server shutdown. Call `down` before a local `apply`. It stops running and starting sessions for that project and waits for release. [Container cleanup](../../../docs/design/development.md#02-what_stays) can finish later.
 
@@ -71,6 +73,6 @@ Clients that support tasks can poll `tasks/get` and request cancellation with `t
 
 Each tool publishes its output schema. Read `structuredContent.status` to select `result` for a completed operation or `failure` for a failed one. A command that exits unsuccessfully also sets `isError` and carries its exit code or interruption in `result`. In a failure, `class` says what a repetition would do, `diagnostics` gives each message with its optional primary position and related positions, `partial` holds what was done and `run` identifies an accepted run.
 
-`next` is a call that can help, with its arguments, and agents tend to follow it. For an address that another run holds it is `state-inspect`, which ends nothing. Before `state-unlock`, [look at that run](../../../cli/README.md#042-another_run_holds_an_address).
+When a failure includes `next`, pass it as the parameters of `tools/call`. Its `name` identifies the tool. If you passed `directory` to the current call, `next.arguments.directory` repeats that path. This also applies to failures in a run report, replayed events and live progress. For an address that another run holds, `state-inspect` names the holder and leaves the claim in place. Before `state-unlock`, [look at that run](../../../cli/README.md#042-another_run_holds_an_address).
 
 `exec`, `connect` and `logs` keep the first and last 256 KiB of a longer stream, and `omittedBytes` counts the rest.

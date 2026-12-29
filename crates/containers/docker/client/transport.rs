@@ -12,6 +12,7 @@ use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
+use tokio::sync::Notify;
 #[cfg(feature = "ssh")]
 use tokio_util::either::Either;
 use tower::service_fn;
@@ -44,9 +45,10 @@ where Self: AsyncRead + AsyncWrite + Send + Unpin
     }
 }
 
-#[derive(Default, derive_more::Debug)]
+#[derive(Clone, Default, derive_more::Debug)]
 pub(super) struct RequestPolicy {
     pub(super) timeout: Option<Duration>,
+    pub(super) accepted: Option<Arc<Notify>>,
     #[debug(skip)]
     pub(super) fence: Option<Arc<dyn Fn() -> BoxFuture<'static, Result<(), Box<dyn core::error::Error + Send + Sync>>> + Send + Sync>>,
 }
@@ -117,17 +119,22 @@ pub(super) fn connect(connector: Connector) -> Result<bollard::Docker, Error> {
         let connector = connector.clone();
         Box::pin(async move { connector.open().await.map(TokioIo::new) })
     }));
-    let send = move |request: BollardRequest| {
-        let (limit, fence) = request.extensions().get::<Arc<RequestPolicy>>().map_or_default(|policy| (policy.timeout, policy.fence.clone()));
-        let (writes, path) = (!matches!(*request.method(), Method::GET | Method::HEAD), request.uri().path().to_owned());
+    let send = move |mut request: BollardRequest| {
+        let policy = request.extensions_mut().remove::<Arc<RequestPolicy>>();
+        let writes = !matches!(*request.method(), Method::GET | Method::HEAD);
+        let timeout = policy.as_ref().and_then(|policy| policy.timeout).map(|limit| (limit, request.uri().clone()));
         let sent = client.request(request).map_err(|error| Error::from(io::Error::other(error)));
         async move {
-            let passing = fence.filter(|_| writes).map(|fence| fence());
+            let passing = policy.as_ref().and_then(|policy| policy.fence.as_ref()).filter(|_| writes).map(|fence| fence());
             OptionFuture::from(passing).await.transpose().map_err(|refused| io::Error::other(DockerError::Fenced(refused)))?;
-            match limit {
-                Some(limit) => within(limit, &path, sent).await.map_err(|failure| io::Error::other(failure).into()),
-                None => sent.await,
+            let response = match timeout {
+                Some((limit, uri)) => within(limit, uri.path(), sent).await.map_err(io::Error::other)?,
+                None => sent.await?,
+            };
+            if let Some(accepted) = policy.as_ref().and_then(|policy| policy.accepted.as_ref()).filter(|_| response.status().is_success()) {
+                accepted.notify_one();
             }
+            Ok::<_, Error>(response)
         }
     };
     bollard::Docker::connect_with_custom_transport(send, Some("http://api.moby.localhost"), u64::MAX, API_DEFAULT_VERSION)

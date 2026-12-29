@@ -396,6 +396,11 @@ export interface Attachment {
     readonly "machine": string;
 }
 
+export interface Attempt {
+    readonly "host": string;
+    readonly "id": string;
+}
+
 export type Attempts = "unlimited" | number;
 
 export type Availability = "offered" | "unknown" | "unavailable";
@@ -530,8 +535,10 @@ export interface Backends {
 }
 
 export interface Backing {
+    readonly "archive": string | null;
     readonly "directory": string;
     readonly "disk": string;
+    readonly "owner": string;
 }
 
 export interface Backup {
@@ -783,6 +790,7 @@ export interface BucketEvidence {
 export interface BucketRestore {
     readonly "archive": ReadonlyArray<number>;
     readonly "bucket": string;
+    readonly "conditions": RestoreConditions;
     readonly "operations": Readonly<Record<string, BucketRestoreOperationsOperation>>;
 }
 
@@ -815,6 +823,8 @@ export interface BucketRestoreOperationsOperationReplaceReplaceCurrentRevision {
     readonly "properties": ReadonlyArray<number>;
     readonly "version": string | null;
 }
+
+export type BucketStore = "aws" | "backblaze" | "cloudflare" | "digitalocean" | "rustfs" | "seaweedfs" | "s3Compatible";
 
 export interface BuildImages {
     readonly "builder": string;
@@ -1249,39 +1259,33 @@ export interface DataBucketBucket {
 export type DataEffect = "none" | "retained" | "copied" | "rewritten" | "deleted" | "unknown";
 
 export interface DataRestoration {
-    readonly "archive": string;
+    readonly "archive": Archive;
     readonly "backend": string;
     readonly "bucket": BucketRestore | null;
-    readonly "captured": string;
-    readonly "digest": string;
     readonly "environment": string;
     readonly "id": string;
-    readonly "interveningArchives"?: ReadonlyArray<string>;
+    readonly "interveningArchives"?: ReadonlyArray<Preservation>;
     readonly "keepUntil": string;
     readonly "machine": string;
+    readonly "recovery"?: string | null;
     readonly "store": Store;
-    readonly "subject": Subject;
     readonly "target": Data;
-    readonly "version": string | null;
     readonly "volume": Retained | null;
 }
 
 export interface DataRestored {
-    readonly "archive": string;
+    readonly "archive": Archive;
     readonly "backend": string;
     readonly "bucket": BucketRestore | null;
-    readonly "captured": string;
-    readonly "digest": string;
     readonly "environment": string;
     readonly "formerArchive": string;
     readonly "id": string;
-    readonly "interveningArchives"?: ReadonlyArray<string>;
+    readonly "interveningArchives"?: ReadonlyArray<Preservation>;
     readonly "keepUntil": string;
     readonly "machine": string;
+    readonly "recovery"?: string | null;
     readonly "store": Store;
-    readonly "subject": Subject;
     readonly "target": Data;
-    readonly "version": string | null;
     readonly "volume": Retained | null;
 }
 
@@ -1307,39 +1311,9 @@ export interface DatabaseActivity {
     readonly "transaction_age": number | bigint;
 }
 
-export interface DatabaseReportOfArrayOfConflictingMessage {
+export interface DatabaseReport<T> {
     readonly "database": Database;
-    readonly "result": ReadonlyArray<ConflictingMessage>;
-}
-
-export interface DatabaseReportOfArrayOfDeadLetter {
-    readonly "database": Database;
-    readonly "result": ReadonlyArray<DeadLetter>;
-}
-
-export interface DatabaseReportOfBoolean {
-    readonly "database": Database;
-    readonly "result": boolean;
-}
-
-export interface DatabaseReportOfGroupChange {
-    readonly "database": Database;
-    readonly "result": GroupChange;
-}
-
-export interface DatabaseReportOfInt64 {
-    readonly "database": Database;
-    readonly "result": number | bigint;
-}
-
-export interface DatabaseReportOfQueueState {
-    readonly "database": Database;
-    readonly "result": QueueState;
-}
-
-export interface DatabaseReportOfReplay {
-    readonly "database": Database;
-    readonly "result": Replay;
+    readonly "result": T;
 }
 
 export interface DatabaseSizes {
@@ -1448,6 +1422,7 @@ export interface DeliveryReportWorkflow {
 export interface DeliveryStatus {
     readonly "accepted": string | null;
     readonly "attempts": number | bigint;
+    readonly "completedParts": number;
     readonly "delivery": string;
     readonly "endpointId": string;
     readonly "failure": string | null;
@@ -1459,6 +1434,7 @@ export interface DeliveryStatus {
     readonly "retryAt": string | null;
     readonly "suppressed": string | null;
     readonly "uncertain": boolean;
+    readonly "uncertainPart": number | null;
 }
 
 export interface Demand {
@@ -1553,6 +1529,11 @@ export interface DigitaloceanZone {
     readonly "id": string;
     readonly "mark"?: string | null;
     readonly "protect"?: boolean;
+}
+
+export interface DirectSender {
+    readonly "replicas": number | bigint;
+    readonly "role": string;
 }
 
 export interface Disk {
@@ -1692,7 +1673,13 @@ export interface EffectContainerContainer {
 }
 
 export interface EffectHost {
-    readonly "host": Emptying;
+    readonly "host": EffectHostHost;
+}
+
+export interface EffectHostHost {
+    readonly "emptying": Emptying;
+    readonly "firewall": boolean;
+    readonly "sysctls": boolean;
 }
 
 export interface EffectMachine {
@@ -1758,6 +1745,8 @@ export interface EndpointSample {
     readonly "refused"?: ReadonlyArray<string>;
     readonly "target": string;
 }
+
+export type Enforcement = "supported" | "requested" | "unsupported";
 
 export interface Environment {
     readonly "addresses": ReadonlyArray<ReservedAddress>;
@@ -2091,10 +2080,10 @@ export interface FormerData {
     readonly "environment": string;
     readonly "id": string;
     readonly "keepUntil": string;
-    readonly "replacement": boolean;
     readonly "resources"?: ReadonlyArray<DataRestoration>;
     readonly "restores": ReadonlyArray<Restoring>;
     readonly "retained": ReadonlyArray<RetainedDatabase>;
+    readonly "scope": RestoreScope;
     readonly "store": Store;
 }
 
@@ -2891,6 +2880,11 @@ export interface LocalDocker {
     readonly "start"?: "login" | null;
 }
 
+export interface LocalVolume {
+    readonly "archive": string | null;
+    readonly "owner": string;
+}
+
 export interface Location {
     readonly "region"?: string | null;
     readonly "zone"?: string | null;
@@ -3030,7 +3024,9 @@ export interface MachineStatus {
 }
 
 export interface MaintainInput {
+    readonly "completed"?: string | null;
     readonly "environment": string;
+    readonly "retry"?: string | null;
 }
 
 export interface Maintained {
@@ -3050,6 +3046,7 @@ export interface MaintenanceReport {
     readonly "hosts": ReadonlyArray<Maintained>;
     readonly "open": boolean;
     readonly "pending": string | null;
+    readonly "uncertain": Outstanding | null;
     readonly "window": Window | null;
 }
 
@@ -3146,7 +3143,7 @@ export interface MessageBindingStored {
 export interface MessageBindingStoredStored {
     readonly "partition": number | null;
     readonly "retention": string;
-    readonly "senders": Readonly<Record<string, number | bigint>>;
+    readonly "senders": Readonly<Record<string, DirectSender>>;
     readonly "size": string | null;
 }
 
@@ -3351,6 +3348,8 @@ export interface ObjectDifference {
     readonly "current": JsonValue;
     readonly "object": string;
 }
+
+export type ObjectProperty = "contentType" | "contentEncoding" | "contentDisposition" | "contentLanguage" | "cacheControl" | "expires" | "websiteRedirect" | "userMetadata" | "tags" | "versionId" | "lastModified" | "retention" | "legalHold" | "eventHold";
 
 export interface ObjectStorage {
     readonly "credential"?: string | null;
@@ -3592,6 +3591,12 @@ export interface Outputs {
     readonly "values": Readonly<Record<string, JsonValue>>;
 }
 
+export interface Outstanding {
+    readonly "attempt": Attempt;
+    readonly "command": PackageCommand;
+    readonly "invocation": string;
+}
+
 export type Overlap = "skip" | "queue" | "allow";
 
 export interface Override {
@@ -3618,6 +3623,8 @@ export interface Package {
     readonly "path": string;
     readonly "secrets": ReadonlyArray<string>;
 }
+
+export type PackageCommand = "refresh" | "configure" | "repair-security" | "security" | "repair-docker" | "docker";
 
 export interface PageOfErrorGroup {
     readonly "before": number | bigint | null;
@@ -4074,6 +4081,11 @@ export interface PreparedTransaction {
     readonly "transaction": number;
 }
 
+export interface Preservation {
+    readonly "id": string;
+    readonly "keepUntil": string;
+}
+
 export interface Pressure {
     readonly "full"?: Readonly<Record<string, number>> | null;
     readonly "some": Readonly<Record<string, number>>;
@@ -4220,7 +4232,13 @@ export interface ProgramValuePublicUrlPublicUrl {
     readonly "local"?: string | null;
 }
 
-export type Progress = ProgressSession | ProgressRun | ProgressRunEvent | ProgressChange;
+export type Progress = ProgressSession | ProgressRun | ProgressSlackRetry | ProgressBucketRestore | ProgressRunEvent | ProgressChange;
+
+export interface ProgressBucketRestore {
+    readonly "address": string;
+    readonly "conditions": RestoreConditions;
+    readonly "kind": "bucketRestore";
+}
 
 export interface ProgressChange {
     readonly "address": string;
@@ -4248,6 +4266,14 @@ export interface ProgressRunEvent {
 export interface ProgressSession {
     readonly "kind": "session";
     readonly "value": Session;
+}
+
+export interface ProgressSlackRetry {
+    readonly "delivery": string;
+    readonly "kind": "slackRetry";
+    readonly "occurrence": string;
+    readonly "part": number;
+    readonly "receiver": string;
 }
 
 export interface ProjectBilling {
@@ -4430,39 +4456,9 @@ export interface QueueReplayInput {
     readonly "job": string;
 }
 
-export interface QueueReportOfArrayOfConflictingMessage {
+export interface QueueReport<T> {
     readonly "address": string;
-    readonly "databases": ReadonlyArray<DatabaseReportOfArrayOfConflictingMessage>;
-}
-
-export interface QueueReportOfArrayOfDeadLetter {
-    readonly "address": string;
-    readonly "databases": ReadonlyArray<DatabaseReportOfArrayOfDeadLetter>;
-}
-
-export interface QueueReportOfBoolean {
-    readonly "address": string;
-    readonly "databases": ReadonlyArray<DatabaseReportOfBoolean>;
-}
-
-export interface QueueReportOfGroupChange {
-    readonly "address": string;
-    readonly "databases": ReadonlyArray<DatabaseReportOfGroupChange>;
-}
-
-export interface QueueReportOfInt64 {
-    readonly "address": string;
-    readonly "databases": ReadonlyArray<DatabaseReportOfInt64>;
-}
-
-export interface QueueReportOfQueueState {
-    readonly "address": string;
-    readonly "databases": ReadonlyArray<DatabaseReportOfQueueState>;
-}
-
-export interface QueueReportOfReplay {
-    readonly "address": string;
-    readonly "databases": ReadonlyArray<DatabaseReportOfReplay>;
+    readonly "databases": ReadonlyArray<DatabaseReport<T>>;
 }
 
 export interface QueueResolveInput {
@@ -4768,6 +4764,8 @@ export interface ReleaseResumeInput {
 
 export type Removal = "stopped" | "running" | "term-end";
 
+export type RemovalTarget = "archive" | "markers";
+
 export type RemoveReport = RemoveReportReceipt | RemoveReportPlan | RemoveReportArchiveRemoved;
 
 export interface RemoveReportArchiveRemoved {
@@ -4790,6 +4788,7 @@ export interface RemoveReportPlanRemoval {
     readonly "source": RemovedSource;
     readonly "store": Store;
     readonly "subject": Subject;
+    readonly "target": RemovalTarget;
     readonly "version": string | null;
 }
 
@@ -5003,10 +5002,30 @@ export interface Restoration {
     readonly "environment": string;
     readonly "id": string;
     readonly "keepUntil": string;
-    readonly "replacement": boolean;
     readonly "resources"?: ReadonlyArray<DataRestoration>;
     readonly "restores": ReadonlyArray<Restoring>;
+    readonly "scope": RestoreScope;
     readonly "store": Store;
+}
+
+export type RestoreCondition = RestoreConditionIfNoneMatchAny | RestoreConditionIfMatchEtag;
+
+export interface RestoreConditionIfMatchEtag {
+    readonly "enforcement": Enforcement;
+    readonly "header": "ifMatchEtag";
+}
+
+export interface RestoreConditionIfNoneMatchAny {
+    readonly "enforcement": Enforcement;
+    readonly "header": "ifNoneMatchAny";
+}
+
+export interface RestoreConditions {
+    readonly "add": UploadConditions | null;
+    readonly "deleteObject": RestoreCondition | null;
+    readonly "etagOmissions": ReadonlyArray<ObjectProperty>;
+    readonly "replace": UploadConditions | null;
+    readonly "store": BucketStore;
 }
 
 export type RestoreReport = RestoreReportReceipt | RestoreReportLocalPlan | RestoreReportServiceRestored | RestoreReportResourcePlan | RestoreReportResourceRestored | RestoreReportHostedPlan | RestoreReportRestored | RestoreReportHostedBackups;
@@ -5061,6 +5080,8 @@ export interface RestoreReportServiceRestored {
     readonly "value": RestoredService;
 }
 
+export type RestoreScope = "database" | "allDatabases" | "machineRecovery";
+
 export interface Restored {
     readonly "failures": ReadonlyArray<string>;
     readonly "former": Recorded;
@@ -5080,24 +5101,22 @@ export interface RestoredService {
     readonly "environment": string;
     readonly "id": string;
     readonly "keepUntil": string;
-    readonly "replacement": boolean;
     readonly "resources"?: ReadonlyArray<DataRestoration>;
     readonly "restores": ReadonlyArray<Restoring>;
     readonly "retained": ReadonlyArray<RetainedDatabase>;
+    readonly "scope": RestoreScope;
     readonly "store": Store;
     readonly "verified"?: Readonly<Record<string, VerifiedRestore>>;
 }
 
 export interface Restoring {
-    readonly "archive": string;
-    readonly "captured": string;
+    readonly "archive": Archive;
     readonly "database": Database;
     readonly "difference": RestoringDifference;
-    readonly "digest": string;
     readonly "machine": string;
+    readonly "recovery"?: string | null;
     readonly "resources": ReadonlyArray<string>;
     readonly "target": RestoringTarget;
-    readonly "version"?: string | null;
 }
 
 export type RestoringDifference = RestoringDifferencePostgres | RestoringDifferenceKeyValue;
@@ -5183,6 +5202,7 @@ export interface Resumed {
 export interface Retained {
     readonly "backing"?: Backing | null;
     readonly "created": string | null;
+    readonly "local"?: LocalVolume | null;
     readonly "volume": string;
 }
 
@@ -6216,16 +6236,57 @@ export interface Subscription {
 }
 
 export interface SuggestedArguments {
-    readonly "delete"?: ReadonlyArray<string> | null;
-    readonly "directory"?: string | null;
     readonly "environment": string;
-    readonly "workloads"?: boolean | null;
 }
 
-export interface SuggestedCall {
+export type SuggestedCall = SuggestedCallPlan | SuggestedCallDestroy | SuggestedCallStateInspect | SuggestedCallStateHistory | SuggestedCallStateRepair | SuggestedCallBackupList;
+
+export interface SuggestedCallBackupList {
     readonly "arguments": SuggestedArguments;
     readonly "directory"?: string | null;
-    readonly "name": string;
+    readonly "name": "backup list";
+}
+
+export interface SuggestedCallDestroy {
+    readonly "arguments": SuggestedRemoval;
+    readonly "directory"?: string | null;
+    readonly "name": "destroy";
+}
+
+export interface SuggestedCallPlan {
+    readonly "arguments": SuggestedArguments;
+    readonly "directory"?: string | null;
+    readonly "name": "plan";
+}
+
+export interface SuggestedCallStateHistory {
+    readonly "arguments": SuggestedArguments;
+    readonly "directory"?: string | null;
+    readonly "name": "state history";
+}
+
+export interface SuggestedCallStateInspect {
+    readonly "arguments": SuggestedArguments;
+    readonly "directory"?: string | null;
+    readonly "name": "state inspect";
+}
+
+export interface SuggestedCallStateRepair {
+    readonly "arguments": SuggestedArguments;
+    readonly "directory"?: string | null;
+    readonly "name": "state repair";
+}
+
+export type SuggestedRemoval = SuggestedRemovalObsolete | SuggestedRemovalWorkloads;
+
+export interface SuggestedRemovalObsolete {
+    readonly "delete": ReadonlyArray<string>;
+    readonly "environment": string;
+}
+
+export interface SuggestedRemovalWorkloads {
+    readonly "environment": string;
+    readonly "workloads": true;
 }
 
 export interface Summary {
@@ -6455,6 +6516,11 @@ export interface Upkeep {
     readonly "firewall": boolean;
     readonly "packages": ReadonlyArray<string>;
     readonly "sysctls": Readonly<Record<string, string>>;
+}
+
+export interface UploadConditions {
+    readonly "completeMultipartUpload": RestoreCondition;
+    readonly "putObject": RestoreCondition;
 }
 
 export interface Usage {
@@ -6732,17 +6798,17 @@ export interface Operations {
     readonly "preview list": { readonly input: PreviewListInput; readonly output: Listed };
     readonly "preview remove": { readonly input: PreviewRemoveInput; readonly output: PreviewRemoveRemoved };
     readonly "prune": { readonly input: PruneInput; readonly output: PruneRemoved };
-    readonly "queue cancel": { readonly input: QueueCancelInput; readonly output: QueueReportOfBoolean };
-    readonly "queue conflicts": { readonly input: QueueConflictsInput; readonly output: QueueReportOfArrayOfConflictingMessage };
-    readonly "queue dead": { readonly input: QueueDeadInput; readonly output: QueueReportOfArrayOfDeadLetter };
-    readonly "queue discard": { readonly input: QueueDiscardInput; readonly output: QueueReportOfBoolean };
-    readonly "queue pause": { readonly input: QueuePauseInput; readonly output: QueueReportOfBoolean };
-    readonly "queue release": { readonly input: QueueReleaseInput; readonly output: QueueReportOfBoolean };
-    readonly "queue replay": { readonly input: QueueReplayInput; readonly output: QueueReportOfReplay };
-    readonly "queue resolve": { readonly input: QueueResolveInput; readonly output: QueueReportOfBoolean };
-    readonly "queue seek": { readonly input: QueueSeekInput; readonly output: QueueReportOfGroupChange };
-    readonly "queue status": { readonly input: QueueStatusInput; readonly output: QueueReportOfQueueState };
-    readonly "queue version": { readonly input: QueueVersionInput; readonly output: QueueReportOfInt64 };
+    readonly "queue cancel": { readonly input: QueueCancelInput; readonly output: QueueReport<boolean> };
+    readonly "queue conflicts": { readonly input: QueueConflictsInput; readonly output: QueueReport<ReadonlyArray<ConflictingMessage>> };
+    readonly "queue dead": { readonly input: QueueDeadInput; readonly output: QueueReport<ReadonlyArray<DeadLetter>> };
+    readonly "queue discard": { readonly input: QueueDiscardInput; readonly output: QueueReport<boolean> };
+    readonly "queue pause": { readonly input: QueuePauseInput; readonly output: QueueReport<boolean> };
+    readonly "queue release": { readonly input: QueueReleaseInput; readonly output: QueueReport<boolean> };
+    readonly "queue replay": { readonly input: QueueReplayInput; readonly output: QueueReport<Replay> };
+    readonly "queue resolve": { readonly input: QueueResolveInput; readonly output: QueueReport<boolean> };
+    readonly "queue seek": { readonly input: QueueSeekInput; readonly output: QueueReport<GroupChange> };
+    readonly "queue status": { readonly input: QueueStatusInput; readonly output: QueueReport<QueueState> };
+    readonly "queue version": { readonly input: QueueVersionInput; readonly output: QueueReport<number | bigint> };
     readonly "rebind": { readonly input: RebindInput; readonly output: Rebound };
     readonly "reindex": { readonly input: ReindexInput; readonly output: Rebuilt };
     readonly "release resume": { readonly input: ReleaseResumeInput; readonly output: Resumed };

@@ -1,8 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use schemars::{Schema, transform::Transform};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::resource::connection::Encoding;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -17,7 +19,7 @@ pub enum Annotation<'text> {
     Builder(Vec<&'text str>),
     Version,
     Inferred,
-    Program(BTreeMap<String, BTreeSet<String>>),
+    Program(BTreeMap<String, BTreeMap<String, Encoding>>),
     Children {
         kind: &'text str,
         implied: &'text str,

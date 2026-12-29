@@ -19,6 +19,7 @@ create table jobs.queue (
     stream                  boolean not null default false,
     remote_app              text,
     remote_database         text,
+    route                   uuid not null default uuidv7(),
     retention               interval,
     visible_from            timestamptz not null default '-infinity',
     senders                 text[] not null default '{}',

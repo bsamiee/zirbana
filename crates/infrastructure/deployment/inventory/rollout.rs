@@ -132,10 +132,11 @@ impl Machine<'_> {
             None => postgres::Reached::Silent("its server does not run"),
         };
         let is_included = |owner: &Address| self.placement.selection.role(owner) == Some(Role::Included);
+        let peers = self.placement.resources.instances.iter().filter(|peer| peer.placed.machine() == instance.placed.machine());
         let server = service.map(ServiceTarget::postgres).transpose()?;
         let (parameters, reviewed) = tokio::join!(
             OptionFuture::from(server.zip(desired.as_ref()).map(async |(live, installed)| live.setting_changes(installed).await)),
-            Review::of(instance, (self.schemas, self.state), is_compatible, is_included, reached),
+            Review::of(instance, peers, (self.schemas, self.state), is_compatible, is_included, reached),
         );
         let pull = answer(cached, &mut failures).map(|cached| !cached);
         let parameters = answer(parameters.transpose(), &mut failures).flatten();
@@ -155,8 +156,8 @@ impl Inventory {
         let managed = placement.resources.instances.iter().filter_map(|instance| {
             let (engine, on) = instance.placed.engine().zip(instance.placed.machine())?;
             requirements(instance.category, engine)?;
-            let capacity = self.machines.get(on.name())?.host.as_ref()?.docker.as_ref().ok()?.memory_bytes;
-            let memory = placement.service_memory(&instance.address(), capacity.and_then(NonZero::new).map(Size));
+            let capacity = self.machines.get(on.name())?.host.as_ref()?.limits().service_capacity();
+            let memory = placement.service_memory(&instance.address(), capacity);
             let (docker, _, observed) = machines.get(on.name())?.engine.as_ref()?;
             Some((instance, engine, on, Machine { project, state, settings, docker, observed, memory, bound, placement, schemas }))
         });

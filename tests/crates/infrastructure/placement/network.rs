@@ -91,6 +91,9 @@ fn conflicts<T>(outcome: Result<T, PlanError>) -> Result<Vec<PlacementConflict>,
         addresses: r#"{"web":["10.30.1.17"],"box":["10.30.2.18"]}"#, .. }, "10.30.2.18", "10.30.1.17", || Ok([None, None])
 )]
 #[case::two_addresses_in_the_subnet(Topology { networks: OFFICE, addresses: r#"{"box":["10.30.1.19","10.30.1.18"],"web":["10.30.1.17"]}"#, .. }, "10.30.1.18", "10.30.1.17", || Ok([None, None]))]
+#[case::skip_an_address_local_to_both_hosts(
+    Topology { networks: OFFICE, addresses: r#"{"box":["10.30.1.18","10.30.1.19"],"web":["10.30.1.17","10.30.1.18"]}"#, .. }, "10.30.1.19", "10.30.1.17", || Ok([None, None])
+)]
 #[case::unique_local_ipv6(
     Topology { networks: r#"{"id":"network:office","blocks":["fd00:30::/48"],"subnets":[{"cidr":"fd00:30:0:1::/64","machines":["machine:web","machine:box"]}]}"#,
         addresses: r#"{"web":["fd00:30:0:1::17"],"box":["fd00:30:0:1::18"]}"#, .. }, "fd00:30:0:1::18", "fd00:30:0:1::17", || Ok([None, None])
@@ -129,10 +132,10 @@ fn private_paths_resolve_both_directions(
     let (document, evidence) = topology.setup()?;
     let environment = target(&document)?;
     let placement = solved(&document, environment, evidence.clone())?;
-    let (routes, admission) = placement.admit(&document, environment, &evidence);
-    admission?;
+    let admission = placement.admit(&document, environment, &evidence);
+    admission.result?;
     let (from, to) = ("machine:web".parse::<Id<{ Kind::Machine }>>()?, "machine:box".parse::<Id<{ Kind::Machine }>>()?);
-    let got = [placement.path(&from, &to), routes.between(&to, &from).first()].map(|path| path.map(|path| (path.kind.clone(), path.observed)));
+    let got = [placement.path(&from, &to), admission.paths.between(&to, &from).first()].map(|path| path.map(|path| (path.kind.clone(), path.observed)));
     let [forward, back] = kinds()?;
     assert_eq!(got, [Some((forward, Some(server))), Some((back, Some(caller)))], "to the server and back, {topology:?}");
     Ok(())
@@ -157,6 +160,7 @@ fn private_paths_resolve_both_directions(
 #[case::server_address_outside_its_subnet(Topology { networks: OFFICE, addresses: r#"{"box":["10.30.9.18"]}"#, .. })]
 #[case::caller_address_outside_its_subnet(Topology { networks: OFFICE, addresses: r#"{"web":["10.30.9.17"]}"#, .. })]
 #[case::no_address_on_a_machine_that_runs(Topology { networks: OFFICE, addresses: r#"{"box":[]}"#, .. })]
+#[case::mesh_address_already_on_the_caller(Topology { mesh: TAILNET, overlay: r#"{"web":["100.100.0.17","100.100.0.18"],"box":["100.100.0.18"]}"#, .. })]
 fn missing_private_path_identifies_the_unreachable_server(#[case] topology: Topology) -> Result<(), Failure> {
     let (document, evidence) = topology.setup()?;
     let environment = target(&document)?;
@@ -171,7 +175,7 @@ fn admission_requires_observed_addresses_for_new_machines(#[case] networks: &'st
     let (document, evidence) = Topology { networks, starting, .. }.setup()?;
     let environment = target(&document)?;
     let placement = solved(&document, environment, evidence.clone())?;
-    assert_eq!(conflicts(placement.admit(&document, environment, &evidence).1)?, [database_from_web()?], "before an address of {starting:?} is seen");
+    assert_eq!(conflicts(placement.admit(&document, environment, &evidence).result)?, [database_from_web()?], "before an address of {starting:?} is seen");
     let addresses = observed(environment).addresses;
-    Ok(placement.admit(&document, environment, &Evidence { addresses, ..evidence }).1?)
+    Ok(placement.admit(&document, environment, &Evidence { addresses, ..evidence }).result?)
 }

@@ -1,8 +1,9 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use russh::client::{AuthResult, Handle};
-use russh::keys::{Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, decode_secret_key};
+use russh::keys::{Algorithm, Certificate, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, decode_secret_key};
 use russh::{keys::agent::AgentIdentity, keys::agent::client::AgentClient};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::{net::UnixStream, time::Instant};
@@ -23,14 +24,25 @@ pub enum Auth {
 }
 
 impl Auth {
+    #[must_use]
+    pub fn public_key(&self) -> Cow<'_, PublicKey> {
+        match self {
+            Self::Key(key) | Self::Certificate { key, .. } => Cow::Borrowed(key.public_key()),
+            Self::Agent { identity, .. } => identity.public_key(),
+        }
+    }
+
     pub(crate) async fn login(&self, handle: &mut Handle<Handler>, user: &str, state: &ConnectionState, deadline: Option<Instant>) -> Result<(), SshError> {
-        let (algorithm, operation) = match self {
-            Self::Key(key) | Self::Certificate { key, .. } => (key.algorithm(), "authenticate"),
-            Self::Agent { identity, .. } => (identity.public_key().algorithm(), "authenticate through the SSH agent"),
+        let operation = match self {
+            Self::Key(_) | Self::Certificate { .. } => "authenticate",
+            Self::Agent { .. } => "authenticate through the SSH agent",
         };
         let protocol = |source| state.context(operation, source);
         let authentication = async {
-            let hash = if algorithm.is_rsa() { handle.best_supported_rsa_hash().await.map_err(protocol)?.unwrap_or(Some(HashAlg::Sha512)) } else { None };
+            let hash = match self.public_key().algorithm() {
+                Algorithm::Rsa { .. } => handle.best_supported_rsa_hash().await.map_err(protocol)?.unwrap_or(Some(HashAlg::Sha512)),
+                _ => None,
+            };
             let answer = match self {
                 Self::Key(key) => handle.authenticate_publickey_direct(user, PrivateKeyWithHashAlg::new(key.clone(), hash)).await.map_err(protocol)?,
                 Self::Certificate { key, certificate } =>
@@ -38,11 +50,11 @@ impl Auth {
                 Self::Agent { socket, identity } => {
                     let failure = |source| SshError::Agent { host: state.host.to_string(), user: user.to_owned(), source: Box::new(source) };
                     let mut agent = connect_agent(socket.as_deref()).await.map_err(|source| failure(source.into()))?;
-                    if let Some(binding) = handle.agent_session_binding() {
-                        match agent.bind_session(binding, false).await {
-                            Ok(()) | Err(russh::keys::Error::AgentFailure) => (),
-                            Err(source) => return Err(failure(source.into())),
-                        }
+                    if let Some(binding) = handle.agent_session_binding()
+                        && let Err(source) = agent.bind_session(binding, false).await
+                        && !matches!(source, russh::keys::Error::AgentFailure)
+                    {
+                        return Err(failure(source.into()));
                     }
                     let signed = match identity.as_ref() {
                         AgentIdentity::PublicKey { key, .. } => handle.authenticate_publickey_with(user, key.clone(), hash, &mut agent).await,

@@ -62,7 +62,7 @@ instance:main on machine:web (1)
 |  [02]   | `running`                        | Copies of each workload on each machine   | Workload is new                                |
 |  [03]   | `present`                        | Databases, buckets and hosted servers     | They are new, unless a process of the app runs |
 |  [04]   | `retained`                       | Machine that stores the data of a server  | Server can go to any machine                   |
-|  [05]   | `compute`                        | Limits of a running container             | What the definition states counts              |
+|  [05]   | `compute`                        | Limits per workload and machine           | Declared limits and service defaults count     |
 |  [06]   | `servers`                        | Category and engine of a running server   | Server outside the definition holds no memory  |
 |  [07]   | `messages`                       | Queues and streams each database holds    | They are as the definition states them         |
 |  [08]   | `installed`                      | PostgreSQL extensions of a running server | No restart is predicted                        |
@@ -78,7 +78,11 @@ Use `Limits::incompatible` for restrictions specific to a machine. An app addres
 
 Saved assignments must still meet current replica counts, machine restrictions and disk attachments. Admission uses the solved assignments even when new evidence includes a different review.
 
-What other projects and programs hold on a machine goes into `Limits`: `reserved_bytes` is taken off `memory_bytes`, and `listeners` are the TCP sockets they listen on. Leave out the sockets and memory of your own workloads, or a running one is refused beside itself.
+Index `compute` by workload address and then machine name, like `running`. When copies on one machine have different limits, combine them with `Compute::reserve` to take the largest value of each resource. Placement charges that amount per copy on that machine, subject to the declared limits and service defaults.
+
+Count each active task in `running` under its process or container address on the machine where it started. One active invocation on the assigned machine uses the task's reservation. Overlapping invocations and those still running on other machines keep their own reservations.
+
+In `Limits`, put other projects' full memory commitments in `reserved_bytes` and outside use beyond those commitments in `unreserved_bytes`. Admission subtracts both from `memory_bytes`. Give `listeners` the TCP sockets those programs use. Exclude the memory and sockets of your own workloads so each counts once.
 
 Pass the names that servers and databases already have as `NativeNames`. The library derives missing names from addresses, so a renamed app would get a new, empty server while its data stays on the old one.
 
@@ -89,6 +93,8 @@ Pass the names that servers and databases already have as `NativeNames`. The lib
 With `removed`, an app loses its processes, tasks, routes and caches and keeps its stored data. A database you name beside the app loses its data as well.
 
 When a queue changes its database, each sender outside the change has to stay on the machine of the new one. `PlacementConflict::Parted` names queue, sender, old and new database.
+
+`Dependencies::readers` returns pairs of owner and reader addresses for the same database or bucket on one instance. Each `existing` request counts as a reader, even before deployment. Use these pairs to pause consumers during recovery. Readers can write data without owning it.
 
 Read `Placement::selection` before you act. It gives each address one role, with the reasons:
 - `Included` is created, changed or removed
@@ -115,16 +121,28 @@ Chosen workloads get a machine by the [rules of placement](../../../docs/design/
 
 ## [04]-[BEFORE_YOU_ACT]
 
-Machines change between observing and acting. Read them again and call `Placement::admit` with the new `Evidence`. If it returns an error, a workload no longer fits or cannot reach what it uses, so solve again.
+Machines change between observing and acting. Read them again and call `Placement::admit` with the new `Evidence`. If `Admission::result` is an error, a workload no longer fits or cannot reach what it uses, so solve again. Otherwise use `Admission::paths` for routing and `Admission::memory` for each server's budget by instance address.
 
-- `solve` trusts that a machine in `allocating` gets its private address. Call `admit` once that machine runs, as it accepts only addresses you found
-- Start each server with the memory that `Placement::service_memory` returns, or the machine can run out of it
+- Include running copies, retained volumes and container limits for workloads outside the change
+- Include restarted servers in `running` even when `retained` holds their volumes
+- For a server removed from the definition, give `servers` its category and engine so admission can reserve its default memory
+- On available machines, `admit` uses current limits
+- Omitting an unchanged process or standalone container from `running` releases its reservation
+- Give each required volume, instance, daemon or continuous standalone container a single location
+- For machines in `allocating` absent from `addresses`, `solve` can use declared subnets. Call `admit` once the machines run
+- `admit` uses observed addresses and skips destinations whose address the source machine also holds
+- Choosing only a route requires a running backend and an available ingress machine that can reach every running copy
+- Pass `Limits::service_capacity()` to `Placement::service_memory` for an estimate
+- PostgreSQL's share accounts for workload reservations and other projects' memory commitments
+- Unreserved memory use can prevent placement without changing PostgreSQL settings
 
 ## [05]-[CONNECTIONS]
 
 Each request of an app for a database, cache or bucket gets a server of its own, unless a declared `instance` or a hosted service takes it. `connection::Bindings` finds the server behind each request. `Bindings::connect` returns the environment variables of an app, once you pass ports, endpoints and passwords.
 
 `Bindings::field` resolves one field for a process, container or daemon. Select `Access` for the network of that program and pass the servers it uses to `Access::authorities` for their certificates. `Placement::connections` lists the private links that carry these requests between machines.
+
+`ServiceBinding::credential_owner` and `credential_name` identify the login to rotate. A direct queue sender has its own login on the receiving database. A sender using an outbox keeps the login of its publishing database.
 
 Engines that no deployment can run, as Zitadel for `identity()`, are `Hosting::Unserved`. They get no machine, memory or port, and nothing that needs them is refused, so hold back the apps that use them.
 

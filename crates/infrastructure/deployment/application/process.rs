@@ -125,12 +125,13 @@ impl AppHost<'_> {
         let volumes = spec.volumes().collect::<BTreeSet<_>>();
         let owner = spec.project.labels();
         let stores = |held: &ContainerSummary| held.mounts.iter().flatten().filter_map(|mount| mount.name.as_deref()).any(|volume| volumes.contains(volume));
-        let publishes = |held: &ContainerSummary| {
-            application(held).is_some_and(|running| app.names().any(|name| *name == running))
-                && held.ports.iter().flatten().filter_map(|port| NonZero::new(port.public_port?)).any(|port| fixed.contains(&port))
-        };
+        let publishes = |held: &ContainerSummary| held.ports.iter().flatten().filter_map(|port| NonZero::new(port.public_port?)).any(|port| fixed.contains(&port));
         let is_holder = |held: &&ContainerSummary| {
-            (stores(held) || publishes(held)) && !names(held).any(|name| desired.contains(name)) && spec.project.runs_currently(held) && has_same_owner(held.labels.as_ref(), Some(&owner))
+            (stores(held) || publishes(held))
+                && !names(held).any(|name| desired.contains(name))
+                && application(held).is_some_and(|running| app.names().any(|name| *name == running))
+                && spec.project.runs_currently(held)
+                && has_same_owner(held.labels.as_ref(), Some(&owner))
         };
         names(self.observed.listed.iter().filter(is_holder).find_or_first(|held| stores(held))?).next().map(str::to_owned)
     }

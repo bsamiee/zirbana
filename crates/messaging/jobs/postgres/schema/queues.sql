@@ -2,26 +2,28 @@ create or replace function jobs.now() returns timestamptz language sql stable as
     select greatest(clock_timestamp() + i.clock_offset, i.clock_read_at) from jobs.installation i
 $$;
 
-create or replace function jobs.find_queue(name text) returns jobs.queue language plpgsql stable as $$
-declare
-    named jobs.queue;
+create or replace function jobs.require_queue(name text, named jobs.queue) returns jobs.queue language plpgsql immutable as $$
 begin
-    select * into named from jobs.queue q where q.name = find_queue.name;
-    if not found then
-        raise exception 'queue or stream % is not known in this database', find_queue.name using errcode = 'JB002';
+    if named.name is null then
+        raise exception 'queue or stream % is not known in this database', require_queue.name using errcode = 'JB002';
     end if;
     return named;
 end $$;
 
-create or replace function jobs.authorize_send(name text) returns jobs.queue language plpgsql as $$
-declare
-    named jobs.queue;
+create or replace function jobs.find_queue(name text) returns jobs.queue language sql stable as $$
+    select jobs.require_queue(find_queue.name, (select q from jobs.queue q where q.name = find_queue.name))
+$$;
+
+create or replace function jobs.sending_queue(name text) returns jobs.queue language plpgsql as $$
 begin
     perform jobs.prepare_write();
-    select * into named from jobs.queue q where q.name = authorize_send.name for key share;
-    if not found then
-        named := jobs.find_queue(authorize_send.name);
-    end if;
+    return jobs.require_queue(sending_queue.name, (select q from jobs.queue q where q.name = sending_queue.name for key share));
+end $$;
+
+create or replace function jobs.authorize_send(name text) returns jobs.queue language plpgsql as $$
+declare
+    named jobs.queue := jobs.sending_queue(authorize_send.name);
+begin
     if not (has_table_privilege(session_user, 'jobs.job', 'INSERT') or exists (
         select from pg_catalog.pg_roles where rolname = any(named.senders) and pg_has_role(session_user, oid, 'USAGE')
     )) then
@@ -110,7 +112,7 @@ $$;
 
 create or replace function jobs.queues(wanted text default null) returns json language sql stable as $$
     select coalesce(json_object_agg(q.name, json_build_object(
-               'name', q.name, 'address', q.address, 'senders', q.senders, 'app', q.remote_app, 'database', q.remote_database, 'is_stream', q.stream,
+               'name', q.name, 'address', q.address, 'senders', q.senders, 'app', q.remote_app, 'database', q.remote_database, 'is_stream', q.stream, 'route', q.route,
                'retention', (extract(epoch from q.retention) * 1000000)::bigint || 'us', 'stream', to_json(s), 'is_retired', q.retired, 'contents', array(
                    select c.contents from (values
                        ('work', jobs.has_work(q)), ('records', jobs.holds_records(q)),
@@ -142,15 +144,14 @@ begin
     insert into jobs.queue as q (name, address, stream, retention, senders, remote_app, remote_database)
         values (given.name, given.address, given.streams, given.retention, given.senders, given.app, given.database)
         on conflict (name) do update set address = excluded.address, stream = excluded.stream, retention = coalesce(excluded.retention, q.retention), senders = excluded.senders,
-                                         remote_app = excluded.remote_app, remote_database = excluded.remote_database, retired = false,
-                                         pruned_accepted_position = case when coalesce(q.remote_database, q.remote_app) is not distinct from coalesce(excluded.remote_database, excluded.remote_app)
-                                                                          then q.pruned_accepted_position else 0 end
+                                         remote_app = excluded.remote_app, remote_database = excluded.remote_database, retired = false
         returning old.* into held;
     if held.name is not null and (held.stream, coalesce(held.remote_database, held.remote_app)) is distinct from (given.streams, coalesce(given.database, given.app)) then
         perform from jobs.queue q where q.name = held.name for update;
         if (held.stream, held.remote_app, given.app is null) is distinct from (given.streams, '', false) and jobs.holds_records(held) then
             raise exception 'queue or stream % cannot change kind or destination while it holds records', held.name using errcode = 'JB005';
         end if;
+        update jobs.queue q set route = default, pruned_through = default, receipts_pruned_through = default, pruned_accepted_position = default where q.name = held.name;
         delete from jobs.schedule s where s.queue = held.name;
         delete from jobs.consumer_group g where g.stream = held.name;
         perform jobs.drop_partitions(array(select p.relation from jobs.stream_partition p where p.stream = held.name));
@@ -174,12 +175,14 @@ create or replace function jobs.retire(queue text) returns boolean language sql 
 $$;
 
 create or replace function jobs.forget_destination(name text) returns void language plpgsql as $$
+declare
+    named jobs.queue := jobs.require_queue(forget_destination.name, (select q from jobs.queue q where q.name = forget_destination.name for update));
 begin
-    if (jobs.find_queue(forget_destination.name)).remote_app is null then
+    if named.remote_app is null then
         raise exception 'queue or stream % is stored in this database', forget_destination.name using errcode = 'JB005';
     end if;
     delete from jobs.outbox o where o.queue = forget_destination.name and o.acknowledged_at is not null;
     update jobs.outbox o set accepted_position = null where o.queue = forget_destination.name and o.accepted_position is not null;
-    update jobs.queue q set remote_app = '', remote_database = null, receipts_pruned_through = q.pruned_through, pruned_accepted_position = 0 where q.name = forget_destination.name;
+    update jobs.queue q set remote_app = '', remote_database = null, route = default, pruned_through = default, receipts_pruned_through = default, pruned_accepted_position = default where q.name = named.name;
     perform jobs.notify_workers('');
 end $$;

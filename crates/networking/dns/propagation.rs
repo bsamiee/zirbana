@@ -20,6 +20,8 @@ use crate::{errors::DnsError, records::presentation::PresentationFormat};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [ANSWERS]
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display)]
 pub enum Expectation {
     #[display("published")]
@@ -28,13 +30,16 @@ pub enum Expectation {
     Included(RecordSet),
     #[display("withdrawn")]
     Withdrawn(RecordSet),
+    #[display("absent")]
+    Absent(RecordKey),
 }
 
 impl Expectation {
     #[must_use]
-    pub const fn records(&self) -> &RecordSet {
+    pub const fn key(&self) -> &RecordKey {
         match self {
-            Self::Published(records) | Self::Included(records) | Self::Withdrawn(records) => records,
+            Self::Published(records) | Self::Included(records) | Self::Withdrawn(records) => records.key(),
+            Self::Absent(key) => key,
         }
     }
 
@@ -48,8 +53,8 @@ impl Expectation {
             (Self::Included(records), Answer::Served { values, .. }) => records.values().is_subset(values),
             (Self::Published(records) | Self::Included(records), Answer::Flattened { .. }) => answer.serves(records),
             (Self::Withdrawn(records), Answer::Served { values, .. }) => !records.is_proxied() && values.is_disjoint(records.values()),
-            (Self::Withdrawn(_), Answer::Absent(_)) => true,
-            (_, Answer::Flattened { .. } | Answer::Absent(_) | Answer::Unusable(_) | Answer::Silent(_)) => false,
+            (Self::Withdrawn(_) | Self::Absent(_), Answer::Absent(_)) => true,
+            (Self::Absent(_), Answer::Served { .. }) | (_, Answer::Flattened { .. } | Answer::Absent(_) | Answer::Unusable(_) | Answer::Silent(_)) => false,
         }
     }
 }
@@ -126,12 +131,28 @@ impl Propagation {
 impl fmt::Display for Propagation {
     fn fmt(&self, line: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { expected, objections } = self;
-        let records = expected.records();
-        let ttl = if let Ttl::Seconds(seconds) = records.ttl() { Some(seconds) } else { None };
-        let proxy = if records.is_proxied() { " behind the proxy" } else { "" };
-        write!(line, "{} {}{proxy} is ", records.key(), format_values(records.values(), ttl))?;
-        if self.is_proven() { write!(line, "{expected}") } else { write!(line, "not {expected} yet: {}", objections.iter().format("; ")) }
+        write!(line, "{}", expected.key())?;
+        match expected {
+            Expectation::Absent(_) => (),
+            Expectation::Published(records) | Expectation::Included(records) | Expectation::Withdrawn(records) => {
+                write!(line, " {}", format_values(records.values(), records.ttl().seconds()))?;
+                if records.is_proxied() {
+                    line.write_str(" behind the proxy")?;
+                }
+            }
+        }
+        match objections.as_slice() {
+            [] => write!(line, " is {expected}"),
+            reasons => write!(line, " is not {expected} yet: {}", reasons.iter().format("; ")),
+        }
     }
+}
+
+// --- [NAME_SERVERS]
+
+struct Responses {
+    servers: Result<BTreeMap<Name, Result<BTreeSet<IpAddr>, String>>, String>,
+    answers: HashMap<IpAddr, Vec<Answer>>,
 }
 
 struct NameServerQuery<'zone> {
@@ -150,13 +171,24 @@ impl NameServerQuery<'_> {
     }
 
     async fn answer(&self, ip: IpAddr, expected: &Expectation) -> Answer {
-        let (records, name) = (expected.records(), &expected.records().key().name);
+        let records = match expected {
+            Expectation::Absent(key) => return self.ask(ip, &key.name, key.kind).await,
+            Expectation::Published(records) | Expectation::Included(records) | Expectation::Withdrawn(records) => records,
+        };
+        let name = &records.key().name;
         let found = self.answer_for_name(ip, name, records).await;
-        let is_left = matches!((expected, &found), (Expectation::Withdrawn(_), Answer::Served { .. } | Answer::Flattened { .. })) && !expected.holds(&found);
-        let owner = if name.is_wildcard() { name.base_name() } else { name.clone() };
+        let owner = match (expected, &found) {
+            (Expectation::Withdrawn(_), Answer::Served { .. } | Answer::Flattened { .. }) if !expected.holds(&found) =>
+                if name.is_wildcard() {
+                    name.base_name()
+                } else {
+                    name.clone()
+                },
+            _ => return found,
+        };
         let unused = format!("{:x}", RandomState::new().hash_one(name));
         match owner.base_name().prepend_label(unused.as_str()) {
-            Ok(beside) if is_left && owner != *self.apex && self.answer_for_name(ip, &beside, records).await == found => Answer::Absent("as a wildcard does for any name".to_owned()),
+            Ok(beside) if owner != *self.apex && self.answer_for_name(ip, &beside, records).await == found => Answer::Absent("as a wildcard does for any name".to_owned()),
             _ => found,
         }
     }
@@ -187,14 +219,9 @@ impl NameServerQuery<'_> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-struct Responses {
-    servers: Result<BTreeMap<Name, Result<BTreeSet<IpAddr>, String>>, String>,
-    answers: HashMap<IpAddr, Vec<Answer>>,
-}
-
 async fn query_servers(resolver: &TokioResolver, zone: &Zone, expected: &[Expectation]) -> Result<Responses, DnsError> {
     let apex = zone.apex()?;
-    expected.iter().try_for_each(|each| zone.check_record_name(each.records().key()))?;
+    expected.iter().try_for_each(|each| zone.check_record_name(each.key()))?;
     zone.require_public()?;
     let servers = delegation(resolver, &apex).await;
     let concurrent = resolver.options().max_active_requests;
@@ -210,7 +237,7 @@ pub async fn propagation(resolver: &TokioResolver, zone: &Zone, expected: Vec<Ex
     let seen = expected.into_iter().enumerate().map(|(position, expected)| {
         let objections = match &servers {
             Err(reason) => vec![reason.clone()],
-            Ok(servers) if servers.is_empty() && !matches!(expected, Expectation::Withdrawn(_)) => vec!["the parent zone delegates to no name server".to_owned()],
+            Ok(servers) if servers.is_empty() && !matches!(expected, Expectation::Withdrawn(_) | Expectation::Absent(_)) => vec!["the parent zone delegates to no name server".to_owned()],
             Ok(servers) => {
                 let answered = |held: &BTreeSet<IpAddr>| held.iter().filter_map(|ip| Some((*ip, answers.get(ip)?.get(position)?))).collect::<Vec<_>>();
                 servers.iter().flat_map(|(server, addresses)| objections(server, addresses.as_ref().map(answered), &expected)).collect()
@@ -274,9 +301,11 @@ impl ZoneClient {
     }
 }
 
-fn format_values(values: &BTreeSet<RData>, ttl: Option<u32>) -> String {
-    let lifetime = ttl.map_or_default(|ttl| format!(" (TTL {ttl})"));
-    format!("{}{lifetime}", values.iter().map(|value| PresentationFormat::ZONE.write(value)).format(", "))
+fn format_values(values: &BTreeSet<RData>, ttl: Option<u32>) -> impl fmt::Display {
+    fmt::from_fn(move |out| {
+        write!(out, "{}", values.iter().map(|value| PresentationFormat::ZONE.write(value)).format(", "))?;
+        ttl.map_or(Ok(()), |ttl| write!(out, " (TTL {ttl})"))
+    })
 }
 
 // --- [EXPORTS] -------------------------------------------------------------------------

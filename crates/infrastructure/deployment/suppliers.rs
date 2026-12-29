@@ -126,6 +126,7 @@ impl Suppliers<'_> {
             (_, Action::Remove) if state.is_borrowed(address) => return Ok(Outputs::default()),
             ([.., Segment::Queue(_) | Segment::Stream(_)], _) => return Ok(Outputs::default()),
             ([Segment::Route(_)], Action::Remove) => return Box::pin(dns::withdraw(operator, |machine| self.dockers.get(machine), self.claim, step, state)).await,
+            ([Segment::Machine(_)], _) if action != Action::Remove => &operator.accounts,
             ([Segment::App(_), Segment::Process(_)], _) => {
                 let Some(Attempt::Started(run)) = step.receipt()? else { return Err(refused(address, "has not started. Run `apply` to continue it")) };
                 let docker = run.machine.as_ref().and_then(|machine| self.dockers.get(machine)).ok_or_else(|| refused(address, "ran on a machine that is unavailable"))?;

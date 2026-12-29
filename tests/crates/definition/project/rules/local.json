@@ -43,7 +43,12 @@
         "containers": [
             { "id": "container:told", "image": "busybox:1.37.0", "run": "manual", "keep": { "ready": { "refused": { "exec": ["true"] } } } },
             { "id": "container:silent", "image": "busybox:1.37.0", "keep": { "ready": { "refused": { "http": "/health" } } } },
-            { "id": "container:apart", "image": "busybox:1.37.0", "keep": { "ready": { "http": ":9100/health" } } },
+            {
+                "id": "container:apart",
+                "image": "busybox:1.37.0",
+                "env": { "DATABASE_URL": { "join": { "parts": [{ "refused": { "connectionField": { "key": "db", "field": "poolUrl" } } }, "?sslmode=require"] } } },
+                "keep": { "ready": { "http": ":9100/health" } }
+            },
             { "id": "container:probed", "image": "busybox:1.37.0", "port": 7700, "keep": { "ready": { "http": "/health" } } }
         ],
         "daemons": [

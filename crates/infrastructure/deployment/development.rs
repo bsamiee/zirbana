@@ -2,19 +2,19 @@ use core::fmt;
 use core::future::pending;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::future::OptionFuture;
 use itertools::Itertools;
-use nonempty_collections::NEVec;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 use tokio::net::UnixStream;
 use tokio::sync::OnceCell;
-use zirbana::errors::Subject;
+use zirbana::app::App;
+use zirbana::errors::{Site, Subject};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, LOCAL, Segment};
@@ -31,16 +31,16 @@ use zirbana_placement::resources::Resources;
 use zirbana_placement::services::Instance;
 use zirbana_provisioning::graph::Graph;
 use zirbana_service_manager::supervision::Scope;
-use zirbana_service_manager::{Service, ServiceError, ServiceManager};
+use zirbana_service_manager::{Service, ServiceManager};
 
 use self::edits::Edits;
 use self::graph::{Reading, here};
 use self::guest::Guest;
 use self::sessions::Broker;
 use self::start::Starting;
-use crate::accounts::Secrets;
+use crate::accounts::{Secrets, requirements};
 use crate::application::process::Launch;
-use crate::apply::execute;
+use crate::apply::{Schedule, execute};
 use crate::changes::Protections;
 use crate::containers::{self, ContainerHost, resolve_images};
 use crate::disclosure::Kept;
@@ -61,7 +61,7 @@ use crate::services::containers::ServiceLifetime;
 use crate::services::ports::Operations;
 use crate::services::postgres::schemas::SchemaInputs;
 use crate::state::{Claim, ClaimStore, Snapshot};
-use crate::values::{Values, daemon_deferred, deferred};
+use crate::values::{Values, deferred};
 use crate::worker::finish;
 use crate::{Definition, DeploymentError, Exchange, worker};
 
@@ -94,11 +94,14 @@ pub(crate) struct LocalEnvironment<'run> {
     project: Project,
     bound: NonZero<usize>,
     pub(crate) held: Secrets,
+    anonymous: OnceCell<zirbana_registry::Client>,
     registry: OnceCell<zirbana_registry::Client>,
 }
 
 #[derive(Debug, Default, Serialize, schemars::JsonSchema)]
 pub struct Session {
+    #[serde(skip)]
+    checkout: Option<(Name, PathBuf)>,
     #[serde(skip)]
     held: Kept<Option<Client<UnixStream>>>,
     #[serde(skip)]
@@ -125,10 +128,6 @@ struct MovedPort<'name> {
     from: NonZero<u16>,
 }
 
-fn relocated<S: Serializer>(moved: &BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_seq(moved.iter().map(|((instance, port), before)| MovedPort { instance, port: *port, from: *before }))
-}
-
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(transparent)]
 pub struct Followed<'held> {
@@ -140,16 +139,15 @@ pub struct Followed<'held> {
 impl fmt::Display for Followed<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { session: Session { files, processes, earlier, ports, moved, outcome: Outcome { withheld, failures, .. }, .. }, told } = self;
-        let is_new = |process: &&Launch| {
-            let shown = |launch: &Launch| (launch.id.clone(), launch.image.clone(), launch.endpoint());
-            told.processes.iter().all(|held| held.reference != process.reference || shown(held) != shown(process))
-        };
-        for (instance, published) in ports.iter().filter(|(instance, published)| !published.is_empty() && told.ports.get(*instance) != Some(*published)) {
-            writeln!(out, "part {instance}: {}", published.iter().format_with(", ", |(port, native), entry| entry(&format_args!("{}:{native} for port {port}", Ipv4Addr::LOCALHOST))))?;
-        }
-        for (instance, port, before, published) in moved.iter().filter_map(|((instance, port), before)| Some((instance, port, before, ports.get(instance)?.get(port)?))) {
-            writeln!(out, "port {port} of part {instance} moved from {before}, which another process holds, to {published}")?;
-        }
+        let is_new =
+            |process: &&Launch| told.processes.iter().all(|held| held.reference != process.reference || held.id != process.id || held.image != process.image || held.endpoint() != process.endpoint());
+        ports.iter().filter(|(instance, published)| !published.is_empty() && told.ports.get(*instance) != Some(*published)).try_for_each(|(instance, published)| {
+            writeln!(out, "part {instance}: {}", published.iter().format_with(", ", |(port, native), entry| entry(&format_args!("{}:{native} for port {port}", Ipv4Addr::LOCALHOST))))
+        })?;
+        moved
+            .iter()
+            .filter_map(|((instance, port), before)| Some((instance, port, before, ports.get(instance)?.get(port)?)))
+            .try_for_each(|(instance, port, before, published)| writeln!(out, "port {port} of part {instance} moved from {before}, which another process holds, to {published}"))?;
         files.iter().filter(|path| !told.files.contains(path)).try_for_each(|path| writeln!(out, "file {}", path.display()))?;
         processes.iter().filter(is_new).try_for_each(|process| writeln!(out, "{process}"))?;
         write!(out, "{}", waiting(withheld))?;
@@ -162,19 +160,17 @@ impl fmt::Display for Session {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { Followed { session: self, told: &Self::default() }.fmt(out) }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 // --- [SESSIONS]
 
 impl Session {
     pub async fn start(run: &Run, document: &Document, host: &Host) -> Result<Self, DeploymentError> {
         let session = Secrets::fresh(Self::begun(run, document, host)).await?;
-        let is_over = session.outcome.failures.iter().any(|failure| matches!(failure, DeploymentError::Ended { .. } | DeploymentError::Session { .. }));
         let is_serving = session.processes.iter().any(Launch::is_continuous) || document.apps.is_empty() && !session.ports.is_empty();
-        if session.outcome.failures.is_empty() || is_serving && !is_over {
-            return Ok(session);
+        let fatal = session.outcome.failures.iter().find(|failure| !is_serving || matches!(failure, DeploymentError::Ended { .. } | DeploymentError::Session { .. }));
+        match fatal {
+            None => Ok(session),
+            Some(_) => session.finish(Ok(Self::default())).await,
         }
-        session.finish(Ok(Self::default())).await
     }
 
     async fn begun(run: &Run, document: &Document, host: &Host) -> Result<Self, DeploymentError> {
@@ -198,6 +194,7 @@ impl Session {
 
     async fn followed(mut self, run: &Run, host: &Host, mut edits: Option<Edits>, reply: &mut dyn Reply<Up>) -> Result<(), DeploymentError> {
         let mut told = Self::default();
+        let lifetime = run.unlimited();
         let ended = loop {
             let waiting = async || {
                 reply.send(&Followed { session: &self, told: &told })?;
@@ -207,7 +204,7 @@ impl Session {
                     Some(()) = edited => Ok(()),
                 }
             };
-            let waited = run.unlimited().bounded(waiting).await;
+            let waited = lifetime.bounded(waiting).await;
             match waited {
                 Ok(()) => (self, told) = self.renewed(run, host).await,
                 Err(DeploymentError::Ended { .. }) => break Ok(()),
@@ -219,25 +216,28 @@ impl Session {
 
     async fn renewed(mut self, run: &Run, host: &Host) -> (Self, Self) {
         let told = Self { files: self.files.clone(), processes: core::mem::take(&mut self.processes), ports: self.ports.clone(), ..Self::default() };
-        let standing = told.processes.iter().filter(|held| held.is_continuous()).cloned().chain(core::mem::take(&mut self.earlier)).collect::<Vec<_>>();
+        let standing = told.processes.iter().filter(|held| held.is_continuous()).chain(&self.earlier);
         let start = async |lifetime: &Run, definition: &Definition| {
+            let backend = &definition.document().backend;
+            let changed = self.checkout.as_ref().filter(|(current, root)| current != backend || *root != host.root);
+            changed.map_or(Ok(()), |(current, root)| {
+                Err(Site::from(Subject::Backend).refuse(format!("changed from `{current}` in `{}` to `{backend}` in `{}`. Restart `up` to use the new checkout", root.display(), host.root.display())))
+            })?;
             let session = Box::pin(Self::begun(lifetime, definition.document(), host)).await?;
             let is_left = |held: &&Launch| {
                 let is_declared = definition.document().app(held.reference.app.name()).is_some_and(|app| app.process(&held.reference.process).is_some());
                 is_declared && session.processes.iter().all(|started| started.reference != held.reference)
             };
-            let earlier = standing.iter().filter(is_left).cloned().collect();
+            let earlier = standing.clone().filter(is_left).cloned().collect();
             let failures = session.outcome.failures.into_iter().map(|failure| definition.with_source(failure)).collect();
             Ok::<_, DeploymentError>(Self { earlier, outcome: Outcome { failures, ..session.outcome }, ..session })
         };
         let started = Box::pin(defined(&run.renewed(), host, start)).await;
         let next = match started {
-            Err(failure) => Self { earlier: standing, moved: BTreeMap::new(), outcome: Outcome { failures: vec![failure], ..Outcome::default() }, ..self },
+            Err(failure) => Self { earlier: standing.cloned().collect(), moved: BTreeMap::new(), outcome: Outcome { failures: vec![failure], ..Outcome::default() }, ..self },
             Ok(next) if next.relays.0.is_empty() && !next.outcome.failures.is_empty() => Self { relays: self.relays, ..next },
             Ok(next) => {
-                if let Err(failure) = finish(self.relays.0, Ok(())).await {
-                    tracing::warn!(error = %Report::new(failure), "could not end what delivered messages before the edit");
-                }
+                finish(self.relays.0, Ok(())).await.unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "could not end what delivered messages before the edit"));
                 next
             }
         };
@@ -250,23 +250,11 @@ impl Session {
     }
 }
 
-async fn cleaning(home: &Path) -> DeploymentError {
-    cleanup::collect_if_due(home).await;
-    pending().await
-}
-
-async fn lost(held: &mut Option<Client<UnixStream>>) -> DeploymentError {
-    match held {
-        Some(lease) => DeploymentError::Session { exchange: Exchange::Hold, source: lease.closed().await },
-        None => pending().await,
-    }
-}
-
 // --- [ENVIRONMENT]
 
 impl<'run> LocalEnvironment<'run> {
     pub(crate) fn new(document: &'run Document, host: &'run Host, recorded: Snapshot, resources: Resources, lifetime: Lifetime, bound: NonZero<usize>, held: Secrets) -> Self {
-        Self { document, host, recorded, resources, lifetime, project: checkout(&document.backend, &host.root), bound, held, registry: OnceCell::new() }
+        Self { document, host, recorded, resources, lifetime, project: checkout(&document.backend, &host.root), bound, held, anonymous: OnceCell::new(), registry: OnceCell::new() }
     }
 
     pub(crate) async fn declared(document: &'run Document, host: &'run Host, lifetime: Lifetime, bound: NonZero<usize>) -> Result<Self, DeploymentError> {
@@ -274,23 +262,29 @@ impl<'run> LocalEnvironment<'run> {
         let name = literal!(Name, LOCAL);
         let apps = lifetime == Lifetime::Session;
         let active = |address: &Address| apps || matches!(address.root(), Segment::Container(_) | Segment::Daemon(_));
-        let settings = crate::values::required(document, None).filter(|(_, subject)| matches!(subject, Subject::Declared(address) if active(address))).collect::<BTreeSet<_>>();
-        let builds = document.apps.iter().any(|app| !app.source.build_secrets().is_empty());
-        let headers = document.telemetry.as_ref().is_some_and(|telemetry| !telemetry.headers.is_empty());
-        let secrets = Secrets::application_if(document, None, host, !settings.is_empty() || apps && (builds || headers));
+        let mut settings = requirements::application(document, None, |_| apps).into_iter().filter(|(_, subject)| matches!(subject, Subject::Declared(address) if active(address))).peekable();
+        let secrets = Secrets::application_if(document, None, host, settings.peek().is_some());
         let (recorded, held) = tokio::join!(store.read(&name), secrets);
         let (recorded, held) = (recorded?, held?);
         let values = Values { document, environment: None, secrets: &held.names };
         let programs = crate::values::programs(document, None).filter(|(address, ..)| active(address));
-        let missing = crate::accounts::requirements::unheld(settings, |variable| held.names.contains_key(variable), false);
+        let missing = requirements::unheld(settings, |variable| held.names.contains_key(variable), false);
         let refused = values.unavailable(programs).into_iter().chain(missing.err().into_iter().flatten());
         DeploymentError::all(refused.map(DeploymentError::from))?;
         let resources = local_resources(document, &recorded.native())?;
-        let daemons = located(&Machine::Local, &host.path, resources.daemons, None, bound).await?;
+        let daemons = located(&Machine::Local, &host.path, resources.daemons, None, bound).await?.complete()?;
         Ok(Self::new(document, host, recorded, Resources { daemons, ..resources }, lifetime, bound, held))
     }
 
-    async fn registry(&self) -> Result<&zirbana_registry::Client, DeploymentError> {
+    async fn registry(&self) -> Result<(&zirbana_registry::Client, impl Future<Output = Result<&zirbana_registry::Client, DeploymentError>>), DeploymentError> {
+        let first = match self.document.secret_sources(None).suppliers {
+            zirbana::secrets::Source::Environment(_) => self.supplier_registry().await?,
+            _ => self.anonymous.get_or_try_init(async || Secrets::default().registry(self.document, self.host)).await?,
+        };
+        Ok((first, self.supplier_registry()))
+    }
+
+    async fn supplier_registry(&self) -> Result<&zirbana_registry::Client, DeploymentError> {
         self.registry.get_or_try_init(async || Ok(Secrets::suppliers(self.document, None, self.host).await?.registry(self.document, self.host)?)).await
     }
 
@@ -313,12 +307,12 @@ impl<'run> LocalEnvironment<'run> {
     }
 
     pub(crate) async fn start(&self, run: &Run) -> Result<Session, DeploymentError> {
-        if self.lifetime == Lifetime::Command && !self.needs_docker() {
-            return Ok(Session::default());
+        let docker = self.needs_docker();
+        let lease = OptionFuture::from(docker.then(|| run.bounded(async || Box::pin(self.lease(run)).await.map_err(|source| source.at(here(Some(Segment::Runtime))))))).await.transpose()?;
+        match self.lifetime {
+            Lifetime::Command if lease.is_none() => Ok(Session::default()),
+            _ => self.claimed(run, async |claim| Box::pin(self.converge(run, claim, self.graph(&claim.state(), docker, Reading::default())?, lease)).await).await,
         }
-        let lease =
-            OptionFuture::from(self.needs_docker().then(|| run.bounded(async || Box::pin(self.lease(run)).await.map_err(|source| source.at(here(Some(Segment::Runtime))))))).await.transpose()?;
-        self.claimed(run, async |claim| Box::pin(self.converge(run, claim, self.graph(&claim.state(), self.needs_docker(), Reading::default())?, lease)).await).await
     }
 
     async fn lease(&self, run: &Run) -> Result<(Client<UnixStream>, (Docker, Daemon, Owner)), DeploymentError> {
@@ -327,8 +321,7 @@ impl<'run> LocalEnvironment<'run> {
         OptionFuture::from(self.guest().await?.map(|_| self.claimed(run, async |_| Ok(())))).await.transpose()?;
         let (docker, daemon) = self.reach().await?;
         recorded.checkout.as_ref().map_or(Ok(()), |checkout| checkout.require(daemon.info.id.as_deref()))?;
-        #[expect(clippy::expect_used, reason = "A backend project's text holds its backend's name, which is never empty")]
-        let key = LeaseKey::try_new(&project.name).expect("a project's text");
+        let key = LeaseKey::try_new(&project.name).map_err(|source| DeploymentError::Session { exchange: Exchange::Hold, source })?;
         let broker = Broker::observed(&host.home, &host.engine, &docker, &daemon)?;
         let owner = broker.owner(&project.name)?;
         let held = broker.hold(&key).await?;
@@ -341,15 +334,13 @@ impl<'run> LocalEnvironment<'run> {
     }
 
     async fn reach(&self) -> Result<(Docker, Daemon), DeploymentError> {
-        if let Some(guest) = self.guest().await? {
-            guest.converge(self.bound).await?;
-        }
+        OptionFuture::from(self.guest().await?.map(async |guest| guest.converge(self.bound).await)).await.transpose()?;
         Box::pin(guest::docker(EngineHome::User(&self.host.home))).await
     }
 
     async fn claimed<T>(&self, run: &Run, work: impl AsyncFnOnce(&Claim) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
-        let guest = self.guest().await?.map(|guest| guest.asked);
         let entering = async || {
+            let guest = self.guest().await?.map(|guest| guest.asked);
             let holding = checkouts::locked(EngineHome::User(&self.host.home), &self.project.name).await?;
             let claim = checkouts::entered(self.host, &holding, ClaimStore::local(self.document, self.host), guest).await?;
             Ok::<_, DeploymentError>((holding, claim))
@@ -360,16 +351,23 @@ impl<'run> LocalEnvironment<'run> {
     }
 
     async fn converge(&self, run: &Run, claim: &Claim, graph: Graph<Address, Value>, leased: Option<(Client<UnixStream>, (Docker, Daemon, Owner))>) -> Result<Session, DeploymentError> {
-        claim.begin(claim.id(), None);
         let (mut held, reached) = leased.unzip();
-        let starting = Starting::new(self, claim, reached).await;
-        let (execution, ended) = execute(run, graph, BTreeMap::new(), claim, false, lost(&mut held), async |step| Box::pin(starting.perform(step)).await).await;
-        Ok(Session { held: Kept(held), ..starting.ended(execution, ended) })
+        let inputs = run.bounded(async || Ok::<_, DeploymentError>(self.schemas().await)).await?;
+        let starting = Starting::new(self, claim, reached, inputs);
+        claim.begin(claim.id(), None);
+        let schedule = Schedule { lost: Some(Box::pin(lost(&mut held))), finish: Some(Box::pin(starting.finish())), .. };
+        let (execution, ended) = execute(run, graph, claim, schedule, async |step| Box::pin(starting.perform(step)).await).await;
+        Ok(Session { held: Kept(held), ..Box::pin(starting.ended(execution, ended)).await })
     }
 
-    fn needs_docker(&self) -> bool {
-        !self.resources.containers.is_empty() || !self.resources.instances.is_empty() || !self.resources.volumes.is_empty() || self.lifetime == Lifetime::Session && !self.document.apps.is_empty()
+    fn apps(&self) -> &'run [App] {
+        match self.lifetime {
+            Lifetime::Session => &self.document.apps,
+            Lifetime::Kept | Lifetime::Command => &[],
+        }
     }
+
+    fn needs_docker(&self) -> bool { !self.resources.containers.is_empty() || !self.resources.instances.is_empty() || !self.resources.volumes.is_empty() || !self.apps().is_empty() }
 
     fn scopes(&self) -> BTreeSet<Scope> {
         let expiring = self.resources.containers.iter().any(|container| matches!(container.lifetime, container::Lifetime::Expiring { .. })).then_some(Scope::User);
@@ -384,7 +382,7 @@ impl<'run> LocalEnvironment<'run> {
         (self.lifetime != Lifetime::Kept).then(|| Ok(Broker::observed(&self.host.home, &self.host.engine, docker, daemon)?.owner(&self.project.name)?)).transpose()
     }
 
-    async fn schemas(&self) -> (SchemaInputs, Vec<(Address, DeploymentError)>) { SchemaInputs::capture(self.host, &self.resources.instances, self.bound).await }
+    async fn schemas(&self) -> (SchemaInputs, Vec<(Address, DeploymentError)>) { SchemaInputs::capture(self.host, &self.resources.instances, self.bound, |_| true).await }
 
     fn resolved(&self, inputs: &SchemaInputs) -> (Services<'_>, Vec<(Address, DeploymentError)>) {
         Services::resolve(
@@ -410,18 +408,17 @@ impl<'run> LocalEnvironment<'run> {
 
     async fn supervision(&self, state: &Snapshot) -> Result<(Vec<Installation>, Supervised), DeploymentError> {
         let (services, prefix, wanted, unresolved) = self.daemons()?;
-        let deferred = self.resources.daemons.iter().filter(|daemon| daemon_deferred(daemon)).map(|daemon| Address::from(&daemon.id)).collect::<BTreeSet<_>>();
+        let translated = |failures| refused(failures, &prefix, None);
         let reading = async {
-            let (observed, plan) = planned(&services, &prefix, &wanted).await?;
+            let (observed, plan) = planned(&services, &prefix, &wanted).await.map_err(translated)?;
             let changes = plan.stages().flatten().filter_map(|change| Some((Address::from(Segment::Daemon(change.service.name.strip_prefix(&prefix)?.parse().ok()?)), change)));
-            let mut read = Supervised::read(&services, &wanted, &observed, state, changes.filter(|(daemon, _)| !deferred.contains(daemon) && !self.keeps(state, daemon)))?;
+            let mut read = Supervised::read(&services, &wanted, &observed, state, &self.resources.daemons, changes.filter(|(daemon, _)| !self.keeps(state, daemon)));
             read.failures.extend(unresolved.into_iter().map(|(owner, error)| error.at(owner)));
-            Ok::<_, NEVec<ServiceError>>(read)
+            Ok::<_, DeploymentError>(read)
         };
         let scopes = self.scopes();
         let (installed, supervised) = tokio::join!(installations(self.host, &scopes), reading);
-        let translated = |failures| refused(failures, &prefix, None);
-        both(installed.map_err(translated), supervised.map_err(translated))
+        both(installed.map_err(translated), supervised)
     }
 
     async fn operations(
@@ -439,7 +436,6 @@ impl<'run> LocalEnvironment<'run> {
         let serving = observed.containers.iter().filter(|held| name_of(held).is_some_and(|name| kept.contains(name))).filter_map(|held| held.id.clone()).collect();
         let resolving = async || resolve_images((docker, &daemon.platform), resources.containers.iter().map(|container| container.image.as_ref()), self.registry().await?, *bound).await;
         let images = OptionFuture::from((!resources.containers.is_empty()).then(resolving)).await.transpose()?.unwrap_or_default();
-        let images = images.into_iter().map(|(reference, resolved)| (reference, resolved.map_err(Arc::new))).collect::<HashMap<_, _>>();
         let (placed, misplaced) = state.services.clone().place(resources.instances.iter().map(|instance| (instance, instance.placed)));
         let renames = self.document.renames(None);
         let (drawn, undrawn) = services.credentials(placed, &state.volumes, None, &observed, claim.map(|_| (docker, &renames))).await;
@@ -490,8 +486,29 @@ impl<'run> LocalEnvironment<'run> {
                 image,
             )
             .await?;
-        let plan = if operations.unread.is_empty() { operations.plan } else { operations.plan.without_removals() };
+        let plan = match operations.unread.as_slice() {
+            [] => operations.plan,
+            _ => operations.plan.without_removals(),
+        };
         Ok((record, replaced, Operations { plan, ..operations }))
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn relocated<S: Serializer>(moved: &BTreeMap<(Name, NonZero<u16>), NonZero<u16>>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_seq(moved.iter().map(|((instance, port), before)| MovedPort { instance, port: *port, from: *before }))
+}
+
+async fn cleaning(home: &Path) -> DeploymentError {
+    cleanup::collect_if_due(home).await;
+    pending().await
+}
+
+async fn lost(held: &mut Option<Client<UnixStream>>) -> DeploymentError {
+    match held {
+        Some(lease) => DeploymentError::Session { exchange: Exchange::Hold, source: lease.closed().await },
+        None => pending().await,
     }
 }
 

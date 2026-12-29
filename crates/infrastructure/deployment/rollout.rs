@@ -74,7 +74,7 @@ pub struct PublishedService {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct Promotion {
+pub(crate) struct Promotion {
     pub source: Option<Commit>,
     pub restores: Option<Uuid>,
     pub expected: Option<Fingerprint> = None,
@@ -118,12 +118,14 @@ pub(crate) fn waiting<'held>(withheld: impl IntoIterator<Item = (&'held Address,
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn apply(run: &Run, document: &Document, (environment, apps): (&Target, &Apps), host: &Host) -> Result<Applied, DeploymentError> {
-    if let Target::Named(name) = environment {
-        return Box::pin(Proposal::prepare(run, document, name, apps, host).await?.apply(run, None)).await;
+    match environment {
+        Target::Named(name) => Box::pin(Proposal::prepare(run, document, name, apps, host).await?.apply(run)).await,
+        Target::Local if !apps.is_empty() => Err(crate::plan::unselectable()),
+        Target::Local => {
+            let local = run.bounded(async || LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await).await?;
+            Box::pin(local.apply(run)).await
+        }
     }
-    apps.is_empty().ok_or_else(crate::plan::unselectable)?;
-    let local = run.bounded(async || LocalEnvironment::declared(document, host, Lifetime::Kept, run.parallel).await).await?;
-    Box::pin(local.apply(run)).await
 }
 
 pub(crate) async fn recover(run: &Run, document: &Document, environment: &Name, host: &Host, claim: &Claim, owners: &BTreeSet<Address>) -> Result<Option<Applied>, DeploymentError> {

@@ -1,9 +1,9 @@
 use core::fmt::Display;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::io::{self, ErrorKind};
 
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt, stream::TryReadyChunksError};
 use itertools::Itertools;
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
@@ -13,12 +13,14 @@ use opentelemetry_semantic_conventions::attribute::{CONTAINER_ID, CONTAINER_NAME
 use serde::Deserialize;
 use serde_json::Value;
 use serde_with::{BytesOrString, DisplayFromStr, OneOrMany, serde_as};
+use tokio_util::sync::CancellationToken;
 use zirbana::daemon::MONITOR;
+use zirbana::decoding::read;
 use zirbana::quantities::Duration;
 use zirbana::reference::ProcessReference;
 use zirbana_docker::{Label, Project};
-use zirbana_machine::{Machine, MachineError, commands::Privilege};
-use zirbana_service_manager::{Service, supervision::Scope};
+use zirbana_machine::{Machine, commands::Privilege};
+use zirbana_service_manager::{ServiceId, supervision::Scope};
 use zirbana_telemetry::receive::Limits;
 use zirbana_telemetry::signals::{log_record, resource_logs};
 use zirbana_telemetry::storage::StoreError;
@@ -69,14 +71,15 @@ impl Entry {
 
     fn record(&self, journal: Journal, identity: &ServiceIdentity, received: Timestamp, prefix: &str, [name, application, release]: &[String; 3]) -> Option<(ServiceIdentity, LogRecord)> {
         let at = self.text("SYSLOG_TIMESTAMP").and_then(|text| text.parse().ok()).or_else(|| Timestamp::from_microsecond(self.at).ok()).unwrap_or(received);
-        let process = self.text(application).and_then(|label| ProcessReference::from_hostname(label).ok());
         let native = self.text("CONTAINER_NAME").map(|container| container.trim_start_matches('/'));
-        let labelled = self.text(name);
-        let unit = ["_SYSTEMD_USER_UNIT", "_SYSTEMD_UNIT", "USER_UNIT", "UNIT"].into_iter().filter_map(|field| self.text(field)).find(|unit| unit.starts_with(prefix));
         let origin = match journal {
-            Journal::Containers => crate::observation::workload(identity, process.as_ref(), labelled, native, self.text(release)),
+            Journal::Containers => {
+                let process = self.text(application).and_then(|label| ProcessReference::from_hostname(label).ok());
+                crate::observation::workload(identity, process.as_ref(), self.text(name), native, self.text(release))
+            }
             Journal::Services => {
-                let instance = unit?.strip_suffix(".service")?;
+                let unit = ["_SYSTEMD_USER_UNIT", "_SYSTEMD_UNIT", "USER_UNIT", "UNIT"].into_iter().filter_map(|field| self.text(field)).find(|unit| unit.starts_with(prefix))?;
+                let instance = unit.strip_suffix(".service")?;
                 ServiceIdentity { name: Some(instance.strip_prefix(prefix)?.to_owned()), instance: Some(instance.to_owned()), ..identity.clone() }
             }
         };
@@ -114,59 +117,58 @@ impl Journal {
         Batch::Logs(ExportLogsServiceRequest { resource_logs: vec![failed] })
     }
 
-    fn batch(self, lines: &[Result<Vec<u8>, MachineError>], mut resume: Option<&str>, identity: &ServiceIdentity, received: Timestamp, prefix: &str, fields: &[String; 3]) -> (Batch, Option<String>) {
-        let (mut resources, mut last) = (BTreeMap::<ServiceIdentity, Vec<LogRecord>>::new(), None);
-        let mut failures = Vec::new();
-        for line in lines {
-            let line = match line {
-                Ok(line) => line,
+    fn batch(self, lines: &[Vec<u8>], mut resume: Option<&str>, identity: &ServiceIdentity, received: Timestamp, prefix: &str, fields: &[String; 3]) -> (Batch, Option<String>) {
+        let mut last = None;
+        let records = lines.iter().flat_map(|line| {
+            let (cursor, record) = match read::<Entry>(line) {
+                Ok(entry) => {
+                    let record = entry.record(self, identity, received, prefix, fields);
+                    (Some(entry.cursor), record)
+                }
                 Err(error) => {
-                    failures.push(self.failure(received, &Report::new(error)));
-                    continue;
+                    let cursor = read::<Value>(line).ok().and_then(|value| value.get("__CURSOR")?.as_str().map(str::to_owned));
+                    (cursor, Some((identity.clone(), self.failure(received, &error))))
                 }
             };
-            let entry = zirbana::decoding::read::<Entry>(line);
-            let cursor = match &entry {
-                Ok(entry) => Some(entry.cursor.clone()),
-                Err(_) => zirbana::decoding::read::<Value>(line).ok().and_then(|value| value.get("__CURSOR")?.as_str().map(str::to_owned)),
-            };
-            if let Some(cursor) = cursor {
-                last = Some(cursor);
-                if let Some(held) = resume.take() {
-                    if Some(held) == last.as_deref() {
-                        continue;
-                    }
-                    failures.push(self.failure(received, "the journal no longer contains the saved position"));
-                }
-            }
-            match entry {
-                Ok(entry) =>
-                    if let Some((origin, record)) = entry.record(self, identity, received, prefix, fields) {
-                        resources.entry(origin).or_default().push(record);
-                    },
-                Err(error) => failures.push(self.failure(received, &error)),
-            }
-        }
-        let accepted = resources.into_iter().map(|(origin, logs)| resource_logs(origin.attributes(), logs));
-        let failed = (!failures.is_empty()).then(|| resource_logs(identity.attributes(), failures));
-        (Batch::Logs(ExportLogsServiceRequest { resource_logs: accepted.chain(failed).collect() }), last)
+            let previous = cursor.as_ref().and_then(|_| resume.take());
+            let repeated = previous.is_some() && previous == cursor.as_deref();
+            let gap = previous.filter(|_| !repeated).map(|_| (identity.clone(), self.failure(received, "the journal no longer contains the saved position")));
+            last = cursor.or_else(|| last.take());
+            gap.into_iter().chain(record.filter(|_| !repeated))
+        });
+        let mut resources = BTreeMap::<ServiceIdentity, Vec<LogRecord>>::new();
+        records.for_each(|(origin, record)| resources.entry(origin).or_default().push(record));
+        let accepted = resources.into_iter().map(|(origin, logs)| resource_logs(origin.attributes(), logs)).collect();
+        (Batch::Logs(ExportLogsServiceRequest { resource_logs: accepted }), last)
     }
 
-    async fn follow(self, project: &Project, identity: &ServiceIdentity, store: &TelemetryStore, (destinations, filters, age): (&[&str], &[String], Duration)) -> Result<(), DeploymentError> {
+    async fn follow(
+        self,
+        project: &Project,
+        identity: &ServiceIdentity,
+        store: &TelemetryStore,
+        (destinations, filters, age): (&[&str], &[String], Duration),
+        stop: &CancellationToken,
+    ) -> Result<(), DeploymentError> {
         let source = self.into();
         let cursor = store.checkpoint(source).await?;
         let start = cursor.as_ref().map_or_else(|| format!("--since=@{}", Timestamp::now().as_second().saturating_sub(age.seconds()).max(0)), |cursor| format!("--cursor={cursor}"));
         let prefix = service_prefix(project);
-        let fields = [project.namespace.key(Label::Name), project.namespace.key(WorkloadLabel::Application), project.namespace.key(WorkloadLabel::Release)].map(|label| field(&label));
+        let fields = labels(project).map(|label| label.replace(|character: char| !character.is_ascii_alphanumeric(), "_").to_ascii_uppercase());
         let output = format!(
             "--output-fields=MESSAGE,PRIORITY,_PID,_SYSTEMD_UNIT,_SYSTEMD_USER_UNIT,UNIT,USER_UNIT,SYSLOG_TIMESTAMP,\
              CONTAINER_ID_FULL,CONTAINER_NAME,CONTAINER_PARTIAL_ID,CONTAINER_PARTIAL_ORDINAL,CONTAINER_PARTIAL_LAST,{}",
             fields.join(",")
         );
         let command = ["journalctl", "--quiet", "--all", "--follow", "--no-tail", "--output=json", &output, &start].into_iter().chain(filters.iter().map(String::as_str));
-        let mut stream = Machine::Local.lines(command, Privilege::Root).await?.ready_chunks(128);
+        let output_stream = Machine::Local.lines(command, Privilege::Root).await?;
+        let mut stream = core::pin::pin!(output_stream.take_until(stop.cancelled()).try_ready_chunks(128));
         let mut resume = cursor.as_deref();
-        while let Some(lines) = stream.next().await {
+        while let Some(chunk) = stream.next().await {
+            let (lines, ended) = match chunk {
+                Ok(lines) => (lines, Ok(())),
+                Err(TryReadyChunksError(lines, error)) => (lines, Err(error)),
+            };
             let (received, mut rest, mut count) = (Timestamp::now(), lines.as_slice(), lines.len());
             while !rest.is_empty() {
                 let (next, later) = rest.split_at(count.min(rest.len()));
@@ -182,31 +184,34 @@ impl Journal {
                     }
                     Err(error @ StoreError::Oversized { .. }) => {
                         tracing::warn!(source, %error, "Journal entry exceeded retention");
-                        if let Some(position) = last.as_deref() {
-                            let failed = self.failed_batch(identity, received, &error);
-                            match store.record_checkpoint(&failed, received, destinations, source, position).await {
-                                Err(StoreError::Oversized { .. }) => store.record_checkpoint(&Batch::Logs(ExportLogsServiceRequest::default()), received, destinations, source, position).await?,
-                                result => result?,
-                            }
+                        let Some(position) = last.as_deref() else { return Err(error.into()) };
+                        let failed = self.failed_batch(identity, received, &error);
+                        match store.record_checkpoint(&failed, received, destinations, source, position).await {
+                            Err(StoreError::Oversized { .. }) => store.record_checkpoint(&Batch::Logs(ExportLogsServiceRequest::default()), received, destinations, source, position).await?,
+                            result => result?,
                         }
                     }
                     result => result?,
                 }
-                if last.is_some() {
-                    resume = None;
-                }
+                resume = resume.filter(|_| last.is_none());
                 rest = later;
             }
+            ended?;
         }
-        Err(io::Error::new(ErrorKind::UnexpectedEof, format!("the {source} journal stopped streaming")).into())
+        stop.is_cancelled().ok_or_else(|| io::Error::new(ErrorKind::UnexpectedEof, format!("the {source} journal stopped streaming")).into())
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn services(machine: &Machine, project: &Project, services: &[Service]) -> Result<Vec<String>, DeploymentError> {
-    let names = |scope| services.iter().filter(move |service| service.id.scope == scope).map(|service| format!("{}.service", service.id.name));
-    let system = names(Scope::System).chain([format!("{}{MONITOR}.service", service_prefix(project))]);
+pub(super) fn labels(project: &Project) -> [String; 3] {
+    let namespace = &project.namespace;
+    [namespace.key(Label::Name), namespace.key(WorkloadLabel::Application), namespace.key(WorkloadLabel::Release)]
+}
+
+pub(super) async fn services(machine: &Machine, prefix: &str, services: &BTreeSet<ServiceId>) -> Result<Vec<String>, DeploymentError> {
+    let names = |scope| services.iter().filter(move |service| service.scope == scope).map(|service| format!("{}.service", service.name));
+    let system = names(Scope::System).chain([format!("{prefix}{MONITOR}.service")]);
     let system = system.flat_map(|unit| [vec![format!("_SYSTEMD_UNIT={unit}")], vec!["_PID=1".to_owned(), format!("UNIT={unit}")]]);
     let users = names(Scope::User);
     let users = match users.clone().next() {
@@ -219,20 +224,17 @@ pub(super) async fn services(machine: &Machine, project: &Project, services: &[S
     Ok(Itertools::intersperse(system.chain(users), vec!["+".to_owned()]).flatten().collect())
 }
 
-pub(super) async fn collect(project: &Project, identity: &ServiceIdentity, store: &TelemetryStore, (destinations, services, age): (&[&str], &[String], Duration)) {
-    let containers = [format!("CONTAINER_TAG={}.{}", project.namespace, project.name)];
+pub(super) async fn collect(project: &Project, identity: &ServiceIdentity, store: &TelemetryStore, (destinations, services, age): (&[&str], &[String], Duration), stop: &CancellationToken) {
+    let containers = [format!("CONTAINER_TAG={}.{project}", project.namespace)];
     let follow = async |journal: Journal, filters: &[String]| {
-        loop {
-            let error = journal.follow(project, identity, store, (destinations, filters, age)).await;
-            if let Err(error) = error {
-                let now = Timestamp::now();
-                let batch = journal.failed_batch(identity, now, &Report::new(error));
-                super::sample(store, &batch, now, destinations).await;
+        while let Err(error) = journal.follow(project, identity, store, (destinations, filters, age), stop).await {
+            let now = Timestamp::now();
+            let batch = journal.failed_batch(identity, now, &Report::new(error));
+            if let Err(failure) = store.record(&batch, now, None, destinations).await {
+                tracing::warn!(error = %Report::new(failure), "Could not retain journal failure");
             }
-            tokio::time::sleep(Limits::default().delivery_interval).await;
+            let Some(()) = stop.run_until_cancelled(tokio::time::sleep(Limits::default().delivery_interval)).await else { break };
         }
     };
     Box::pin(futures::future::join(follow(Journal::Containers, &containers), follow(Journal::Services, services))).await;
 }
-
-fn field(label: &str) -> String { label.chars().map(|character| if character.is_ascii_alphanumeric() { character.to_ascii_uppercase() } else { '_' }).collect() }

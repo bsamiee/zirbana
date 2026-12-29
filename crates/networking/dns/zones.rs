@@ -178,8 +178,11 @@ impl ZoneClient {
         self.zone.identity == zone.identity && (own.provider, &own.account) == (other.provider, &other.account)
     }
 
-    #[must_use]
-    pub fn chooses_ttl(&self) -> bool { self.provider.as_ref().is_none_or(|provider| provider.capabilities().proxies) }
+    pub fn check_ttl(&self, ttl: Ttl) -> Result<(), DnsError> {
+        let domain = &self.zone.observed.domain;
+        ttl.check(domain)?;
+        self.provider.as_ref().map_or(Ok(()), |provider| provider.capabilities().check_ttl(domain, ttl))
+    }
 
     pub async fn records(&self, keys: Option<&BTreeSet<RecordKey>>) -> Result<Vec<Observation<Record>>, DnsError> {
         let shares_name = |key: &RecordKey, wanted: &RecordKey| key.name == wanted.name && (key == wanted || [key.kind, wanted.kind].contains(&RecordType::CNAME));

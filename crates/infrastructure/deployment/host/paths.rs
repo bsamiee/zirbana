@@ -33,6 +33,8 @@ pub enum Directory {
     Readings,
     Checkouts,
     Lima,
+    Volumes,
+    Workloads,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

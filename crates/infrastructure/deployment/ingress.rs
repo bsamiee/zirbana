@@ -16,16 +16,13 @@ use zirbana::names::{Domain, Name};
 use zirbana::project::{Rename, Renames};
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::route::{Edge, Hostname, Visibility};
-use zirbana_docker::containers::helpers::HelperContainer;
+use zirbana_docker::containers::temporary;
 use zirbana_docker::{Docker, Project, projects::Observation};
 use zirbana_placement::catalog::instance;
 use zirbana_placement::placement::{Addressed, Intent, Placement};
 use zirbana_provisioning::execution::{Outputs, Step};
-use zirbana_reverse_proxy::Route;
-use zirbana_reverse_proxy::traefik::configuration::{Endpoint, Health, Router};
-use zirbana_reverse_proxy::traefik::proxy::{Drain, HandOverError, Switch};
-use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
-use zirbana_reverse_proxy::traefik::{Proxy, Routes};
+use zirbana_reverse_proxy::traefik::configuration::{Endpoint, Health, Router, Routes};
+use zirbana_reverse_proxy::traefik::{Drain, HandOverError, LoadedConfiguration, Proxy, Route, Switch};
 use zirbana_service_manager::supervision::Stop;
 use zirbana_state::records::Revision;
 
@@ -89,11 +86,15 @@ impl Publication {
 
     pub(crate) async fn resume(&self, docker: &Docker, project: &Project) -> Result<(), DeploymentError> {
         let proxy = running_proxy(docker, project).await?.ok_or_else(|| refused(self.gateway.name(), "the recorded ingress proxy is not running"))?;
+        self.reinstate(&proxy, proxy.answering(LOADS_WITHIN).await?, LOADS_WITHIN).await.map(drop)
+    }
+
+    async fn reinstate(&self, proxy: &Proxy<ProxyContainer<'_>>, loaded: LoadedConfiguration, within: Duration) -> Result<LoadedConfiguration, DeploymentError> {
         let file = &self.change.file;
-        if !proxy.is_current(file, &self.routes, &proxy.answering(LOADS_WITHIN).await?).await? {
-            proxy.install(file, &self.routes, LOADS_WITHIN).await?;
+        if proxy.is_current(file, &self.routes, &loaded).await? {
+            return Ok(loaded);
         }
-        Ok(())
+        proxy.install(file, &self.routes, within).await
     }
 }
 
@@ -180,7 +181,10 @@ fn former_entries<'routes>(placement: &'routes Placement, leaving: &BTreeSet<&Do
     let former = placement.routes.iter().filter(|stated| stated.route.visibility == Visibility::Public && leaving.contains(&stated.address.fqdn));
     former
         .map(|Addressed { address: Hostname { fqdn, .. }, route }| {
-            let entries: &[Entry] = if route.edge.is_some() { &[Entry::Public, Entry::Tls] } else { &[Entry::Edge] };
+            let entries: &[Entry] = match &route.edge {
+                Some(Edge::Tunnel(_)) => &[Entry::Public, Entry::Tls],
+                None => &[Entry::Edge],
+            };
             (fqdn, entries.iter().copied().filter(|&entry| loaded.routes_host(entry.into(), fqdn.as_ref())).collect())
         })
         .collect()
@@ -195,15 +199,19 @@ pub(crate) fn declared_routes(
 ) -> Result<BTreeMap<Address, Routes>, DeploymentError> {
     let former = placement.zip(loaded).map(|(placement, loaded)| dns::former(placement, state).map(|leaving| former_entries(placement, &leaving, loaded))).transpose()?.unwrap_or_default();
     let certified = environment.public_ingress(routes).is_some_and(|public| public.certificates.is_some());
-    let mut owned = routes.iter().filter_map(|route| Some((claimed(route.route.target.declared()?), route)));
-    owned.try_fold(BTreeMap::<Address, Routes>::new(), |mut plans, (owner, stated)| {
+    let mut plans = BTreeMap::<Address, Routes>::new();
+    routes.iter().filter_map(|route| Some((claimed(route.route.target.declared()?), route))).try_for_each(|(owner, stated)| {
         let Addressed { address, route } = stated;
-        let former = former.get(&address.fqdn).filter(|_| route.visibility == Visibility::Public).into_iter().flatten().copied();
         let (path, timeout) = (route.path.as_ref().map(AsRef::as_ref), route.timeout.map(Duration::from));
         let plan = plans.entry(owner).or_default();
-        iter::once(entry(stated, certified)).chain(former).try_for_each(|entry| plan.route(address.fqdn.as_ref(), path, entry.into(), matches!(entry, Entry::Tls), timeout).map(drop))?;
-        Ok(plans)
-    })
+        entries(stated, certified, &former).try_for_each(|entry| plan.route(address.fqdn.as_ref(), path, entry.into(), matches!(entry, Entry::Tls), timeout).map(drop))
+    })?;
+    Ok(plans)
+}
+
+fn entries<'former>(stated: &Addressed, certified: bool, former: &'former BTreeMap<&Domain, Vec<Entry>>) -> impl Iterator<Item = Entry> + use<'former> {
+    let previous = former.get(&stated.address.fqdn).filter(|_| stated.route.visibility == Visibility::Public);
+    iter::once(entry(stated, certified)).chain(previous.into_iter().flatten().copied())
 }
 
 impl<'deployment> Ingress<'deployment> {
@@ -250,26 +258,27 @@ impl<'deployment> Ingress<'deployment> {
             ready.map(|ready| (address, ready)).ok_or_else(|| refused(gateway.owner.name(), format!("{address} has no ready backend")))
         });
         let upstreams = upstreams.collect::<Result<_, _>>()?;
-        let standing_routes = standing.as_ref().filter(|held| open.is_none() && (&held.gateway, &held.proxy, &held.backends) == (gateway.owner, &proxy.host.container, &backends));
-        let configured = self.configured(routes, &upstreams, standing_routes.map(|held| &held.routes), release).await;
-        let unfinished = open.as_ref().filter(|held| held.gateway == *gateway.owner);
-        let configured = match configured {
+        let same_file = |held: &Publication| held.gateway == *gateway.owner && held.change.file == file;
+        let standing = standing.filter(same_file);
+        let unfinished = open.as_ref().filter(|held| same_file(held));
+        let current = standing.as_ref().filter(|held| open.is_none() && held.proxy == proxy.host.container && held.backends == backends).map(|held| &held.routes);
+        let configured = match self.configured(routes, &upstreams, current, release).await {
             Ok(configured) => configured,
             Err(error) => {
                 let restored = OptionFuture::from(unfinished.map(|held| held.restore(gateway.docker, gateway.project))).await.transpose();
                 return DeploymentError::cleaned(Err(error), restored.map(drop));
             }
         };
-        if let Some(held) = &standing
-            && open.is_none()
-            && (&held.gateway, &held.proxy, &held.routes, &held.backends) == (gateway.owner, &proxy.host.container, &configured, &backends)
+        if current == Some(&configured)
             && proxy.is_current(file, &configured, loaded).await?
+            && let Some(held) = standing
         {
-            return Ok(held.clone());
+            return Ok(held);
         }
         let change = proxy.prepare(file, &configured, loaded, unfinished.map(|held| &held.change)).await?;
-        let previous = standing.filter(|held| held.gateway == *gateway.owner && held.change.file == file && change.previous == Routes::default()).map_or(change.previous, |held| held.routes);
-        let change = Switch { previous: previous.with_additional_entry_points(&configured), ..change };
+        let previous = standing.filter(|_| change.previous == Routes::default()).map_or(change.previous, |held| held.routes);
+        let previous = previous.with_additional_entry_points(&configured, [Entry::Edge.into(), Entry::Public.into(), Entry::Tls.into()]);
+        let change = Switch { previous, ..change };
         let publication = Publication { gateway: gateway.owner.clone(), proxy: proxy.host.container.clone(), change, routes: configured, backends };
         record(&publication).await?;
         let drain_for = targets.iter().filter_map(|address| served(placement, address)).map(|(_, stops_within)| stops_within).max().unwrap_or(<Stop>::GRACE);
@@ -299,13 +308,13 @@ impl<'deployment> Ingress<'deployment> {
                         let helper = helper
                             .get_or_try_init(|| {
                                 let network = format!("container:{}", self.proxy.host.container);
-                                HelperContainer::in_network(self.gateway.docker, &self.gateway.project.namespace, network)
+                                temporary::Container::in_network(self.gateway.docker, &self.gateway.project.namespace, network)
                             })
                             .await?;
                         let status = gateway::status(helper, backend, hostname, path).await?;
                         let healthy = liveness::accepts(status, keep.is_none());
                         healthy.ok_or_else(|| refused(self.gateway.owner.name(), format!("backend {backend} is not ready: {hostname}{path} answered HTTP {status}")))?;
-                        (status >= 400).then_some(status)
+                        status.is_client_error().then_some(status.as_u16())
                     }
                 };
                 Ok::<_, DeploymentError>((backend.clone(), Health::http(hostname.to_owned(), path.to_owned(), liveness::INTERVAL, liveness::TIMEOUT, expected)))
@@ -315,10 +324,9 @@ impl<'deployment> Ingress<'deployment> {
             Ok::<_, DeploymentError>((stated, endpoints, health))
         });
         let prepared = preparing.try_collect::<Vec<_>>().await;
-        let closed = OptionFuture::from(helper.into_inner().map(HelperContainer::close)).await.transpose().map(drop).map_err(DeploymentError::from);
+        let closed = OptionFuture::from(helper.into_inner().map(temporary::Container::close)).await.transpose().map(drop).map_err(DeploymentError::from);
         let prepared = DeploymentError::cleaned(prepared, closed)?;
         let configurations = prepared.iter().flat_map(|(stated @ Addressed { route, address }, backends, health)| {
-            let former = self.former.get(&address.fqdn).filter(|_| route.visibility == Visibility::Public).into_iter().flatten().copied();
             let (path, response_timeout) = (route.path.as_ref().map(AsRef::as_ref), route.timeout.map(Duration::from));
             let through = move |entry: Entry| Route {
                 host: address.fqdn.as_ref(),
@@ -329,7 +337,7 @@ impl<'deployment> Ingress<'deployment> {
                 response_timeout,
                 health: Some(health),
             };
-            iter::once(entry(stated, self.is_certified)).chain(former).map(through)
+            entries(stated, self.is_certified, &self.former).map(through)
         });
         let mut configuration = Routes::new(configurations)?;
         configuration.services = configuration
@@ -469,27 +477,23 @@ pub(crate) async fn recover_host_routes(docker: &Docker, project: &Project, mach
     let recorded = recorded_publications(state)?.into_iter().map(|(_, held)| held).filter(|held| held.gateway == machine.id && !held.is_empty()).collect::<Vec<_>>();
     if !recorded.is_empty() {
         let proxy = running_proxy(docker, project).await?.ok_or_else(|| refused(machine.id.name(), "the recorded ingress proxy is absent"))?;
-        let mut loaded = proxy.answering(within).await?;
-        for held in &recorded {
-            if !proxy.is_current(&held.change.file, &held.routes, &loaded).await? {
-                loaded = proxy.install(&held.change.file, &held.routes, within).await?;
-            }
-        }
+        let loaded = proxy.answering(within).await?;
+        stream::iter(&recorded).map(Ok).try_fold(loaded, async |live, held| held.reinstate(&proxy, live, within).await).await?;
         let mut targets = recorded.iter().flat_map(|held| held.routes.health_targets()).peekable();
         targets.peek().is_some().ok_or_else(|| refused(machine.id.name(), "the recorded routes have no backend health probes"))?;
         let network = format!("container:{}", proxy.host.container);
-        let helper = HelperContainer::in_network(docker, &project.namespace, network).await?;
+        let helper = temporary::Container::in_network(docker, &project.namespace, network).await?;
         let probing = stream::iter(targets).map(async |(backend, health)| {
             let (host, path) = (&health.hostname, &health.path);
             let status = gateway::status(&helper, &backend, host, path).await?;
-            let healthy = health.status.map_or_else(|| (200..400).contains(&status), |expected| status == expected);
+            let healthy = health.status.map_or_else(|| liveness::accepts(status, false), |expected| status.as_u16() == expected);
             healthy.ok_or_else(|| refused(machine.id.name(), format!("backend {backend} is not ready: {host}{path} answered HTTP {status}")))
         });
         let restored = probing.buffer_unordered(processors().get()).try_collect::<()>().await;
         DeploymentError::cleaned(restored, helper.close().await.map_err(DeploymentError::from))?;
-        while recorded.iter().any(|held| !loaded.healthy(&held.routes)) {
+        let serving = |live: &LoadedConfiguration| recorded.iter().all(|held| live.serves(&held.change.file, &held.routes) && live.healthy(&held.routes));
+        while !serving(&proxy.loaded().await?) {
             tokio::time::sleep(liveness::INTERVAL).await;
-            loaded = proxy.loaded().await?;
         }
     }
     Ok(())

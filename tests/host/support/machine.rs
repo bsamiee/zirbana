@@ -1,8 +1,9 @@
 use core::error::Error;
-use core::num::NonZero;
+use core::net::Ipv4Addr;
 use core::time::Duration;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
+use std::net::TcpListener;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -13,6 +14,8 @@ use std::{env, io};
 use bollard::models::ExecConfig;
 use fs_err::os::unix::fs::symlink;
 use hyper::{Method, Uri};
+use itertools::Itertools;
+use jiff::Timestamp;
 use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
@@ -20,19 +23,21 @@ use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, PrivateKey};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
+use sysexits::ExitCode;
 use tempfile::TempDir;
-use tokio::io::copy_bidirectional;
-use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::process::Command;
-use tokio::task::JoinSet;
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use tokio_util::task::AbortOnDropHandle;
 use zirbana::literal;
 use zirbana::names::Name;
+use zirbana::reference::Address;
+use zirbana_deployment::drift::{self, Field};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
+use zirbana_deployment::host::{Engine, Host};
 use zirbana_deployment::ownership::{NAMESPACE, project};
+use zirbana_deployment::record::Instance;
 use zirbana_deployment::state::{ClaimStore, Snapshot};
-use zirbana_docker::{Docker, DockerError, Host, Label, Project};
+use zirbana_docker::{Docker, DockerError, Label, Project};
 use zirbana_docker_tests::Object;
 use zirbana_faults::{Line, wire};
 use zirbana_filesystem::{Cache, digest};
@@ -41,14 +46,14 @@ use zirbana_postgres::installation::PORT;
 use zirbana_state::Files;
 
 use crate::database::server::login;
-use crate::support::endpoint::local_docker;
+use crate::support::endpoint::{listening, local_docker};
 use crate::support::services::{recorded_port, secret};
 use crate::support::{BUSYBOX, ENGINE, Report, changes, home, own, running, succeeded, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const IMAGE: &str = "FROM public.ecr.aws/docker/library/debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends iproute2 openssh-server systemd-sysv \\
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends ca-certificates iproute2 openssh-server systemd-sysv \\
     && ln -s /dev/null /etc/systemd/system/systemd-sysctl.service && echo 'L /run/docker.sock - - - - /srv/relay/docker.sock' > /etc/tmpfiles.d/docker.conf
 STOPSIGNAL SIGRTMIN+3
 CMD [\"/sbin/init\"]
@@ -60,8 +65,6 @@ const ASSETS: &str = "ZIRBANA_ENGINE_ASSETS";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-type Relay = AbortOnDropHandle<io::Result<()>>;
-
 pub(crate) struct Machine {
     pub(crate) docker: Docker,
     pub(crate) project: Project,
@@ -71,13 +74,11 @@ pub(crate) struct Machine {
     pub(crate) runner: TempDir,
     folder: TempDir,
     assets: PathBuf,
-    backend: Name,
+    pub(crate) backend: Name,
     connection: Value,
     pub(crate) key: String,
-    relay: Mutex<Option<Relay>>,
+    relay: Mutex<Option<AbortOnDropHandle<io::Result<()>>>>,
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Machine {
     pub(crate) async fn start(purpose: &str) -> Result<Self, Box<dyn Error>> {
@@ -91,8 +92,8 @@ impl Machine {
         host.write_openssh_file(sshd.join("host"), LineEnding::LF)?;
         fs_err::write(sshd.join("authorized"), login.public_key().to_openssh()?)?;
         let [third, second, first] = UnwrapErr(SysRng).random::<[u8; 3]>();
-        let private = format!("10.{first}.{second}.{third}");
-        let address = format!("127.{first}.{second}.{}", third.max(2));
+        let private = Ipv4Addr::new(10, first, second, third).to_string();
+        let address = Ipv4Addr::new(127, first, second, third.max(2));
         let settings = format!("ListenAddress {address}:{SSH}\nHostKey /etc/ssh/sshd_config.d/host\nAuthorizedKeysFile /etc/ssh/sshd_config.d/authorized\nStrictModes no\nUsePAM no\n");
         fs_err::write(sshd.join("machine.conf"), settings)?;
         let mounts = [format!("--volume={}:/etc/ssh/sshd_config.d:ro", sshd.display()), format!("--volume={}:/srv/relay", relay.display())];
@@ -104,13 +105,10 @@ impl Machine {
         let arguments = options.into_iter().chain(mounts.iter().chain(&libraries).map(String::as_str)).chain([container.as_str()]);
         zirbana_docker_tests::docker(&["build", "--quiet", "--tag", &container, "-"], IMAGE)?;
         zirbana_docker_tests::docker(&arguments.collect::<Vec<_>>(), "")?;
-        timeout(WITHIN, async {
-            while TcpStream::connect((address.as_str(), SSH)).await.is_err() {
-                sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await?;
-        zirbana_docker_tests::docker(&["exec", &container, "ip", "address", "add", &private, "dev", "lo", "valid_lft", "1800", "preferred_lft", "1800", "noprefixroute"], "")?;
+        let assign = ["ip", "address", "add", &private, "dev", "lo", "valid_lft", "1800", "preferred_lft", "1800", "noprefixroute"].map(str::to_owned);
+        let (ready, assigned) = tokio::join!(listening(address, SSH, WITHIN), docker.output(&container, ExecConfig { cmd: Some(assign.into()), ..ExecConfig::default() }));
+        ready?;
+        assigned?;
         let connection = json!({ "capacity": { "ssh": { "host": address, "port": SSH } }, "connection": { "host": { "hostKey": host.public_key().to_openssh()? } } });
         let [author, runner] = [TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?, TempDir::new_in(env!("CARGO_MANIFEST_DIR"))?];
         let machine = Self { docker, project, private, container, author, runner, folder, assets, backend, connection, key: login.to_openssh(LineEnding::LF)?.to_string(), relay: Mutex::default() };
@@ -118,13 +116,13 @@ impl Machine {
         Ok(machine)
     }
 
-    pub(crate) fn relayed(&self, relay: impl FnOnce(&Path, &Path) -> io::Result<Relay>) -> io::Result<()> {
-        let Host::Socket(engine) = self.docker.host() else { return Err(io::Error::other("the machine needs a local Docker socket")) };
+    // --- [DOCKER_CONNECTION]
+
+    pub(crate) fn relayed(&self, relay: impl FnOnce(&Path, &Path) -> io::Result<AbortOnDropHandle<io::Result<()>>>) -> io::Result<()> {
+        let engine = self.docker.host().local_socket().ok_or_else(|| io::Error::other("the machine needs a local Docker socket"))?;
         let mut held = self.relay.lock();
         let socket = self.path("relay/docker.sock");
-        if held.take().is_some() {
-            fs_err::remove_file(&socket)?;
-        }
+        held.take().map(|_| fs_err::remove_file(&socket)).transpose()?;
         *held = Some(relay(&socket, engine)?);
         Ok(())
     }
@@ -133,32 +131,49 @@ impl Machine {
         self.relayed(|socket, engine| wire::http(socket, engine, line, is_effect))
     }
 
-    pub(crate) fn reconnect(&self) -> io::Result<()> {
-        self.relayed(|socket, engine| {
-            let (listener, engine) = (UnixListener::bind(socket)?, engine.to_owned());
-            Ok(AbortOnDropHandle::new(tokio::spawn(async move {
-                let mut serving = JoinSet::new();
-                loop {
-                    let ((mut caller, _), engine) = (listener.accept().await?, engine.clone());
-                    serving.spawn(async move { copy_bidirectional(&mut caller, &mut UnixStream::connect(engine).await?).await });
-                }
-            })))
+    pub(crate) fn reconnect(&self) -> io::Result<()> { self.relayed(wire::relay) }
+
+    pub(crate) fn disconnect(&self) -> io::Result<()> {
+        let mut held = self.relay.lock();
+        fs_err::remove_file(self.path("relay/docker.sock"))?;
+        drop(held.take());
+        Ok(())
+    }
+
+    // --- [DEFINITIONS]
+
+    pub(crate) fn named(&self, id: &str) -> Value { with(self.connection.clone(), &json!({ "id": id })) }
+
+    pub(crate) fn routed(&self, process: &str) -> Value {
+        json!({
+            "networks": self.network("machine:web"),
+            "zone": { "cloudflare.zone": { "id": "zone:example.org" } }, "ingress": { "machine": "machine:web" },
+            "routes": [{ "target": process, "visibility": "private" }], "place": [{ "workload": process, "on": "machine:web", "replicas": 2 }]
         })
     }
 
-    pub(crate) fn named(&self, id: &str) -> Value { with(self.connection.clone(), &json!({ "id": id })) }
+    pub(crate) fn network(&self, machine: &str) -> Value {
+        let range = format!("{}/32", self.private);
+        json!([{ "id": "network:office", "blocks": [range], "subnets": [{ "cidr": range, "machines": [machine] }] }])
+    }
 
     pub(crate) fn define(&self, apps: &Value, environment: &Value) -> io::Result<()> { self.define_in(&Value::Null, apps, environment) }
 
     pub(crate) fn define_in(&self, network: &Value, apps: &Value, environment: &Value) -> io::Result<()> {
         let production = with(json!({ "id": "environment:production", "machines": [self.named("machine:web")] }), environment);
         let document = json!({ "schema": env!("CARGO_PKG_VERSION"), "backend": self.backend, "network": network, "apps": apps, "environments": [production] });
-        [&self.author, &self.runner].into_iter().try_for_each(|checkout| fs_err::write(checkout.path().join("backend.ts"), format!("export default {document};\n")))
+        let module = format!("export default {document};\n");
+        [&self.author, &self.runner].into_iter().try_for_each(|checkout| fs_err::write(checkout.path().join("backend.ts"), &module))
     }
 
-    pub(crate) fn disconnect(&self) -> io::Result<()> {
-        drop(self.relay.lock().take());
-        fs_err::remove_file(self.path("relay/docker.sock"))
+    // --- [COMMANDS]
+
+    pub(crate) fn exec(&self, command: &[&str]) -> io::Result<String> { zirbana_docker_tests::docker(&[&["exec", self.container.as_str()], command].concat(), "") }
+
+    pub(crate) fn use_authorized_keys(&self) -> io::Result<()> {
+        self.exec(&["install", "-Dm600", "/etc/ssh/sshd_config.d/authorized", "/root/.ssh/authorized_keys"])?;
+        fs_err::write(self.path("sshd/authorized.conf"), "AuthorizedKeysFile .ssh/authorized_keys\n")?;
+        self.exec(&["systemctl", "restart", "ssh.service"]).map(drop)
     }
 
     pub(crate) fn engine(&self, arguments: &[&str]) -> Command { self.command(&self.author, arguments) }
@@ -185,11 +200,39 @@ impl Machine {
 
     pub(crate) fn path(&self, name: &str) -> PathBuf { self.folder.path().join(name) }
 
-    pub(crate) async fn apply(&self) -> Result<Report, Box<dyn Error>> { Report::read(&timeout(WITHIN, self.engine(&["apply", "--json", "production"]).envs(internet()).output()).await??) }
+    pub(crate) fn host(&self) -> Result<Host, Box<dyn Error>> {
+        Ok(Host {
+            root: self.author.path().to_owned(),
+            secret_root: None,
+            sql: None,
+            home: self.path("home"),
+            path: env::var_os("PATH").unwrap_or_default(),
+            engine: Engine::read(ENGINE.into())?,
+            started: Timestamp::now(),
+        })
+    }
+
+    pub(crate) async fn apply(&self) -> Result<Report, Box<dyn Error>> {
+        let mut command = self.engine(&["apply", "--json", "production"]);
+        let applied = timeout(WITHIN, command.envs(internet()).output()).await.map_err(|error| format!("applying {} after {WITHIN:?}: {error}", self.project.name))??;
+        Report::read(&applied)
+    }
+
+    pub(crate) async fn drift(&self) -> Result<drift::Report, Box<dyn Error>> {
+        let response = succeeded(timeout(WITHIN, self.engine(&["drift", "--json", "production"]).envs(internet()).output()).await??)?;
+        let report: drift::Report = zirbana::decoding::read(response.as_bytes())?;
+        report.unread.is_empty().ok_or_else(|| format!("incomplete drift observations: {:?}", report.unread))?;
+        Ok(report)
+    }
 
     pub(crate) async fn plan(&self) -> Result<Value, Box<dyn Error>> {
-        let Output { stdout, stderr, .. } = timeout(WITHIN, self.engine(&["plan", "--json", "production"]).envs(internet()).output()).await??;
-        Ok(zirbana::decoding::read(&stdout).map_err(|error| format!("{error}: {}", String::from_utf8_lossy(&stderr)))?)
+        let output = timeout(WITHIN, self.engine(&["plan", "--json", "production"]).envs(internet()).output()).await??;
+        let plan: Value = zirbana::decoding::read(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?;
+        let failures = plan.get("failures").and_then(Value::as_array).ok_or_else(|| format!("the plan omitted its failures: {output:?}"))?;
+        match (ExitCode::try_from(output.status), failures.as_slice()) {
+            (Ok(ExitCode::Ok), []) | (Ok(ExitCode::Unavailable), [_, ..]) => Ok(plan),
+            _ => Err(format!("the exit disagrees with the plan: {output:?}").into()),
+        }
     }
 
     pub(crate) async fn converge(&self) -> Result<(), Box<dyn Error>> { self.apply().await?.whole() }
@@ -202,6 +245,8 @@ impl Machine {
         Ok(timeout(WITHIN, self.elsewhere(&["apply", "--json", "--plan"]).arg(self.path("plan.json")).envs(internet()).output()).await??)
     }
 
+    // --- [OBSERVATIONS]
+
     pub(crate) fn store(&self) -> ClaimStore { ClaimStore::new(Files::new(EngineHome::User(&self.path("home")).path(Location::Directory(Directory::Store))), &self.backend, None) }
 
     pub(crate) async fn state(&self) -> Result<Snapshot, Box<dyn Error>> { Ok(self.store().read(&literal!(Name, "production")).await?) }
@@ -209,8 +254,11 @@ impl Machine {
     pub(crate) async fn running(&self) -> Result<BTreeMap<String, String>, Box<dyn Error>> { running(&self.docker, &self.project).await }
 
     pub(crate) async fn volumes(&self) -> Result<BTreeSet<String>, Box<dyn Error>> {
-        let observed = self.docker.observe_project(&self.project, NonZero::<usize>::MIN).await.map_err(|failed| format!("{failed:?}"))?;
-        Ok(observed.volumes.into_iter().map(|volume| volume.name).collect())
+        let (listed, complete) = self.docker.volume_inventory(HashMap::new()).await?;
+        complete.ok_or("Docker returned an incomplete volume inventory")?;
+        let prefix = self.project.container_name("");
+        let owned = listed.into_iter().filter(|volume| volume.name.starts_with(&prefix) || self.project.owns(Some(&volume.labels)));
+        Ok(owned.map(|volume| volume.name).collect())
     }
 
     pub(crate) async fn postgres(&self, database: &str) -> Result<PgConnection, Box<dyn Error>> {
@@ -228,21 +276,17 @@ impl Machine {
     }
 
     pub(crate) async fn changes<T>(&self, work: impl Future<Output = Result<T, Box<dyn Error>>>) -> Result<(T, Vec<String>), Box<dyn Error>> { changes(&self.docker, &self.project, work).await }
+}
 
-    pub(crate) fn routed(&self, process: &str) -> Value {
-        json!({
-            "networks": self.network("machine:web"),
-            "zone": { "cloudflare.zone": { "id": "zone:example.org" } }, "ingress": { "machine": "machine:web" },
-            "routes": [{ "target": process, "visibility": "private" }], "place": [{ "workload": process, "on": "machine:web", "replicas": 2 }]
-        })
-    }
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
-    pub(crate) fn network(&self, machine: &str) -> Value {
-        let range = format!("{}/32", self.private);
-        json!([{ "id": "network:office", "blocks": [range], "subnets": [{ "cidr": range, "machines": [machine] }] }])
-    }
+pub(crate) fn field<'report>(report: &'report drift::Report, address: &Address, name: &str) -> Option<&'report Field> {
+    report.differences.iter().filter(|item| &item.address == address).flat_map(|item| &item.fields).find(|item| item.name == name)
+}
 
-    pub(crate) fn exec(&self, command: &[&str]) -> io::Result<String> { zirbana_docker_tests::docker(&[&["exec", self.container.as_str()], command].concat(), "") }
+pub(crate) fn object_server(state: &Snapshot) -> Result<&Instance, Box<dyn Error>> {
+    let servers = state.services.instances.values().filter(|server| server.secrets.contains_key(&Generated::AccessKeyId));
+    servers.exactly_one().map_err(|found| format!("expected one object server, found {}", found.count()).into())
 }
 
 pub(crate) fn handover<'events>(events: &'events [String], former: &str, next: &str) -> Vec<&'events str> {
@@ -265,17 +309,24 @@ pub(crate) fn app(name: &str, resources: &Value, processes: &Value) -> Value {
     json!({ "id": format!("app:{name}"), "source": { "image": { "reference": BUSYBOX } }, "resources": resources, "processes": processes })
 }
 
-pub(crate) fn unrouted(word: &str) -> Value {
-    json!({ "entry": ["sh", "-c", format!("mkdir /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www")], "keep": { "ready": { "tcp": 8080 }, "stop": { "within": "1s" } } })
+fn httpd(word: &str, port: u16) -> Value {
+    json!({ "entry": ["sh", "-c", format!("mkdir /www && printf {word} > /www/index.html && exec httpd -f -p {port} -h /www")], "keep": { "ready": { "tcp": port }, "stop": { "within": "1s" } } })
 }
+
+pub(crate) fn unrouted(word: &str) -> Value { httpd(word, 8080) }
 
 pub(crate) fn answering(word: &str) -> Value { with(unrouted(word), &json!({ "port": 8080 })) }
 
-async fn bundle(folder: &Path) -> io::Result<Vec<String>> {
+pub(crate) fn loopback_server() -> io::Result<impl Fn(&str) -> Value> {
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port();
+    Ok(move |word: &str| with(httpd(word, port), &json!({ "port": port })))
+}
+
+async fn bundle(folder: &Path) -> Result<Vec<String>, Box<dyn Error>> {
     let asset = match env::consts::ARCH {
         "x86_64" => "zirbana-linux-x64",
         "aarch64" => "zirbana-linux-arm64",
-        arch => return Err(io::Error::other(format!("no Linux engine for {arch}"))),
+        arch => return Err(format!("no Linux engine for {arch}").into()),
     };
     let file = fs_err::metadata(ENGINE)?;
     let key = format!("{}.{}.{}.{}", file.dev(), file.ino(), file.mtime(), file.mtime_nsec());
@@ -283,10 +334,12 @@ async fn bundle(folder: &Path) -> io::Result<Vec<String>> {
     let hash = cache.get_or_insert::<io::Error>(&key, ENGINE, async || tokio::task::spawn_blocking(|| digest(fs_err::File::open(ENGINE)?).map(Vec::from)).await?).await?;
     symlink(ENGINE, folder.join(asset))?;
     fs_err::write(folder.join("SHA256SUMS"), format!("{}  {asset}\n", hex::encode(hash)))?;
-    let store = Path::new("/nix/store");
-    let maps = fs_err::read_to_string("/proc/self/maps")?;
-    let roots = maps.lines().filter_map(|line| Path::new(line.split_ascii_whitespace().nth(5)?).strip_prefix(store).ok()?.iter().next());
-    Ok(roots.collect::<BTreeSet<_>>().into_iter().map(|root| format!("--volume={0}:{0}:ro", store.join(root).display())).collect())
+    let libraries = cfg_select! {
+        all(target_env = "gnu", not(target_feature = "crt-static")) => succeeded(Command::new(ENGINE).env_clear().env("LD_TRACE_LOADED_OBJECTS", "1").output().await?)?,
+        _ => String::new(),
+    };
+    let paths = libraries.split_ascii_whitespace().filter(|path| path.starts_with("/nix/store/")).unique();
+    Ok(paths.map(|path| format!("--volume={path}:{path}:ro")).collect())
 }
 
 pub(crate) fn internet() -> impl Iterator<Item = (&'static str, OsString)> {

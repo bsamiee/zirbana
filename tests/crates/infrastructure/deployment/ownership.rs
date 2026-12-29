@@ -1,20 +1,27 @@
 use core::error::Error;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::path::Path;
 
 use jiff::Timestamp;
+use proptest::{prop_assert_ne, property_test};
 use rstest::rstest;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use uuid::Uuid;
+use zirbana::errors::Subject;
 use zirbana::literal;
-use zirbana::names::Name;
+use zirbana::names::{Domain, Name};
 use zirbana::project::Project;
+use zirbana::reference::{Address, Segment};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::host::{Engine, Host, Run};
+use zirbana_deployment::inventory::Stays;
+use zirbana_deployment::ownership::checkout;
 use zirbana_deployment::plan::Proposal;
 use zirbana_deployment::record::{MountPoint, Replica, Retained};
+use zirbana_deployment::report::Plan;
 use zirbana_deployment::retirement::report::{Settlement, Target};
 use zirbana_deployment::retirement::{Applied, Selection, plan};
 use zirbana_deployment::state::{ClaimStore, Snapshot};
@@ -22,6 +29,8 @@ use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::{Files, Holder, Scope};
+
+use crate::environments::Checkout;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -63,10 +72,9 @@ impl Studio {
         Box::pin(planned.apply(&self.run("destroy"), project.document(), &self.host)).await
     }
 
-    async fn apply(&self, project: &Project) -> Result<String, DeploymentError> {
+    async fn apply(&self, project: &Project) -> Result<Plan, DeploymentError> {
         let proposal = Proposal::prepare(&self.run("plan"), project.document(), &self.environment, &BTreeSet::new(), &self.host).await?;
-        let applied = Box::pin(proposal.apply(&self.run("apply"), None)).await?;
-        Ok(applied.plan.to_string())
+        Ok(Box::pin(proposal.apply(&self.run("apply"))).await?.plan)
     }
 
     async fn state(&self) -> Result<Snapshot, Box<dyn Error>> { Ok(self.store.read(&self.environment).await?) }
@@ -97,7 +105,7 @@ fn object(id: &str, owner: Option<Uuid>) -> Value { json!({ "identity": { "id": 
 
 fn volume_on(state: &mut Snapshot, machine: &str, owner: &str) -> Result<(), Box<dyn Error>> {
     let replica = Replica { owner: owner.parse()?, machine: Some(machine.parse()?), number: None };
-    state.volumes.0.insert(MountPoint { replica, path: "/data".to_owned() }, Retained { volume: "store".to_owned(), created: None, backing: None });
+    state.volumes.0.insert(MountPoint { replica, path: "/data".to_owned() }, Retained { volume: "store".to_owned(), created: None, .. });
     Ok(())
 }
 
@@ -108,14 +116,54 @@ fn data_on(state: &mut Snapshot, machine: &str, (address, protected): (&str, Opt
         "ownership": { "category": category, "engine": engine, "declared": protected.filter(|held| *held == SERVER), "shares": { "shop": address } },
     } });
     state.services = serde_path_to_error::deserialize(json!({ "instances": held }))?;
-    let owner = if protected == Some(SERVER) { SERVER } else { "instance:store" };
-    volume_on(state, machine, owner)?;
+    volume_on(state, machine, SERVER)?;
     state.hosts.insert(machine.parse()?, "ssh-ed25519 AAAA".to_owned());
     record(state, address, protected == Some(address), (json!({ "name": "shop" }), &[]))?;
     record(state, &format!("{SERVER}/runtime"), protected == Some(SERVER), (Value::Null, &[]))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [CHECKOUTS]
+
+#[property_test]
+fn checkout_paths_with_the_same_folder_name_get_distinct_dns_names(#[strategy = "[a-zA-Z0-9_. \u{645}-]{1,80}"] folder: String) {
+    let backend = literal!(Name, "tools");
+    let [first, second] = ["/one/work", "/two/work"].map(|parent| Domain::try_new(checkout(&backend, &Path::new(parent).join(&folder)).container_name("web")));
+    prop_assert_ne!(first?, second?);
+}
+
+// --- [ROUTES]
+
+#[rstest]
+#[case::implied(json!([]))]
+#[case::stated(json!([
+    { "target": "app:shop/process:serve" },
+    { "target": "container:search", "zone": { "cloudflare.zone": { "id": "zone:example.net", "credential": "SEARCH" } } }
+]))]
+#[tokio::test]
+async fn a_selected_app_requires_credentials_only_for_the_zone_it_publishes_in(#[case] routes: Value) -> Result<(), Box<dyn Error>> {
+    let apps = json!([{ "id": "app:shop", "source": { "node": { "path": "./shop" } }, "processes": { "serve": { "port": 8080 } } }]);
+    let environment = json!({
+        "machines": on("web").get("machines"), "ingress": { "machine": "machine:web" },
+        "secrets": { "suppliers": { "sealedFile": { "file": "supplier.age", "identity": { "file": "absent.identity" } } } },
+        "zone": { "cloudflare.zone": { "id": ZONE, "credential": "SHOP" } }, "routes": routes,
+        "containers": [{ "id": "container:search", "image": "127.0.0.1:1/search", "port": 7700 }]
+    });
+    let trial = Checkout::of(declaring(&apps, environment)?.into_document())?;
+    let run = Run::new("plan", trial.host.started);
+    let selected = BTreeSet::from(["app:shop".parse()?]);
+    let proposal = Box::pin(Proposal::prepare(&run, &trial.document, &trial.environment, &selected, &trial.host)).await?;
+    let inventory = proposal.report().inventory().ok_or("missing zone inventory")?;
+    let zones = inventory.missing.iter().filter_map(|missing| match &missing.refusal.at.subject {
+        Subject::Declared(address) if matches!(address.root(), Segment::Zone(_)) => Some(address),
+        _ => None,
+    });
+    assert_eq!(zones.collect::<Vec<_>>(), [&ZONE.parse::<Address>()?]);
+    Ok(())
+}
+
+// --- [RETENTION]
 
 #[rstest]
 #[case::with_adopt_left_out(json!({}))]
@@ -132,7 +180,7 @@ async fn a_zone_the_environment_uses_is_never_offered_for_deletion(#[case] origi
     let named = studio.destroy(&project, &[ZONE]).await;
     assert!(matches!(&named, Err(DeploymentError::Destination { name, .. }) if name == ZONE), "{named:?}");
     let planned = studio.apply(&project).await?;
-    assert!(!planned.contains("undeclared"), "{planned}");
+    assert_eq!(planned.inventory().map(|inventory| &inventory.undeclared), Some(&BTreeMap::new()));
     Ok(())
 }
 
@@ -141,9 +189,11 @@ async fn a_public_route_left_out_stays_recorded_and_each_plan_names_it() -> Resu
     const ROUTE: &str = "route:shop.example.com";
     let studio = Studio::holding(|state| record(state, ROUTE, false, (json!({ "zone": ZONE }), &[]))).await?;
     let project = declaring(&json!([]), json!({}))?;
+    let route = ROUTE.parse::<Address>()?;
+    let retained = BTreeMap::from([(route.clone(), Stays::Undeclared)]);
     for attempt in ["first", "second"] {
         let planned = studio.apply(&project).await?;
-        assert!(studio.state().await?.record(&ROUTE.parse()?).is_some() && planned.contains(&format!("undeclared: {ROUTE}")), "the {attempt} apply: {planned}");
+        assert_eq!((studio.state().await?.record(&route).is_some(), planned.inventory().map(|inventory| &inventory.undeclared)), (true, Some(&retained)), "{attempt} apply");
     }
     Ok(())
 }
@@ -163,7 +213,8 @@ async fn a_complete_apply_forgets_each_machine_it_no_longer_uses_unless_it_holds
     let state = studio.state().await?;
     let left = (state.hosts.keys().map(AsRef::as_ref).collect::<Vec<&str>>(), state.record(&"machine:read".parse()?).is_some(), state.record(&"machine:made".parse()?).is_some());
     assert_eq!(left, (vec!["made", "store"], false, true), "{planned}");
-    assert!(["machine:old", "machine:read"].into_iter().all(|machine| planned.contains(&format!("undeclared: {machine} stays as it is"))), "{planned}");
+    let undeclared = &planned.inventory().ok_or("missing machine inventory")?.undeclared;
+    assert_eq!((undeclared.get(&"machine:old".parse()?), undeclared.get(&"machine:read".parse()?)), (Some(&Stays::Read), Some(&Stays::Read)));
     Ok(())
 }
 
@@ -178,7 +229,7 @@ async fn a_server_of_the_team_that_left_the_definition_stays_recorded_until_it_a
     });
     let studio = studio.await?;
     let planned = studio.apply(&project).await?;
-    assert!(planned.contains("undeclared: machine:old stays as it is until `destroy` empties it"), "{planned}");
+    assert_eq!(planned.inventory().map(|inventory| &inventory.undeclared), Some(&BTreeMap::from([("machine:old".parse()?, Stays::Former)])));
     for (named, is_partial, left) in [(&[][..], true, 1), (&["machine:old"], false, 0)] {
         let applied = studio.destroy(&project, named).await?;
         let state = studio.state().await?;

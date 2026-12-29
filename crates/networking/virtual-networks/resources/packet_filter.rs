@@ -2,7 +2,7 @@ use core::{fmt, iter, net::IpAddr};
 use std::collections::{BTreeMap, BTreeSet};
 
 use ipnet::IpNet;
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use uuid::Uuid;
@@ -40,21 +40,27 @@ impl zirbana_accounts::Resource for Firewall {
     fn compare(found: &Observation<Self>, wanted: &FirewallRequest<'_>, provider: Provider) -> Standing {
         let held = &found.observed;
         let is_exposed = provider == Provider::Digitalocean && held.subnets.is_some();
-        standing(None, found.ready, !is_exposed && held.covers(wanted.subnets.keys()) && held.opens(wanted).is_empty() && held.closes(wanted).is_empty())
+        standing(None, found.ready, !is_exposed && held.covers(wanted.subnets.keys()) && held.matches(wanted))
     }
 }
 
 impl Firewall {
-    pub fn new(owner: Option<Uuid>, subnets: Option<BTreeSet<IpNet>>, natives: impl IntoIterator<Item = NativeRule>, planned: impl IntoIterator<Item = (IngressRule, i32)>) -> Self {
-        let (natives, planned) = (natives.into_iter().collect::<Vec<_>>(), planned.into_iter().collect::<BTreeMap<_, _>>());
+    pub fn new(
+        owner: Option<Uuid>,
+        subnets: Option<BTreeSet<IpNet>>,
+        natives: impl IntoIterator<Item = NativeRule>,
+        wanted: &BTreeSet<IngressRule>,
+        mut precedence: impl FnMut(&IngressRule) -> Option<i32>,
+    ) -> Self {
+        let natives = natives.into_iter().collect::<Vec<_>>();
         let is_own = |native: &NativeRule| owner.is_some() && native.mark == owner;
         let denials = natives.iter().filter(|native| native.denies && !is_own(native)).collect::<Vec<_>>();
         let ahead = |place: i32| denials.iter().copied().filter(move |denial| denial.precedence <= place);
         let lists = denials.iter().map(|denial| &denial.list).collect::<BTreeSet<_>>();
         let obstacle = |rule: &IngressRule, place: i32| lists.iter().find_map(|list| rule.denial(ahead(place).filter(|denial| &denial.list == *list)));
         let is_cut = |rule: &IngressRule, native: &NativeRule| {
-            let mut near = ahead(native.precedence).filter(|denial| denial.list == native.list || !planned.contains_key(rule));
-            near.any(|denial| denial.traffic.as_ref().is_none_or(|closed| closed.iter().any(|closed| closed.meets(rule)))) || obstacle(rule, native.precedence).is_some()
+            let blocks = |denial: &NativeRule| denial.traffic.as_ref().is_none_or(|closed| closed.iter().any(|closed| closed.meets(rule)));
+            ahead(native.precedence).filter(|denial| denial.list == native.list || !wanted.contains(rule)).any(blocks) || obstacle(rule, native.precedence).is_some()
         };
         let allows = natives.iter().filter(|native| !native.denies);
         let own = allows.clone().filter(|native| is_own(native)).sorted_by_key(|native| core::cmp::Reverse(native.precedence));
@@ -62,13 +68,16 @@ impl Firewall {
         let open = allows.filter(|native| !is_own(native)).flat_map(|native| native.traffic.iter().flatten().map(move |rule| (native, rule)));
         let (clear, cut): (Vec<_>, Vec<_>) = open.partition(|(native, rule)| !is_cut(rule, native));
         let unclear = natives.iter().filter(|native| native.denies || native.traffic.is_none()).chain(cut.into_iter().map(|(native, _)| native));
-        Self {
+        let observed = Self {
             subnets,
             ingress: held.keys().copied().collect(),
-            blocked: planned.into_iter().chain(held).collect::<BTreeMap<_, _>>().into_iter().filter_map(|(rule, place)| Some((rule, obstacle(&rule, place)?))).collect(),
             unmanaged: clear.into_iter().map(|(_, rule)| *rule).collect(),
             undecoded: unclear.map(|native| native.text.clone()).collect(),
-        }
+            ..Self::default()
+        };
+        let planned = observed.missing(wanted).filter_map(|rule| Some((rule, precedence(&rule)?)));
+        let blocked = planned.chain(held).filter_map(|(rule, place)| Some((rule, obstacle(&rule, place)?))).collect();
+        Self { blocked, ..observed }
     }
 
     #[must_use]
@@ -83,11 +92,23 @@ impl Firewall {
 
     pub fn covers<'range>(&self, subnets: impl IntoIterator<Item = &'range IpNet>) -> bool { self.subnets.as_ref().is_none_or(|held| subnets.into_iter().all(|range| held.contains(range))) }
 
+    fn missing<'rules>(&'rules self, wanted: &'rules BTreeSet<IngressRule>) -> impl Iterator<Item = IngressRule> + 'rules {
+        wanted.difference(&self.ingress).filter(move |rule| !self.is_open(rule)).copied()
+    }
+
+    pub(crate) fn matches(&self, wanted: &FirewallRequest<'_>) -> bool { (!wanted.closes || self.ingress.is_subset(&wanted.ingress)) && self.missing(&wanted.ingress).next().is_none() }
+
     #[must_use]
-    pub fn opens(&self, wanted: &FirewallRequest<'_>) -> BTreeSet<IngressRule> { wanted.ingress.iter().filter(|rule| !self.ingress.contains(rule) && !self.is_open(rule)).copied().collect() }
+    pub fn opens(&self, wanted: &FirewallRequest<'_>) -> BTreeSet<IngressRule> { self.missing(&wanted.ingress).collect() }
 
     #[must_use]
     pub fn closes(&self, wanted: &FirewallRequest<'_>) -> BTreeSet<IngressRule> { if wanted.closes { &self.ingress - &wanted.ingress } else { BTreeSet::new() } }
+
+    #[cfg(any(feature = "azure", feature = "digitalocean", feature = "google"))]
+    pub(crate) fn managed(&self, wanted: &FirewallRequest<'_>) -> BTreeSet<IngressRule> {
+        let retained = self.ingress.iter().filter(|rule| !wanted.closes || wanted.ingress.contains(rule));
+        retained.copied().chain(self.missing(&wanted.ingress)).collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -133,16 +154,15 @@ impl IngressRule {
         self.without(&closed).next().is_none().then(|| itertools::join(met.iter().map(|denial| &denial.text), " and "))
     }
 
-    pub fn read<'text>(protocol: &str, ports: impl IntoIterator<Item = &'text str>, sources: impl IntoIterator<Item = &'text str>) -> Option<BTreeSet<Self>> {
-        let ports = ports.into_iter().flat_map(|ports| ports.split(',')).map(|ports| ports.trim().parse::<Ports>().ok().filter(|ports| ports.first <= ports.last)).collect::<Option<Vec<_>>>()?;
-        let ports = if ports.is_empty() { vec![Ports::ALL] } else { ports };
-        let protocols = ports.into_iter().map(|ports| Protocol::read(protocol, ports)).collect::<Option<Vec<_>>>()?.concat();
-        let sources = sources.into_iter().map(|source| match source.trim() {
-            "*" | "Internet" => Some(INTERNET.to_vec()),
-            source => Some(vec![source.parse().or_else(|_| source.parse::<IpAddr>().map(IpNet::from)).ok()?.trunc()]),
+    pub fn read<'text>(name: &str, ports: impl IntoIterator<Item = &'text str>, sources: impl IntoIterator<Item = &'text str>) -> Option<BTreeSet<Self>> {
+        let ports = ports.into_iter().flat_map(|ports| ports.split(',')).map(|ports| ports.trim().parse::<Ports>().ok().filter(|ports| ports.first <= ports.last));
+        let protocols = ports.pad_using(1, |_| Some(Ports::ALL)).map(|ports| Protocol::read(name, ports?)).collect::<Option<Vec<_>>>()?;
+        let sources = sources.into_iter().flat_map(|source| match source.trim() {
+            "*" | "Internet" => Either::Left(INTERNET.into_iter().map(Some)),
+            source => Either::Right(iter::once(source.parse().or_else(|_| source.parse::<IpAddr>().map(IpNet::from)).ok().map(|range| range.trunc()))),
         });
-        let sources = sources.collect::<Option<Vec<_>>>()?.concat();
-        Some(itertools::iproduct!(protocols, sources).map(|(admitted, source)| Self { protocol: admitted, source }).collect())
+        let sources = sources.collect::<Option<Vec<_>>>()?;
+        Some(itertools::iproduct!(protocols.into_iter().flatten(), sources.iter().copied()).map(|(protocol, source)| Self { protocol, source }).collect())
     }
 }
 

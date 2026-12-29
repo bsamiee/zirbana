@@ -8,9 +8,8 @@ use std::{net::TcpStream, sync::Arc};
 use rstest::rstest;
 use serde_json::Value;
 use zirbana_faults::{Fault, sweep};
-use zirbana_reverse_proxy::RouteError;
-use zirbana_reverse_proxy::traefik::proxy::{Drain, HandOverError, Switch};
-use zirbana_reverse_proxy::traefik::{Host, Proxy, Routes};
+use zirbana_reverse_proxy::traefik::configuration::Routes;
+use zirbana_reverse_proxy::traefik::{Drain, HandOverError, Host, Proxy, RouteError, Switch};
 
 use crate::fixtures::{Container, DIRECTORY, Failure, WITHIN, get_backend, read_backend, routes_to, start_proxy_with_backends};
 

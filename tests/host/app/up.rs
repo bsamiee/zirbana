@@ -1,5 +1,7 @@
+use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
+use core::time::Duration;
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
@@ -8,15 +10,20 @@ use itertools::Itertools;
 use serde_json::{Value, json};
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection};
+use tokio::time::timeout;
+use zirbana_deployment::development::Session;
+use zirbana_deployment::host::Run;
+use zirbana_deployment::ownership::{NAMESPACE, checkout};
 use zirbana_docker::DockerError;
 use zirbana_docker_tests::Object;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_postgres::installation::{POOLER_PORT, PORT};
+use zirbana_registry::PinnedImage;
 
 use crate::support::checkout::{Checkout, served};
 use crate::support::endpoint::local_docker;
-use crate::support::services::recorded_port;
-use crate::support::{BUSYBOX, own, succeeded};
+use crate::support::services::{LocalServices, decoded, recorded_port};
+use crate::support::{BUSYBOX, home, own, own_home, own_project, session_on, succeeded, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -26,6 +33,7 @@ const SEED: &str = r#"psql "$DATABASE_URL" -X --set=ON_ERROR_STOP=1 -c "insert i
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(super) fn site(trial: &Checkout, page: &str) -> Result<Value, Box<dyn Error>> {
+    own(&trial.docker, &[Object::Image(&format!("{NAMESPACE}/{}/*", trial.project))])?;
     let public = trial.root.path().join("public");
     fs_err::create_dir(&public)?;
     fs_err::write(public.join("index.html"), page)?;
@@ -35,11 +43,54 @@ pub(super) fn site(trial: &Checkout, page: &str) -> Result<Value, Box<dyn Error>
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+// --- [ACCOUNTS]
+
+#[tokio::test]
+async fn up_runs_a_cached_image_without_access_to_the_supplier_account() -> Result<(), Box<dyn Error>> {
+    let (mut trial, home) = (LocalServices::new("cached").await?, home()?);
+    trial.host.home = home.path().to_owned();
+    own_home(&trial.docker, &trial.host.home)?;
+    let platform = trial.docker.daemon().await?.platform;
+    let image = trial.docker.acquire(&PinnedImage::parse(BUSYBOX)?, Some(&platform)).await?;
+    let document = decoded(&json!({
+        "schema": env!("CARGO_PKG_VERSION"), "backend": trial.backend,
+        "secrets": { "suppliers": { "sealedFile": { "file": "supplier.age", "identity": { "file": "absent.identity" } } } },
+        "apps": [{ "id": "app:web", "source": { "image": { "reference": BUSYBOX } }, "processes": { "serve": { "entry": ["httpd", "-f"] } } }]
+    }))?;
+    let mut server = session_on(&trial.host.home, &trial.docker, true).await?;
+    let started = Box::pin(Session::start(&Run::new("up", trial.host.started), &document, &trial.host)).await?;
+    let launch = started.processes.iter().exactly_one().map_err(|_| started.to_string())?;
+    let container = trial.docker.container(launch.id.as_deref().ok_or("no running process")?).await?.ok_or("no container")?;
+    let running = container.image.ok_or("Docker omitted the image ID")?.parse()?;
+    assert_matches!((running, container.state.and_then(|state| state.running)), (id, Some(true)) if image.has_digest(&id));
+    drop(started);
+    timeout(Duration::from_mins(1), server.wait()).await??.exit_ok()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_static_site_needs_no_application_account_for_telemetry_headers() -> Result<(), Box<dyn Error>> {
+    let docker = local_docker().await?;
+    let trial = Checkout::new(&docker, "static")?;
+    let page = trial.backend.to_string();
+    trial.define(&json!({
+        "apps": [site(&trial, &page)?],
+        "telemetry": { "endpoint": "http://collector.example:4318", "headers": { "authorization": "COLLECTOR_LOGIN" } },
+        "secrets": { "application": { "sealedFile": { "file": "app.age", "identity": { "file": "absent.identity" } } } }
+    }))?;
+    let up = trial.up().await?;
+    let served = reqwest::get(format!("http://{}/", up.address)).await?.error_for_status()?.text().await?;
+    up.interrupted().await?;
+    assert_eq!(served, page);
+    Ok(())
+}
+
+// --- [SHARING]
+
 #[tokio::test]
 async fn exec_from_an_app_folder_reuses_the_database_of_an_up_at_the_project_root() -> Result<(), Box<dyn Error>> {
     let docker = local_docker().await?;
     let trial = Checkout::new(&docker, "up")?;
-    own(&docker, &[Object::Image(&format!("zirbana/{}*/*", trial.backend))])?;
     let notes = json!({
         "id": "app:notes", "source": { "image": { "reference": ServiceEngine::Postgres.image().to_string() } }, "resources": { "db": { "postgres": {} } },
         "processes": {
@@ -85,10 +136,21 @@ async fn exec_from_an_app_folder_reuses_the_database_of_an_up_at_the_project_roo
 }
 
 #[tokio::test]
+async fn a_first_session_serves_beside_a_container_that_outlasts_it() -> Result<(), Box<dyn Error>> {
+    let docker = local_docker().await?;
+    let trial = Checkout::new(&docker, "beside")?;
+    trial.define(&json!({ "apps": [site(&trial, "served")?], "local": { "containers": [{ "id": "container:search", "image": BUSYBOX, "command": ["httpd", "-f"] }] } }))?;
+    trial.up().await?.interrupted().await?;
+    assert_eq!(trial.running().await?.into_keys().collect::<Vec<_>>(), ["search"], "what runs after the session");
+    Ok(())
+}
+
+// --- [EDITS]
+
+#[tokio::test]
 async fn up_follows_each_edit_and_serves_the_last_version_that_starts() -> Result<(), Box<dyn Error>> {
     let docker = local_docker().await?;
     let trial = Checkout::new(&docker, "edits")?;
-    own(&docker, &[Object::Image(&format!("zirbana/{}*/*", trial.backend))])?;
     let apps = json!({ "apps": [site(&trial, "first")?] });
     trial.define(&apps)?;
     let page = async |address| reqwest::get(format!("http://{address}/")).await?.error_for_status()?.text().await;
@@ -111,12 +173,29 @@ async fn up_follows_each_edit_and_serves_the_last_version_that_starts() -> Resul
 }
 
 #[tokio::test]
-async fn a_first_session_serves_beside_a_container_that_outlasts_it() -> Result<(), Box<dyn Error>> {
+async fn changing_the_backend_during_up_leaves_the_other_checkout_untouched() -> Result<(), Box<dyn Error>> {
     let docker = local_docker().await?;
-    let trial = Checkout::new(&docker, "beside")?;
-    own(&docker, &[Object::Image(&format!("zirbana/{}*/*", trial.backend))])?;
-    trial.define(&json!({ "apps": [site(&trial, "served")?], "local": { "containers": [{ "id": "container:search", "image": BUSYBOX, "command": ["sleep", "600"] }] } }))?;
-    trial.up().await?.interrupted().await?;
-    assert_eq!(trial.running().await?.into_keys().collect::<Vec<_>>(), ["search"], "what runs after the session");
-    Ok(())
+    let trial = Checkout::new(&docker, "original")?;
+    let renamed = unique("renamed").parse()?;
+    let root = fs_err::canonicalize(trial.root.path())?;
+    let other = checkout(&renamed, &root);
+    own_project(&docker, &other.name)?;
+    own(&docker, &[Object::Image(&format!("{NAMESPACE}/{other}/*"))])?;
+    let backend = trial.backend.as_ref();
+    let app = site(&trial, backend)?;
+    let original = json!({ "apps": [app] });
+    trial.define(&original)?;
+    let mut up = trial.up().await?;
+    let before = trial.running().await?;
+
+    trial.define(&json!({ "backend": renamed, "apps": [app] }))?;
+    up.printed(|line| (line.starts_with("failed ") || served(line).is_some()).then_some(())).await?;
+    assert_eq!(docker.project_containers(&other).await?, []);
+    assert_eq!(trial.running().await?, before);
+    let page = reqwest::get(format!("http://{}/", up.address)).await?.error_for_status()?.text().await?;
+    assert_eq!(page, backend);
+    trial.define(&original)?;
+    let restored = up.printed(served).await?;
+    assert_eq!((restored, trial.running().await?), (up.address, before));
+    up.interrupted().await
 }

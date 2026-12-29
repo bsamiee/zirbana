@@ -17,7 +17,7 @@ use crate::continuity::Database;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::plan::Target;
-use crate::services::postgres::queues::operator::{Direction, Queues, Selection};
+use crate::services::postgres::queues::operator::{Queues, Selection};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -34,6 +34,28 @@ pub struct QueueTarget {
     pub environment: Target,
     #[command(flatten)]
     pub database: Option<Database>,
+}
+
+impl QueueTarget {
+    async fn run<T>(
+        self,
+        lifetime: &Run,
+        host: &Host,
+        selection: Selection,
+        work: impl AsyncFn(&mut PgConnection, &Schema, &str) -> Result<T, JobsError>,
+    ) -> Result<(QueueReport<T>, Vec<DeploymentError>), DeploymentError> {
+        let Self { address, environment, database } = self;
+        declared(lifetime, host, environment.name(), async |run, document| {
+            let named = environment.environment(document)?;
+            let operator = Operator::connecting(run, document, named, host);
+            let state = run.bounded(async || operator.state().await).await?;
+            let queues = Queues { operator: &operator, state: &state };
+            let (results, failures) = queues.apply(run, &address, database.as_ref(), selection, work).await?;
+            let databases = results.into_iter().map(|(source, result)| DatabaseReport { database: source, result }).collect();
+            Ok((QueueReport { address, databases }, failures))
+        })
+        .await
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
@@ -64,13 +86,13 @@ pub struct QueueDead {
 
 #[derive(Debug, Clone, Copy, DeserializeFromStr, JsonSchema)]
 #[schemars(with = "String", description = "RFC 3339 timestamp, a slash, then the UUID of the last result")]
-pub struct After(Timestamp, Uuid);
+pub struct After((Timestamp, Uuid));
 
 impl FromStr for After {
     type Err = &'static str;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        text.rsplit_once('/').and_then(|(at, id)| Some(Self(at.parse().ok()?, id.parse().ok()?))).ok_or("use a timestamp and UUID separated by a slash")
+        text.rsplit_once('/').and_then(|(at, id)| at.parse().ok().zip(id.parse().ok())).map(Self).ok_or("use a timestamp and UUID separated by a slash")
     }
 }
 
@@ -89,7 +111,7 @@ macro_rules! dead_requests {
 
         pub(super) async fn $handler(request: $name, run: &Run, host: &Host) -> Result<(<$name as super::Operation>::Output, Vec<DeploymentError>), DeploymentError> {
             let $name { target, job, finished: Moment(finished) } = request;
-            target.run(run, host, Selection::One(Direction::Receiving), async |connection, schema, queue| schema.$method(connection, queue, job, finished).await).await
+            target.run(run, host, Selection::Receiver, async |connection, schema, queue| schema.$method(connection, queue, job, finished).await).await
         }
     )+};
 }
@@ -152,7 +174,7 @@ pub struct QueueConflicts {
     #[command(flatten)]
     #[serde(flatten)]
     pub target: QueueTarget,
-    #[arg(long, value_name = "TIME/UUID", help = "Continue after this conflict time and message UUID in the sending database")]
+    #[arg(long, value_name = "TIME/UUID", help = "Continue after this conflict time and message UUID in one sending database")]
     pub after: Option<After>,
     #[arg(long, help = "Maximum conflicting messages to return per sending database")]
     pub limit: Option<NonZero<u16>>,
@@ -180,25 +202,27 @@ pub struct QueueVersion {
     pub group: Option<String>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
-#[schemars(rename = "QueueReport_of_{T}")]
-pub struct QueueReport<T> {
-    pub address: Address,
-    pub databases: Vec<DatabaseReport<T>>,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "DatabaseReport_of_{T}")]
+#[schemars(extend("x-result" = stringify!(DatabaseReport)))]
 pub struct DatabaseReport<T> {
     pub database: Database,
     pub result: T,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum QueueState {
     Statistics(Statistics),
     Job(Option<JobStatus>),
+}
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "QueueReport_of_{T}")]
+#[schemars(extend("x-result" = stringify!(QueueReport)))]
+pub struct QueueReport<T> {
+    pub address: Address,
+    pub databases: Vec<DatabaseReport<T>>,
 }
 
 impl<T: Serialize> fmt::Display for QueueReport<T> {
@@ -215,46 +239,11 @@ impl<T: Serialize> fmt::Display for QueueReport<T> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-impl QueueTarget {
-    async fn run<T>(
-        self,
-        lifetime: &Run,
-        host: &Host,
-        selection: Selection,
-        work: impl AsyncFn(&mut PgConnection, &Schema, &str) -> Result<T, JobsError>,
-    ) -> Result<(QueueReport<T>, Vec<DeploymentError>), DeploymentError> {
-        let Self { address, environment, database } = self;
-        declared(lifetime, host, environment.name(), async |run, document| {
-            let named = environment.environment(document)?;
-            let operator = Operator::connecting(run, document, named, host);
-            let state = run.bounded(async || operator.state().await).await?;
-            let queues = Queues { operator: &operator, state: &state };
-            let (results, failures) = queues.apply(run, &address, database.as_ref(), selection, work).await?;
-            let failures = match results.as_slice() {
-                [] => {
-                    DeploymentError::all(failures)?;
-                    match selection {
-                        Selection::All(Direction::Both) => return Err(DeploymentError::Resource { address: Box::new(address), reason: "no recorded database holds this queue or stream".to_owned() }),
-                        _ => Vec::new(),
-                    }
-                }
-                _ => failures,
-            };
-            let databases = results.into_iter().map(|(name, result)| DatabaseReport { database: name, result }).collect();
-            Ok((QueueReport { address, databases }, failures))
-        })
-        .await
-    }
-}
-
 pub(super) async fn status(QueueStatus { target, job }: QueueStatus, run: &Run, host: &Host) -> Result<(<QueueStatus as super::Operation>::Output, Vec<DeploymentError>), DeploymentError> {
-    let selection = job.map_or(Selection::All(Direction::Both), |_| Selection::One(Direction::Receiving));
-    target
-        .run(run, host, selection, async |connection, schema, queue| match job {
-            Some(id) => schema.status(connection, queue, id).await.map(QueueState::Job),
-            None => schema.statistics_for(connection, queue).await.map(QueueState::Statistics),
-        })
-        .await
+    match job {
+        Some(id) => target.run(run, host, Selection::Receiver, async |connection, schema, queue| schema.status(connection, queue, id).await.map(QueueState::Job)).await,
+        None => target.run(run, host, Selection::All, async |connection, schema, queue| schema.statistics_for(connection, queue).await.map(QueueState::Statistics)).await,
+    }
 }
 
 pub(super) async fn dead(
@@ -262,20 +251,20 @@ pub(super) async fn dead(
     run: &Run,
     host: &Host,
 ) -> Result<(<QueueDead as super::Operation>::Output, Vec<DeploymentError>), DeploymentError> {
-    let filter = DeadLetterFilter { limit: limit.unwrap_or(PAGE), cause, after: after.map(|After(at, id)| (at, id)), key, group };
-    target.run(run, host, Selection::One(Direction::Receiving), async |connection, schema, queue| schema.dead_letters(connection, queue, filter.clone()).await).await
+    let filter = DeadLetterFilter { limit: limit.unwrap_or(PAGE), cause, after: after.map(|after| after.0), key, group };
+    target.run(run, host, Selection::Receiver, async |connection, schema, queue| schema.dead_letters(connection, queue, filter.clone()).await).await
 }
 
 pub(super) async fn cancel(QueueCancel { target, job }: QueueCancel, run: &Run, host: &Host) -> Result<(<QueueCancel as super::Operation>::Output, Vec<DeploymentError>), DeploymentError> {
-    target.run(run, host, Selection::One(Direction::Receiving), async |connection, schema, queue| schema.cancel(connection, queue, job).await).await
+    target.run(run, host, Selection::Receiver, async |connection, schema, queue| schema.cancel(connection, queue, job).await).await
 }
 
 pub(super) async fn pause(QueuePause { target, resume }: QueuePause, run: &Run, host: &Host) -> Result<(<QueuePause as super::Operation>::Output, Vec<DeploymentError>), DeploymentError> {
-    target.run(run, host, Selection::One(Direction::Receiving), async |connection, schema, queue| schema.pause(connection, queue, !resume).await).await
+    target.run(run, host, Selection::Receiver, async |connection, schema, queue| schema.pause(connection, queue, !resume).await).await
 }
 
 pub(super) async fn seek(QueueSeek { target, group, position }: QueueSeek, run: &Run, host: &Host) -> Result<(<QueueSeek as super::Operation>::Output, Vec<DeploymentError>), DeploymentError> {
-    target.run(run, host, Selection::One(Direction::Receiving), async |connection, schema, queue| schema.seek(connection, queue, &group, position.0).await).await
+    target.run(run, host, Selection::Receiver, async |connection, schema, queue| schema.seek(connection, queue, &group, position.0).await).await
 }
 
 pub(super) async fn conflicts(
@@ -283,8 +272,10 @@ pub(super) async fn conflicts(
     run: &Run,
     host: &Host,
 ) -> Result<(<QueueConflicts as super::Operation>::Output, Vec<DeploymentError>), DeploymentError> {
-    let after = after.map(|After(at, id)| (at, id));
-    target.run(run, host, Selection::All(Direction::Forwarding), async |connection, schema, queue| schema.conflicts(connection, queue, limit.unwrap_or(PAGE), after).await).await
+    let limit = limit.unwrap_or(PAGE);
+    let cursor = after.map(|after| after.0);
+    let selection = cursor.map_or(Selection::Senders, |_| Selection::Sender);
+    target.run(run, host, selection, async |connection, schema, queue| schema.conflicts(connection, queue, limit, cursor).await).await
 }
 
 pub(super) async fn resolve(
@@ -292,7 +283,7 @@ pub(super) async fn resolve(
     run: &Run,
     host: &Host,
 ) -> Result<(<QueueResolve as super::Operation>::Output, Vec<DeploymentError>), DeploymentError> {
-    target.run(run, host, Selection::One(Direction::Forwarding), async |connection, schema, queue| schema.resolve_conflict(connection, queue, message, resolution).await).await
+    target.run(run, host, Selection::Sender, async |connection, schema, queue| schema.resolve_conflict(connection, queue, message, resolution).await).await
 }
 
 pub(super) async fn version(
@@ -300,5 +291,5 @@ pub(super) async fn version(
     run: &Run,
     host: &Host,
 ) -> Result<(<QueueVersion as super::Operation>::Output, Vec<DeploymentError>), DeploymentError> {
-    target.run(run, host, Selection::One(Direction::Receiving), async |connection, schema, queue| schema.route_to_version(connection, queue, &version, group.as_deref()).await).await
+    target.run(run, host, Selection::Receiver, async |connection, schema, queue| schema.route_to_version(connection, queue, &version, group.as_deref()).await).await
 }

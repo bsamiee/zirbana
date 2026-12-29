@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use itertools::Itertools;
 use serde::Serialize;
@@ -13,7 +13,7 @@ use crate::{
     resources::Resources,
     scheduling::Evidence,
     selection::Change,
-    services::{DeliveryMode, MessageBinding},
+    services::{DeliveryMode, MessageBinding, Share},
 };
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -60,6 +60,7 @@ pub struct Dependencies {
     pub(crate) roots: BTreeSet<Address>,
     pub(crate) links: BTreeSet<Link>,
     pub(crate) retained: BTreeSet<Address>,
+    readers: Box<[(Address, Address)]>,
 }
 
 impl Dependencies {
@@ -112,6 +113,10 @@ impl Dependencies {
                 messages.chain([Link::new(share.owner.clone(), Relation::Needs, instance.address())])
             })
         });
+        let readers = instances.iter().filter(|instance| instance.shares.iter().any(Share::is_read)).flat_map(|instance| {
+            let owners = instance.shares.iter().filter(|share| !share.is_read()).map(|share| (share.object(), share)).collect::<HashMap<_, _>>();
+            instance.shares.iter().filter(|share| share.is_read()).filter_map(move |reader| Some((owners.get(reader.object())?.owner.clone(), reader.owner.clone())))
+        });
         let fronted = instances.iter().filter(|instance| interface(instance.category).routing == Routing::Proxied);
         let proxies = instances.iter().filter(|instance| instance.category == ServiceKind::ReverseProxy);
         let routed = fronted.cartesian_product(proxies).map(|(instance, proxy)| Link::new(instance.address(), Relation::Configures, proxy.address()));
@@ -129,11 +134,14 @@ impl Dependencies {
             roots: apps.into_iter().map(|app| Address::from(&app.id)).chain(programs).chain(servers).chain(volumes.clone()).collect(),
             links: stated.chain(supplied).chain(ordered).chain(served).chain(routed).chain(mounted).chain(data).collect(),
             retained: stored.chain(volumes).collect(),
+            readers: readers.collect(),
         }
     }
 
     #[must_use]
     pub const fn links(&self) -> &BTreeSet<Link> { &self.links }
+
+    pub fn readers(&self) -> impl Iterator<Item = (&Address, &Address)> { self.readers.iter().map(|(owner, reader)| (owner, reader)) }
 
     pub fn inputs<'held>(&'held self, program: &'held Address) -> impl Iterator<Item = &'held Address> {
         self.links.iter().filter(|link| link.from == *program && link.relation == Relation::Uses).map(|link| &link.to)
@@ -198,7 +206,10 @@ impl Dependencies {
         });
         let choices = app.resources.iter().map(|(key, request)| source(app, key, request)).chain(specified).collect::<BTreeSet<_>>();
         let links = self.indexed(|link| &link.from);
-        reachable(self.addresses().filter(|address| choices.contains(*address)), |_, address| links.of(address).map(|link| &link.to).collect())
+        reachable(self.addresses().filter(|address| choices.contains(*address)), |_, address| match address.kind() {
+            Kind::Process => Vec::new(),
+            _ => links.of(address).map(|link| &link.to).collect(),
+        })
     }
 }
 

@@ -1,6 +1,4 @@
 use core::future::ready;
-use core::time::Duration;
-use std::collections::BTreeMap;
 use std::error::Report;
 
 use async_trait::async_trait;
@@ -11,17 +9,17 @@ use futures::future::OptionFuture;
 use futures::stream::LocalBoxStream;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use jiff::Timestamp;
-use tokio::io::{self, AsyncWrite};
-use tokio::time::sleep;
 use zirbana::reference::Segment;
 use zirbana_docker::DockerError;
+use zirbana_docker::containers::instant;
 use zirbana_terminal::console::OutputStreams;
 use zirbana_terminal::process::ExitStatus;
+use zirbana_terminal::standard_streams::Writer;
 
 use super::{Container, Lookup, terminal, unavailable};
 use crate::host::{Host, Run};
 use crate::requests::access::Logs;
-use crate::requests::{Command, Moment, Streams, defined};
+use crate::requests::{Command, Moment, Streams, defined_in};
 use crate::{Cancel, DeploymentError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -49,49 +47,70 @@ impl Command for Logs {
             until: seconds(until)?,
             tail: tail.map_or_else(|| LogsOptions::default().tail, |lines| lines.to_string()),
         };
-        let mut own = (io::stdout(), io::stderr());
-        let mut output: OutputStreams<&mut (dyn AsyncWrite + Unpin), &mut (dyn AsyncWrite + Unpin)> = match streams {
-            Some(Streams { stdout, stderr }) => OutputStreams::new(stdout, stderr),
-            None => OutputStreams::new(&mut own.0, &mut own.1),
-        };
-        defined(lifetime, host, async |run, definition| {
-            let (found, unread) = run.bounded(async || Lookup::open(run, name, definition.document(), environment, host).await?.containers(run).await).await?;
+        defined_in(lifetime, host, environment.name(), async |run, definition| {
+            let (found, mut failures) = run.bounded(async || Lookup::open(run, name, definition.document(), environment, host).await?.containers().await).await?;
             let is_several = found.len() > 1;
-            let lines = found.iter().map(|container| container.lines(&options, is_several).boxed_local());
-            let lines = stream::select_all(lines.chain([stream::iter(unread.into_iter().map(Err)).boxed_local()]));
-            let read = async || {
-                let mut failures = Vec::new();
+            let lines = stream::select_all(found.iter().map(|container| container.lines(&options, is_several).boxed_local()));
+            let read = async |destination: Option<Streams<'_>>| {
+                let warn = |error: &DeploymentError| {
+                    follow.then(|| tracing::warn!(error = %Report::new(error), "stopped reading"));
+                };
+                failures.iter().for_each(warn);
                 let heard = lines.filter_map(|line| {
-                    let heard = line.map_err(|error: DeploymentError| {
-                        follow.then(|| tracing::warn!(error = %Report::new(&error), "stopped reading"));
-                        failures.push(error);
-                    });
-                    ready(heard.ok().map(Ok))
+                    ready(match line {
+                        Ok(line) => Some(Ok(line)),
+                        Err(error) => {
+                            warn(&error);
+                            failures.push(error);
+                            None
+                        }
+                    })
                 });
-                terminal::relay(heard, &mut output, false).await.map(drop)?;
-                DeploymentError::all(failures)
+                let relay = async |Streams { stdout, stderr }: Streams<'_>| terminal::relay(heard, &mut OutputStreams::new(stdout, stderr), false).await;
+                let relayed = match destination {
+                    Some(captured) => relay(captured).await,
+                    None => relay(Streams { stdout: &mut Writer::stdout()?, stderr: &mut Writer::stderr()? }).await,
+                };
+                DeploymentError::all(failures.into_iter().chain(relayed.err()))
             };
-            if *follow { run.held(read).await } else { run.bounded(read).await }
+            let ended = match streams {
+                None if *follow => run.held(async || read(None).await).await,
+                destination => run.bounded(async || read(destination).await).await,
+            };
+            DeploymentError::interrupted(ended.map(|()| ExitStatus::Exited(0)))
         })
         .await
-        .map(|()| Ok(ExitStatus::Exited(0)))
     }
 }
 
 impl Container {
     fn lines<'read>(&'read self, options: &'read LogsOptions, is_named: bool) -> impl Stream<Item = Result<LogOutput, DeploymentError>> + 'read {
-        let source = if is_named { format!("{} ", self.address) } else { String::new() };
+        let prefix = is_named.then(|| format!("{} ", self.address).into_bytes());
         let first = Reading { lines: self.asked(options.clone()), seen: Timestamp::MIN, latest: Timestamp::MIN };
         let parts = stream::try_unfold(first, move |reading| self.next(options, reading)).try_filter_map(|part| ready(Ok(part)));
-        let mut unfinished = BTreeMap::<bool, Vec<u8>>::new();
+        let (mut stdout, mut stderr) = (None, None);
         let lines = parts.map_ok(Some).chain(stream::once(ready(Ok(None)))).map_ok(move |part| {
-            if let Some(part) = &part {
-                let whole: &[u8] = part.as_ref();
-                let line = unfinished.entry(matches!(part, LogOutput::StdErr { .. })).or_default();
-                line.extend_from_slice(stamped(whole).filter(|_| !line.is_empty()).map_or(whole, |(_, text)| text));
+            let complete = |line: &mut Option<Vec<u8>>| {
+                line.take_if(|line| part.is_none() || line.ends_with(b"\n")).map(|mut line| {
+                    line.extend((prefix.is_some() && !line.ends_with(b"\n")).then_some(b'\n'));
+                    line.into()
+                })
+            };
+            let append = |line: &mut Option<Vec<u8>>, bytes: &[u8]| {
+                let text = stamped(bytes).filter(|_| line.is_some() || !options.timestamps).map_or(bytes, |(_, text)| text);
+                match line {
+                    Some(line) => line.extend_from_slice(text),
+                    None => *line = Some([prefix.as_deref().unwrap_or_default(), text].concat()),
+                }
+            };
+            match &part {
+                Some(LogOutput::StdErr { message }) => append(&mut stderr, message),
+                Some(LogOutput::StdOut { message } | LogOutput::Console { message }) => append(&mut stdout, message),
+                Some(LogOutput::StdIn { .. }) | None => (),
             }
-            let ended = unfinished.extract_if(.., |_, line| part.is_none() || line.ends_with(b"\n"));
-            stream::iter(ended.map(|(is_error, line)| Ok::<_, DeploymentError>(attributed(&source, options.timestamps, is_error, &line))).collect::<Vec<_>>())
+            let output = complete(&mut stdout).map(|message| LogOutput::StdOut { message });
+            let errors = complete(&mut stderr).map(|message| LogOutput::StdErr { message });
+            stream::iter(output.into_iter().chain(errors).map(Ok::<_, DeploymentError>))
         });
         lines.try_flatten().map_err(move |error| error.at(self.address.clone()))
     }
@@ -99,34 +118,27 @@ impl Container {
     fn asked(&self, options: LogsOptions) -> LocalBoxStream<'_, Result<LogOutput, Error>> { self.docker.api().logs(&self.id, Some(LogsOptions { timestamps: true, ..options })).boxed_local() }
 
     async fn next<'read>(&'read self, options: &LogsOptions, Reading { mut lines, seen, latest }: Reading<'read>) -> Result<Option<(Option<LogOutput>, Reading<'read>)>, DeploymentError> {
-        if let Some(line) = lines.try_next().await? {
-            let at = stamped(line.as_ref()).map(|(at, _)| at);
-            return Ok(Some((at.is_none_or(|at| at > seen).then_some(line), Reading { lines, seen, latest: at.map_or(latest, |at| at.max(latest)) })));
-        }
-        Ok(self.restarted(options).await?.map(|ended| {
-            let printed = ended.max(latest);
-            let since = i32::try_from(printed.as_second()).unwrap_or(options.since);
-            (None, Reading { lines: self.asked(LogsOptions { since, tail: LogsOptions::default().tail, ..options.clone() }), seen: printed, latest: printed })
-        }))
+        Ok(match lines.try_next().await? {
+            Some(line) => {
+                let at = stamped(line.as_ref()).map(|(at, _)| at);
+                Some((at.is_none_or(|at| at > seen).then_some(line), Reading { lines, seen, latest: at.map_or(latest, |at| at.max(latest)) }))
+            }
+            None => self.restarted(options).await?.filter(|ended| *ended > seen).map(|ended| {
+                let printed = ended.max(latest);
+                let since = i32::try_from(printed.as_second()).unwrap_or(options.since);
+                (None, Reading { lines: self.asked(LogsOptions { since, tail: LogsOptions::default().tail, ..*options }), seen: printed, latest: printed })
+            }),
+        })
     }
 
     async fn restarted(&self, options: &LogsOptions) -> Result<Option<Timestamp>, DockerError> {
         let held = OptionFuture::from((options.follow && options.until == 0).then(|| self.docker.container(&self.id))).await.transpose()?.flatten();
         let state = held.and_then(|held| held.state).filter(|state| state.running == Some(true));
-        let ended = state.and_then(|state| state.finished_at?.parse::<Timestamp>().ok()).filter(|at| *at > Timestamp::UNIX_EPOCH);
-        OptionFuture::from(ended.map(|_| sleep(Duration::from_secs(1)))).await;
-        Ok(ended)
+        instant("container finish", state.and_then(|state| state.finished_at).as_deref())
     }
 }
 
 fn stamped(line: &[u8]) -> Option<(Timestamp, &[u8])> {
-    let (at, text) = line.split_at(line.iter().position(|&byte| byte == b' ')?);
-    Some((str::from_utf8(at).ok()?.parse().ok()?, text.get(1..)?))
-}
-
-fn attributed(source: &str, is_stamped: bool, is_error: bool, line: &[u8]) -> LogOutput {
-    let text = stamped(line).filter(|_| !is_stamped).map_or(line, |(_, text)| text);
-    let ending: &[u8] = if source.is_empty() || text.ends_with(b"\n") { b"" } else { b"\n" };
-    let message = [source.as_bytes(), text, ending].concat().into();
-    if is_error { LogOutput::StdErr { message } } else { LogOutput::StdOut { message } }
+    let mut fields = line.splitn(2, |&byte| byte == b' ');
+    Some((str::from_utf8(fields.next()?).ok()?.parse().ok()?, fields.next()?))
 }

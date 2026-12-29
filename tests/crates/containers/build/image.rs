@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::{io, path::Path};
 
 use nonempty_collections::{NEVec, nev};
-use oci_spec::image::Platform;
+use oci_spec::image::{Digest, Platform};
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_build::{Application, BuildError, Capture, Content, Ecosystem, EcosystemError, Image, WorkingTree, ecosystems::evaluation::Evaluation};
+use zirbana_build::{Application, BuildError, Capture, Content, Dockerfile, Ecosystem, EcosystemError, Image, WorkingTree, ecosystems::evaluation::Evaluation};
 use zirbana_registry::{PinnedImage, RegistryError, platforms::parse};
 
 use crate::shell;
@@ -35,7 +35,7 @@ async fn captured(folder: &Path, change: Change) -> Result<Capture, BuildError> 
     WorkingTree::read(folder).await?.capture(&change(application), async |_: Evaluation<'_>| Ok(Vec::new())).await
 }
 
-async fn digest(folder: &Path, change: Change) -> Result<String, BuildError> { Ok(captured(folder, change).await?.definition().digest().to_string()) }
+async fn digest(folder: &Path, change: Change) -> Result<Digest, BuildError> { Ok(captured(folder, change).await?.definition().digest()) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -47,9 +47,20 @@ async fn equal_inputs_name_one_build_in_every_checkout_and_parent_folder() -> Re
         source(place, commit).await?;
     }
     let respelled: Change = |application| Image { platforms: nev![platform("linux/arm64/v8"), platform("linux/amd64"), platform("linux/arm64")], ..image(application) };
-    let first = digest(&folder, image).await?;
+    let original = captured(&folder, image).await?;
+    let first = original.definition().digest();
     let others = [digest(&folder, respelled).await?, digest(&checkout, image).await?, digest(&nested, image).await?];
     assert_eq!(others.each_ref(), [&first; 3], "platforms in another order and spelling, a checkout, and a folder of a larger one");
+    let mut target = platform("linux/amd64/v1");
+    target.set_os_version(Some("6.12".to_owned())).set_os_features(Some(vec!["fuse".to_owned()]));
+    let mut extended = target.clone();
+    extended.set_features(Some(vec!["avx".to_owned()]));
+    let repeated = original.on(nev![extended.clone(), target.clone(), extended.clone()]);
+    target.set_variant(None);
+    extended.set_variant(None);
+    let distinct = original.on(nev![target.clone(), extended.clone()]);
+    assert_eq!(distinct.definition().platforms, nev![target, extended]);
+    assert_eq!(repeated.definition().digest(), distinct.definition().digest());
     shell(&folder, "chmod +x server.js", &[]).await?;
     assert_ne!(digest(&folder, image).await?, first, "the mode of a file is an input");
     let site: Change = |_| Image { content: Content::Files { folder: "site".into(), from: None }, platforms: nev![platform("linux/amd64")], .. };
@@ -64,11 +75,21 @@ async fn equal_inputs_name_one_build_in_every_checkout_and_parent_folder() -> Re
 
 #[tokio::test]
 async fn each_input_beside_the_source_changes_the_name_of_the_image() -> Result<(), Box<dyn Error>> {
-    let changes: [(&str, Change); 10] = [
+    let changes: [(&str, Change); 12] = [
         ("nothing", image),
         ("generated file", |application| Image { generated: one("zirbana/resources.js", "1"), ..image(application) }),
         ("label", |application| Image { labels: one("team", "maps"), ..image(application) }),
         ("platform", |application| Image { platforms: nev![platform("linux/amd64")], ..image(application) }),
+        ("platform OS version", |application| {
+            let mut target = platform("linux/amd64/v1");
+            target.set_os_version(Some("6.12".to_owned()));
+            Image { platforms: nev![target], ..image(application) }
+        }),
+        ("platform OS features", |application| {
+            let mut target = platform("linux/amd64");
+            target.set_os_features(Some(vec!["fuse".to_owned()]));
+            Image { platforms: nev![target], ..image(application) }
+        }),
         ("command", |application| image(Application { command: Some(nev!["true".to_owned()]), ..application })),
         ("argument", |application| image(Application { arguments: one("URL", "one"), ..application })),
         ("value of an argument", |application| image(Application { arguments: one("URL", "two"), ..application })),
@@ -86,6 +107,28 @@ async fn each_input_beside_the_source_changes_the_name_of_the_image() -> Result<
 }
 
 #[rstest]
+#[case::application(Content::Application)]
+#[case::built_files(|from| Content::Files { folder: "site".into(), from: Some(from) })]
+#[case::dockerfile(|application: Application| Content::Dockerfile(Dockerfile { path: "Dockerfile".into(), arguments: application.arguments, secrets: application.secrets, .. }))]
+#[tokio::test]
+async fn a_mounted_secret_cannot_become_a_public_argument_of_a_capture(#[case] content: fn(Application) -> Content) -> Result<(), Box<dyn Error>> {
+    let home = TempDir::new()?;
+    source(home.path(), "echo 'FROM scratch' > Dockerfile").await?;
+    let secret = "TOKEN".parse::<zirbana_build::VariableName>()?;
+    let application = Application {
+        project: "shop".to_owned(),
+        ecosystem: Ecosystem::Node { folder: "./".into(), .. },
+        arguments: BTreeMap::from([(secret.clone(), "private".to_owned())]),
+        secrets: [secret.clone()].into(),
+        ..
+    };
+    let image = Image { content: content(application), platforms: nev![platform("linux/amd64")], .. };
+    let capture = WorkingTree::read(home.path()).await?.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await;
+    assert_matches!(capture, Err(BuildError::Ecosystem(EcosystemError::PublicSecret { name })) if name == secret);
+    Ok(())
+}
+
+#[rstest]
 #[case::cache(|application: Application| image(Application { cache: vec!["../x".into()], ..application }))]
 #[case::generated_file(|application: Application| Image { generated: one("../x", ""), ..image(application) })]
 #[tokio::test]
@@ -97,41 +140,48 @@ async fn a_path_a_build_writes_outside_the_repository_is_refused(#[case] change:
 }
 
 #[rstest]
-#[case::its_own_command(Some(nev!["make".to_owned()]), "make")]
-#[case::the_build_of_uv(None, "uv sync --project . --locked")]
+#[case::its_own_command(Some(nev!["make".to_owned()]))]
+#[case::the_build_of_uv(None)]
 #[tokio::test]
-async fn a_python_project_keeps_its_folders_for_the_step_that_builds_it(
+async fn a_python_build_cache_changes_the_build_identity_without_changing_the_source(
     #[case] command: Option<NEVec<String>>,
-    #[case] step: &str,
     #[values(Content::Application, |from| Content::Files { folder: "site".into(), from: Some(from) })] content: fn(Application) -> Content,
 ) -> Result<(), Box<dyn Error>> {
     const PROJECT: &str = r#"echo '[project]' > pyproject.toml; echo 'package = [{ name = "shop", source = { editable = "." } }]' > uv.lock; echo 'serve()' > main.py"#;
     let home = TempDir::new()?;
     shell(home.path(), PROJECT, &[]).await?;
-    let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Python { folder: "./".into() }, command, cache: vec!["target".into()], .. };
-    let image = Image { content: content(application), platforms: nev![platform("linux/amd64")], .. };
-    let capture = WorkingTree::read(home.path()).await?.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await?;
-    let dockerfile = &capture.definition().dockerfile;
-    let kept = dockerfile.lines().filter(|line| line.contains("target=$0,")).collect::<Vec<_>>();
-    assert!(matches!(kept.as_slice(), [line] if line.contains(step)), "{dockerfile}");
+    let working = WorkingTree::read(home.path()).await?;
+    let capture = async |cache| {
+        let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Python { folder: "./".into() }, command: command.clone(), cache, .. };
+        let image = Image { content: content(application), platforms: nev![platform("linux/amd64")], .. };
+        working.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await
+    };
+    let (plain, cached) = (capture(Vec::new()).await?, capture(vec!["target".into()]).await?);
+    assert_eq!(plain.definition().tree, cached.definition().tree);
+    assert_ne!(plain.definition().digest(), cached.definition().digest());
     Ok(())
 }
 
 #[rstest]
-#[case::left_out_by_default("apps/web", false, 0)]
-#[case::stated_by_the_app("apps/web", true, 2)]
-#[case::app_at_the_root("./", false, 2)]
+#[case::inferred_inputs(None)]
+#[case::custom_command(Some(nev!["make".to_owned()]))]
 #[tokio::test]
-async fn both_steps_of_a_pnpm_install_select_the_root_where_the_app_states_it_or_is_it(#[case] folder: &str, #[case] include_workspace_root: bool, #[case] want: usize) -> Result<(), Box<dyn Error>> {
+async fn a_root_application_reads_an_unrelated_members_sources_only_for_a_custom_command(#[case] command: Option<NEVec<String>>) -> Result<(), Box<dyn Error>> {
     const MEMBER: &str = r#"mkdir -p apps/web
 echo '{"name":"web"}' > apps/web/package.json
 echo "{lockfileVersion: '9.0', importers: {.: {}, apps/web: {}}}" > pnpm-lock.yaml"#;
     let home = TempDir::new()?;
     source(home.path(), MEMBER).await?;
-    let application = Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: folder.into(), include_workspace_root }, .. };
-    let capture = WorkingTree::read(home.path()).await?.capture(&image(application), async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await?;
-    let dockerfile = &capture.definition().dockerfile;
-    assert_eq!(dockerfile.lines().filter(|line| line.contains("--filter '{.}'")).count(), want, "{dockerfile}");
+    let custom = command.is_some();
+    let image = image(Application { project: "shop".to_owned(), ecosystem: Ecosystem::Node { folder: "./".into(), .. }, command, .. });
+    let capture = async || {
+        let working = WorkingTree::read(home.path()).await?;
+        working.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await
+    };
+    let before = capture().await?;
+    fs_err::write(home.path().join("apps/web/index.js"), "serve()")?;
+    let after = capture().await?;
+    assert_eq!(before.definition().tree != after.definition().tree, custom);
     Ok(())
 }
 

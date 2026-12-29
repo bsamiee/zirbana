@@ -70,13 +70,14 @@ Queries cover the hour before `now` unless you state `since` and `until`. `batch
 
 When spans share a start time, trace and span ID within a namespace and environment, errors and latency use the latest copy received by `now`. Series and ingress timings use the same rule for repeated measurements at one timestamp. Batch sequence breaks ties and determines the order of raw pages, even when an older batch arrives from another store.
 
-`routes` reads the ingress proxy's `route.request.duration` histograms by host name, path, method and deployment. Set `Query::deployment` and `Query::baseline` to compare releases. A new group of counters starts with the proxy or the release. When a group predates the query, its first sample establishes the starting counts. The report counts HTTP 5xx responses as failures and estimates percentiles by interpolation within buckets. In the last, open bucket it reports the largest finite boundary.
+`routes` reads the ingress proxy's `route.request.duration` histograms by host name, path, method and deployment. Set `Query::deployment` and `Query::baseline` to compare releases. When a group predates the query, its first sample establishes the starting counts. A start time between readings or a decrease in any cumulative bucket marks a reset. Correcting a start time before both readings preserves the measured increase. The report counts HTTP 5xx responses as failures and estimates percentiles by interpolation within buckets. In the last, open bucket it reports the largest finite boundary.
 
 ## [02]-[STORE]
 
 `record` returns after the batch and its deliveries are on disk. `record_checkpoint` also saves a source position in the same transaction. A program that reads from a journal can resume from `checkpoint` after a restart. Repeating the last committed position skips the batch. Positions are opaque, so keep one ordered reader per source. An empty batch can advance the position.
 
 - By default each batch expires 7 days after the `received` time you pass, even when a receiver is offline
+- Recording the same batch and ID again locally extends retention. Records without a timestamp keep the first receipt time
 - `retain` changes a signal's age for every program that uses the file
 - `apply_retention` sets age, optional size and export backlog limits per signal. Expiration removes the oldest batches first
 - Batches larger than the size limit fail with `StoreError::Oversized`
@@ -109,7 +110,9 @@ When spans share a start time, trace and span ID within a namespace and environm
 
 Use `exports` to inspect pending batches and bytes, the oldest pending receipt, the last attempt, next availability, failure and cumulative dropped and refused batch counts by destination and signal. Use `Query::signal` or `Query::limit` to narrow the results.
 
-When a shared store moves, `replicate` keeps existing deliveries and fills the remaining backlog with the newest retained batches. Use `identify_batches` with `OtlpReceiver` to recognize copies. Historical copies keep their original receipt time, expire against the receiver's clock and skip onward delivery. Retries keep that receipt time. Older copies cannot replace a newer batch with the same identity.
+When a shared store moves, `replicate` keeps existing deliveries and fills the remaining backlog with the newest retained batches. Use `identify_batches` with `OtlpReceiver` to recognize copies. The receiver compares source receipt times so an older copy cannot replace a newer batch with the same identity. Live batches age from first receipt at the receiver. Historical copies keep their original receipt time, expire against the receiver's clock and skip onward delivery.
+
+When a collector becomes the shared receiver, call `replicate` with `None` before accepting batches. This retires receipts for deliveries to the former receiver. If that receiver still owes an export, the new receiver can take it over even when it already holds the batch. Receipts for completed external exports survive restarts and changes of receiver while the batch remains in the store.
 
 `OtlpExporter::new` uses endpoints and headers from `Destinations` first, then the `OTEL_EXPORTER_OTLP` environment variables. Variables also set compression, certificates and timeout. `Destinations::variables` returns the endpoints, protocols and headers as such variables for another program, with the header values in plain text. `OtlpExporter::send` works without a store and keeps no copy. `DeliveryError::disposition` says whether to drop the batch, send it again or wait for a change.
 
@@ -142,7 +145,7 @@ One port accepts OTLP over HTTP and gRPC, and answers queries at `/query/<kind>`
 
 Each new batch is stored as owed to every destination, or to none when you pass `[]`. While `serve` runs, it calls `deliver` independently for each destination. It drains a healthy queue immediately and polls idle or failing destinations every `Limits::delivery_interval`, 5 seconds by default. Refused batches and failures go to `tracing`. `serve` rejects a destination that points to its own address by IP or `localhost`. A different name for the same address can create a loop.
 
-`serve` owns this work and starts no task for it. After `shutdown`, it stops sending once the open connections end. What is still owed waits in the store for the next `serve` or `deliver` with the same name, and a batch cut off on its way can arrive twice. With `router`, await `OtlpReceiver::forward` beside your server. It never returns, and dropping it ends it in the same way.
+`serve` runs forwarding until open connections end. With `router`, await `OtlpReceiver::forward(shutdown)` beside your server. Both stop claiming deliveries on shutdown and allow up to `Limits::timeout` for active deliveries and expiry to finish. Dropping either future interrupts that wait. Unsettled batches stay in the store until expiry or the next `serve` or `deliver` with the same name. A batch interrupted in transit can arrive twice.
 
 Senders get a success once their batch is stored. They can lose records when the receiver refuses data or accepts only part of it.
 - Records that cannot be read are left out, and the answer tells the sender how many and why

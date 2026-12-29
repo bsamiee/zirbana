@@ -14,7 +14,7 @@ use futures::future::join_all;
 use itertools::Itertools;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::task;
 use tokio_util::sync::CancellationToken;
 use zirbana_docker::Docker;
@@ -43,7 +43,7 @@ pub struct EngineFiles {
     pub services: Vec<InstalledService>,
 }
 
-#[derive(Debug, Default, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct Removed {
     pub engines: BTreeSet<String>,
     pub checkouts: Vec<PathBuf>,
@@ -70,9 +70,12 @@ pub(crate) async fn collect_if_due(folder: &Path) {
         tracing::warn!(error = %Report::new(failure), "could not observe the cleanup timer");
         None
     });
-    if !timer.is_some_and(|timer| timer.is_active() && timer.enabled != Some(false)) {
-        let collected = Box::pin(collect(home, &CancellationToken::new())).await.and_then(|removed| DeploymentError::all(removed.failures));
-        collected.unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "cleanup could not finish"));
+    match timer {
+        Some(timer) if timer.is_active() && timer.enabled != Some(false) => (),
+        _ => {
+            let collected = Box::pin(collect(home, &CancellationToken::new())).await.and_then(|removed| DeploymentError::all(removed.failures));
+            collected.unwrap_or_else(|failure| tracing::warn!(error = %Report::new(failure), "cleanup could not finish"));
+        }
     }
 }
 
@@ -99,16 +102,16 @@ pub async fn collect(home: EngineHome<'_>, stop: &CancellationToken) -> Result<R
             Err(failure) if failure.is_stopped() => (None, None),
             Err(failure) => (None, Some(DeploymentError::from(failure))),
         };
-        let (records, unread) = checkouts::recorded(home).await.map_or_else(|failure| (Vec::new(), Some(failure)), |records| (records, None));
-        let (engines, unread_endpoints) = checkouts::engines(home, selected, &records).await;
+        let (records, unread) = checkouts::Records::read(home).await.unwrap_or_else(|failure| (checkouts::Records::default(), vec![failure]));
+        let (engines, unread_endpoints) = records.engines(home, selected).await;
         let connected = engines.values().cloned().collect::<Vec<_>>();
         let (expired, sessions) = tokio::join!(expire(&connected, home, now, bound), collect_sessions(&engines, home, bound));
         let failures = unreachable.into_iter().chain(unread_endpoints).chain(unread).chain(expired.err()).chain(sessions.err()).collect::<Vec<_>>();
-        (engines, failures)
+        (records, engines, failures)
     };
     let objects = async {
-        let (engines, unfinished) = stop.run_until_cancelled(Box::pin(reaching)).await.unwrap_or_default();
-        (checkouts::collect(&engines, home, bound, stop).await.unwrap_or_else(|failure| (Vec::new(), vec![failure])), unfinished)
+        let (records, engines, unfinished) = stop.run_until_cancelled(Box::pin(reaching)).await.unwrap_or_default();
+        (records.collect(&engines, home, bound, stop).await, unfinished)
     };
     let (services, caches, ((checkouts, kept), unfinished)) = tokio::join!(stop.run_until_cancelled(services), stop.run_until_cancelled(caches), Box::pin(objects));
     let (engines, failed) = services.map_or_default(|pruned| pruned.unwrap_or_else(|failures| (BTreeSet::new(), failures.into_iter().collect())));
@@ -127,8 +130,7 @@ pub(super) async fn remembered(home: EngineHome<'_>) -> Result<(Vec<PathBuf>, Ve
     let listed = entries(home.path(Location::Directory(Directory::Session))).await?;
     let receipts = listed.iter().filter(|(path, metadata)| metadata.is_symlink() && path.extension() == Some("docker".as_ref()));
     let reading = receipts.map(async |(path, _)| existing(fs_err::tokio::read_link(path).await).map_err(DeploymentError::from));
-    let (sockets, unread): (Vec<_>, Vec<_>) = join_all(reading).await.into_iter().partition_result();
-    Ok((sockets.into_iter().flatten().collect(), unread))
+    Ok(join_all(reading).await.into_iter().filter_map(Result::transpose).partition_result())
 }
 
 pub(super) async fn collect_sessions<'held>(engines: impl IntoIterator<Item = (&'held String, &'held Docker)>, home: EngineHome<'_>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
@@ -154,15 +156,11 @@ pub(super) async fn collect_sessions<'held>(engines: impl IntoIterator<Item = (&
     let ending = scopes.map(async |name| {
         let endpoint = sessions::endpoint(home, name);
         let locks = endpoint.try_reclaim().map_err(|source| DeploymentError::foreign(FailureClass::Unavailable, source))?;
-        let cleaning = locks.map(async |_locks| {
+        let engine = held.iter().find(|(prefix, ..)| name.starts_with(prefix));
+        let cleaning = locks.zip(engine).map(async |(_locks, (_, docker, running))| {
             let scope = Scope { namespace: &NAMESPACE, home: &identity, engine: name, session: None };
-            if let Some((_, docker, running)) = held.iter().find(|(prefix, ..)| name.starts_with(prefix)) {
-                if running.contains(name) {
-                    docker.remove_scope(scope, bound).await?;
-                } else {
-                    existing(fs_err::tokio::remove_file(endpoint.socket.with_extension("docker")).await)?;
-                }
-            }
+            future::OptionFuture::from(running.contains(name).then(|| docker.remove_scope(scope, bound))).await.transpose()?;
+            existing(fs_err::tokio::remove_file(endpoint.socket.with_extension("docker")).await)?;
             Ok::<_, DeploymentError>(())
         });
         future::OptionFuture::from(cleaning).await.transpose().map(drop)

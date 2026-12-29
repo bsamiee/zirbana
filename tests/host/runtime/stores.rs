@@ -1,4 +1,4 @@
-use core::{error::Error, num::NonZero, time::Duration};
+use core::{assert_matches, error::Error, num::NonZero, time::Duration};
 use std::{collections::BTreeSet, process::Output, sync::Arc};
 
 use aws_sdk_s3::primitives::ByteStream;
@@ -15,24 +15,26 @@ use serde_json::{Value, json};
 use tokio::time::timeout;
 use uuid::Uuid;
 use zirbana::hosting::{ResourceKind, ServiceKind};
-use zirbana::{literal, names::Name, reference::Address};
+use zirbana::{literal, reference::Address};
 use zirbana_accounts::Provider;
 use zirbana_backup::{ArchiveFormat, Capture, Objects, Repository, S3, Subject};
 use zirbana_backup_tests::{a_cut_backup_keeps_what_it_reports, an_archive_keeps_its_first_contents, capture, file};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::requests::Progress;
+use zirbana_deployment::host::{Engine, Host, Run};
+use zirbana_deployment::requests::{Progress, invoke, releases::Apply};
 use zirbana_deployment::runs::{RunReport, RunState};
 use zirbana_deployment::state::{ClaimStore, Snapshot};
+use zirbana_deployment::{DeploymentError, FailureClass};
 use zirbana_docker::containers::health::Check;
 use zirbana_faults::Line;
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_provisioning::{execution::Outputs, graph::Action};
 use zirbana_registry::PinnedImage;
-use zirbana_state::{Environment, Files, Postgres, Scope, StateFailure, StateKey, Store};
+use zirbana_state::{Environment, Files, KeyFault, Postgres, Scope, StateFailure, StateKey, Store};
 use zirbana_state_tests::{holder, keeps};
 
 use crate::support::shared::{PASSWORD, Shared, archive_store, postgres};
-use crate::support::{succeeded, unique};
+use crate::support::{ENGINE, succeeded, unique};
 use crate::{support::checkout::Checkout, support::endpoint::local_docker};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -175,16 +177,20 @@ async fn an_archive_goes_by_its_id_after_a_review_unless_a_protection_or_a_lock_
 
     let replacement = s3.put_object().bucket(&bucket.bucket).key(&before[1]).body(ByteStream::from_static(b"another")).send().await?;
     let version = replacement.version_id().ok_or("the locked bucket did not issue a replacement version")?;
-    for (plan, stated) in [("kept.json", "is deleted"), ("unread.json", "is deleted"), ("unread.json", "was already absent")] {
-        let (status, answer) = run(deletion, &["apply", "--plan", plan]).await?;
-        assert!(status == Some(0) && answer.contains(stated), "{plan}: {status:?} {answer}");
+    for (plan, archive, absent) in [("kept.json", kept, false), ("unread.json", unread, false), ("unread.json", unread, true)] {
+        let mut command = checkout.engine(&["apply", "--plan", plan, "--json"])?;
+        let output = timeout(Duration::from_secs(30), command.envs(deletion).output()).await??;
+        let removed = succeeded(output)?.parse::<Value>()?;
+        assert_eq!((removed.get("archive"), removed.get("wasAbsent")), (Some(&json!(archive)), Some(&json!(absent))), "{plan}");
     }
     let versions = s3.list_object_versions().bucket(&bucket.bucket).prefix(&before[1]).send().await?;
     assert_eq!(versions.versions().iter().map(aws_sdk_s3::types::ObjectVersion::version_id).collect::<Vec<_>>(), [Some(version)], "only the replacement survives");
     let [_, left @ ..] = before;
     let (markers, remaining): (BTreeSet<_>, BTreeSet<_>) = ids().await?.into_iter().partition(|key| key.contains("/.retention/"));
-    let completed = markers.iter().filter(|key| key.contains("/.retention/finished/")).count();
-    assert_eq!((markers.len(), completed), (4, 2), "both attempts record a completion");
+    let attempts = |path: &str| markers.iter().filter_map(|key| key.split_once(path).map(|(_, attempt)| attempt)).collect::<BTreeSet<_>>();
+    let deleting = attempts("/.retention/deleting/");
+    assert_eq!(deleting.len(), 2, "only the two present archives require a deletion");
+    assert_eq!(attempts("/.retention/finished/"), deleting, "both deletions settled");
     assert_eq!(remaining, BTreeSet::from(left), "the reviewed archive goes alone");
     declare("elsewhere")?;
     let (status, answer) = run(deletion, &["apply", "--plan", "unread.json"]).await?;
@@ -201,49 +207,52 @@ async fn postgresql_keeps_state() -> Result<(), Box<dyn Error>> {
 #[tokio::test]
 async fn state_moves_with_every_environment_and_opens_to_its_readers_alone() -> Result<(), Box<dyn Error>> {
     let server = postgres().await?;
-    server.with_database("moved", async |database| moved(&format!("postgresql://postgres@127.0.0.1:{}/{database}", server.port)).await).await
+    server.with_database("moved", async |database| moved(&server, database).await).await
 }
 
-async fn moved(url: &str) -> Result<(), Box<dyn Error>> {
+async fn moved(server: &Shared, database: &str) -> Result<(), Box<dyn Error>> {
     let checkout = Checkout::new(&local_docker().await?, "studio")?;
     let [ann, bob, eve] = [StateKey::generate(), StateKey::generate(), StateKey::generate()];
-    let run = async |key: &secrecy::SecretString, arguments: &[&str]| -> Result<(bool, String), Box<dyn Error>> {
+    let run = async |key: &secrecy::SecretString, arguments: &[&str]| -> Result<Output, Box<dyn Error>> {
         let mut command = checkout.engine(arguments)?;
-        let Output { status, stdout, stderr } = timeout(Duration::from_secs(30), command.env("PGPASSWORD", PASSWORD).env("ZIRBANA_ROOT_KEY", key.expose_secret()).output()).await??;
-        Ok((status.success(), String::from_utf8([stdout, stderr].concat())?))
+        Ok(timeout(Duration::from_secs(30), command.env("PGPASSWORD", PASSWORD).env("ZIRBANA_ROOT_KEY", key.expose_secret()).output()).await??)
     };
     let define = |state: Option<&Value>| checkout.define(&json!({ "environments": [{ "id": "environment:production" }], "state": state }));
-    let reads = async |key: &secrecy::SecretString, environment: &str| run(key, &["state", "inspect", environment]).await.map(|(is_read, report)| is_read && report.contains("Machine web"));
-
+    let [production, staging] = [literal!(Name, "production"), literal!(Name, "staging")];
+    let web = literal!(Name, "web");
     let files = Files::new(EngineHome::User(checkout.home.path()).path(Location::Directory(Directory::Store)));
     let local = ClaimStore::new(files, &checkout.backend, None);
-    for environment in ["production", "staging"] {
-        let claim = local.open(&Name::try_new(environment)?, Scope::everything(), &holder("ann")).await?;
-        claim.update(|draft| Ok::<_, StateFailure>(draft.hosts.insert(literal!(Name, "web"), "key".to_owned()))).await?;
+    for environment in [&production, &staging] {
+        let claim = local.open(environment, Scope::everything(), &holder("ann")).await?;
+        claim.update(|draft| Ok::<_, StateFailure>(draft.hosts.insert(web.clone(), unique("key")))).await?;
         claim.release().await?;
     }
+    let original_hosts = [local.read(&production).await?.hosts, local.read(&staging).await?.hosts];
+    let url = format!("postgresql://postgres@127.0.0.1:{}/{database}", server.port);
     let store = json!({ "postgresStore": { "url": url } });
     define(None)?;
-    assert!(reads(&ann, "production").await?, "the files hold the state");
     let rejected = timeout(Duration::from_secs(30), checkout.engine(&["apply", "production", "app:absent", "--progress", "json"])?.output()).await??;
     assert!(!rejected.status.success(), "the missing application must fail before moving state");
     let first = rejected.stderr.split(|&byte| byte == b'\n').next().ok_or("no run identity")?;
-    let Progress::Run { id, .. } = zirbana::decoding::read(first)? else { return Err(String::from_utf8(rejected.stderr)?.into()) };
-    for attempt in ["first", "repeated"] {
-        let (is_moved, report) = run(&ann, &["state", "move", "--to", &store.to_string()]).await?;
-        assert!(is_moved, "{attempt} move: {report}");
+    let Progress::Run { id, .. } = zirbana::decoding::read::<Progress>(first)? else { return Err(String::from_utf8(rejected.stderr)?.into()) };
+    for _ in 0..2 {
+        succeeded(run(&ann, &["state", "move", "--to", &store.to_string()]).await?)?;
     }
-    assert!(!run(&ann, &["state", "inspect", "production"]).await?.0, "the files no longer answer for a moved environment");
+    assert_matches!(local.read(&production).await, Err(StateFailure::Moved { .. }));
 
     define(Some(&store))?;
     let readers = [&ann, &bob].into_iter().map(|key| Ok(key.expose_secret().parse::<StateKey>()?.readers().to_string())).collect::<Result<String, StateFailure>>()?;
     fs_err::write(checkout.root.path().join("readers.txt"), readers)?;
-    assert_eq!((reads(&ann, "production").await?, reads(&bob, "production").await?), (true, false), "one key opens the store before it is shared");
-    assert!(run(&ann, &["state", "share", "readers.txt"]).await?.0, "the readers change");
-    assert_eq!((reads(&bob, "production").await?, reads(&bob, "staging").await?, reads(&eve, "staging").await?), (true, true, false), "a new reader opens every environment");
+    let postgres = Postgres::open(server.login(database)).await?;
+    let reader = |key: &secrecy::SecretString| key.expose_secret().parse::<StateKey>().map(|key| ClaimStore::new(postgres.clone(), &checkout.backend, Some(key)));
+    let [original, added, excluded] = [reader(&ann)?, reader(&bob)?, reader(&eve)?];
+    assert_eq!(original.read(&production).await?.hosts, original_hosts[0], "the original reader retains production after the move");
+    assert_matches!(added.read(&production).await, Err(StateFailure::Key(KeyFault::Excluded)));
+    succeeded(run(&ann, &["state", "share", "readers.txt"]).await?)?;
+    assert_eq!([added.read(&production).await?.hosts, added.read(&staging).await?.hosts], original_hosts, "the new reader gains both environments");
+    assert_matches!(excluded.read(&staging).await, Err(StateFailure::Key(KeyFault::Excluded)));
     let operation = async |action: &str| -> Result<RunReport, Box<dyn Error>> {
-        let mut command = checkout.engine(&["run", action, &id.to_string(), "production", "--json"])?;
-        let output = timeout(Duration::from_secs(30), command.env("PGPASSWORD", PASSWORD).env("ZIRBANA_ROOT_KEY", bob.expose_secret()).output()).await??;
+        let output = run(&bob, &["run", action, &id.to_string(), "production", "--json"]).await?;
         Ok(zirbana::decoding::read(succeeded(output)?.as_bytes())?)
     };
     let before = operation("follow").await?;
@@ -252,12 +261,11 @@ async fn moved(url: &str) -> Result<(), Box<dyn Error>> {
     assert!(after.updated_at > before.updated_at && resumed.run.id == id, "resuming after a move advances the same run");
     for report in [before, after] {
         let RunState::Failed { failure } = report.status else { return Err(report.to_string().into()) };
-        assert_eq!(failure.run.as_ref().map(|handle| handle.id), Some(id), "the failure belongs to the moved run");
-        assert!(failure.message.contains("absent"), "{}", failure.message);
+        assert_eq!((failure.run.as_ref().map(|handle| handle.id), failure.class), (Some(id), FailureClass::Refused), "the moved run still refuses the unknown app");
     }
 
     let inspect = ["state", "inspect", "production", "--json"];
-    let shared = succeeded(checkout.engine(&inspect)?.env("PGPASSWORD", PASSWORD).env("ZIRBANA_ROOT_KEY", ann.expose_secret()).output().await?)?;
+    let shared = succeeded(run(&ann, &inspect).await?)?;
     let source = |name: &str| json!({ "sealedFile": { "file": format!("{name}.age"), "identity": { "file": format!("{name}.identity") } } });
     let seal = |name: &str, values: Value| -> Result<(), Box<dyn Error>> {
         let identity = age::pq::Identity::generate();
@@ -278,15 +286,30 @@ async fn moved(url: &str) -> Result<(), Box<dyn Error>> {
     }
     seal("state", json!({ "PGPASSWORD": PASSWORD, "ZIRBANA_ROOT_KEY": bob.expose_secret() }))?;
     assert_eq!(sealed(&inspect).await?.parse::<Value>()?, shared.parse::<Value>()?, "the second reader sees the same PostgreSQL state without app or supplier access");
+    checkout.define(&json!({ "state": store, "secrets": { "state": source("state") }, "environments": [{ "id": "environment:production" }] }))?;
+    let plan = "removal.json";
+    let access = |key: &secrecy::SecretString| seal("state", json!({ "PGPASSWORD": PASSWORD, "ZIRBANA_ROOT_KEY": key.expose_secret() }));
+    access(&ann)?;
+    sealed(&["destroy", "production", "--out", plan]).await?;
+    access(&eve)?;
+    let host = Host {
+        root: checkout.root.path().to_owned(),
+        secret_root: None,
+        sql: None,
+        home: checkout.home.path().to_owned(),
+        path: std::env::var_os("PATH").unwrap_or_default(),
+        engine: Engine::read(ENGINE.into())?,
+        started: Timestamp::now(),
+    };
+    let request: Apply = serde_path_to_error::deserialize(json!({ "plan": plan }))?;
+    let refused = Box::pin(invoke(request, &Run::new("apply", host.started), &host)).await;
+    assert_matches!(refused, Err((deref!(DeploymentError::Store(StateFailure::Key(KeyFault::Excluded))), None)));
+    access(&bob)?;
+    sealed(&["apply", "--plan", plan]).await?;
+
     define(Some(&store))?;
-
-    run(&ann, &["destroy", "production", "--out", "removal.json"]).await?;
-    assert!(fs_err::exists(checkout.root.path().join("removal.json"))?, "a removal is saved");
-    let refusals = [run(&bob, &["apply", "--plan", "removal.json"]).await?, run(&eve, &["apply", "--plan", "removal.json"]).await?].map(|(_, report)| report.contains("the state key"));
-    assert_eq!(refusals, [false, true], "a saved plan opens to the readers of its state alone");
-
-    assert!(run(&bob, &["state", "move", "--to", "local"]).await?.0, "a reader moves the state back");
+    succeeded(run(&bob, &["state", "move", "--to", "local"]).await?)?;
     define(None)?;
-    assert_eq!((reads(&bob, "production").await?, reads(&bob, "staging").await?), (true, true), "the files hold both environments again");
+    assert_eq!([local.read(&production).await?.hosts, local.read(&staging).await?.hosts], original_hosts, "returning to local storage restores both environments");
     Ok(())
 }

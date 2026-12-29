@@ -1,14 +1,16 @@
+use core::mem::DropGuard;
 use std::sync::Arc;
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::value::to_raw_value;
-use sqlx::{AssertSqlSafe, PgConnection, Transaction, types::Json};
+use sqlx::{Connection, PgConnection, types::Json};
+use tokio::time::timeout;
 use zirbana_postgres::errors::Cause;
 
-use super::{Postgres, REQUEST_LIMIT, retry_transient, with_connection, with_request_timeout, with_timeout};
+use super::{Postgres, REQUEST_LIMIT, RESPONSE_LIMIT, retry_transient, with_connection, with_request_timeout, with_timeout};
 use crate::errors::{ErrorCode, JobsError, StepError};
 use crate::job::{Lease, Outcome};
-use crate::workflow::{Answer, Call, Delivery, Settlement};
+use crate::workflow::{Answer, Delivery, Question, Settlement};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -16,12 +18,14 @@ impl Delivery<'_> {
     pub async fn step_in_transaction<R: Serialize + DeserializeOwned, E>(&self, name: &str, effect: impl AsyncFnOnce(&mut PgConnection) -> Result<R, E>) -> Result<R, StepError<E>> {
         let lease = &self.envelope.lease;
         self.run_step(name, false, async |ask, step, _| {
-            let (postgres, mut transaction) = self.begin().await?;
-            let result_text = to_raw_value(&effect(&mut transaction).await.map_err(StepError::Handler)?).map_err(JobsError::from)?;
-            self.worker.call((lease.id, lease.delivery), Call::Check { within: Some(ask.request) }).await?;
-            let finishing = sqlx::query(postgres.schema().sql("SELECT jobs.finish_step($1, $2, $3, $4)")).bind(lease.id).bind(lease.delivery).bind(step).bind(Json(result_text.as_ref()));
-            with_request_timeout(finishing.execute(&mut *transaction)).await.inspect_err(|error| self.record_divergence(error))?;
-            let committed = with_timeout(REQUEST_LIMIT, transaction.commit()).await;
+            let recording = self.transaction(async |postgres, connection| {
+                let result = to_raw_value(&effect(connection).await.map_err(StepError::Handler)?).map_err(JobsError::from)?;
+                self.worker.call((lease.id, lease.delivery), Question::Check { within: Some(ask.request) }).await?;
+                let finishing = sqlx::query(postgres.schema().sql("SELECT jobs.finish_step($1, $2, $3, $4)")).bind(lease.id).bind(lease.delivery).bind(step).bind(Json(result));
+                with_request_timeout(finishing.execute(connection)).await?;
+                Ok(true)
+            });
+            let (_, committed) = Box::pin(recording).await?;
             let recorded = self.ask(ask).await.map(Answer::recorded);
             confirmed(lease, committed, recorded).map(Answer::Recorded).map_err(StepError::from)
         })
@@ -34,34 +38,44 @@ impl Delivery<'_> {
             state @ Settlement::Open => *state = Settlement::Transaction(Outcome::Retry { delay: None, reason: None }),
             _ => return Err(JobsError::UnsupportedOperation { operation: "complete the same delivery twice" }.into()),
         }
-        self.worker.call((lease.id, lease.delivery), Call::Check { within: None }).await?;
-        let (postgres, mut transaction) = self.begin().await?;
-        effect(&mut transaction).await.map_err(StepError::Handler)?;
-        let applied = with_request_timeout(postgres.schema().complete(&mut *transaction, lease)).await.inspect_err(|error| self.record_divergence(error))?;
-        if applied {
-            let committed = with_timeout(REQUEST_LIMIT, transaction.commit()).await;
-            if committed.is_err() {
-                let completed = postgres.has_completed(lease).await.map(|stored| stored.then_some(()));
-                confirmed(lease, committed, completed)?;
-            }
-        } else {
-            with_request_timeout(transaction.rollback()).await?;
+        self.worker.call((lease.id, lease.delivery), Question::Check { within: None }).await?;
+        let (postgres, committed) = self
+            .transaction(async |postgres, connection| {
+                effect(connection).await.map_err(StepError::Handler)?;
+                Ok(with_request_timeout(postgres.schema().complete(connection, lease)).await?)
+            })
+            .await?;
+        if committed.is_err() {
+            let completed = postgres.has_completed(lease).await.map(|stored| stored.then_some(()));
+            confirmed(lease, committed, completed)?;
         }
         *self.settlement.lock() = Settlement::Transaction(Outcome::Completed);
         Ok(())
     }
 
-    fn record_divergence(&self, error: &JobsError) {
-        if error.code() == Some(ErrorCode::NonDeterministic) {
-            *self.settlement.lock() = Settlement::Transaction(Outcome::Diverged);
-        }
-    }
-
-    async fn begin(&self) -> Result<(&Postgres, Transaction<'static, sqlx::Postgres>), JobsError> {
+    async fn transaction<E>(&self, apply: impl AsyncFnOnce(&Postgres, &mut PgConnection) -> Result<bool, StepError<E>>) -> Result<(&Postgres, Result<(), sqlx::Error>), StepError<E>> {
         let postgres = self.worker.postgres.as_ref().ok_or(JobsError::UnsupportedOperation { operation: "join a transaction" })?;
         let Lease { id, delivery, .. } = self.envelope.lease;
-        let opening = postgres.schema().qualify(&format!("BEGIN; SELECT jobs.open_operation('{id}', '{delivery}')"));
-        Ok((postgres, with_request_timeout(postgres.pool().begin_with(AssertSqlSafe(opening))).await?))
+        let mut connection = DropGuard::new(with_request_timeout(postgres.pool().acquire()).await?, |connection| drop(connection.detach()));
+        let mut transaction = with_request_timeout(connection.begin()).await?;
+        let opening = sqlx::query(postgres.schema().sql("SELECT jobs.open_operation($1, $2)")).bind(id).bind(delivery);
+        with_request_timeout(opening.execute(&mut *transaction)).await?;
+        let applied = apply(postgres, &mut transaction).await.inspect_err(|failure| {
+            if matches!(failure, StepError::Worker(error) if error.code() == Some(ErrorCode::NonDeterministic)) {
+                *self.settlement.lock() = Settlement::Transaction(Outcome::Diverged);
+            }
+        });
+        let ended = match applied {
+            Ok(true) => with_timeout(REQUEST_LIMIT, transaction.commit()).await,
+            Ok(false) | Err(_) => with_timeout(REQUEST_LIMIT, transaction.rollback()).await,
+        };
+        if ended.is_ok() {
+            let _returned = timeout(RESPONSE_LIMIT, DropGuard::dismiss(connection).return_to_pool()).await;
+        }
+        match (applied?, ended) {
+            (false, Err(rollback)) => Err(JobsError::from(rollback).into()),
+            (_, committed) => Ok((postgres, committed)),
+        }
     }
 }
 

@@ -3,19 +3,22 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, ErrorKind};
 
 use futures::{FutureExt, StreamExt, stream};
+use jsonrpsee_types::ErrorCode;
 use proptest::strategy::{Just, Strategy};
 use proptest::{arbitrary::any, collection::vec, sample::select};
 use proptest::{option, prop_oneof, property_test};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, duplex};
-use tokio::sync::{mpsc, oneshot};
-use tokio::time::{Instant, pause, sleep, timeout};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::{Instant, advance, pause, sleep, timeout};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use zirbana_faults::ran;
 use zirbana_leases::server::{Policy, serve};
 use zirbana_leases::{Client, LeaseError, LeaseKey, LeaseState, ReleaseMode};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
+
+// --- [SCENARIOS]
 
 const TICK: u64 = 100;
 const GRACE: u64 = 270;
@@ -54,13 +57,21 @@ fn steps() -> impl Strategy<Value = Vec<(usize, Step, u64)>> {
     vec((0..PEERS, step, 1_u64..4), 1..40)
 }
 
+// --- [MODEL]
+
+#[derive(Debug, Clone, Copy)]
+enum Cleanup {
+    Queued(u64),
+    Running(u64),
+    Failed,
+}
+
 #[derive(Debug, Default)]
 struct LeaseModel {
     holders: BTreeSet<usize>,
     expires_at: Option<u64>,
     grace_until: Option<u64>,
-    cleanup_required: bool,
-    cleanup_started_at: Option<u64>,
+    cleanup: Option<Cleanup>,
     pending: Vec<(u64, usize, Operation)>,
 }
 
@@ -71,9 +82,9 @@ impl LeaseModel {
     }
 
     fn release(&mut self, connection: usize, until: u64) -> bool {
-        let was_held = self.holders.remove(&connection);
-        self.grace_until = if was_held { Some(until) } else { self.grace_until };
-        was_held
+        let removed = self.holders.remove(&connection);
+        self.grace_until = removed.then_some(until).or(self.grace_until);
+        removed
     }
 
     fn due(&self) -> Option<u64> { self.expires_at.max(self.grace_until).filter(|_| self.holders.is_empty()) }
@@ -93,8 +104,11 @@ impl ServerModel {
         let held = self.leases.entry(key).or_default();
         let is_timed = held.expires_at > Some(now);
         let succeeded = match call {
-            Operation::Hold(_) if held.cleanup_required => {
-                held.grace_until = held.grace_until.or(held.cleanup_started_at.is_none().then_some(now));
+            Operation::Hold(_) if let Some(state) = held.cleanup => {
+                held.cleanup = Some(match state {
+                    Cleanup::Failed => Cleanup::Queued(now),
+                    Cleanup::Queued(_) | Cleanup::Running(_) => state,
+                });
                 return held.pending.push((id, connection, call));
             }
             Operation::Hold(ttl_ms) => {
@@ -107,16 +121,14 @@ impl ServerModel {
             }
             Operation::Release(ReleaseMode::Grace) => held.release(connection, now + GRACE),
             Operation::Release(ReleaseMode::Immediate) => held.release(connection, now),
-            Operation::Release(ReleaseMode::Timed) => {
-                (held.expires_at, held.grace_until) = if is_timed { (None, Some(now)) } else { (held.expires_at, held.grace_until) };
-                is_timed
-            }
+            Operation::Release(ReleaseMode::Timed) => held.expires_at.take_if(|_| is_timed).is_some(),
         };
-        if succeeded && held.due() == Some(now) {
-            (held.cleanup_required, held.expires_at) = (true, None);
-            held.pending.push((id, connection, call));
-        } else {
-            self.answers.push((id, (!succeeded).then_some(-32602)));
+        match call {
+            Operation::Release(_) if succeeded && held.holders.is_empty() && held.due() <= Some(now) => {
+                held.cleanup = Some(Cleanup::Queued(now));
+                held.pending.push((id, connection, call));
+            }
+            _ => self.answers.push((id, (!succeeded).then_some(i64::from(ErrorCode::InvalidParams.code())))),
         }
     }
 
@@ -135,10 +147,17 @@ impl ServerModel {
     }
 
     fn finish_cleanup(&mut self, passes: bool) -> Option<(u64, LeaseKey)> {
-        let start = self.leases.iter().filter_map(|(key, held)| Some((held.cleanup_started_at?, key.clone()))).min()?;
-        let mut next = LeaseModel { cleanup_required: !passes, ..LeaseModel::default() };
+        let start = self
+            .leases
+            .iter()
+            .filter_map(|(key, held)| match held.cleanup {
+                Some(Cleanup::Running(at)) => Some((at, key.clone())),
+                _ => None,
+            })
+            .min()?;
+        let mut next = LeaseModel { cleanup: (!passes).then_some(Cleanup::Failed), ..LeaseModel::default() };
         for (id, connection, call) in self.leases.remove(&start.1)?.pending {
-            self.answers.push((id, (!passes).then_some(-32603)));
+            self.answers.push((id, (!passes).then_some(i64::from(ErrorCode::InternalError.code()))));
             if let (true, Operation::Hold(ttl_ms)) = (passes, call) {
                 next.hold(connection, ttl_ms, self.now);
             }
@@ -149,16 +168,26 @@ impl ServerModel {
 
     fn advance(&mut self, time: u64, concurrency: usize) {
         let later = self.now + time;
-        while self.leases.values().filter(|held| held.cleanup_started_at.is_some()).count() < concurrency
-            && let Some((deadline, key, held)) = self.leases.iter_mut().filter_map(|(key, held)| Some((held.due().filter(|due| *due <= later)?, key, held))).min_by_key(|(deadline, ..)| *deadline)
-        {
+        let running = self.leases.values().filter(|held| matches!(held.cleanup, Some(Cleanup::Running(_)))).count();
+        let queued = self
+            .leases
+            .iter_mut()
+            .filter_map(|(key, held)| {
+                held.cleanup = held.cleanup.or_else(|| held.due().filter(|due| *due <= later).map(Cleanup::Queued));
+                let Cleanup::Queued(deadline) = held.cleanup? else { return None };
+                Some(((deadline, key), held))
+            })
+            .collect::<BTreeMap<_, _>>();
+        self.cleaned.extend(queued.into_iter().take(concurrency - running).map(|((deadline, key), held)| {
             let start = deadline.max(self.now);
-            (held.cleanup_required, held.expires_at, held.grace_until, held.cleanup_started_at) = (true, None, None, Some(start));
-            self.cleaned.insert((start, key.clone()));
-        }
+            held.cleanup = Some(Cleanup::Running(start));
+            (start, key.clone())
+        }));
         self.now = later;
     }
 }
+
+// --- [PROTOCOL]
 
 fn request(id: u64, key: &LeaseKey, call: Operation) -> String {
     let (method, field, value) = match call {
@@ -246,6 +275,48 @@ async fn run_scenario(steps: Vec<(usize, Step, u64)>, concurrency: NonZero<usize
 #[property_test]
 fn shared_lease_replies_and_cleanups_follow_holders_and_deadlines(#[strategy = steps()] steps: Vec<(usize, Step, u64)>, #[strategy = 1_usize..3] limit: usize) {
     ran(run_scenario(steps, NonZero::try_from(limit)?))?;
+}
+
+#[tokio::test]
+async fn returning_a_timed_hold_preserves_another_holders_grace() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let key = LeaseKey::try_new("checkout")?;
+    let ask = |connection, operation| (connection, Step::Request(key.clone(), operation), 1);
+    let steps = vec![ask(0, Operation::Hold(Some(GRACE * 2))), ask(1, Operation::Hold(None)), (1, Step::Disconnect, 1), ask(0, Operation::Release(ReleaseMode::Timed)), ask(1, Operation::Hold(None))];
+    run_scenario(steps, NonZero::<usize>::MIN).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hold_after_grace_waits_for_queued_cleanup() -> Result<(), Box<dyn Error>> {
+    let [busy, checkout] = [LeaseKey::try_new("busy")?, LeaseKey::try_new("checkout")?];
+    let (started, resume) = (Notify::new(), Notify::new());
+    let policy = Policy { grace: Duration::from_millis(GRACE), .. };
+    let (near, far) = duplex(4096);
+    let clean = async |key: &LeaseKey| {
+        (*key == busy).ok_or_else(|| io::Error::from(ErrorKind::ResourceBusy))?;
+        started.notify_one();
+        resume.notified().await;
+        Ok::<_, io::Error>(())
+    };
+    let serving = serve(stream::iter([Ok(far)]), policy, clean, || false, pending());
+    let work = async {
+        let mut client = Client::new(near);
+        client.hold(&busy, None).await?;
+        client.release(&busy, ReleaseMode::Grace).await?;
+        started.notified().await;
+        client.hold(&checkout, None).await?;
+        client.release(&checkout, ReleaseMode::Grace).await?;
+        advance(policy.grace).await;
+        let mut hold = core::pin::pin!(client.hold(&checkout, None));
+        assert_matches!(timeout(policy.grace, &mut hold).await, Err(_), "the cleanup of {busy} still occupies the only slot");
+        resume.notify_one();
+        assert_matches!(hold.await, Err(LeaseError::Refused(refusal)) if refusal.code == ErrorCode::InternalError.code());
+        Ok::<_, LeaseError>(())
+    };
+    let (outcome, called) = tokio::join!(serving, work);
+    called?;
+    outcome.stop?;
+    assert_eq!(outcome.failed_cleanups.get(&checkout).map(io::Error::kind), Some(ErrorKind::ResourceBusy));
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]

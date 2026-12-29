@@ -8,7 +8,6 @@ use crate::continuity::Database;
 use crate::host::{Host, Run};
 use crate::plan::Target;
 use crate::services::postgres::indexes;
-pub use crate::services::postgres::indexes::Rebuilt;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -31,3 +30,7 @@ pub(super) async fn reindex(Reindex { environment, database }: Reindex, lifetime
     })
     .await
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use crate::services::postgres::indexes::Rebuilt;

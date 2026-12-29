@@ -4,7 +4,7 @@ use core::{assert_matches, future::ready};
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::{io::sink, time::timeout};
-use zirbana_docker::{ContainerSpec, Docker, DockerError, Project, containers::exec::Limits, containers::files::Upload, containers::helpers::IMAGES, containers::is_running};
+use zirbana_docker::{ContainerSpec, Docker, DockerError, Project, containers::exec::Limits, containers::files::Upload, containers::is_running, containers::temporary::IMAGES};
 use zirbana_registry::PinnedImage;
 use zirbana_terminal::process::{CommandOutput, ExitStatus};
 
@@ -114,9 +114,20 @@ async fn command_capture_preserves_both_streams_and_exit_status_even_with_unread
 }
 
 #[tokio::test]
-async fn output_past_its_limit_ends_a_command_that_still_reads() -> Outcome<()> {
+async fn full_capture_preserves_binary_output_on_each_stream_at_the_limit() -> Outcome<()> {
     let (engine, _, id) = start_web().await?;
-    let captured = timeout(ENDING, engine.capture(&id, shell("cat"), Some(&vec![0; 4 << 20]), Limits { bytes: 4, .. })).await?;
+    let input = (0_u32..1 << 19).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+    let limits = Limits { bytes: input.len(), complete_stderr: true, .. };
+    let captured = engine.capture(&id, shell("cat >/tmp/record && cat /tmp/record && cat /tmp/record >&2"), Some(&input), limits).await?;
+    assert_eq!((captured.stdout.as_slice(), captured.stderr.as_slice()), (input.as_slice(), input.as_slice()));
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn output_past_its_limit_ends_a_command_that_still_reads(#[values("cat", "cat >&2")] script: &str) -> Outcome<()> {
+    let (engine, _, id) = start_web().await?;
+    let captured = timeout(ENDING, engine.capture(&id, shell(script), Some(&vec![0; 4 << 20]), Limits { bytes: 4, complete_stderr: true, .. })).await?;
     assert_matches!(captured, Err(DockerError::OutputLimit { limit: 4, .. }));
     Ok(())
 }

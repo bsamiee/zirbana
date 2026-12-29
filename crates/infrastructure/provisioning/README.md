@@ -163,7 +163,8 @@ Use `dependencies` for changes that must succeed and `after` for changes that on
 Your closure for `execute` does the work, and runs from its beginning after an interruption:
 - `Step` has `create`, `adopt`, `release`, `change` and `remove` for any `Supplier` of [`zirbana-accounts`](../../cloud/accounts/README.md)
 - Receipts keep the provider, native location and account ID when available to distinguish repeated resource IDs on retry
-- Repeat the same calls in the same order. Lost replies leave their calls open
+- Repeat calls in order. After a lost reply, `Step::create` looks for the object and reorders only while `Supplier::replay` allows it
+- Rejection of a repeat order leaves the first request open. The supplier may have accepted it
 - After the ledger records a rejection, use `Step::change` to undo an earlier change. The rejection and any acquired object stay on record
 - Before another effect that cannot bear a repetition, call `step.submit(&receipt)`. The next run reads it with `step.receipt()`
 - Put the owner into the outputs of an object, as the example does. Later changes prove with it that the object is yours
@@ -175,10 +176,16 @@ After a removal, the record stays so that a repeated plan does not remove again.
 ## [03]-[LIMITS_AND_STOP]
 
 - `Run::limit` bounds concurrent work in each `scope`, such as an account. Override individual scopes in `Run::limits`
+- Before calling your closure, the graph checks cancellation and the deadline
+- When you set `Run::records`, the graph calls `Ledger::admit_change` even for changes with `recorded: false`
+- For recorded supplier changes, `Ledger::write` saves the intent and confirms ownership before dispatch
+- To undo a rejected order or send an unrecorded change, the step calls `admit` again
+- If your ledger grants temporary ownership, enforce it in both methods. The default `admit` allows every call
+- When another writer displaces the state claim, the step returns `Fault::Unrecorded` with the cause `StateFailure::Ended`
 - Set `Run::events` to follow changes. `Event::Waiting` gives pending prerequisites in `needs` and retry delays in `retry_in`
 - `needs` and `retry_in` are empty while waiting for a scope permit or an operation passed to `Step::idle`
 - With a ledger, supplier submissions report their native ID after saving the receipt. Read result values from `Execution::completed`
-- `Step::pause` and `Step::idle` release the scope permit while waiting and reacquire it before returning successfully
+- `Step::pause` and `Step::idle` release the scope permit while waiting, then reacquire it and repeat the admission checks before resuming
 - `Change::within` limits the change and its supplier calls. Orders still running at the deadline keep their intent for recovery
 - Cancel `Run::stop` and await `execute` to stop queued work and record replies to orders under way. Dropping the future defers recovery
 - Cancellation during the ledger write before dispatch restores the previous receipt
@@ -188,7 +195,7 @@ After a removal, the record stays so that a repeated plan does not remove again.
 
 Graphs serialize when `Work` does. To let a person review one, save it with a release ID and [the basis of the state](../state/README.md#04-reviewed_plans), then release the claim. Before execution, claim again and call `claim.require_basis(&basis, |address, record| graph.carries(release, address, record))`. Set `Run::release` to that ID on every attempt. This accepts recorded progress from the same reviewed change and release.
 
-State `Change::observed` to refuse a change with `Stale` when somebody changed the object at its supplier after the review.
+Put the supplier fields you reviewed in `Change::observed`. Before sending the first mutation, the step compares those fields with the live object and returns `Stale` on a difference. For example, if a server is already off, the comparison still runs before resizing it. An order that needs no mutation can finish without sending one. On retry, the receipt identifies work the supplier may already have done.
 
 `Change::work` is printed in plans and kept in records, so put no secret there. Pass one on with `Outputs::with_secret`. Records contain it, so encrypt the state.
 

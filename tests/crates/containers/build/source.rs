@@ -1,9 +1,12 @@
-use core::error::Error;
+use core::{assert_matches, error::Error};
 use std::{io, path::PathBuf};
 
+use nonempty_collections::nev;
+use oci_spec::image::{Arch, Os};
 use rstest::rstest;
 use tempfile::TempDir;
-use zirbana_build::{Refusal, SourceError, WorkingTree};
+use zirbana_build::{BuildError, Content, Dockerfile, Image, Refusal, SourceError, WorkingTree, ecosystems::evaluation::Evaluation};
+use zirbana_registry::platforms;
 
 use crate::shell;
 
@@ -93,11 +96,81 @@ async fn a_snapshot_is_what_git_adds_in_a_copy_and_the_checkout_stays_as_it_was(
     Ok(())
 }
 
+#[tokio::test]
+async fn a_handoff_preserves_the_reviewed_tree_and_refuses_only_the_unavailable_inputs() -> Result<(), Box<dyn Error>> {
+    let (_home, folder) = checkout(&[POINTER]).await?;
+    let working = WorkingTree::read(&folder.join("apps")).await?;
+    let (archive, bytes) = working.archive().await?;
+    let staged = archive.materialize(bytes).await?;
+    let restored = WorkingTree::read(staged.path()).await?;
+    let selected = || [PathBuf::from("api")].into();
+    assert_eq!(restored.scope(selected()).await?.tree(), working.scope(selected()).await?.tree());
+    let api = WorkingTree::read(&staged.path().join("api")).await?;
+    let original = WorkingTree::read(&folder.join("apps/api")).await?;
+    assert_eq!(api.scope([PathBuf::new()].into()).await?.tree(), original.tree());
+    assert_matches!(
+        WorkingTree::read(&staged.path().join("web")).await?.scope([PathBuf::from("model.bin")].into()).await,
+        Err(SourceError::Refused { paths }) if paths.len().get() == 1 && paths.first().0.as_slice() == b"model.bin" && paths.first().1 == Refusal::LfsPointer
+    );
+    assert_eq!(restored.tree(), working.tree());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_dockerfile_can_exclude_every_unavailable_file_in_its_context_after_handoff() -> Result<(), Box<dyn Error>> {
+    let (_home, folder) = checkout(&[POINTER, "mkdir assets; mv apps/web/model.bin assets; echo 'FROM scratch' > Dockerfile; echo '*.bin' > Dockerfile.dockerignore"]).await?;
+    let image = Image { content: Content::Dockerfile(Dockerfile { path: "Dockerfile".into(), context: Some("assets".into()), .. }), platforms: nev![platforms::new(Os::Linux, Arch::Amd64, None)], .. };
+    let capture = async |tree: &WorkingTree| tree.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await;
+    let working = WorkingTree::read(&folder).await?;
+    let (archive, bytes) = working.archive().await?;
+    let staged = archive.materialize(bytes).await?;
+    let restored = WorkingTree::read(staged.path()).await?;
+    assert_eq!(capture(&working).await?.definition().digest(), capture(&restored).await?.definition().digest());
+    Ok(())
+}
+
+#[rstest]
+#[case::committed("echo dirty > apps/sub/new.txt", "sub/leaf/*.txt")]
+#[case::added("git -C apps/sub submodule --quiet add \"$PWD/../leaf\" added", "sub/added/file.txt")]
+#[case::uninitialized("git -C apps/sub submodule --quiet deinit -f leaf; echo dirty > apps/sub/new.txt", "**/asset.txt")]
+#[case::separator_in_class("git -C apps/sub submodule --quiet deinit -f leaf; echo dirty > apps/sub/new.txt", "sub/leaf[^x]file.txt")]
+#[tokio::test]
+async fn a_dockerfile_reincluding_a_file_in_a_dirty_submodule_refuses_its_capture_across_handoff(#[case] edit: &str, #[case] include: &str) -> Result<(), Box<dyn Error>> {
+    let rules = format!(
+        r"printf 'FROM scratch\nCOPY . /app\n' > apps/Pick; cp apps/Pick apps/Skip
+printf 'sub\n!{include}\nsub/leaf/?.txt\n' > apps/Pick.dockerignore
+printf 'sub/**\n!sub/leaf\nsub/leaf/**\n!*.txt\n!api/main.py\n' > apps/Skip.dockerignore"
+    );
+    let (_home, folder) = checkout(&[SUBMODULE, edit, &rules]).await?;
+    let working = WorkingTree::read(&folder).await?;
+    let (archive, bytes) = working.archive().await?;
+    let staged = archive.materialize(bytes).await?;
+    let restored = WorkingTree::read(&staged.path().join("apps")).await?;
+    let capture = async |tree: &WorkingTree, path: &str| {
+        let image = Image { content: Content::Dockerfile(Dockerfile { path: path.into(), .. }), platforms: nev![platforms::new(Os::Linux, Arch::Amd64, None)], .. };
+        tree.capture(&image, async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new())).await
+    };
+    for (tree, recipe, refused) in [(&working, "apps/Pick", "apps/sub"), (&restored, "Pick", "sub")] {
+        assert_matches!(
+            capture(tree, recipe).await,
+            Err(BuildError::Source(SourceError::Refused { paths }))
+                if paths.len().get() == 1 && paths.first().0.as_slice() == refused.as_bytes() && paths.first().1 == Refusal::DirtySubmodule
+        );
+    }
+    assert_eq!(capture(&working, "apps/Skip").await?.definition().tree, capture(&restored, "Skip").await?.definition().tree);
+    Ok(())
+}
+
 #[rstest]
 #[case::large_file(&[POINTER], &[""], &[("web/model.bin", Refusal::LfsPointer)])]
 #[case::large_file_by_a_rule_not_added(&[POINTER, "git rm -q --cached .gitattributes"], &[""], &[("web/model.bin", Refusal::LfsPointer)])]
 #[case::large_file_by_a_rule_on_disk_alone(&[POINTER, "cp .gitattributes ..; : > .gitattributes; git add .gitattributes; mv ../.gitattributes ."], &[""], &[("web/model.bin", Refusal::LfsPointer)])]
 #[case::large_file_in_jujutsu(&[POINTER, JUJUTSU], &[""], &[("web/model.bin", Refusal::LfsPointer)])]
+#[case::unfetched_large_file(
+    &[POINTER, "git update-index --add --cacheinfo 100644,$(git hash-object apps/web/model.bin),apps/web/model.bin; git update-index --skip-worktree apps/web/model.bin"],
+    &["web"],
+    &[("web/model.bin", Refusal::Unfetched)]
+)]
 #[case::conflict(&[DIVERGED, "! git merge -q other"], &[""], &[("web/index.js", Refusal::Unmerged)])]
 #[case::conflict_in_jujutsu(&[DIVERGED, "jj git init --colocate; jj new main other"], &[""], &[("web/index.js", Refusal::Unmerged)])]
 #[case::submodule_with_an_edit_its_setting_hides(
@@ -108,7 +181,7 @@ async fn a_snapshot_is_what_git_adds_in_a_copy_and_the_checkout_stays_as_it_was(
 #[case::folder_inside_a_submodule_with_a_new_file(&[SUBMODULE, "echo new > apps/sub/new.txt"], &["sub/leaf"], &[("sub", Refusal::DirtySubmodule)])]
 #[case::submodule_with_no_checkout(&[SUBMODULE, "git submodule --quiet deinit -f apps/sub"], &[""], &[("sub", Refusal::Uninitialized)])]
 #[case::repository_without_a_commit(&["git init -q apps/nest"], &[""], &[("nest", Refusal::DirtySubmodule)])]
-#[case::each_ignored_or_absent_path(&["echo ignored > apps/web/debug.log"], &["api", "web/debug.log", "web/none"], &[("web/debug.log", Refusal::Absent), ("web/none", Refusal::Absent)])]
+#[case::each_ignored_or_absent_path(&["echo ignored > apps/web/debug.log"], &["", "web/debug.log", "web/none"], &[("web/debug.log", Refusal::Absent), ("web/none", Refusal::Absent)])]
 #[case::folder_beside_the_project(&[], &["../libs"], &[("../libs", Refusal::Absent)])]
 #[tokio::test]
 async fn paths_no_builder_can_take_are_refused_by_name_and_those_beside_them_are_taken(

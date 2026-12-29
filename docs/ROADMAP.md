@@ -1,13 +1,6 @@
 # [ROADMAP]
 
-- Give the watchdog control of the child at launch so a killed `exec` cannot leave it running before PID registration
-- Preserve the mapping from each named volume to its directory on disk so recovery can reopen it after deployment state is lost
-- Identify which bucket restores lack conditional writes and which metadata changes can evade the store’s ETag comparison
-- Save each scheduled command’s exit status and output on its host before its container can disappear
-- Update heartbeat requirements when the first controller joins or the last one leaves, without another `apply`
-- Record which Slack message part has an unknown outcome after a lost reply and flag the risk of duplication before resending it
-- After a lost GitHub reply, retry the lookup before reposting a comment, deployment or status that may take time to appear
-- Keep package update results after the transient systemd unit disappears so resuming maintenance skips completed commands
+Implementation is complete for [one machine](#01-one_machine) and [unattended operation](#02-unattended_operation) within the supplier and deployment limits below. Each subsection ends with the outcome a team must be able to demonstrate. Work continues on [development](#03-development) and [many machines](#04-many_machines).
 
 These phases cover development, deployment, operation and recovery for the ten workloads in the [brief](BRIEF.md#03-companies). See the [interface](SHAPE.md) for current entry points and the [designs](design/) for their behavior. A definition can express a choice that deployment refuses. A Rust library can perform an operation that no command offers.
 
@@ -39,19 +32,21 @@ Teams deploy an existing app to one machine and recover the app and its data aft
 
 [`init`](design/development.md#031-initialization) discovers runnable projects and writes a definition in the current folder. It can add an SSH host and public HTTP route. Point DNS at that host. Other project commands find the nearest definition in this folder or a parent.
 
-Done when a developer with Docker and a server can install without a Zirbana checkout, run `up` and `apply production` from an existing Node or Python app's folder and open its public page.
+> From an existing Node or Python app, a developer with Docker and a server installs the private bundle, runs `up` and `apply production` and opens the public page without a Zirbana checkout.
 
 ### [01.2]-[PROGRAM_VALUES]
 
 Apps, processes, containers and daemons can [set variables](design/definition.md#041-program_values) from text, settings, shared secrets, connection fields, public URLs and machine addresses. A workload that uses a connection waits for its service. Processes can override app values. Local settings can differ from deployed values.
 
-Done when an unmodified image connects to a declared database through `DATABASE_URL` and the plan names each source without printing a secret, even within joined text.
+> Without modifying the image, connect it to the declared database through `DATABASE_URL`. The plan names each source and withholds secret values, including those in joined text.
 
 ### [01.3]-[SECRET_SOURCES]
 
 App values, supplier logins and state access have independent [sources](design/security.md#011-sources). Choose the environment, a sealed file, Doppler, AWS Secrets Manager, Google Secret Manager, Azure Key Vault or OpenBao. Local and named environments can override backend choices. Developers and runners need access to the sources their commands use.
 
-Done when a second developer runs `up` and `exec` and a fresh runner runs `plan` and `apply` without exporting secrets or opening unused sources.
+Local `exec` uses the app's values for the checkout. Its [watchdog](design/development.md#042-completion) can stop a child even if the engine dies during launch.
+
+> From a second developer’s machine, run `up` and `exec`. From a fresh runner, run `plan` and `apply`. Neither needs exported values or access to unrelated sources.
 
 ### [01.4]-[BUILDS]
 
@@ -59,7 +54,7 @@ Done when a second developer runs `up` and `exec` and a fresh runner runs `plan`
 
 Keep mounted secrets out of files and output. Mutable dependencies can change a build even when the [captured inputs](design/builds.md#021-identity) match.
 
-Done when an app with its own Dockerfile, `ffmpeg` and a private package deploys despite an unreadable file in an unrelated app, and no token appears in its image, registry, provenance or state.
+> Deploy an app with its own Dockerfile, `ffmpeg` and a private package despite an unreadable file in an unrelated app. The image, registry, provenance and state contain no package token.
 
 ### [01.5]-[STORAGE]
 
@@ -67,13 +62,13 @@ Set `boot.size` where the supplier offers a choice. For a new [data disk](design
 
 Placement keeps processes, containers and self-hosted instances with their [volumes](design/machines.md#051-volumes) and counts their CPU and memory limits. Instances can take startup settings. `destroy --delete` selects retained data by volume, container, process or replica.
 
-Done when PostgreSQL uses a declared disk, growth leaves the database running and a replacement machine opens the same database from that disk.
+> PostgreSQL stays online while its declared disk grows. A replacement machine reattaches the disk and opens the same database.
 
 ### [01.6]-[LASTING_ROUTES]
 
 [Routes](design/routes.md#04-new_versions) use Docker DNS on the proxy's machine and a fixed port on another machine's private address. The proxy skips unhealthy copies until they recover. A [host service](design/processes.md#021-liveness) probes each route with its hostname and restarts a copy after repeated HTTP timeouts on established connections. A replacement that needs exclusive access to a routed container's volume interrupts service. Set `keepRunning` to refuse that update.
 
-Done when a killed process, a Docker restart and a host reboot each leave the app serving again without `apply`, and the proxy sends no new traffic to a hung copy once it fails the probe.
+> After process death, Docker restart or host reboot, the app serves again without `apply`. A hung copy receives no new requests after it fails the probe.
 
 ### [01.7]-[RECOVERY]
 
@@ -81,11 +76,13 @@ Done when a killed process, a Docker restart and a host reboot each leave the ap
 
 When the deployment owns a [lost machine](design/machines.md#071-replacement) and can order it again, `apply --recover-machine` reserves archives for lost data, orders a replacement and remounts surviving disks. Writers wait for their data. A server supplied over SSH needs [manual recovery](design/machines.md#072-manual_recovery).
 
-After [state loss](design/machines.md#073-lost_state), keep the Docker mounts and service access files or matching containers so `apply` can recover the directories and logins.
+After [state loss](design/machines.md#073-lost_state), `apply` uses the surviving disk's `.volumes` catalog to reopen named directories even when Docker has lost its mounts. Machine-local storage needs the original Docker volumes or a backup. Keep service access files or matching containers to recover logins.
 
 [`backup restore`](design/backup-and-movement.md#05-recovery) shows the selected copies and differences. `--apply` pauses known writers and relays, refuses database copies behind relay receipts or pruned history and keeps former data through `--keep-until` or the scheduled retention period. Stop independent writers separately.
 
-Done when one `apply` and one restore bring back every app with the data of its last archive after the supplier deletes the only machine.
+For a bucket, review the destination's [write conditions](design/object-storage.md#022-restore_conditions) for additions, replacements and removals. A matching ETag can miss changes to tags, headers, retention and other metadata. The plan lists those properties in `etagOmissions`.
+
+> After the supplier deletes the only machine, one `apply --recover-machine` and one `backup restore --apply` return each app to service with the data in its last archive.
 
 ## [02]-[UNATTENDED_OPERATION]
 
@@ -99,7 +96,7 @@ Closing an MCP connection requests cancellation of its attached `apply`. Set `de
 
 Clients with access to the same state can follow, resume or cancel by run ID. `run follow --after` continues from a recorded position. Read `status.state` for the outcome. A supplier can still complete a request after cancellation. Resuming an `apply` without a saved plan can replace a newer release.
 
-Done when an agent detaches an `apply` and loses its connection, and another client names the run, sees what it waits for and receives the typed result.
+> Detach `apply` and disconnect. Another client follows the run by ID, sees the pending work and receives the typed result.
 
 ### [02.2]-[CONTROLLER]
 
@@ -107,7 +104,7 @@ Use `controller install` on a declared Linux machine with [shared state](design/
 
 `controller status` shows the leader, last contact and requested and running versions. `controller update` stages the definition and engine for each enrolled architecture. Each controller installs its own update. Reinstall after moving state. Use `controller remove` to withdraw a machine.
 
-Done when a team hands off a release, closes the laptop and loses the leader mid-release, and a standby finishes the same run.
+> After handoff, the submitting machine goes offline. If the leader dies mid-release, the standby finishes the same run from the submitted inputs.
 
 ### [02.3]-[DRIFT]
 
@@ -115,7 +112,7 @@ Done when a team hands off a release, closes the laptop and loses the leader mid
 
 With [monitoring](#026-alerts) enabled, the controller reports differences to the environment monitor before repair. GitHub Actions can run `delivery drift` on a schedule.
 
-Done when someone changes a DNS record and a container limit by hand and the next scheduled report gives a person both the old and new values.
+> After manual changes to a DNS record and a container limit, the next scheduled report shows both the previous and observed values.
 
 ### [02.4]-[SCHEDULED_COMMANDS]
 
@@ -123,7 +120,9 @@ Set a [schedule](design/processes.md#041-scheduled_and_requested_runs) for a pro
 
 Set `run: 'manual'` on a process or container to start it with `workload run`. Repeat the same `--id` after a lost reply. `workload runs` lists the last ten requests or due times with their status and any captured output, even after removal.
 
-Done when an export runs at 02:00 in Vienna with every laptop closed, catches up once after a reboot and leaves ten runs and their output readable with one command.
+For container commands, a worker on the execution host subscribes to the exit and captures output before starting the container. It saves the result there for the controller to collect. After an interruption, the worker follows the original container. If the outcome is lost, the run reports `unknown`.
+
+> At 02:00 in Vienna, an export runs without a connected client. Catch-up runs once after reboot. One command shows ten runs with their output.
 
 ### [02.5]-[COLLECTION]
 
@@ -133,17 +132,21 @@ Use a shared store, export OTLP with [secret headers](#012-program_values) or us
 
 Use `telemetry query batches --shared production --signal logs --deployment ID` for prior logs. `telemetry query routes` with `--shared`, `--deployment` and `--baseline` compares requests, server errors and latency percentiles by host, path and method.
 
-Done when a colleague reads a replaced container's logs and compares the latency of each route across the release that replaced it.
+> Retrieve logs from a replaced container and compare latency by route across the release that replaced it.
 
 ### [02.6]-[ALERTS]
 
 [Monitoring](design/observability.md#043-continuous_evaluation) uses [collected metrics](#025-collection) and probes public routes from a second machine when available. Defaults cover unreachable routes and PostgreSQL servers, expiring certificates, full disks, restart loops and stuck relays. The controller reports dead jobs, drift and late backups. Set `monitoring.rehearsals` to schedule isolated restores and raise an alert when the last success is too old.
 
+Controllers track [missed backup starts](design/observability.md#045-controller_alerts) by source. A newer archive cannot hide a missed run that is still within retention. An incomplete listing postpones the decision.
+
 Declare objectives, change rules and send alerts by severity to a webhook, Slack, PagerDuty or email. `alert list` shows history and delivery outcomes. Use `alert acknowledge` for one occurrence and `alert silence` for a period.
 
-Use an outside service to report missed heartbeats. To include monitors on more than one machine, configure a shared store. Run `apply` after enrolling the first controller or removing the last.
+When Slack may have accepted a message before the reply was lost, `alert list` identifies the [unconfirmed part](design/observability.md#046-receivers). A retry warns of possible duplication before resending that part and skips confirmed parts.
 
-Done when stopping a database sends one message that names it and restarting it sends one recovery, a skipped backup reaches the team and an outside service reports loss of evaluation.
+Use an outside service to report missed [heartbeats](design/observability.md#044-heartbeats). Monitors on separate machines need a shared store. Installing the first controller requires a fresh report from the leader. Removing the last clears that requirement. Each command updates the deployed monitor over SSH. If the update fails, restore access and repeat the command.
+
+> Stopping a database sends one alert naming it. Restarting it sends one recovery. The team hears about a missed backup and an outside service reports a lapse in evaluation.
 
 ### [02.7]-[QUEUE_OPERATION]
 
@@ -151,7 +154,7 @@ Done when stopping a database sends one message that names it and restarting it 
 
 Find [dead letters](design/jobs-and-streams.md#04-retries_and_dead_letters) with `queue dead --key`. Use the job ID and finish time to replay, discard or release a failure. A receiver accepting its alert also releases it. Retention counts from failure. Cleanup keeps unreleased failures and jobs with pending effects. Reconcile a cancelled job's pending effects with the supplier.
 
-Done when an operator finds a failed payout by order key, reads its cause and replays it with the recorded steps, without SQL.
+> Find a failed payout by order key, read the cause and replay the job with its recorded steps without SQL.
 
 ### [02.8]-[SINGLE_EFFECTS]
 
@@ -159,17 +162,19 @@ Rust, TypeScript, Python and .NET workers can commit app writes with a [step or 
 
 External steps (`stepExternal` in TypeScript) record intent before dispatch. After a lost reply the app looks up the step key and any receipt. Only a confirmed absence allows another attempt. The supplier must honor the key or rule out an earlier charge still in progress. A new job gets a new step key, so the app must also track charges by order.
 
-Done when a worker can stop at any point between charging and recording the result and the supplier's test account shows one charge per order.
+> Stop a worker between charging and recording the result. After recovery, the supplier’s test account shows one charge per order.
 
 ### [02.9]-[DELIVERY]
 
 [`delivery pipeline`](design/releases.md#06-delivery) prints a GitHub Actions workflow. Pin a [private installation](#011-installation) by repository, run and version. Give jobs access to the bundle, shared state and private dependencies. Jobs can use GitHub identity for suppliers and [secret stores](#013-secret_sources). The checkout includes Git LFS files.
 
-GitHub shows the plan in the job summary and on the pull request when it identifies one. Set required reviewers on the GitHub environment. Promotion compares the revision and proposed work again before applying. The scheduled job and `delivery report` retry pending GitHub deployment and commit statuses without redeploying. A [rollback](design/releases.md#05-rollback) holds automatic promotion until `release resume`.
+GitHub shows the plan in the job summary and on the pull request when it identifies one. Set required reviewers on the GitHub environment. Promotion compares the revision and proposed work again before applying. A [rollback](design/releases.md#05-rollback) holds automatic promotion until `release resume`.
+
+Run `delivery report` or let the scheduled job finish pending GitHub publications without redeploying. After a lost reply, delivery [repeats the lookup](../crates/infrastructure/code-hosts/README.md#02-delivery) before posting a comment, deployment or status again. GitHub can show the first write after that search ends, leaving a duplicate.
 
 [Previews](design/releases.md#061-previews) use the production branch's definition and the pull request's app files and schemas. Requests from the same repository can share a proxy on existing machines. Each gets its own hostname, internal ports, app secret names and seeded databases. Use `preview list` and `preview remove` or let delivery retire closed and expired previews.
 
-Done when a fresh GitHub-hosted runner releases a merge without a stored cloud key, the commit shows the outcome and simultaneous previews answer at their own addresses.
+> From a fresh GitHub-hosted runner, release a merge without a stored cloud key. The commit shows the result and simultaneous previews respond at their own addresses.
 
 ### [02.10]-[HOST_UPKEEP]
 
@@ -177,7 +182,9 @@ Done when a fresh GitHub-hosted runner releases a merge without a stored cloud k
 
 Set `maintenance` with a time zone and window. The [controller](#022-controller) or `maintain` starts security and Docker updates on one dedicated machine at a time in that environment. An active command, a shared host or changes to the managed firewall can block an update or reboot. If the window closes during an update, a required reboot waits for the next window. Maintenance restores recorded workloads and [routes](#016-lasting_routes) before advancing.
 
-Done when a machine installs a pending kernel update in its window, every app answers again and an outside scan finds only the declared ports.
+Each host records package command results across systemd unit removal and reboot. Repeat `maintain` to resume at the unfinished command. When a start has no recorded exit, inspect the reported invocation before choosing `--completed` or `--retry`.
+
+> During its window, a machine installs a pending kernel update. Every app answers again and an outside scan finds only the declared ports.
 
 ### [02.11]-[ROTATION]
 
@@ -185,7 +192,7 @@ After removing a reader with [`state share`](design/security.md#03-state_keys), 
 
 Exclusive ports and writable volumes can prevent an overlapping release. RustFS rotates its administrator service account and keeps its root password until container replacement. The engine skips shared SSH logins and reports why. Replace provider-managed logins and revoke certificates with their issuers.
 
-Done when a team can replace every credential of a running environment, resume after interruption at any step and retire the former access without losing a request.
+> Replace every credential of a running environment, resume after interruption at any step and retire the former access without losing a request.
 
 ## [03]-[DEVELOPMENT]
 

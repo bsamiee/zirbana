@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS monitoring_delivery (
     lease INTEGER,
     attempts INTEGER NOT NULL DEFAULT 0,
     completed_parts INTEGER NOT NULL DEFAULT 0,
+    uncertain_part INTEGER,
     uncertain INTEGER NOT NULL DEFAULT FALSE,
     mute_firing INTEGER NOT NULL DEFAULT FALSE,
     throttled INTEGER NOT NULL DEFAULT FALSE,
@@ -46,6 +47,9 @@ CREATE TABLE IF NOT EXISTS monitoring_attempt (
     attempt INTEGER NOT NULL,
     started INTEGER NOT NULL,
     finished INTEGER,
+    completed_parts INTEGER NOT NULL DEFAULT 0,
+    uncertain_part INTEGER,
+    resent_part INTEGER,
     provider TEXT,
     failure TEXT,
     uncertain INTEGER NOT NULL DEFAULT TRUE,
@@ -56,13 +60,23 @@ CREATE TABLE IF NOT EXISTS monitoring_attempt (
 CREATE TRIGGER IF NOT EXISTS monitoring_attempt_started
 AFTER UPDATE OF attempts ON monitoring_delivery WHEN NEW.lease IS NOT NULL
 BEGIN
-    INSERT INTO monitoring_attempt (sequence, attempt, started) VALUES (NEW.sequence, NEW.attempts, NEW.updated);
+    INSERT INTO monitoring_attempt (sequence, attempt, started, completed_parts, uncertain_part)
+    VALUES (NEW.sequence, NEW.attempts, NEW.updated, NEW.completed_parts, NEW.uncertain_part);
+END;
+
+CREATE TRIGGER IF NOT EXISTS monitoring_attempt_advanced
+AFTER UPDATE OF completed_parts ON monitoring_delivery WHEN NEW.lease IS NOT NULL
+BEGIN
+    UPDATE monitoring_attempt SET completed_parts = NEW.completed_parts, uncertain_part = NEW.uncertain_part,
+        resent_part = CASE WHEN OLD.completed_parts = NEW.completed_parts THEN NEW.uncertain_part ELSE resent_part END
+    WHERE sequence = NEW.sequence AND attempt = NEW.attempts;
 END;
 
 CREATE TRIGGER IF NOT EXISTS monitoring_attempt_finished
-AFTER UPDATE OF failure ON monitoring_delivery
+AFTER UPDATE OF failure ON monitoring_delivery WHEN NEW.lease IS NULL
 BEGIN
     UPDATE monitoring_attempt SET finished = NEW.updated, provider = NEW.provider, failure = NEW.failure,
+        completed_parts = NEW.completed_parts, uncertain_part = CASE WHEN NEW.uncertain THEN NEW.uncertain_part END,
         uncertain = NEW.uncertain, retry_at = CASE WHEN NEW.pending THEN NEW.available END
     WHERE sequence = NEW.sequence AND attempt = NEW.attempts;
 END;
@@ -76,3 +90,11 @@ CREATE VIEW IF NOT EXISTS monitoring_suppression AS
     JOIN monitoring_silence ON (definition = '' OR identity ->> 'definition' = definition OR substr(identity ->> 'definition', 1, length(definition) + 1) = definition || '/')
         AND (rule IS NULL OR identity ->> 'rule' = rule)
         AND NOT EXISTS (SELECT key, value FROM json_each(subject) EXCEPT SELECT key, value FROM json_each(identity, '$.subject'));
+
+CREATE VIEW IF NOT EXISTS monitoring_firing_suppression AS
+    SELECT firing.sequence, muted.began, muted.ended
+    FROM monitoring_delivery AS firing
+    LEFT JOIN monitoring_delivery AS recovery ON recovery.occurrence = firing.occurrence AND recovery.receiver = firing.receiver
+        AND recovery.endpoint = firing.endpoint AND NOT recovery.firing
+    LEFT JOIN monitoring_suppression AS muted ON recovery.sequence IS NULL AND muted.occurrence = firing.occurrence
+    WHERE firing.firing AND (recovery.mute_firing OR muted.began IS NOT NULL);

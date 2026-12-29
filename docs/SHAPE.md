@@ -2,13 +2,13 @@
 
 Declare a backend once in `backend.ts` or `backend.py`. Each app names the resources it uses. Environments choose where to run them. App code opens connections with its own drivers.
 
-Install the engine and SDK from the same [private release bundle](../README.md#01-start). Builds can share version `0.0.0`, so select one workflow run. The bundle works without a Zirbana checkout or a public package release.
-
-In a project with one HTTP app, `zirbana init --port 8080` discovers its source and writes a definition. Run `zirbana up` from that folder or any folder below it. [Initialization](design/development.md#031-initialization) covers projects with more than one app and adding a deployment machine.
+Use the [private installation bundle](../README.md#01-start) to start with an existing app. [Initialization](design/development.md#031-initialization) discovers project files and writes a definition. Project commands use the nearest [definition](design/definition.md#01-evaluation) in the current folder or a parent.
 
 ## [01]-[DEFINITION]
 
-For a backend with an API and an archive worker, start with the [guestbook API](../examples/guestbook/api) and add an `archive` package beside `api`. Both are Node packages with a lockfile and runtime dependencies on `postgres` and `zirbana`. Include the optional [Linux engine package](../sdks/typescript/zirbana/README.md#05-engine) for the worker's target architecture. Keep local tarballs inside the build context.
+Start a separate project for the two-app example. It uses backend name `book` and starts with empty databases. Copy `server.ts`, `sql/` and `queries/` from the [guestbook API](../examples/guestbook/api) into `api/`. Create `archive/` beside it. Add the [sender and worker](#031-jobs) before starting the apps.
+
+In each folder, create a Node package with `"type": "module"` and install `postgres` and the bundle's [npm packages](../sdks/typescript/zirbana/README.md). Keep each lockfile and its tarballs inside that app. The worker image needs the optional Linux engine package for its target architecture. The host command in `api` uses the packages installed on your computer.
 
 TypeScript exports the backend as default. Builders take required arguments first, then an options object.
 
@@ -31,7 +31,7 @@ const web = machine('web', ssh({ host: '203.0.113.7' }));
 export default backend('book', api, archive, local(primary), environment('production', web, primary));
 ```
 
-In each environment, `primary` runs one PostgreSQL server with separate databases and logins for `api` and `archive`. Each calls its own database `db`. Both refer to one queue, `signed`, stored in the archive database. [Sending and receiving](#031-jobs) adds the worker, its schema and a command to sign the book.
+In each environment, `primary` runs one PostgreSQL server with separate databases and logins for `api` and `archive`. Each calls its own database `db`. Both refer to one queue, `signed`, stored in the archive database.
 
 Python can declare the original Node app. Use this `backend.py` in place of `backend.ts` for the [single-app example](../examples/guestbook). Python exports `project` and takes options by keyword.
 
@@ -61,19 +61,21 @@ Source paths start at the definition folder. PostgreSQL paths for `structure` an
 |  [04]   | `rust('./api', { bin: 'api' })`   | Crate in a Cargo workspace         | `api` with default build   |
 |  [05]   | `files('dist', node('./site'))`   | Static folder from a build or disk | File server on 8787        |
 |  [06]   | `image('<name>@sha256:<digest>')` | Container image pinned by digest   | Image command              |
-|  [07]   | Dockerfile source                 | Existing Dockerfile and context    | Image command              |
+|  [07]   | `dockerfile('api/Dockerfile')`    | Existing Dockerfile and context    | Image command              |
 
 Omit `processes` for one `web` process. Declaring processes replaces that default. Use `entry` for a custom command and `port` for a listener. Only `files` has a default port. Bind to `0.0.0.0` on `PORT` inside the container. Without a route, the first replica on each machine publishes on loopback and must release its port before replacement. See [processes](design/processes.md) for readiness, tasks and replicas.
 
 Each key in `resources` names a connection. `postgres()`, `cache()`, `kv()`, `stream()`, `bucket()` and `queue()` belong to their app. Give a [bucket](design/object-storage.md) a name to share its objects and login. Give a queue a name to let many apps send and exactly one receive. Reuse the named declaration so every app requests the same options.
 
-Settings accept strings, integers, booleans and secret references. For `app:api`, `paymentKey: secret()` reads `ZIRBANA_APP_API__PAYMENT_KEY` and supplies `ZIRBANA_PAYMENT_KEY`. To give an existing client its usual variable, add `env: { DATABASE_URL: connectionField('db', 'poolUrl') }` to the app or process. See [program values](design/definition.md#041-program_values) for imports and selecting another app's connection.
+Settings accept strings, integers, booleans and secret references. With the default [secret source](design/security.md#011-sources), `paymentKey: secret()` on `app:api` reads `ZIRBANA_APP_API__PAYMENT_KEY` and supplies `ZIRBANA_PAYMENT_KEY`.
+
+To give a program its usual variable, import `connectionField` from `zirbana` and add `env: { DATABASE_URL: connectionField('db', 'poolUrl') }` to the app or process. For a standalone container or daemon, name the app with `connectionField('db', 'poolUrl', { app: api })`. See [program values](design/definition.md#041-program_values) for settings, secrets and addresses.
 
 On a source, `env` supplies public build inputs and `secrets: ['NPM_TOKEN']` mounts a value from the [application secret source](design/security.md#011-sources). In a pnpm workspace, `includeWorkspaceRoot: true` installs root tools for the [build](design/builds.md).
 
 ### [01.2]-[ENVIRONMENTS]
 
-Replace the example host with your Linux machine's SSH address. Supply its [login](../README.md#04-deploy) and run `zirbana plan production`. Run `zirbana apply production` to deploy. Use [routes](design/routes.md) to give a listener a hostname.
+Replace the example host with your Linux machine's SSH address. Supply its [login](../README.md#04-deploy) and a [Linux engine](../cli/README.md#016-installation) for the queue relay. Run `zirbana plan production` to review the changes and `zirbana apply production` to deploy. Use [routes](design/routes.md) to give a listener a hostname.
 
 Environments run every app by default. Pass `apps` with the declarations to select a subset, including any apps they call and the receivers of their named queues. Pass machines, routes, instances, volumes, containers, daemons, disks, networks, telemetry, alerts and backups in any order.
 
@@ -126,15 +128,7 @@ Local runs refuse `existing` or `adopt` on a container or daemon. On macOS, `up`
 
 ## [03]-[APP_ACCESS]
 
-`zirbana generate` writes [readers](design/definition.md#06-app_access) in each app's language. The API imports `getDb` and passes its Postgres.js client to the function generated from [search.sql](../examples/guestbook/api/queries/search.sql).
-
-```ts
-import postgres from 'postgres';
-import { getDb, queries } from './zirbana/resources.ts';
-
-await using sql = postgres(getDb().poolUrl);
-const entries = await queries.db.search(sql, 'guestbook');
-```
+`zirbana generate` writes [readers](design/definition.md#06-app_access) in each app's language. The [guestbook API](../README.md#02-definition) imports `getDb` and passes its Postgres.js client to the function generated from [search.sql](../examples/guestbook/api/queries/search.sql).
 
 For Node and Python, `queries: './queries'` turns each `<name>.sql` into a function. Generation prepares statements as the app login in an isolated Docker database with the declared schema and extensions. Pass a Postgres.js client or transaction and give duplicate result columns distinct aliases. In a Python app with the same `db` request, a Psycopg raw cursor accepts PostgreSQL's `$1`, `$2` parameters.
 
@@ -184,7 +178,7 @@ await work(getSigned(), job => job.completeInTransaction(sql.begin, async (trans
 }), { timeout: '30s' });
 ```
 
-Run `zirbana up` and, in another terminal, `zirbana exec app:api -- node sign.ts`. The API commits the entry and an outbox record. A relay forwards the job to the archive database. Delivery can repeat. `job.id` stays fixed across attempts.
+Run `zirbana up` and, in another terminal, `zirbana exec app:api -- node sign.ts`. The command commits an entry and an outbox record. A relay forwards the job to the archive database. Delivery can repeat with the same `job.id`. Running `sign.ts` again creates another entry and job.
 
 `message` on a queue or stream gives generated TypeScript, Python and C# readers a payload type. Stored messages can differ from that type. See [jobs and streams](design/jobs-and-streams.md) for retries, workflows and external effects.
 
@@ -219,20 +213,69 @@ C# uses `await engine.FixtureAsync(Resources.Db)` from [Zirbana.Engine](../sdks/
 
 ## [05]-[OPERATIONS]
 
-Operators use the [CLI](../cli/README.md) or [MCP](../crates/infrastructure/mcp/README.md). For example, `zirbana queue status queue:signed production` reads queue and outbox counts. Programs invoke the same engine from `zirbana/engine`, `zirbana.engine` or `Zirbana.Engine`. Rust callers use [zirbana-deployment](../crates/infrastructure/deployment/README.md).
+Operators use the [CLI](../cli/README.md) or [MCP](../crates/infrastructure/mcp/README.md). For example, `zirbana queue status queue:signed production` reads queue and outbox counts. Programs invoke the engine from [TypeScript](../sdks/typescript/zirbana/README.md#04-commands), [Python](../sdks/python/zirbana/README.md) or [.NET](../sdks/dotnet/Zirbana.Engine/README.md). Rust callers use [zirbana-deployment](../crates/infrastructure/deployment/README.md).
 
 ```ts
 import { Engine } from 'zirbana/engine';
 
 const engine = new Engine();
 const plan = await engine.invoke('plan', { environment: 'production' }, { onProgress: console.log });
-console.dir(plan.status === 'completed' ? plan.result.applications : plan.failure);
+console.dir(plan);
 ```
 
-Operation names determine the input and result types. When `status` is `failed`, read `failure.diagnostics` for messages and source positions, `failure.next` for a suggested call and `failure.partial` for any partial output. For example, `plan` can return the portion of a deployment it could inspect.
+Operation names determine the input and result types. SDKs and MCP return `status: 'completed'` with `result` or `status: 'failed'` with `failure`. Read `failure.diagnostics` for messages and source positions, `failure.next` for a suggested call and `failure.partial` for available output. For example, a failed plan can still report the resources the engine could inspect.
 
 For `exec`, `connect` and `logs`, a completed call can report a command failure. Inspect `result.exitCode`, `result.signal` and `result.interruption`. Each captured stream has a `value` with the full text or its `first` and `last` parts and a count of `omittedBytes`. Use `engine.start(args, { stdio: 'inherit' })` for interactive commands and `logs --follow` in a terminal.
 
-`zirbana apply production --detach` returns a receipt while a local worker deploys. `--handoff` leaves work for an enrolled controller with shared state. Follow either receipt with `zirbana run follow <id> production --json`. Use `cursor` as `--after` for another page of events. A completed follow can report a failed release. Read `status.state` for the [run's outcome](design/releases.md#031-results).
+### [05.1]-[DEPLOYMENTS]
 
-`workload run` requests a registered process or manual container. `workload runs` lists those invocations and [scheduled runs](design/processes.md#041-scheduled_and_requested_runs). An enrolled controller advances schedules and collects results in a named environment. Each invocation has its own receipt.
+`apply` starts a worker on the submitting computer and follows it by default. Use `--detach` to receive a receipt once that worker starts. Keep the computer running. This example uses Bash and `jq` to read the receipt.
+
+```bash
+receipt=$(zirbana apply production --detach --json)
+id=$(jq -r '.id' <<<"$receipt")
+zirbana run follow "$id" production --progress json --json
+```
+
+CLI receipts give the run's `id` and `environment`. For SDKs and MCP, set `detach: true` or `handoff: true`. When `result.kind` is `receipt`, pass `result.value` to the SDK's `run follow` or MCP's `run-follow`. After submission, `failure.run` or the first `run` progress event can identify the run even when the final receipt never arrives.
+
+`run follow` waits for the run to finish. Even a completed call can report a failed deployment. Read `status.state` in the CLI report or `result.status.state` in the SDK reply. Success gives `status.result`. On failure, inspect `status.failure` and any partial report.
+
+- `--json` writes the report to standard output. While `end` is a number greater than `cursor`, pass `cursor` as `--after` for the next page
+- Failed or cancelled runs can show `end: null`. [Follow the same run later](design/releases.md#03-interruption) for missing events
+- `--progress json` streams events to standard error beyond that page. To reconnect, pass the last processed `runEvent` sequence as `--after`
+- [TypeScript](../sdks/typescript/zirbana/README.md#041-runs) can recover a follow request from `OperationError.follow`
+
+Closing the CLI or a separate follower leaves the worker running. Disconnecting MCP during its original attached `apply` requests cancellation. To request a stop yourself, run `zirbana run cancel "$id" production`. A supplier can still finish a dispatched request.
+
+After a lost reply, follow the same ID. A new `apply` starts another run. Before resuming an interrupted run, read `zirbana state history production`. Without a saved plan, the retained definition can [replace a newer release](design/releases.md#03-interruption). Once the worker releases its claim, `zirbana run resume "$id" production` can requeue the run. Follow it again for the final outcome.
+
+### [05.2]-[WORKLOADS]
+
+To sign the guestbook on demand inside the app image, add `sign: { entry: ['node', 'sign.ts'], run: 'manual' }` beside `web` in `api.processes`. Include [`sign.ts`](#031-jobs) in the image. After deploying, choose a UUID for the request.
+
+```sh
+request=$(uuidgen)
+zirbana workload run app:api/process:sign production --id "$request" --json
+zirbana workload runs app:api/process:sign production --json
+```
+
+After a lost reply, repeat only the `workload run` command with the same workload, environment and UUID. Omitting `--id` starts a new request. With `--json`, read `run.status.state` on the receipt or inspect `runs` in the history. For an exited command, read its code or signal, timeout and available output. With an unknown outcome, the command may already have taken effect.
+
+For a daily entry at 02:00 UTC, replace `run: 'manual'` with `run: { schedule: { cron: '0 2 * * *' } }`. [Schedules](design/processes.md#041-scheduled_and_requested_runs) control missed times and overlap. Use `schedule` directly on a daemon. Locally, `up` runs app schedules and a user service handles scheduled daemons. `workload run` also accepts manual containers and extra runs of scheduled app processes.
+
+### [05.3]-[CONTROLLER]
+
+[Enroll a controller](design/releases.md#041-controllers) to deploy while your computer is offline and run schedules after a whole-environment release. Give it a [shared store](design/definition.md#05-stores). If you already deployed, [move the state](../cli/README.md#047-teammate_needs_access) before changing the definition. An empty store can lead to duplicate orders.
+
+For example, import `postgresStore` from `zirbana` and pass `{ state: postgresStore('postgresql://deploy@db.example.com/state') }` as the final argument to `backend`. Use a database outside the deployment. Give the operator and controller access to that database and include both in the [state readers](design/security.md#03-state_keys).
+
+On `web`, supply the controller's `PGPASSWORD`, `ZIRBANA_ROOT_KEY` and `ZIRBANA_MACHINE_WEB_KEY` in a systemd environment file. The path below names that file on the server. Install the service, inspect its leadership and submit a deployment.
+
+```sh
+zirbana controller install production machine:web --credentials /etc/controller.env
+zirbana controller status production
+zirbana apply production --handoff --json
+```
+
+Use the receipt's `id` to [follow the run](#051-deployments) from any checkout with access to the same state. The run can stay queued while the controller is offline. If the controller and apps share one machine, losing that machine stops both.

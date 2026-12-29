@@ -1,13 +1,16 @@
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::{StreamExt, stream};
 use itertools::{Either, Itertools};
 use serde_json::{Value, json};
+use zirbana::errors::grouped;
 use zirbana::{names::Name, reference::Address, resource::postgres::Structure};
-use zirbana_placement::services::{Instance, ShareKind};
+use zirbana_placement::services::{Instance, Share, ShareKind};
+use zirbana_postgres::PostgresError;
+use zirbana_postgres::databases::{DatabaseRefusal, Refusal};
 use zirbana_postgres::hazards::HazardKind;
 use zirbana_postgres::schema::{Declaration, Desired, Reviewed};
 
@@ -44,7 +47,7 @@ impl SchemaInput {
 
     pub(crate) fn files(&self) -> Option<Vec<&PathBuf>> {
         match self {
-            Self::Captured(captured) => Some(captured.declared().ordered().filter_map(Result::ok).map(|(path, _)| path).collect()),
+            Self::Captured(captured) => Some(captured.files.keys().collect()),
             Self::Applied(_) => None,
         }
     }
@@ -62,63 +65,82 @@ impl SchemaInput {
 }
 
 #[derive(Debug)]
-pub(crate) struct SchemaInputs(BTreeMap<(Name, Address), SchemaInput>);
+pub(crate) struct SchemaInputs(BTreeMap<Address, (Name, SchemaInput)>);
 
 impl SchemaInputs {
-    pub(crate) fn relocate<P>(&mut self, instances: &[Instance<P>]) {
-        let owners = instances.iter().flat_map(|instance| instance.shares.iter().map(|share| (&share.owner, instance.name()))).collect::<BTreeMap<_, _>>();
-        self.0 = core::mem::take(&mut self.0)
+    fn declarations<'placement, P: 'placement>(
+        instances: impl IntoIterator<Item = &'placement Instance<P>>,
+        includes: impl Fn(&Address) -> bool,
+    ) -> impl Iterator<Item = (&'placement Name, &'placement Share, &'placement Structure)> {
+        instances
             .into_iter()
-            .map(|((old, owner), schema)| {
-                let name = owners.get(&owner).map_or(old, |&name| name.clone());
-                ((name, owner), schema)
+            .flat_map(|instance| {
+                instance.shares.iter().filter_map(move |share| {
+                    let ShareKind::Database { structure: Some(sql), .. } = &share.kind else { return None };
+                    Some((instance.name(), share, sql))
+                })
             })
-            .collect();
+            .filter(move |(_, share, _)| includes(&share.owner))
+    }
+
+    pub(crate) fn relocate<P>(&mut self, instances: &[Instance<P>]) {
+        for (instance, share, _) in Self::declarations(instances, |_| true) {
+            if let Some((held, _)) = self.0.get_mut(&share.owner) {
+                held.clone_from(instance);
+            }
+        }
     }
 
     pub(crate) async fn capture<'placement, P: 'placement>(
         host: &crate::host::Host,
         instances: impl IntoIterator<Item = &'placement Instance<P>>,
         bound: NonZero<usize>,
+        includes: impl Fn(&Address) -> bool,
     ) -> (Self, Vec<(Address, DeploymentError)>) {
-        let users = instances.into_iter().flat_map(|instance| {
-            instance.shares.iter().filter_map(move |share| match &share.kind {
-                ShareKind::Database { structure: Some(sql), .. } => Some((instance.name(), &share.owner, sql)),
-                _ => None,
-            })
-        });
-        let users = users.collect::<Vec<_>>();
-        let wanted = users.iter().map(|(.., sql)| &*sql.folder).collect::<BTreeSet<_>>();
-        let reading = stream::iter(wanted).map(async |folder| (folder, host.read_sql(folder).await.map_err(Arc::new)));
-        let folders = reading.buffered(bound.get()).collect::<BTreeMap<_, _>>().await;
-        let (inputs, failed) = users.into_iter().filter_map(|user| Some((folders.get(&*user.2.folder)?, user))).partition_map(|(read, (instance, owner, sql))| match read {
-            Ok(files) => Either::Left(((instance.clone(), owner.clone()), SchemaInput::Captured(CapturedSchema { files: Arc::clone(files), source: sql.clone(), reviewed: None }))),
-            Err(error) => Either::Right((owner.clone(), Arc::clone(error).into())),
+        let declarations = Self::declarations(instances, includes).map(|user @ (_, _, sql)| (&*sql.folder, [user]));
+        let reading = stream::iter(grouped::<_, _, Vec<_>>(declarations)).map(async |(folder, users)| (host.read_sql(folder).await.map_err(Arc::new), users));
+        let folders = reading.buffered(bound.get()).collect::<Vec<_>>().await;
+        let (inputs, failed) = folders.iter().flat_map(|(read, users)| users.iter().map(move |&user| (read, user))).partition_map(|(read, (instance, share, sql))| {
+            let owner = share.owner.clone();
+            let files = match read {
+                Ok(files) => Arc::clone(files),
+                Err(error) => return Either::Right((owner, Arc::clone(error).into())),
+            };
+            let captured = CapturedSchema { files, source: sql.clone(), reviewed: None };
+            let misplaced = captured
+                .declared()
+                .ordered()
+                .filter_map(Result::err)
+                .map(|path| PostgresError::Database(DatabaseRefusal { database: share.object().to_owned(), reason: Refusal::SchemaFile { path: path.clone() } }).into());
+            match DeploymentError::all(misplaced) {
+                Ok(()) => Either::Left((owner, (instance.clone(), SchemaInput::Captured(captured)))),
+                Err(error) => Either::Right((owner, error)),
+            }
         });
         (Self(inputs), failed)
     }
 
-    pub(crate) fn applied<'placement, P: 'placement>(instances: impl IntoIterator<Item = &'placement Instance<P>>, state: &Snapshot) -> Self {
-        let held = instances.into_iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance.name(), &share.owner)));
-        Self(held.filter_map(|(instance, owner)| Some(((instance.clone(), owner.clone()), SchemaInput::Applied(applied(state, owner)?.to_owned())))).collect())
+    pub(crate) fn applied<'placement, P: 'placement>(instances: impl IntoIterator<Item = &'placement Instance<P>>, state: &Snapshot, includes: impl Fn(&Address) -> bool) -> Self {
+        let held = Self::declarations(instances, includes);
+        Self(held.filter_map(|(instance, share, _)| Some((share.owner.clone(), (instance.clone(), SchemaInput::Applied(applied(state, &share.owner)?.to_owned()))))).collect())
     }
 
-    pub(crate) fn first(&self) -> impl Iterator<Item = (&Address, ResourceObservation)> { self.0.iter().map(|((_, owner), input)| (owner, ResourceObservation::absent(input.first()))) }
+    pub(crate) fn first(&self) -> impl Iterator<Item = (&Address, ResourceObservation)> { self.0.iter().map(|(owner, (_, input))| (owner, ResourceObservation::absent(input.first()))) }
 
     pub(crate) fn review(&mut self, mut reviewed: impl FnMut(&Address) -> Result<Option<Reviewed>, DeploymentError>) -> Result<(), DeploymentError> {
         self.0
             .iter_mut()
-            .filter_map(|((_, owner), input)| match input {
+            .filter_map(|(owner, (_, input))| match input {
                 SchemaInput::Captured(captured) => Some((owner, captured)),
                 SchemaInput::Applied(_) => None,
             })
             .try_for_each(|(owner, captured)| reviewed(owner).map(|reviewed| captured.reviewed = reviewed))
     }
 
-    pub(crate) fn digests(&self) -> impl Iterator<Item = Schema> { self.0.iter().map(|((instance, owner), input)| Schema { instance: instance.clone(), owner: owner.clone(), digest: input.digest() }) }
+    pub(crate) fn digests(&self) -> impl Iterator<Item = Schema> { self.0.iter().map(|(owner, (instance, input))| Schema { instance: instance.clone(), owner: owner.clone(), digest: input.digest() }) }
 
     pub(crate) fn folders(&self) -> BTreeMap<PathBuf, Arc<BTreeMap<PathBuf, Vec<u8>>>> {
-        let captured = self.0.values().filter_map(|input| match input {
+        let captured = self.0.values().filter_map(|(_, input)| match input {
             SchemaInput::Captured(captured) => Some((captured.source.folder.to_path_buf(), Arc::clone(&captured.files))),
             SchemaInput::Applied(_) => None,
         });
@@ -126,7 +148,8 @@ impl SchemaInputs {
     }
 
     pub(crate) fn get(&self, instance: &Name, owner: &Address, structure: &Structure) -> Option<&SchemaInput> {
-        self.0.get(&(instance.clone(), owner.clone())).filter(|input| !matches!(input, SchemaInput::Captured(captured) if captured.source != *structure))
+        let (held, input) = self.0.get(owner)?;
+        (held == instance && !matches!(input, SchemaInput::Captured(captured) if captured.source != *structure)).then_some(input)
     }
 }
 

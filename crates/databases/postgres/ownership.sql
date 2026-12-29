@@ -6,10 +6,11 @@ select current_setting('max_connections')::int as max_connections,
        (select coalesce(jsonb_object_agg(rolname, jsonb_build_object(
                    'comment', shobj_description(oid, 'pg_authid'), 'connection_limit', nullif(rolconnlimit, -1), 'is_enabled', rolcanlogin,
                    'restrictions', to_jsonb(array(
-                       select format('ALTER ROLE %I %s', rolname, attribute) from (values
+                       select jsonb_build_array(null, format('ALTER ROLE %I %s', rolname, attribute)) from (values
                            (rolsuper, 'NOSUPERUSER'), (rolcreatedb, 'NOCREATEDB'), (rolcreaterole, 'NOCREATEROLE'), (rolreplication, 'NOREPLICATION'), (rolbypassrls, 'NOBYPASSRLS')) held(is_held, attribute)
                            where is_held and rolname <> current_user
-                       union all select format('REVOKE %I FROM %I GRANTED BY %I CASCADE', pg_get_userbyid(roleid), rolname, pg_get_userbyid(grantor))
+                       union all select jsonb_build_array(case when inherit_option and set_option and not admin_option then pg_get_userbyid(roleid) end,
+                           format('REVOKE %I FROM %I GRANTED BY %I CASCADE', pg_get_userbyid(roleid), rolname, pg_get_userbyid(grantor)))
                            from pg_auth_members where member = accounts.oid and rolname <> current_user and pg_has_role(grantor, 'USAGE'))),
                    'entered', to_jsonb(array(select distinct datname::text from pg_database cross join aclexplode(datacl)
                                                 where grantee = accounts.oid and grantee <> datdba and datallowconn and pg_has_role(grantor, 'USAGE'))),

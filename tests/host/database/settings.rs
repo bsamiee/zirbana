@@ -1,3 +1,4 @@
+use core::assert_matches;
 use core::error::Error;
 use core::net::Ipv4Addr;
 use core::num::NonZero;
@@ -18,10 +19,10 @@ use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::{Docker, DockerError, Host, Project};
 use zirbana_faults::{Fault, sweep, wire};
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_postgres::databases::ServerPlan;
+use zirbana_postgres::databases::{LiveState, ServerPlan};
 use zirbana_postgres::docker::{Configuration, Container, sample};
 use zirbana_postgres::installation::RoleNames;
-use zirbana_postgres::pgbouncer::PoolerSample;
+use zirbana_postgres::pgbouncer::{PoolerLimits, PoolerSample};
 use zirbana_postgres::roles::{LoginSpec, RoleChange};
 use zirbana_postgres::statistics::ServerSample;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, Endpoints, PostgresError, Server, ServerSpec};
@@ -171,7 +172,7 @@ async fn a_new_value_reaches_pooled_clients_between_transactions(own: &Own) -> R
     let roles = RoleNames::derived("store");
     let limited = async |limit: &str, drain| {
         let settings = stated(&[("statement_timeout", limit), ("temp_file_limit", "1GB")]);
-        let [_, left] = own.reconciled(&ServerSpec { databases: &[requested(&roles, &settings, 1)], logins: &[], recorded: &[] }, drain).await?;
+        let [_, left] = own.reconciled(&ServerSpec { databases: &[requested(&roles, &settings, 1)], logins: &[], recorded: &[], .. }, drain).await?;
         Ok::<_, PostgresError>(left)
     };
     assert_eq!(limited("1s", PATIENCE).await?, ServerPlan::default(), "a plan of the applied database");
@@ -192,15 +193,44 @@ async fn each_role_gets_its_share_and_samples_name_who_waits(own: &Own) -> Resul
     let (shop, blog, bounded) = (RoleNames::derived("shop"), RoleNames::derived("blog"), stated(&[("temp_file_limit", "1GB")]));
     let databases = [requested(&shop, &bounded, 2), requested(&blog, &bounded, 0)];
     let logins = [LoginSpec { role: COURIER, direct_connections: 1, pooled_clients: [("blog", 3), ("shop", 3)].into() }];
-    let [planned, left] = own.reconciled(&ServerSpec { databases: &databases, logins: &logins, recorded: &[] }, PATIENCE).await?;
+    let spec = ServerSpec { databases: &databases, logins: &logins, recorded: &[], .. };
+    let [planned, left] = own.reconciled(&spec, PATIENCE).await?;
     assert_eq!(left, ServerPlan::default(), "a plan of the applied limits");
+    let limits = planned.pooler_limits.ok_or("a plan without limits of PgBouncer")?;
+    let database = &shop.writer;
+    let actual = server.database_copies(&[database]).await?.get(database).ok_or("missing shop")?.identity.system;
+    let other = Server { system: Some(actual ^ 1), ..server };
+    let increase = ServerPlan { pooler_limits: Some(PoolerLimits { clients: limits.clients + 1, ..limits.clone() }), ..ServerPlan::default() };
+    let refused = Box::pin(other.apply::<PostgresError>(&increase, &BTreeSet::new(), &|_| None, async |_, _| Ok(()), async |_, _| ())).await;
+    assert_matches!(refused.as_slice(), [PostgresError::ClusterMismatch { found, .. }] if *found == actual);
+    let (after, _) = server.observe(&spec, &BTreeMap::new()).await?;
+    assert_eq!(after.pooler.map(|pool| pool.clients), Some(limits.clients), "the cluster mismatch must leave the live client limit untouched");
+    let unpublished = Server { endpoints: Endpoints { pooler: None, ..server.endpoints }, ..server };
+    let preview = LiveState { open_files: unpublished.pooler_capacity(), pooler: None, ..after };
+    assert_eq!(spec.plan(&preview, server.concurrency).0.pooler_limits.as_ref(), Some(&limits), "an unpublished pooler needs the full set of limits");
+    let unit = own.project.container_name("postgres-pgbouncer");
+    let configuration = async || own.docker.read_file(&own.project.namespace, &unit, "/etc/pgbouncer/limits.ini", Limits { .. }).await;
+    let initial = configuration().await?.ok_or("no PgBouncer limits file")?;
+    let replacement = unique("replacement").replace('-', "_");
+    server.issue_login(database, database, &replacement, &own.password).await?;
+    own.connected(pooled, &replacement, database).await?.close().await?;
+    unpublished.remove_login(&replacement).await?;
+    let assigned = async || {
+        let (live, _) = server.observe(&spec, &BTreeMap::new()).await?;
+        Ok::<_, Box<dyn Error>>(live.pooler.ok_or("no pooler answered")?.users.get(&replacement).copied())
+    };
+    let orphaned = assigned().await?;
+    server.remove_login(&replacement).await?;
+    assert_eq!([orphaned, assigned().await?], [limits.users.get(database).copied(), None], "the orphan loses its pool only when PgBouncer is reachable");
+    assert_eq!(configuration().await?.as_ref(), Some(&initial), "the persisted limits after removing the orphan");
+    assert_eq!(sqlstate(own.connected(pooled, &replacement, database).await)?.as_deref(), Some("08P01"), "the former login through PgBouncer");
     let administrator = PgPoolOptions::new().max_connections(1).connect_lazy_with(options(direct, "postgres", &own.password, "shop"));
     sqlx::raw_sql(AssertSqlSafe(format!("GRANT CONNECT ON DATABASE blog, shop TO \"{COURIER}\""))).execute(&administrator).await?;
 
-    let users = planned.pooler_limits.ok_or("a plan without limits of PgBouncer")?.users;
+    let users = limits.users;
     let mut sessions = BTreeMap::new();
-    let limits = planned.roles.iter().flat_map(|(role, changes)| changes.iter().filter_map(move |change| if let RoleChange::LimitConnections(limit) = change { Some((role, limit)) } else { None }));
-    for (role, connections) in limits {
+    let roles = planned.roles.iter().flat_map(|(role, changes)| changes.iter().filter_map(move |change| if let RoleChange::LimitConnections(limit) = change { Some((role, limit)) } else { None }));
+    for (role, connections) in roles {
         let (total, through) = (usize::try_from(*connections)?, usize::try_from(users.get(role).ok_or("a role PgBouncer does not limit")?.connections)?);
         let homes = if role == COURIER { ["blog", "shop"] } else { [role.trim_end_matches("_read"); 2] };
         let mut held = Vec::with_capacity(total);

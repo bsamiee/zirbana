@@ -17,7 +17,7 @@ const PROBES: u64 = 1;
 
 #[derive(Debug)]
 pub struct ConnectionLimits<'spec> {
-    pub(crate) roles: BTreeMap<&'spec str, i32>,
+    pub roles: BTreeMap<&'spec str, i32>,
     pub(crate) pooler: PoolerLimits,
     pub(crate) temp_files: BTreeMap<&'spec str, i32>,
     pub pooled: BTreeMap<&'spec str, u64>,
@@ -58,7 +58,7 @@ impl<'spec> ConnectionLimits<'spec> {
 
         let own = spec.databases.iter().flat_map(|database| {
             let login = |role, direct| Share { role, direct, pooled: UserLimits { pool_size: 1, connections: poolers, clients: poolers } };
-            iter::once(login(&database.roles.reader, database.copies() + u64::from(database.reserved_connections))).chain(database.schema.map(|_| login(&database.roles.owner, 1)))
+            iter::once(login(&database.roles.reader, database.copies() + u64::from(database.reserved_connections))).chain(database.schema_owner().map(|owner| login(owner, 1)))
         });
         let logins = spec.logins.iter().map(|login| {
             let clients = login.pooled_clients.values().filter(|&&clients| clients > 0).map(|&clients| clients.min(sockets));

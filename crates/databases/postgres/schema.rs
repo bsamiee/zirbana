@@ -141,7 +141,10 @@ impl Server<'_> {
             Ok(None) => return Ok(None),
             Ok(Some(found)) => Some(Ok(Box::new(found))),
             Err(failure)
-                if !pending.creating && is_early && change.reviewed.is_none() && !matches!(failure, PostgresError::Hazards { .. } | PostgresError::Database(_) | PostgresError::Independent(_)) =>
+                if !pending.creating
+                    && is_early
+                    && change.reviewed.is_none()
+                    && !matches!(failure, PostgresError::ClusterMismatch { .. } | PostgresError::Hazards { .. } | PostgresError::Database(_) | PostgresError::Independent(_)) =>
                 Some(Err(Report::new(failure).to_string())),
             Err(failure) => return Err(failure),
         };
@@ -173,10 +176,8 @@ impl Server<'_> {
                         PostgresError::SchemaApply { statement, source, .. } => (statement, source),
                         other => (changes.to_string(), Box::new(other)),
                     };
-                    let remaining = self
-                        .endpoints
-                        .with_session(database, async |connection| Catalog::read(connection, self.reserved_schemas, None).await?.changes(desired, database, &change.allowed_hazards))
-                        .await;
+                    let remaining =
+                        self.with_cluster(database, None, async |connection| Catalog::read(connection, self.reserved_schemas, None).await?.changes(desired, database, &change.allowed_hazards)).await;
                     Err(PostgresError::SchemaApply { database: database.to_owned(), statement, source, remaining: Some(Box::new(remaining)) })
                 }
             },

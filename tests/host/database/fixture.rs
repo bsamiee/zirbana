@@ -1,6 +1,7 @@
 use core::error::Error;
 use core::iter;
 use core::num::NonZero;
+use core::pin::pin;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
@@ -9,9 +10,11 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 
-use bollard::query_parameters::{ListContainersOptions, ListNetworksOptions, ListVolumesOptions, RemoveContainerOptions};
+use bollard::query_parameters::{EventsOptions, ListContainersOptions, ListNetworksOptions, ListVolumesOptions, RemoveContainerOptions};
+use futures::TryStreamExt;
 use futures::future::join_all;
 use itertools::Itertools;
+use jiff::Timestamp;
 use rstest::rstest;
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::Deserialize;
@@ -21,7 +24,7 @@ use sqlx::postgres::PgConnectOptions;
 use sqlx::{Connection, PgConnection};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Join, Lines, join};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 use zirbana::app::App;
 use zirbana_configuration::Target;
 use zirbana_deployment::ownership::NAMESPACE;
@@ -338,11 +341,14 @@ async fn a_server_withdrawn_before_it_is_granted_is_gone_when_its_engine_ends_th
     let scope = own_home(&docker, home.path())?;
     let _leases = session(home.path()).await?;
     let (staying, mut leaving) = (Holder::start(home.path()).await?, Holder::start(home.path()).await?);
+    let filters = HashMap::from([("type".to_owned(), ["container", "network", "volume"].map(str::to_owned).into()), ("event".to_owned(), vec!["create".to_owned()])]);
+    let events = docker.api().events(Some(EventsOptions { since: Some(Timestamp::now().as_second().to_string()), until: None, filters: Some(filters) }));
     let beginning = async {
+        let mut events = pin!(events);
         while standing(&docker, &scope).await?.len() < objects {
-            sleep(Duration::from_millis(5)).await;
+            events.try_next().await?.ok_or("Docker ended its events before the fixture started")?;
         }
-        Ok::<_, bollard::errors::Error>(())
+        Ok::<_, Box<dyn Error>>(())
     };
     tokio::select! {
         begun = beginning => begun?,

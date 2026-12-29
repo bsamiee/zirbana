@@ -30,7 +30,7 @@ default = ["probes"]
 opentelemetry = ["probes", "dep:opentelemetry", "dep:opentelemetry-proto", "dep:opentelemetry-semantic-conventions", "dep:zirbana-telemetry"]
 probes = ["dep:futures", "dep:itertools", "dep:reqwest", "dep:rust_decimal", "dep:rustls-platform-verifier", "dep:tokio", "dep:tokio-rustls", "dep:url", "dep:x509-cert"]
 schema = ["dep:schemars"]
-storage = ["probes", "dep:hex", "dep:lettre", "dep:opentelemetry-semantic-conventions", "dep:secrecy", "dep:serde_json", "dep:serde_path_to_error", "dep:sha2", "dep:sqlx", "dep:sqlx-sqlite", "dep:zirbana-telemetry", "reqwest/json", "zirbana-telemetry/storage"]
+storage = ["probes", "dep:hex", "dep:lettre", "dep:opentelemetry-semantic-conventions", "dep:secrecy", "dep:serde_json", "dep:serde_path_to_error", "dep:sha2", "dep:sqlx", "dep:sqlx-sqlite", "dep:tracing", "dep:zirbana-telemetry", "reqwest/json", "zirbana-telemetry/storage"]
 
 # --- [DEPENDENCIES] ---------------------------------------------------------------------
 
@@ -58,6 +58,7 @@ sqlx-sqlite = { workspace = true, features = ["json"], optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "time"], optional = true }
 tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"], optional = true }
+tracing = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 x509-cert = { workspace = true, optional = true }
 zirbana-telemetry = { workspace = true, features = ["signals"], optional = true }
@@ -70,7 +71,7 @@ rcgen.workspace = true
 rstest.workspace = true
 sqlx-sqlite.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "rt"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync"] }
 zirbana-faults.workspace = true
 
 # --- [LINTS] ----------------------------------------------------------------------------

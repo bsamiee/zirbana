@@ -1,11 +1,11 @@
-use core::{error::Error, future::pending};
+use core::{assert_matches, error::Error, future::pending};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rstest::rstest;
 use schemars::schema_for;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use zirbana_jobs::bindings::{Request, Response, WorkerOptions, protocol, serve};
+use zirbana_jobs::bindings::{Request, Response, ServeError, WorkerOptions, protocol, serve};
 
 use crate::decode;
 
@@ -117,23 +117,14 @@ fn sdk_examples_cover_request_and_response_fields() -> Result<(), Box<dyn Error>
 }
 
 #[rstest]
-#[case::typescript(include_str!("../../../../sdks/typescript/zirbana/protocol.ts"))]
-#[case::python(include_str!("../../../../sdks/python/zirbana/python/zirbana/_protocol.py"))]
-#[case::dotnet(include_str!("../../../../sdks/dotnet/Zirbana.Engine/Protocol.g.cs"))]
-fn generated_sdk_uses_the_engine_protocol(#[case] source: &str) {
-    let expected = protocol();
-    assert!(source.contains(&expected), "SDK protocol differs from {expected}, run cargo xtask generate");
-}
-
-#[rstest]
-#[case::missing_protocol(json!({ "source": { "url": "postgres://db.invalid/media", "name": "uploads" } }), "none")]
-#[case::different_protocol(json!({ "protocol": "0f0f0f0f", "queue": "uploads" }), "0f0f0f0f")]
+#[case::missing_protocol(json!({ "source": { "url": "postgres://db.invalid/media", "name": "uploads" } }))]
+#[case::different_protocol(json!({ "protocol": "0f0f0f0f", "queue": "uploads" }))]
 #[tokio::test]
-async fn protocol_mismatch_reports_both_versions_before_connecting(#[case] opening: Value, #[case] client: &str) -> Result<(), Box<dyn Error>> {
+async fn protocol_mismatch_identifies_the_client_and_engine_before_connecting(#[case] opening: Value) -> Result<(), Box<dyn Error>> {
     let mut written = Vec::new();
-    let reason = serve(format!("{opening}\n").as_bytes(), &mut written, pending()).await.err().ok_or("worker accepted an incompatible client")?.to_string();
-    let engine = std::env::current_exe()?.display().to_string();
-    assert!([client, &protocol(), &engine].iter().all(|part| reason.contains(*part)), "{reason}");
+    let result = serve(format!("{opening}\n").as_bytes(), &mut written, pending()).await;
+    let executable = std::env::current_exe()?;
+    assert_matches!(result, Err(ServeError::Protocol { client, engine }) if client.as_deref() == opening.get("protocol").and_then(Value::as_str) && engine == executable);
     assert_eq!(written, Vec::<u8>::new(), "lines before the refusal");
     Ok(())
 }

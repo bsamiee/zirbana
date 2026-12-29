@@ -2,23 +2,27 @@ use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
+use ipnet::IpNet;
 use itertools::Itertools;
 use serde::Serialize;
+use serde::de::IgnoredAny;
 use serde_json::{Value, json};
 use zirbana::machine::{Capacity, assets::Asset};
 use zirbana::reference::{Address, Kind, Origin, Segment};
 use zirbana::route::{Addressed, Visibility};
 use zirbana::{environment::Environment, names::Name};
-use zirbana_accounts::Observation;
+use zirbana_accounts::{Observation, Provider, Recorded, is_same};
 use zirbana_compute::machines::{PowerState, Size};
 use zirbana_placement::placement::{Intent, Placement};
+use zirbana_placement::selection::{Role, Selection};
 use zirbana_placement::services::ShareKind;
-use zirbana_reverse_proxy::traefik::{Proxy, Routes};
-use zirbana_virtual_networks::{resources::Resource, topology::Part};
+use zirbana_reverse_proxy::traefik::{Proxy, configuration::Routes};
+use zirbana_virtual_networks::resources::{Network, Resource, State};
+use zirbana_virtual_networks::topology::{Part, ResourceKey};
 
 use super::{Difference, Field, Reading, fields, workloads};
 use crate::DeploymentError;
-use crate::accounts::{AssetDetails, compute::size};
+use crate::accounts::{AssetDetails, compute::size, providers::Place};
 use crate::changes::{ObservedState, machine_address};
 use crate::ingress::{declared_routes, dns, recorded_publications, retained_proxy};
 use crate::inventory::{Inventory, Reached, each};
@@ -27,15 +31,28 @@ use crate::state::Snapshot;
 use crate::storage;
 use crate::upkeep::configuration;
 
+// --- [TYPES] ---------------------------------------------------------------------------
+
 type Evidence = Result<Option<Difference>, DeploymentError>;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) async fn read(planner: &Planner<'_>, intent: &Intent, placement: Option<&Placement>, inventory: &Inventory, machines: &BTreeMap<Name, Reached>, state: &Snapshot) -> Vec<Evidence> {
+pub(super) async fn read(
+    planner: &Planner<'_>,
+    intent: &Intent,
+    (placement, reached): (Option<&Placement>, &Selection),
+    inventory: &Inventory,
+    machines: &BTreeMap<Name, Reached>,
+    state: &Snapshot,
+) -> Vec<Evidence> {
     let (named, accounts, project) = (planner.named, &planner.operator.accounts, &planner.operator.project);
     let stated_routes = placement.map_or(intent.routes.as_slice(), |placed| placed.routes.as_slice());
-    let public = stated_routes.iter().filter(|stated| stated.route.visibility == Visibility::Public).map(|stated| (Address::from(Segment::Route(stated.address.fqdn.clone())), Some(stated)));
-    let retained_routes = state.standing().filter(|address| address.kind() == Kind::Route).cloned().map(|address| (address, None));
+    let whole = planner.is_whole();
+    let concerns = |address: &Address| whole || crate::plan::resources::includes_subject(reached, placement.is_some(), (named, stated_routes), &address.clone().into());
+    let selected = |route: &&Addressed| whole || route.route.target.declared().is_some_and(|target| reached.role(target) == Some(Role::Included));
+    let public =
+        stated_routes.iter().filter(selected).filter(|stated| stated.route.visibility == Visibility::Public).map(|stated| (Address::from(Segment::Route(stated.address.fqdn.clone())), Some(stated)));
+    let retained_routes = state.standing().filter(|address| whole && address.kind() == Kind::Route).cloned().map(|address| (address, None));
     let routes = retained_routes.chain(public).collect::<BTreeMap<_, _>>();
     let dns_reads = each(routes, planner.bound, async |(address, route)| {
         let Some(host) = address.root().try_as_route_ref() else { return vec![Err(storage::refused(&address, "has no DNS hostname"))] };
@@ -49,10 +66,10 @@ pub(super) async fn read(planner: &Planner<'_>, intent: &Intent, placement: Opti
             Ok(published) => published,
             Err(error) => return vec![Err(error)],
         };
-        let by_gateway = published.into_iter().filter(|(_, publication)| !publication.is_empty()).into_group_map_by(|(_, publication)| publication.gateway.name().clone());
+        let by_gateway = published.into_iter().filter(|(owner, publication)| !publication.is_empty() && concerns(owner)).into_group_map_by(|(_, publication)| publication.gateway.name().clone());
         each(by_gateway, planner.bound, async |(machine, publications)| {
             let ingress = machine_address(&machine, Some(Segment::Ingress));
-            let Some(docker) = machines.get(&machine).and_then(|reached| Some(&reached.engine.as_ref()?.0)) else {
+            let Some(docker) = machines.get(&machine).and_then(|host| Some(&host.engine.as_ref()?.0)) else {
                 return vec![Err(storage::refused(&ingress, "its Docker engine could not be read"))];
             };
             let retained = match retained_proxy(docker, project).await {
@@ -112,33 +129,42 @@ pub(super) async fn read(planner: &Planner<'_>, intent: &Intent, placement: Opti
         .flatten()
         .collect()
     };
-    let services = OptionFuture::from(placement.map(|placement| Box::pin(super::services::read(planner, placement, machines, state))));
-    let upkeep = host_upkeep(planner, stated_routes, inventory, machines, state);
+    let services = OptionFuture::from(placement.map(|placement| Box::pin(super::services::read(planner, placement, machines, state, concerns))));
+    let upkeep = host_upkeep(planner, stated_routes, inventory, machines, state, concerns);
     let (answers, proxies, services, upkeep) = tokio::join!(dns_reads, proxies, services, upkeep);
-    let mut differences = answers
+    let evidence = inventory.evidence.iter().map(|(address, evidence)| Ok(Difference::of(address.clone(), None, evidence.iter().cloned())));
+    let absent = inventory.absent.iter().filter(|address| standing(state, address).is_some()).map(|address| {
+        let absent = Field::compared("resource", [json!(true).into(), json!(true).into(), Reading::Absent]);
+        Ok(Difference::of(address.clone(), None, absent))
+    });
+    answers
         .into_iter()
         .flatten()
         .chain(proxies)
         .chain(services.into_iter().flatten())
-        .chain(hosts(named, inventory, machines, state))
+        .chain(hosts(named, inventory, machines, state, concerns))
         .chain(upkeep)
         .chain(assets(named, inventory, state))
-        .collect::<Vec<_>>();
-    differences.extend(networks(planner, inventory, state));
-    differences.extend(entrances(planner, intent, inventory, state));
-    differences.extend(inventory.evidence.iter().map(|(address, evidence)| Ok(Difference::of(address.clone(), None, evidence.iter().cloned()))));
-    differences.extend(inventory.absent.iter().filter(|address| standing(state, address).is_some()).map(|address| {
-        let absent = Field::compared("resource", [json!(true).into(), json!(true).into(), Reading::Absent]);
-        Ok(Difference::of(address.clone(), None, absent))
-    }));
-    differences.extend(buckets(intent, inventory, state));
-    differences.extend(live(inventory, state));
-    differences.extend(workloads::read(planner, intent, placement, machines, state));
-    differences
+        .chain(networks(planner, stated_routes, inventory, state))
+        .chain(entrances(planner, stated_routes.iter().filter(selected), inventory, state, concerns))
+        .chain(evidence)
+        .chain(absent)
+        .chain(buckets(intent, inventory, state))
+        .chain(live(inventory, state))
+        .chain(workloads::read(planner, intent, placement, machines, state, concerns))
+        .collect()
 }
 
-fn hosts<'seen>(named: &'seen Environment, inventory: &'seen Inventory, machines: &'seen BTreeMap<Name, Reached>, state: &'seen Snapshot) -> impl Iterator<Item = Evidence> {
-    named.machines.iter().flat_map(|machine| {
+// --- [MACHINES]
+
+fn hosts<'seen>(
+    named: &'seen Environment,
+    inventory: &'seen Inventory,
+    machines: &'seen BTreeMap<Name, Reached>,
+    state: &'seen Snapshot,
+    concerns: impl Fn(&Address) -> bool,
+) -> impl Iterator<Item = Evidence> {
+    named.machines.iter().filter(move |machine| concerns(&(&machine.id).into())).flat_map(|machine| {
         let (name, address) = (machine.id.name(), Address::from(&machine.id));
         let report = || {
             let work = standing(state, &address);
@@ -175,24 +201,28 @@ fn hosts<'seen>(named: &'seen Environment, inventory: &'seen Inventory, machines
             let key = reached.and_then(|reached| reached.connection.host_key().to_openssh().ok());
             let host = Field::compared("hostKey", [Reading::Unknown, known(state.hosts.get(name)), known(key)]);
             let runtime = address.child(Segment::Runtime);
-            let engine = standing(state, &runtime).and_then(|work| work.get("engine")).cloned();
-            let engine = Field::compared("engine", [Reading::Unknown, engine.map_or(Reading::Unknown, Reading::from), known(seen.and_then(crate::inventory::ssh::Observation::engine))]);
+            let installed = state.output::<String>(&runtime, "engine")?;
+            let recorded = installed.as_deref().or_else(|| standing(state, &runtime)?.get("engine")?.as_str());
+            let engine = Field::compared("engine", [Reading::Unknown, known(recorded), known(seen.and_then(crate::inventory::ssh::Observation::engine))]);
             Ok(Difference::of(runtime, None, host.into_iter().chain(engine)))
         };
         [report(), runtime()].map(|answer: Evidence| answer.map_err(|error| error.at(address.clone())))
     })
 }
 
-async fn host_upkeep(planner: &Planner<'_>, routes: &[Addressed], inventory: &Inventory, machines: &BTreeMap<Name, Reached>, state: &Snapshot) -> Vec<Evidence> {
+async fn host_upkeep(planner: &Planner<'_>, routes: &[Addressed], inventory: &Inventory, machines: &BTreeMap<Name, Reached>, state: &Snapshot, concerns: impl Fn(&Address) -> bool) -> Vec<Evidence> {
     let named = planner.named;
     let owner = crate::ownership::owner(&planner.operator.project);
-    let read = each(named.machines.iter(), planner.bound, async |machine| {
+    let read = each(named.machines.iter().filter(|machine| concerns(&(&machine.id).into())), planner.bound, async |machine| {
         let name = machine.id.name();
         let address = machine_address(name, Some(Segment::Runtime));
         let baseline = standing(state, &address).and_then(|work| work.get("upkeep"));
-        let previous = state.declared.as_ref().and_then(|prior| prior.machines.iter().find(|held| held.id == machine.id)).map(|held| &held.upkeep);
+        let managed = match configuration::managed(state, name) {
+            Ok(managed) => managed,
+            Err(error) => return vec![Err(error.at(address))],
+        };
         let wanted = &machine.upkeep;
-        if wanted.is_empty() && baseline.is_none() && previous.is_none_or(zirbana::machine::upkeep::Upkeep::is_empty) {
+        if wanted.is_empty() && !managed.profile && !managed.tracks_firewall() {
             return Vec::new();
         }
         let (recorded, unread) = match baseline.map(serde_path_to_error::deserialize::<_, configuration::Recorded>).transpose() {
@@ -200,7 +230,8 @@ async fn host_upkeep(planner: &Planner<'_>, routes: &[Addressed], inventory: &In
             Err(error) => (None, Some(Err(DeploymentError::from(error).at(address.clone())))),
         };
         let Some(connection) = machines.get(name).map(|reached| &reached.connection) else {
-            let unavailable = standing(state, &address).map(|_| Err(storage::refused(&address, "its upkeep configuration could not be read without an SSH connection")));
+            let unavailable = (managed.profile || managed.tracks_firewall() || state.record(&address).is_some())
+                .then(|| Err(storage::refused(&address, "its upkeep configuration could not be read without an SSH connection")));
             return unread.into_iter().chain(unavailable).collect();
         };
         let wanted_recorded = configuration::Recorded::new(wanted, None);
@@ -208,13 +239,9 @@ async fn host_upkeep(planner: &Planner<'_>, routes: &[Addressed], inventory: &In
         let desired_policy = wanted.firewall.then(|| configuration::policy(named, machine, routes, (connection.port(), facts, inventory))).flatten();
         let policy_unread = (wanted.firewall && desired_policy.is_none()).then(|| Err(storage::refused(&address, "host addresses for the firewall policy could not be read")));
         let host = zirbana_machine::Machine::from(connection.clone());
-        let (applied, failure) = match state.output(&address, configuration::FIREWALL) {
-            Ok(applied) => (applied, None),
-            Err(error) => (None, Some(Err(error.at(address.clone())))),
-        };
-        let (fields, failures) = configuration::observe(&host, owner, &wanted_recorded, recorded.as_ref(), previous, [desired_policy, applied]).await;
+        let (fields, failures) = configuration::observe(&host, owner, &wanted_recorded, recorded.as_ref(), managed, desired_policy).await;
         let failures = failures.into_iter().map(|error| Err(DeploymentError::from(error).at(address.clone())));
-        core::iter::once(Ok(Difference::of(address.clone(), None, fields))).chain(unread).chain(policy_unread).chain(failure).chain(failures).collect()
+        core::iter::once(Ok(Difference::of(address.clone(), None, fields))).chain(unread).chain(policy_unread).chain(failures).collect()
     })
     .await;
     read.into_iter().flatten().collect()
@@ -275,8 +302,10 @@ fn assets<'seen>(named: &'seen Environment, inventory: &'seen Inventory, state: 
     })
 }
 
-fn networks(planner: &Planner<'_>, inventory: &Inventory, state: &Snapshot) -> Vec<Evidence> {
-    let topology = planner.operator.topology(planner.named);
+// --- [NETWORKS]
+
+fn networks(planner: &Planner<'_>, routes: &[Addressed], inventory: &Inventory, state: &Snapshot) -> Vec<Evidence> {
+    let topology = crate::network::Topology { ingress: planner.named.public_ingress(routes), ..planner.operator.topology(planner.named) };
     let parts = match topology.declared_parts() {
         Ok(parts) => parts,
         Err(error) => return vec![Err(error.into())],
@@ -286,59 +315,72 @@ fn networks(planner: &Planner<'_>, inventory: &Inventory, state: &Snapshot) -> V
         .flat_map(|part| {
             topology.keys(&part.address).into_iter().filter_map(move |key| {
                 let seen = inventory.connectivity.get(key.network.as_str())?;
-                let found = seen.observed.get(&key);
-                let address = &part.address;
-                let before = standing(state, address);
-                let compared = |declared: Option<Value>, recorded: Option<Value>, observed: Option<Value>| fields("", [declared.as_ref(), recorded.as_ref(), observed.as_ref()]);
-                let evidence: Vec<Field> = match found.map(|found| &found.observed) {
-                    Some(Resource::Network(network)) => {
-                        let specs = |work: Option<&Value>| work.map(|work| json!({ "prefixes": work.get(0), "ipv6": work.get(1) }));
-                        let prefixes = network.prefixes.iter().filter(|range| range.addr().is_ipv4()).collect::<BTreeSet<_>>();
-                        let present = (!prefixes.is_empty()).then(|| json!({ "prefixes": prefixes, "ipv6": network.prefixes.iter().any(|range| range.addr().is_ipv6()) }));
-                        present.into_iter().flat_map(|present| compared(specs(Some(&part.work)), specs(before), Some(present))).collect()
-                    }
-                    Some(Resource::Subnet(subnet)) => {
-                        let specs = |work: Option<&Value>| work.map(|work| json!({ "ipv6": work.get(1) }));
-                        compared(specs(Some(&part.work)), specs(before), Some(json!({ "ipv6": subnet.assigns_ipv6 })))
-                    }
-                    Some(Resource::Firewall(firewall)) => {
-                        let wanted = seen.internet_access.as_ref().map(|access| json!(access.desired));
-                        let recorded = state.record(address).and_then(|record| record.outputs()?.values.get(crate::network::INGRESS));
-                        Field::compared("ingress", [known(wanted), known(recorded), json!(firewall.ingress).into()]).into_iter().collect()
-                    }
-                    Some(Resource::NatGateway(gateway)) => {
-                        let nat_field = |field: &str, actual| {
-                            let remembered = known(before.and_then(|work| work.get(field)).filter(|value| !value.is_null() && value.as_array().is_none_or(|list| !list.is_empty())));
-                            let declared = known(part.work.get(field).filter(|value| !value.is_null() && value.as_array().is_none_or(|list| !list.is_empty())));
-                            Field::compared(field, [declared, remembered, actual])
-                        };
-                        [nat_field("size", known(gateway.size)), nat_field("addresses", json!(gateway.addresses).into())].into_iter().flatten().collect()
-                    }
-                    Some(Resource::RouteTable(table)) => {
-                        let routes = table.routes.iter().filter(|route| route.owned).chain(table.inherited.iter().filter(|route| route.owned));
-                        let destinations = routes.filter(|route| route.ready).map(|route| route.destination).collect::<BTreeSet<_>>();
-                        let table_fields = Field::compared("destinations", [part.work.clone().into(), known(before), json!(destinations).into()]);
-                        let hops = match key.part {
-                            Part::RouteTable(prefix) => route_hops(planner.named, state, seen, table, &key.network, prefix),
-                            _ => Vec::new(),
-                        };
-                        table_fields.into_iter().chain(hops).collect()
-                    }
-                    Some(Resource::Peering(peer)) =>
-                        Field::compared("state", [json!("active").into(), before.map_or(Reading::Unknown, |_| json!("active").into()), json!(peer.state).into()]).into_iter().collect(),
-                    Some(Resource::IpForwarding(forwarding)) =>
-                        Field::compared("enabled", [json!(true).into(), before.map_or(Reading::Unknown, |_| json!(true).into()), json!(forwarding.enabled).into()]).into_iter().collect(),
-                    None => Field::compared("resource", [json!(true).into(), before.map_or(Reading::Absent, |_| json!(true).into()), Reading::Absent]).into_iter().collect(),
-                };
-                let subject = matches!(key.part, Part::Peering(_) | Part::IpForwarding(_)).then_some(key.network);
-                let identities = found.map(|found| identity(state, address, Some(found))).transpose();
-                Some(identities.map(|identity| Difference::of(address.clone(), subject, evidence.into_iter().chain(identity.flatten()))))
+                Some(network_part(planner.named, state, seen, &part, key).map_err(|error| error.at(part.address.clone())))
             })
         })
         .collect()
 }
 
-fn route_hops(environment: &Environment, state: &Snapshot, network: &crate::network::Network, table: &zirbana_virtual_networks::resources::RouteTable, name: &str, prefix: ipnet::IpNet) -> Vec<Field> {
+fn network_part(environment: &Environment, state: &Snapshot, seen: &crate::network::Network, part: &crate::network::Declared<'_>, key: ResourceKey) -> Evidence {
+    let found = seen.observed.get(&key);
+    let address = &part.address;
+    let before = standing(state, address);
+    let evidence: Vec<Field> = match found.map(|found| &found.observed) {
+        Some(Resource::Network(network)) => address_space(network, &part.work, before)?,
+        Some(Resource::Subnet(subnet)) => {
+            let ipv6 = Field::compared("ipv6", [known(part.work.get(1)), known(before.and_then(|work| work.get(1))), json!(subnet.assigns_ipv6).into()]);
+            ipv6.into_iter().collect()
+        }
+        Some(Resource::Firewall(firewall)) => {
+            let recorded = state.output(address, crate::network::INGRESS)?;
+            let access = seen.internet_access.as_ref();
+            let wanted = access.map(|access| &access.desired);
+            let observed = access.map_or_else(|| json!(firewall.ingress), |access| json!(access.effective(recorded.as_ref())));
+            Field::compared("ingress", [known(wanted), known(recorded), observed.into()]).into_iter().collect()
+        }
+        Some(Resource::NatGateway(gateway)) => {
+            let nat_field = |field: &str, actual| {
+                let stated = |work: Option<&Value>| known(work.and_then(|work| work.get(field)).filter(|value| !value.is_null() && value.as_array().is_none_or(|list| !list.is_empty())));
+                Field::compared(field, [stated(Some(&part.work)), stated(before), actual])
+            };
+            [nat_field("size", known(gateway.size)), nat_field("addresses", json!(gateway.addresses).into())].into_iter().flatten().collect()
+        }
+        Some(Resource::RouteTable(table)) => {
+            let destinations = table.routes.iter().chain(&table.inherited).filter(|route| route.owned && route.ready).map(|route| route.destination).collect::<BTreeSet<_>>();
+            let table_fields = Field::compared("destinations", [part.work.clone().into(), known(before), json!(destinations).into()]);
+            let hops = match key.part {
+                Part::RouteTable(prefix) => route_hops(environment, state, seen, table, &key.network, prefix),
+                _ => Vec::new(),
+            };
+            table_fields.into_iter().chain(hops).collect()
+        }
+        Some(Resource::Peering(peer)) => Field::compared("state", [json!(State::Active).into(), known(before.map(|_| State::Active)), json!(peer.state).into()]).into_iter().collect(),
+        Some(Resource::IpForwarding(forwarding)) => Field::compared("enabled", [json!(true).into(), known(before.map(|_| true)), json!(forwarding.enabled).into()]).into_iter().collect(),
+        None if matches!(key.part, Part::RouteTable(_)) && part.work.as_array().is_some_and(Vec::is_empty) => Vec::new(),
+        None => Field::compared("resource", [json!(true).into(), before.map_or(Reading::Absent, |_| json!(true).into()), Reading::Absent]).into_iter().collect(),
+    };
+    let subject = matches!(key.part, Part::Peering(_) | Part::IpForwarding(_)).then_some(key.network);
+    let identity = part.origin.map(|_| identity(state, address, found)).transpose()?.flatten();
+    Ok(Difference::of(address.clone(), subject, evidence.into_iter().chain(identity)))
+}
+
+fn address_space(network: &Network, declared: &Value, recorded: Option<&Value>) -> Result<Vec<Field>, DeploymentError> {
+    let read = |work| serde_path_to_error::deserialize::<_, (BTreeSet<IpNet>, bool, zirbana::network::Provider, IgnoredAny)>(work);
+    let wanted = read(declared)?;
+    let held = recorded.map(read).transpose()?;
+    let provider = Place::from(&wanted.2).provider();
+    let matching = held.iter().chain([&wanted]).find(|(prefixes, ipv6, ..)| network.covers(prefixes, *ipv6, provider));
+    let visible = provider != Provider::Google || !network.prefixes.is_empty();
+    let prefixes = matching.map_or(&network.prefixes, |(prefixes, ..)| prefixes);
+    let ipv6 = matching.map_or_else(|| network.prefixes.iter().any(|prefix| prefix.addr().is_ipv6()), |(_, ipv6, ..)| *ipv6);
+    let fields = [
+        Field::compared("prefixes", [json!(wanted.0).into(), known(held.as_ref().map(|held| &held.0)), known(visible.then_some(prefixes))]),
+        Field::compared("ipv6", [json!(wanted.1).into(), known(held.as_ref().map(|held| held.1)), known(visible.then_some(ipv6))]),
+    ];
+    Ok(fields.into_iter().flatten().collect())
+}
+
+fn route_hops(environment: &Environment, state: &Snapshot, network: &crate::network::Network, table: &zirbana_virtual_networks::resources::RouteTable, name: &str, prefix: IpNet) -> Vec<Field> {
     let routes = |definition: &Environment| {
         let subnet = definition.networks.iter().find(|declared| declared.id.name().as_ref() == name).and_then(|declared| declared.subnets.iter().find(|subnet| subnet.cidr == prefix));
         subnet.into_iter().flat_map(|subnet| &subnet.routes).map(|route| (route.to, route.via.clone())).collect::<BTreeMap<_, _>>()
@@ -366,17 +408,23 @@ fn route_hops(environment: &Environment, state: &Snapshot, network: &crate::netw
         .collect()
 }
 
-fn entrances<'seen>(planner: &'seen Planner<'_>, intent: &'seen Intent, inventory: &'seen Inventory, state: &'seen Snapshot) -> impl Iterator<Item = Evidence> {
+fn entrances<'seen>(
+    planner: &'seen Planner<'_>,
+    stated: impl Iterator<Item = &'seen Addressed>,
+    inventory: &'seen Inventory,
+    state: &'seen Snapshot,
+    concerns: impl Fn(&Address) -> bool + Copy,
+) -> impl Iterator<Item = Evidence> {
     let proxy = crate::ingress::edge::proxy_origin(&planner.operator.project);
-    let declared = intent.routes.iter().filter(|route| route.route.edge.is_some()).map(|route| (crate::ingress::edge::tunnel_of(&route.address.zone), route.address.fqdn.to_string()));
+    let declared = stated.filter(|route| route.route.edge.is_some()).map(|route| (crate::ingress::edge::tunnel_of(&route.address.zone), route.address.fqdn.to_string())).into_group_map();
     let before = state.declared.as_deref().into_iter().flat_map(|named| {
         named.routes.iter().filter(|route| route.edge.is_some()).filter_map(|route| {
             let held = named.route_address(route).ok().flatten()?;
             Some((crate::ingress::edge::tunnel_of(&held.zone), held.fqdn.to_string()))
         })
     });
-    let [declared, before] = [declared.collect::<Vec<_>>(), before.collect::<Vec<_>>()].map(|routes| routes.into_iter().into_group_map());
-    let tunnels = inventory.tunnels.iter().map(move |(address, found)| {
+    let before = before.filter(|(tunnel, host)| planner.is_whole() || declared.get(tunnel).is_some_and(|routes| routes.contains(host))).into_group_map();
+    let tunnels = inventory.tunnels.iter().filter(move |(address, _)| concerns(address)).map(move |(address, found)| {
         let identity = identity(state, address, found.as_ref())?;
         let existed = state.held(address)?.is_some();
         let believed = before.get(address).into_iter().flatten();
@@ -392,9 +440,9 @@ fn entrances<'seen>(planner: &'seen Planner<'_>, intent: &'seen Intent, inventor
         let ready = found.as_ref().and_then(|found| Field::compared("ready", [json!(true).into(), existed.then_some(json!(true)).into(), json!(found.ready).into()]));
         Ok(Difference::of(address.clone(), None, identity.into_iter().chain(presence).chain(ready).chain(fields)))
     });
-    let zones = dns::declared(planner.named).map(|(address, zone, _)| {
+    let zones = dns::declared(planner.named).filter(move |(address, ..)| concerns(address)).map(|(address, zone, origin)| {
         let observed = inventory.zones.iter().find(|found| found.observed.serves(zone.id().domain().as_ref()));
-        let recorded = state.held(&address)?;
+        let recorded = zone_record(state, &address, origin, observed.and_then(|found| found.observed.provider))?;
         let identity = recorded
             .as_ref()
             .zip(observed)
@@ -407,11 +455,21 @@ fn entrances<'seen>(planner: &'seen Planner<'_>, intent: &'seen Intent, inventor
                 ]
             })
             .flatten();
-        let ready = observed.and_then(|found| Field::compared("ready", [json!(true).into(), standing(state, &address).map(|_| json!(true)).into(), json!(found.ready).into()]));
+        let ready = observed.and_then(|found| Field::compared("ready", [json!(true).into(), known(recorded.as_ref().map(|_| true)), json!(found.ready).into()]));
         Ok(Difference::of(address, None, identity.into_iter().chain(ready)))
     });
     tunnels.chain(zones)
 }
+
+pub(super) fn zone_record(state: &Snapshot, address: &Address, origin: &Origin, provider: Option<Provider>) -> Result<Option<Recorded>, DeploymentError> {
+    let identifies = |native: &str, id: &str| provider.map_or(native == id, |provider| is_same(provider, native, id));
+    match (origin.id(), state.held(address)?) {
+        (Some(id), Some(held)) if !identifies(&held.identity.id, id) && !identifies(&held.identity.immutable, id) => state.acquired(address, origin, provider),
+        (_, held) => Ok(held),
+    }
+}
+
+// --- [SERVICES]
 
 fn buckets<'seen>(intent: &'seen Intent, inventory: &'seen Inventory, state: &'seen Snapshot) -> impl Iterator<Item = Evidence> {
     inventory.buckets.iter().map(|evidence| {
@@ -453,6 +511,8 @@ fn live<'seen>(inventory: &'seen Inventory, state: &'seen Snapshot) -> impl Iter
         Ok(Difference::of(address.clone(), None, fields.into_iter().chain(reading.evidence.iter().cloned())))
     })
 }
+
+// --- [READINGS]
 
 pub(super) fn standing<'state>(state: &'state Snapshot, address: &Address) -> Option<&'state Value> { Some(&state.record(address)?.standing.as_ref()?.work) }
 

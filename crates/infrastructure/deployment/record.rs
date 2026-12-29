@@ -1,5 +1,6 @@
 use core::{fmt, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bollard::models::{Mount, MountType, Volume};
@@ -27,6 +28,8 @@ use zirbana_provisioning::execution::Exposed;
 use crate::{DeploymentError, RecordError, services::postgres::role_names, state::Claim};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [SERVICES]
 
 #[serde_as]
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
@@ -192,20 +195,18 @@ impl Instance {
 
     pub(crate) fn owners(&self) -> impl Iterator<Item = &Address> { self.ownership.iter().flat_map(|held| held.shares.values()) }
 
-    pub(crate) fn data(&self, name: &Name) -> BTreeSet<Address> {
-        let shares = self.owners().cloned().collect::<BTreeSet<_>>();
-        if shares.is_empty() { BTreeSet::from([self.address(name).child(Segment::Runtime)]) } else { shares }
-    }
+    pub(crate) fn data(&self, name: &Name) -> BTreeSet<Address> { self.owners().cloned().pad_using(1, |_| self.address(name).child(Segment::Runtime)).collect() }
 
     pub(crate) fn release(&mut self, share: &str) {
-        let roles = role_names(share);
+        let roles = self.ownership.as_deref().filter(|held| held.engine == ServiceEngine::Postgres).map(|_| role_names(share));
         self.ownership.iter_mut().for_each(|held| drop(held.shares.remove(share)));
-        let remains = |login: &String| login != share && roles.iter().all(|role| role != login);
+        let remains = |login: &String| login != share && roles.as_ref().is_none_or(|roles| roles.iter().all(|role| role != login));
         self.shares.retain(|login, _| remains(login));
         self.credentials.logins.retain(|login, _| remains(login));
         self.credentials.overlapping_logins.retain(|login, _| remains(login));
         self.credentials.overlapping_keys.retain(|login, _| remains(login));
         self.credentials.generations.retain(|login, _| remains(login));
+        self.credentials.revoked.retain(remains);
     }
 
     pub(crate) fn database_roles(&self, database: &str) -> RoleNames {
@@ -237,6 +238,15 @@ impl Instance {
             }),
         }
     }
+}
+
+// --- [VOLUMES]
+
+#[derive(Debug, Clone, Copy)]
+pub struct MountedDisk<'host> {
+    pub machine: &'host zirbana_machine::Machine,
+    pub disk: &'host zirbana_accounts::Recorded,
+    pub mount: &'host zirbana_machine::mounts::Mount,
 }
 
 #[serde_as]
@@ -301,6 +311,8 @@ pub struct Retained {
     pub created: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backing: Option<Backing> = None,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local: Option<LocalVolume> = None,
 }
 
 impl Rename for Retained {
@@ -309,9 +321,22 @@ impl Rename for Retained {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct LocalVolume {
+    pub owner: Id<{ Kind::Volume }>,
+    pub archive: Option<Id<{ Kind::Volume }>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Backing {
     pub disk: Id<{ Kind::Disk }>,
     pub directory: Name,
+    pub owner: Id<{ Kind::Volume }>,
+    pub archive: Option<Id<{ Kind::Volume }>>,
+}
+
+impl Backing {
+    pub(crate) fn same_directory(&self, other: &Self) -> bool { self.disk == other.disk && self.directory == other.directory }
 }
 
 impl Rename for Backing {
@@ -319,6 +344,24 @@ impl Rename for Backing {
 }
 
 impl Retained {
+    pub(crate) fn archive(&self) -> Option<&Id<{ Kind::Volume }>> {
+        match &self.backing {
+            Some(disk) => disk.archive.as_ref(),
+            None => self.local.as_ref()?.archive.as_ref(),
+        }
+    }
+
+    pub(crate) fn matches(&self, point: &MountPoint, project: &Project, volume: &Volume, path: Option<&Path>) -> bool {
+        let owner = &point.replica.owner;
+        let local = self.local.as_ref().is_none_or(|held| self.backing.is_none() && Address::from(&held.owner) == *owner);
+        local
+            && self.backing.is_some() == path.is_some()
+            && match owner.kind() {
+                Kind::Volume => crate::volumes::matches(project, &self.volume, volume, path),
+                _ => self.volume == volume.name && project.owns_volume(volume, path),
+            }
+    }
+
     #[must_use]
     pub fn loss(&self, standing: Option<&Volume>) -> Option<Loss> {
         match (standing.map(created), self.created) {
@@ -364,6 +407,12 @@ impl Volumes {
 
     pub(crate) fn of<'held>(&'held self, owner: &Address) -> impl Iterator<Item = (&'held MountPoint, &'held Retained)> { self.0.iter().filter(move |(point, _)| point.replica.owner == *owner) }
 
+    pub(crate) fn named(&self, owner: &Address) -> Result<Option<(&MountPoint, &Retained)>, DeploymentError> {
+        self.of(owner).at_most_one().map_err(|_| crate::storage::refused(owner, "more than one retained volume belongs to this name"))
+    }
+
+    pub(crate) fn archive_excluded(&self, owner: &Address) -> bool { owner.kind() == Kind::Volume && self.of(owner).any(|(_, held)| held.archive().is_none()) }
+
     pub(crate) fn selected<'held>(&'held self, address: &Address) -> impl Iterator<Item = (&'held MountPoint, &'held Retained)> {
         self.0.iter().filter(move |(point, _)| point.replica.selected(address))
     }
@@ -373,6 +422,14 @@ impl Volumes {
     }
 
     pub(crate) fn owner(&self, volume: &str) -> Option<&Address> { self.0.iter().find(|(_, held)| held.volume == volume).map(|(point, _)| &point.replica.owner) }
+
+    pub(crate) fn require_exclusive(&self, owner: &Address, native: &str, backing: Option<&Backing>) -> Result<(), RecordError> {
+        let conflict = self.0.iter().find_map(|(point, held)| {
+            let shared = held.volume == native || backing.zip(held.backing.as_ref()).is_some_and(|(requested, recorded)| requested.same_directory(recorded));
+            (shared && point.replica.owner != *owner).then_some(point)
+        });
+        RecordError::retained(conflict.map(|other| format!("{native} would reuse storage held by {other}")))
+    }
 
     pub(crate) fn mount(&mut self, project: &Project, replica: &Replica, paths: impl IntoIterator<Item = String>) -> Vec<Mount> {
         let mounted = paths.into_iter().map(|path| {
@@ -406,6 +463,8 @@ impl Volumes {
         })
     }
 }
+
+// --- [CREDENTIALS]
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InstanceRecord<'record> {
@@ -470,6 +529,8 @@ pub struct Credentials {
     pub(crate) overlapping_keys: BTreeMap<String, SecretString>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) generations: BTreeMap<String, Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) revoked: BTreeSet<String>,
 }
 
 impl Credentials {
@@ -480,6 +541,7 @@ impl Credentials {
             && self.overlapping_logins.is_empty()
             && self.overlapping_keys.is_empty()
             && self.generations.is_empty()
+            && self.revoked.is_empty()
     }
 }
 
@@ -543,6 +605,8 @@ pub struct CredentialRequest<'part> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [VOLUMES]
+
 pub(crate) fn created(volume: &Volume) -> Option<Timestamp> { volume.created_at.as_deref()?.parse().ok() }
 
 pub(crate) async fn stamp(claim: &Claim, docker: &Docker, machine: Option<&Name>) -> Result<(), DeploymentError> {
@@ -558,6 +622,8 @@ pub(crate) async fn stamp(claim: &Claim, docker: &Docker, machine: Option<&Name>
     });
     OptionFuture::from(stamping).await.unwrap_or(Ok(()))
 }
+
+// --- [CREDENTIALS]
 
 pub(crate) fn draw<R>(secret: Generated, random: &mut R) -> SecretString
 where R: CryptoRng {
@@ -588,8 +654,9 @@ where R: CryptoRng {
 
 pub fn draw_credentials<'asked, R>(mut record: Record, instance: &Name, asked: impl IntoIterator<Item = (&'asked str, CredentialKind)>, mut random: R) -> Record
 where R: CryptoRng {
-    let shares = &mut record.instances.entry(instance.clone()).or_default().shares;
-    for (share, kind) in asked {
+    let Instance { shares, credentials, .. } = record.instances.entry(instance.clone()).or_default();
+    asked.into_iter().for_each(|(share, kind)| {
+        credentials.revoked.remove(share);
         let held = shares.remove(share).filter(|held| CredentialKind::from(held) == kind);
         let credential = held.unwrap_or_else(|| match kind {
             CredentialKind::Login => ShareCredentials::Login { password: draw(Generated::Password, &mut random) },
@@ -599,9 +666,11 @@ where R: CryptoRng {
             }
         });
         shares.insert(share.to_owned(), credential);
-    }
+    });
     record
 }
+
+// --- [PORTS]
 
 pub async fn assign_ports<'wanted, Reservation, E>(
     mut record: Record,

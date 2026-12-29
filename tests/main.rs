@@ -3,9 +3,8 @@
 // --- [MODULES] -------------------------------------------------------------------------
 
 mod accounts;
+mod cleanup;
 mod commands;
 mod containers;
 mod daemons;
-mod instances;
 mod plan;
-mod tend;

@@ -1,18 +1,32 @@
 using System.Diagnostics;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 
 namespace Zirbana;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+public sealed class FixtureException : EngineException
+{
+    internal FixtureException(JsonElement error) : base(error.GetProperty("message").GetString()!)
+    {
+        Code = error.GetProperty("code").GetInt32();
+        Detail = error.TryGetProperty("data", out JsonElement data) ? data : null;
+    }
+
+    public int Code { get; }
+
+    public JsonElement? Detail { get; }
+}
+
 public sealed class Fixture : IAsyncDisposable
 {
     private Process? _session;
 
-    internal Fixture(Process session, Resource<RelationalDatabaseConnection> database, JsonObject values)
+    internal Fixture(Process session, Resource<RelationalDatabaseConnection> database, JsonElement values)
     {
         _session = session;
-        Variables = values.ToDictionary(pair => $"{database.Variable}_{pair.Key}", static pair => pair.Value!.GetValue<string>(), StringComparer.Ordinal);
+        Variables = values.EnumerateObject().ToDictionary(pair => $"{database.Variable}_{pair.Name}", static pair => pair.Value.GetString()!, StringComparer.Ordinal);
         Connection = database.Read(Variables.GetValueOrDefault);
     }
 
@@ -49,8 +63,8 @@ public sealed partial class Engine
         {
             await ReadResultAsync().ConfigureAwait(false);
             await session.StandardInput.WriteLineAsync(request.ToJsonString().AsMemory(), cancellationToken).ConfigureAwait(false);
-            JsonNode? lease = await ReadResultAsync().ConfigureAwait(false);
-            return new(session, database, lease!["values"]!.AsObject());
+            JsonElement lease = await ReadResultAsync().ConfigureAwait(false);
+            return new(session, database, lease.GetProperty("values"));
         }
         catch
         {
@@ -58,12 +72,12 @@ public sealed partial class Engine
             throw;
         }
 
-        async Task<JsonNode?> ReadResultAsync()
+        async Task<JsonElement> ReadResultAsync()
         {
             string line = await session.StandardOutput.ReadLineAsync(cancellationToken).ConfigureAwait(false)
                 ?? throw new EngineException("The engine ended before it answered. It wrote the cause to standard error");
-            JsonNode? response = JsonNode.Parse(line);
-            return response?["error"] is { } error ? throw new EngineException($"{error["message"]} {error["data"]}".TrimEnd()) : response?["result"];
+            JsonElement response = JsonElement.Parse(line);
+            return response.TryGetProperty("error", out JsonElement error) ? throw new FixtureException(error) : response.GetProperty("result");
         }
     }
 }

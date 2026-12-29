@@ -1,4 +1,4 @@
-use core::{cmp::Ordering, iter};
+use core::{cmp::Ordering, fmt, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use hickory_resolver::proto::rr::{RData, RecordType};
@@ -49,12 +49,11 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    fn check_record_set(self, set: &RecordSet) -> Result<(), DnsError> {
-        let key = set.key();
-        match set.ttl() {
-            _ if self.unsupported.contains(&key.kind) => Err(DnsError::unsupported(key)),
-            Ttl::Automatic if !self.proxies => Err(DnsError::refused(key, "the provider needs its TTL in seconds and proxies no records")),
-            Ttl::Seconds(seconds) if seconds < self.minimum_ttl => Err(DnsError::refused(key, "its TTL is below what the provider serves")),
+    pub(crate) fn check_ttl(self, subject: impl fmt::Display, ttl: Ttl) -> Result<(), DnsError> {
+        match ttl {
+            Ttl::Automatic if !self.proxies => Err(DnsError::refused(subject, "the provider needs its TTL in seconds and proxies no records")),
+            Ttl::Seconds(seconds) if seconds < self.minimum_ttl =>
+                Err(DnsError::refused(format_args!("{subject} with a TTL of {seconds}s (minimum {}s)", self.minimum_ttl), "the TTL is below the provider minimum")),
             Ttl::Automatic | Ttl::Seconds(_) => Ok(()),
         }
     }
@@ -181,17 +180,18 @@ impl ZoneClient {
 
     pub async fn apply(&self, RecordPlan { publication, expected, changes }: &RecordPlan) -> Result<Vec<Operation>, DnsError> {
         self.serves(publication)?;
-        let [_, ..] = changes.as_slice() else { return Ok(Vec::new()) };
-        let held = self.records(Some(&publication.keys())).await?;
+        let Some(provider) = self.provider.as_deref() else { return Ok(Vec::new()) };
+        let keys = publication.keys();
+        let held = self.records(Some(&keys)).await?;
         check_unchanged(expected, &held)?;
-        let provider = self.managed()?;
+        let [_, ..] = changes.as_slice() else { return Ok(Vec::new()) };
         let (claimed, others): (Vec<_>, Vec<_>) =
             held.into_iter().partition(|row| row.observed.value.as_ref().is_some_and(|found| found.is_part_of(changes.iter().flat_map(|change| &change.previous))));
         let failure = match provider.change(&self.zone, changes, &claimed, publication.owner).await {
             Ok(operations) => return Ok(operations),
             Err(failure) => failure,
         };
-        let Ok(mut now) = self.records(Some(&publication.keys())).await else { return Err(failure) };
+        let Ok(mut now) = self.records(Some(&keys)).await else { return Err(failure) };
         if let Some(changed) = others.iter().find(|row| !now.contains(row)) {
             return Err(DnsError::Stale(changed.observed.key.to_string()));
         }
@@ -223,7 +223,10 @@ impl ZoneClient {
         let repeated = publication.desired.iter().map(RecordSet::key).duplicates().next();
         repeated.map_or(Ok(()), |key| Err(DnsError::refused(key, "it occurs more than once")))?;
         keys.iter().try_for_each(|key| self.zone.observed.check_record_name(key))?;
-        publication.desired.iter().try_for_each(|set| capabilities.check_record_set(set))?;
+        publication.desired.iter().try_for_each(|set| {
+            (!capabilities.unsupported.contains(&set.key().kind)).ok_or_else(|| DnsError::unsupported(set.key()))?;
+            capabilities.check_ttl(set.key(), set.ttl())
+        })?;
         self.records(Some(&keys)).await
     }
 }

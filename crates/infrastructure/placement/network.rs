@@ -79,15 +79,16 @@ impl<'run> Attachments<'run> {
 
     fn forwards(&self, gateway: &Id<{ Kind::Machine }>, network: &Vpc, to: &Interface<'_>) -> bool {
         let is_attached = |end: &Interface<'_>| discriminant(&end.range) == discriminant(&to.range) && end.subnet.is_some_and(|(held, _)| held.id == network.id);
-        self.evidence.machines.get(gateway.name()).is_some_and(|limits| limits.available) && self.interfaces_on(gateway).iter().any(is_attached)
+        self.evidence.is_available(gateway) && self.interfaces_on(gateway).iter().any(is_attached)
     }
 
     fn path(&self, from: &Interface<'_>, to: &Interface<'_>) -> Option<PrivatePath> {
         let destination = to.address.map_or(to.range, IpNet::from);
         let is_connected = |end: &Interface<'_>| end.range.contains(&destination);
+        let is_local = |address| [&self.evidence.addresses, &self.evidence.overlay_addresses].into_iter().any(|hosts| hosts.get(from.machine.name()).is_some_and(|held| held.contains(&address)));
         let path = |kind| PrivatePath { kind, network: from.subnet.map(|(network, _)| network.id.name().clone()), destination: to.range, source: from.range, observed: to.address };
         match (from.subnet, to.subnet) {
-            _ if discriminant(&from.range) != discriminant(&to.range) => None,
+            _ if discriminant(&from.range) != discriminant(&to.range) || to.address.is_some_and(is_local) => None,
             (None, None) => Some(path(Some(PathKind::Overlay))),
             (Some((network, _)), Some((remote, _))) if self.interfaces_on(from.machine).iter().any(is_connected) => (is_connected(from) && network.id == remote.id).then(|| path(None)),
             (Some((network, near)), Some((remote, far))) => {

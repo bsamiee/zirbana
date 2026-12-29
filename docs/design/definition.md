@@ -150,19 +150,23 @@ Apps requesting a process under `resources` get a connection with its resolved U
 
 App `env` supplies variables to every process. Process `env` replaces matching entries. `exec` uses app `env` without process overrides. Containers and daemons supply their own `env`. Build variables and secret mounts belong on the [source](builds.md).
 
-In an app or its processes, `connectionField` and `appSetting` select that app's own resources and settings. TypeScript derives the allowed keys and connection fields from the declaration, including inside joins.
+In an app or its processes, `connectionField` and `appSetting` select that app's resources and settings by key. Each selector in a `join` chooses its own app. Here the inner join builds a database address and the outer join adds the app's title.
 
 ```ts
-import { app, appSetting, connectionField, node, postgres } from 'zirbana';
+import { app, appSetting, connectionField, join, node, postgres } from 'zirbana';
 
 const api = app('api', node('./api'), {
     resources: { db: postgres() },
     settings: { title: 'Guestbook' },
-    env: { DATABASE_URL: connectionField('db', 'poolUrl'), PAGE_TITLE: appSetting('title') },
+    env: {
+        LABEL: join([appSetting('title'), ' on ', join([connectionField('db', 'host'), ':', connectionField('db', 'port')])]),
+    },
 });
 ```
 
-To read the same value in a container, daemon or another app, name the supplying app explicitly, as in `connectionField('db', 'poolUrl', { app: api })` or Python's `connection_field("db", "poolUrl", app=api)`. Selecting another app's database connection uses its login. Request a separate database for separate access.
+Containers and daemons have no implicit app. Name the supplying app on each setting and connection selector, as in `appSetting('title', { app: api })` or Python's `connection_field("db", "host", app=api)`. Use the same form to read another app's values. Selecting its database URL uses its login. Request a separate database for separate access.
+
+Connection fields depend on the resource and the supplying app's source. PostgreSQL and caches both offer `host` and `port`. Databases, queues and streams also offer `poolUrl`. [Static apps](#061-static_files) expose public fields such as the database host and omit URLs that contain credentials.
 
 | [INDEX] | [VALUE]          | [RESOLUTION]                                                                            |
 | :-----: | :--------------- | :-------------------------------------------------------------------------------------- |

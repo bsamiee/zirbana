@@ -32,6 +32,8 @@ use crate::{DeploymentError, delivery, inspection, report, rollback, runs};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [REQUESTS]
+
 #[derive(Debug, Default, Deserialize, JsonSchema, clap::Args)]
 pub struct Selected {
     #[arg(value_name = "APP", help = "Change these apps alone, with what they need, such as `app:shop`. Defaults to every app")]
@@ -124,6 +126,23 @@ pub struct Review {
     pub out: Option<PathBuf>,
 }
 
+impl Review {
+    pub(super) async fn resolve(self, host: &Host) -> Result<Disposition, DeploymentError> {
+        match (self.apply, self.out) {
+            (false, None) => Ok(Disposition::Display),
+            (false, Some(path)) => SavedFile::vacant(host, path).await.map(Disposition::Save),
+            (true, None) => Ok(Disposition::Apply),
+            (true, Some(path)) => Err(DeploymentError::Destination { name: path.display().to_string(), reason: "choose whether to apply the plan or save it for review".to_owned() }),
+        }
+    }
+}
+
+pub(super) enum Disposition {
+    Display,
+    Save(SavedFile),
+    Apply,
+}
+
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct Delivery {
@@ -133,6 +152,8 @@ pub struct Delivery {
     #[serde(default)]
     pub settings: delivery::Settings,
 }
+
+// --- [REPORTS]
 
 report_variants!(ApplyReport {
     Receipt(runs::RunHandle),
@@ -166,6 +187,20 @@ report_variants!(DestroyReport {
     Removed(retirement::Applied),
 } Recorded);
 
+// --- [SAVED_PLANS]
+
+pub(super) struct SavedFile(PathBuf);
+
+impl SavedFile {
+    async fn vacant(host: &Host, path: PathBuf) -> Result<Self, DeploymentError> {
+        let file = host.root.join(&path);
+        let held = zirbana_filesystem::existing(fs_err::tokio::read(&file).await)?.unwrap_or_default();
+        let is_free = held.is_empty() || zirbana::decoding::read::<BTreeMap<SavedKind, Value>>(&held).is_ok_and(|kinds| kinds.len() == 1);
+        let refused = || DeploymentError::Destination { name: path.display().to_string(), reason: "it holds something other than a saved plan. Name another file".to_owned() };
+        is_free.then_some(Self(file)).ok_or_else(refused)
+    }
+}
+
 #[serde_as]
 #[derive(Serialize, Deserialize, derive_more::From, strum::EnumDiscriminants)]
 #[serde(rename_all = "lowercase")]
@@ -191,148 +226,6 @@ pub(crate) enum Saved {
         #[serde_as(as = "Base64")]
         contents: Vec<u8>,
     },
-}
-
-pub(super) struct SavedFile(PathBuf);
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) async fn plan(Plan { environment, selected, out }: Plan, lifetime: &Run, host: &Host, reply: &mut dyn Reply<Plan>) -> Result<(), DeploymentError> {
-    let out = match (&environment, out) {
-        (Target::Local, Some(_)) =>
-            Err(DeploymentError::Unsupported { target: literal!(Name, LOCAL), reason: "local plans run from their own checkout. Save the plan of a named environment".to_owned() }),
-        (_, out) => SavedFile::vacant(host, out).await,
-    }?;
-    declared(lifetime, host, environment.name(), async |run, document| {
-        let plan = crate::plan::inspect(run, document, &environment, &selected.apps.into_iter().collect(), host, out.is_some()).await?;
-        let sent = reply.send(&plan);
-        let written = match (out, plan) {
-            (_, plan) if plan.is_partial() => Err(DeploymentError::PartialPlan(Box::new(plan))),
-            (None, _) => Ok(()),
-            (Some(file), report::Plan { executable: Some(Kept(executable)), .. }) => Saved::Deployment(executable).write(file, run, document, host).await,
-            (Some(_), report::Plan { environment: target, .. }) => Err(DeploymentError::Unsupported {
-                target,
-                reason: "its network has yet to admit this computer, and `apply` reads the machines behind it only then. Apply without a saved plan".to_owned(),
-            }),
-        };
-        DeploymentError::all([sent, written].into_iter().filter_map(Result::err))
-    })
-    .await
-}
-
-pub(super) async fn apply(
-    Apply { environment, selected, plan, parallel, detach, handoff, recover_machine }: Apply,
-    lifetime: &Run,
-    host: &Host,
-    reply: &mut dyn Reply<Apply>,
-) -> Result<(), DeploymentError> {
-    let (target, payload) = match (environment, plan, recover_machine) {
-        (Some(target @ Target::Named(_)), None, Some(machine)) if selected.apps.is_empty() => (target, runs::Payload::RecoverMachine(machine)),
-        (_, _, Some(machine)) => return Err(DeploymentError::Destination { name: machine.to_string(), reason: "select a named environment without a saved plan or individual apps".to_owned() }),
-        (environment, None, None) => (environment.unwrap_or_default(), runs::Payload::Deploy(selected.apps.into_iter().collect())),
-        (None, Some(path), None) if selected.apps.is_empty() => {
-            let bytes = lifetime.bounded(async || fs_err::tokio::read(host.root.join(path)).await.map_err(DeploymentError::from)).await?;
-            let saved = zirbana::decoding::read::<Saved>(&bytes)?;
-            (Target::Named(saved.environment().clone()), runs::Payload::Saved(Box::new(saved)))
-        }
-        (_, Some(_), None) => return Err(DeploymentError::Destination { name: "plan".to_owned(), reason: "the saved plan already names its environment and apps".to_owned() }),
-    };
-    let scope = target.name().cloned();
-    defined_in(lifetime, host, scope.as_ref(), async |run, definition| {
-        let submission = match (handoff, detach) {
-            (true, _) => runs::Submission::Handoff,
-            (false, true) => runs::Submission::Detach,
-            (false, false) => runs::Submission::Follow,
-        };
-        let result = Box::pin(runs::submit(run, (definition.document(), Some(definition.source())), (target, payload), host, parallel, submission)).await?;
-        recorded(reply, result)
-    })
-    .await
-}
-
-pub(super) async fn rollback(Rollback { environment, to, review: Review { apply, out } }: Rollback, lifetime: &Run, host: &Host, reply: &mut dyn Reply<Rollback>) -> Result<(), DeploymentError> {
-    let out = SavedFile::vacant(host, out).await?;
-    declared(lifetime, host, Some(&environment), async |run, document| {
-        let plan = rollback::plan(run, document, &environment, host, to).await?;
-        let unresolved = plan.is_partial().then_some(DeploymentError::Unresolved("rollback observations"));
-        let out = out.filter(|_| unresolved.is_none());
-        Box::pin(reviewed((apply, out), plan, unresolved, run, document, host, reply)).await
-    })
-    .await
-}
-
-pub(super) async fn repeat(Repeat { task, environment, review: Review { apply, out } }: Repeat, lifetime: &Run, host: &Host, reply: &mut dyn Reply<Repeat>) -> Result<(), DeploymentError> {
-    let out = SavedFile::vacant(host, out).await?;
-    declared(lifetime, host, Some(&environment), async |run, document| {
-        let last = repetition(run, document, &environment, host, task).await?;
-        Box::pin(reviewed((apply, out), last, None, run, document, host, reply)).await
-    })
-    .await
-}
-
-pub(super) async fn destroy(
-    Destroy { environment, workloads, delete, review: Review { apply, out } }: Destroy,
-    lifetime: &Run,
-    host: &Host,
-    reply: &mut dyn Reply<Destroy>,
-) -> Result<(), DeploymentError> {
-    let selection = match (workloads, delete) {
-        (false, data) => Selection::Obsolete { data: data.into_iter().collect() },
-        (true, data) if data.is_empty() => Selection::Workloads,
-        (true, _) => return Err(DeploymentError::Destination { name: environment.to_string(), reason: "choose all workloads or name obsolete data to delete".to_owned() }),
-    };
-    let out = SavedFile::vacant(host, out).await?;
-    declared(lifetime, host, Some(&environment), async |run, document| {
-        let plan = run.bounded(async || retirement::plan(run, document, &environment, host, selection).await).await?;
-        let unresolved = plan.is_partial().then_some(DeploymentError::Unresolved("removal observations"));
-        Box::pin(reviewed((apply, out), plan, unresolved, run, document, host, reply)).await
-    })
-    .await
-}
-
-pub(super) async fn deliver(Delivery { action, settings }: Delivery, run: &Run, host: &Host, reply: &mut dyn Reply<Delivery>) -> Result<(), DeploymentError> {
-    run.connected(async |lifetime| delivery::deliver(lifetime, host, settings, action, reply).await).await
-}
-
-fn recorded<R: Request>(reply: &mut dyn Reply<R>, (rendered, failure): (runs::Rendered, Option<DeploymentError>)) -> Result<(), DeploymentError>
-where for<'item> R::Item<'item>: From<&'item runs::Rendered> {
-    let sent = reply.send(&(&rendered).into());
-    DeploymentError::all(failure.into_iter().chain(sent.err()))
-}
-
-pub(super) async fn reviewed<Reviewed: Into<Saved> + 'static, R: Request>(
-    (apply, out): (bool, Option<SavedFile>),
-    plan: Reviewed,
-    unresolved: Option<DeploymentError>,
-    run: &Run,
-    document: &Document,
-    host: &Host,
-    reply: &mut dyn Reply<R>,
-) -> Result<(), DeploymentError>
-where
-    for<'item> R::Item<'item>: From<&'item Reviewed> + From<&'item runs::Rendered>,
-{
-    if apply {
-        let saved = plan.into();
-        let target = Target::Named(saved.environment().clone());
-        let result = Box::pin(runs::submit(run, (document, None), (target, runs::Payload::Saved(Box::new(saved))), host, None, runs::Submission::Follow)).await?;
-        recorded(reply, result)
-    } else {
-        let sent = reply.send(&(&plan).into());
-        let written = OptionFuture::from(out.map(|file| plan.into().write(file, run, document, host))).await;
-        DeploymentError::all([Some(sent), written].into_iter().flatten().filter_map(Result::err).chain(unresolved))
-    }
-}
-
-impl SavedFile {
-    pub(super) async fn vacant(host: &Host, path: Option<PathBuf>) -> Result<Option<Self>, DeploymentError> {
-        let Some(path) = path else { return Ok(None) };
-        let file = host.root.join(&path);
-        let held = zirbana_filesystem::existing(fs_err::tokio::read(&file).await)?.unwrap_or_default();
-        let is_free = held.is_empty() || zirbana::decoding::read::<BTreeMap<SavedKind, Value>>(&held).is_ok_and(|kinds| kinds.len() == 1);
-        let refused = || DeploymentError::Destination { name: path.display().to_string(), reason: "it holds something other than a saved plan. Name another file".to_owned() };
-        is_free.then_some(Some(Self(file))).ok_or_else(refused)
-    }
 }
 
 impl From<Restoration> for Saved {
@@ -428,6 +321,143 @@ impl Saved {
             Self::Sealed { environment, .. } => environment,
         }
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [DEPLOYMENT]
+
+pub(super) async fn plan(Plan { environment, selected, out }: Plan, lifetime: &Run, host: &Host, reply: &mut dyn Reply<Plan>) -> Result<(), DeploymentError> {
+    let out = match (&environment, out) {
+        (Target::Local, Some(_)) =>
+            Err(DeploymentError::Unsupported { target: literal!(Name, LOCAL), reason: "local plans run from their own checkout. Save the plan of a named environment".to_owned() }),
+        (Target::Named(_), Some(path)) => SavedFile::vacant(host, path).await.map(Some),
+        (_, None) => Ok(None),
+    }?;
+    declared(lifetime, host, environment.name(), async |run, document| {
+        let plan = crate::plan::inspect(run, document, &environment, &selected.apps.into_iter().collect(), host, out.is_some()).await?;
+        let sent = reply.send(&plan);
+        let written = match (out, plan) {
+            (_, plan) if plan.is_partial() => Err(DeploymentError::PartialPlan(Box::new(plan))),
+            (None, _) => Ok(()),
+            (Some(file), report::Plan { executable: Some(Kept(executable)), .. }) => Saved::Deployment(executable).write(file, run, document, host).await,
+            (Some(_), report::Plan { environment: target, .. }) => Err(DeploymentError::Unsupported {
+                target,
+                reason: "its network has yet to admit this computer, and `apply` reads the machines behind it only then. Apply without a saved plan".to_owned(),
+            }),
+        };
+        DeploymentError::all([sent, written].into_iter().filter_map(Result::err))
+    })
+    .await
+}
+
+pub(super) async fn apply(
+    Apply { environment, selected, plan, parallel, detach, handoff, recover_machine }: Apply,
+    lifetime: &Run,
+    host: &Host,
+    reply: &mut dyn Reply<Apply>,
+) -> Result<(), DeploymentError> {
+    let (target, payload) = match (environment, plan, recover_machine) {
+        (Some(target @ Target::Named(_)), None, Some(machine)) if selected.apps.is_empty() => (target, runs::Payload::RecoverMachine(machine)),
+        (_, _, Some(machine)) => return Err(DeploymentError::Destination { name: machine.to_string(), reason: "select a named environment without a saved plan or individual apps".to_owned() }),
+        (environment, None, None) => (environment.unwrap_or_default(), runs::Payload::Deploy(selected.apps.into_iter().collect())),
+        (None, Some(path), None) if selected.apps.is_empty() => {
+            let bytes = lifetime.bounded(async || fs_err::tokio::read(host.root.join(path)).await.map_err(DeploymentError::from)).await?;
+            let saved = zirbana::decoding::read::<Saved>(&bytes)?;
+            (Target::Named(saved.environment().clone()), runs::Payload::Saved(Box::new(saved)))
+        }
+        (_, Some(_), None) => return Err(DeploymentError::Destination { name: "plan".to_owned(), reason: "the saved plan already names its environment and apps".to_owned() }),
+    };
+    let scope = target.name().cloned();
+    defined_in(lifetime, host, scope.as_ref(), async |run, definition| {
+        let submission = match (handoff, detach) {
+            (true, _) => runs::Submission::Handoff,
+            (false, true) => runs::Submission::Detach,
+            (false, false) => runs::Submission::Follow,
+        };
+        let result = Box::pin(runs::submit(run, (definition.document(), Some(definition.source())), (target, payload), host, parallel, submission)).await?;
+        recorded(reply, result)
+    })
+    .await
+}
+
+pub(super) async fn deliver(Delivery { action, settings }: Delivery, run: &Run, host: &Host, reply: &mut dyn Reply<Delivery>) -> Result<(), DeploymentError> {
+    run.connected(async |lifetime| Box::pin(delivery::deliver(lifetime, host, settings, action, reply)).await).await
+}
+
+// --- [REVIEWS]
+
+pub(super) async fn rollback(Rollback { environment, to, review }: Rollback, lifetime: &Run, host: &Host, reply: &mut dyn Reply<Rollback>) -> Result<(), DeploymentError> {
+    let mode = review.resolve(host).await?;
+    declared(lifetime, host, Some(&environment), async |run, document| {
+        let plan = rollback::plan(run, document, &environment, host, to).await?;
+        let unresolved = plan.is_partial().then_some(DeploymentError::Unresolved("rollback observations"));
+        let mode = match mode {
+            Disposition::Save(_) if unresolved.is_some() => Disposition::Display,
+            mode => mode,
+        };
+        Box::pin(reviewed(mode, plan, unresolved, run, document, host, reply)).await
+    })
+    .await
+}
+
+pub(super) async fn repeat(Repeat { task, environment, review }: Repeat, lifetime: &Run, host: &Host, reply: &mut dyn Reply<Repeat>) -> Result<(), DeploymentError> {
+    let mode = review.resolve(host).await?;
+    declared(lifetime, host, Some(&environment), async |run, document| {
+        let last = repetition(run, document, &environment, host, task).await?;
+        Box::pin(reviewed(mode, last, None, run, document, host, reply)).await
+    })
+    .await
+}
+
+pub(super) async fn destroy(Destroy { environment, workloads, delete, review }: Destroy, lifetime: &Run, host: &Host, reply: &mut dyn Reply<Destroy>) -> Result<(), DeploymentError> {
+    let selection = match (workloads, delete) {
+        (false, data) => Selection::Obsolete { data: data.into_iter().collect() },
+        (true, data) if data.is_empty() => Selection::Workloads,
+        (true, _) => return Err(DeploymentError::Destination { name: environment.to_string(), reason: "choose all workloads or name obsolete data to delete".to_owned() }),
+    };
+    let mode = review.resolve(host).await?;
+    declared(lifetime, host, Some(&environment), async |run, document| {
+        let plan = run.bounded(async || retirement::plan(run, document, &environment, host, selection).await).await?;
+        let unresolved = plan.is_partial().then_some(DeploymentError::Unresolved("removal observations"));
+        Box::pin(reviewed(mode, plan, unresolved, run, document, host, reply)).await
+    })
+    .await
+}
+
+// --- [RESPONSES]
+
+fn recorded<R: Request>(reply: &mut dyn Reply<R>, (rendered, failure): (runs::Rendered, Option<DeploymentError>)) -> Result<(), DeploymentError>
+where for<'item> R::Item<'item>: From<&'item runs::Rendered> {
+    let sent = reply.send(&(&rendered).into());
+    DeploymentError::all(failure.into_iter().chain(sent.err()))
+}
+
+pub(super) async fn reviewed<Reviewed: Into<Saved> + 'static, R: Request>(
+    mode: Disposition,
+    plan: Reviewed,
+    unresolved: Option<DeploymentError>,
+    run: &Run,
+    document: &Document,
+    host: &Host,
+    reply: &mut dyn Reply<R>,
+) -> Result<(), DeploymentError>
+where
+    for<'item> R::Item<'item>: From<&'item Reviewed> + From<&'item runs::Rendered>,
+{
+    let out = match mode {
+        Disposition::Apply => {
+            let saved = plan.into();
+            let target = Target::Named(saved.environment().clone());
+            let result = Box::pin(runs::submit(run, (document, None), (target, runs::Payload::Saved(Box::new(saved))), host, None, runs::Submission::Follow)).await?;
+            return recorded(reply, result);
+        }
+        Disposition::Display => None,
+        Disposition::Save(file) => Some(file),
+    };
+    let sent = reply.send(&(&plan).into());
+    let written = OptionFuture::from(out.map(|file| plan.into().write(file, run, document, host))).await;
+    DeploymentError::all(sent.err().into_iter().chain(written.and_then(Result::err)).chain(unresolved))
 }
 
 pub(crate) fn deployed<R: Request>(result: Result<Applied, DeploymentError>, reply: &mut dyn Reply<R>) -> Result<(), DeploymentError>

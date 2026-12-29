@@ -121,7 +121,7 @@ impl Program {
     }
 
     fn connect<'model>(&mut self, model: &Model<'model>, slots: &[Slot<'model>]) {
-        let Workloads { requested, held, prerequisites } = model.workloads;
+        let Workloads { requested, held, prerequisites, .. } = model.workloads;
         let placed = slots.iter().map(|slot| ((&slot.demand.workload, slot.machine), slot.present)).collect::<BTreeMap<_, _>>();
         let at = |workload: &'model Address, machine: &'model Id<{ Kind::Machine }>, weight: i128| Some((*placed.get(&(workload, machine))?, weight));
         let needs = prerequisites.iter().filter(|edge| requested.contains_key(&edge.target)).flat_map(|edge| {
@@ -146,7 +146,9 @@ impl Program {
                     shared.for_each(|slot| self.implies(slot.present, [active]));
                     (active, i128::from(first.demand.proxy_bytes))
                 });
-                let needed = held.iter().map(|slot| (slot.count, i128::from(slot.demand.amount(limits, resource)))).chain(front).collect_vec();
+                let extra = held.iter().filter(|slot| slot.demand.active(machine, resource) == 0);
+                let needed = extra.map(|slot| (slot.count, i128::from(slot.demand.amount(machine, limits, resource)))).chain(front).collect_vec();
+                let room = room.unwrap_or_default();
                 let opened = (self.peak(&needed) > i128::from(room)).then(|| (used, -i128::from(room)));
                 opened.into_iter().for_each(|opened| self.limit(&needed.iter().copied().chain([opened]).collect_vec(), 0));
             }

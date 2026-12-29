@@ -66,13 +66,17 @@ impl Placement {
     #[must_use]
     pub fn service_memory(&self, instance: &Address, capacity: Option<Size>) -> Option<Size> {
         let service = self.resources.instances.iter().find(|held| held.address() == *instance)?;
+        self.budget(service, &self.workloads, capacity)
+    }
+
+    pub(crate) fn budget(&self, service: &Instance<InstancePlacement>, workloads: &Workloads, capacity: Option<Size>) -> Option<Size> {
         let engine = service.placed.engine()?;
         service.memory.or_else(|| {
             let least = service_memory(service.category, engine)?;
             let available = capacity.filter(|_| engine == ServiceEngine::Postgres).zip(service.placed.machine());
             let free = available.and_then(|(Size(total), machine)| {
                 let servers = self.resources.instances.iter().filter(|held| held.memory.is_none() && held.placed.engine() == Some(engine) && held.placed.machine() == Some(machine));
-                total.get().saturating_sub(self.workloads.memory_on(machine)).checked_div(servers.count() as u64)
+                total.get().saturating_sub(workloads.memory_on(machine)).checked_div(servers.count() as u64)
             });
             Some(Size(least.0.saturating_add(free.unwrap_or_default())))
         })

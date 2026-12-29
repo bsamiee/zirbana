@@ -1,4 +1,4 @@
-use core::{net::Ipv6Addr, num::NonZero};
+use core::{assert_matches, net::Ipv6Addr, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::{ProptestConfig, prop_assert, prop_assert_eq};
@@ -12,13 +12,13 @@ use zirbana::project::Document;
 use zirbana::reference::{Address, Segment};
 use zirbana::{resource::Request, resource::queue::Role};
 use zirbana_placement::PlanError;
-use zirbana_placement::connection::{Access, Bindings, Credential, HostedEndpoint, NamedPool, PostgresPool, ServiceEndpoint, Serving, Tls};
+use zirbana_placement::connection::{Access, Binding, Bindings, Credential, HostedEndpoint, NamedPool, PostgresPool, ServiceEndpoint, Serving, Tls};
 use zirbana_placement::resources::{Os, resolved};
 use zirbana_placement::services::{Instance, NativeNames, ServicePlacement, resource_name};
 use zirbana_placement_tests::{Backend, backends, observed, solved};
 use zirbana_project_tests::decode;
 
-use crate::{DB, Failure, app, production, sending_database, target, web_app};
+use crate::{DB, Failure, app, names::recorded_names, production, sending_database, target, web_app};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -111,6 +111,44 @@ fn studio() -> Result<(Document, Vec<Instance>, ServiceRecords), Failure> {
 
 // --- [CREDENTIALS]
 
+#[test]
+fn a_database_without_the_requested_outbox_cannot_supply_a_sender() -> Result<(), Failure> {
+    let prior = decode(&production(&[app("shop", DB)], ""))?;
+    let held = resolved(&prior, Os::Linux, &NativeNames::default()).map_err(PlanError::Refused)?;
+    let (document, ..) = studio()?;
+    let shop = document.apps.first().ok_or(Failure::Missing("shop"))?;
+    let (key, request) = shop.resources.iter().find(|(_, request)| request.queue_role() == Some(Role::Sender)).ok_or(Failure::Missing("queue"))?;
+    let queue = request.address(&shop.id, key);
+    assert_matches!(Bindings::new(&held.instances).get(shop, key), Err(PlanError::Unbound { owner }) if owner == queue);
+    Ok(())
+}
+
+#[test]
+fn renamed_direct_sender_keeps_its_rotated_login() -> Result<(), Failure> {
+    let (mut document, instances, records) = studio()?;
+    let sender = document.apps.last().ok_or(Failure::Missing("blog"))?;
+    let key = sender.resources.keys().next().ok_or(Failure::Missing("queue"))?.clone();
+    let former = Address::from(&sender.id).child(Segment::Queue((&key).into()));
+    let role = resource_name(&former, ServiceKind::Resource(ResourceKind::Postgres));
+    let password = SecretString::from("replacement");
+    let mut serving = records.serving(&instances);
+    let login = serving.values_mut().find_map(|server| server.credentials.get_mut(role.as_str())).ok_or(Failure::Missing("sender login"))?;
+    *login = Credential::Login { user: "successor", password: &password };
+    let before = read(&document, sender, &instances, &serving, Access::Loopback)?;
+    let blog = document.apps.last_mut().ok_or(Failure::Missing("blog"))?;
+    blog.options.aliases.push(Address::from(&blog.id));
+    blog.id = "app:journal".parse()?;
+    let renames = document.renames(None);
+    let native = recorded_names(&instances, |owner| renames.current(owner));
+    let after = resolved(&document, Os::Linux, &native).map_err(PlanError::Refused)?;
+    let journal = document.apps.last().ok_or(Failure::Missing("journal"))?;
+    let owner = Address::from(&journal.id).child(Segment::Queue((&key).into()));
+    let binding = Bindings::new(&after.instances).get(journal, &key)?;
+    assert_matches!(binding, Some(Binding::Service(bound)) if bound.credential_owner() == &owner && bound.credential_name() == role);
+    assert_eq!(read(&document, journal, &after.instances, &serving, Access::Loopback)?, before);
+    Ok(())
+}
+
 #[property_test]
 fn app_credentials_identify_the_expected_resource_and_principal(#[strategy = backends()] backend: Backend) {
     let Backend { document, environment } = &backend;
@@ -122,12 +160,17 @@ fn app_credentials_identify_the_expected_resource_and_principal(#[strategy = bac
     let called = called.map(|process| (process.hostname().to_string(), Login { server: None, resource: process.into(), principal: process.into() }));
     let holders = secrets.chain(called).collect::<BTreeMap<_, _>>();
     let holder = |value: &str| holders.get(value).or_else(|| holders.get(&Url::parse(value).ok()?.password()?.replace("%2F", "/")));
+    let bindings = Bindings::new(&instances);
     for app in &document.apps {
         let values = read(document, app, &instances, &serving, Access::Bridge { proxy: Some(&proxy) })?;
-        for (key, need) in app.connections() {
+        for (key, need, binding) in bindings.resolve(app) {
             let got = need.fields.iter().filter_map(|field| holder(values.get(&field.variable.to_string())?)).collect::<BTreeSet<_>>();
             let want = expected_login(&backend, app, key, need.request)?;
-            prop_assert_eq!(got, BTreeSet::from([&want]), "whose credentials {} of {} holds", key, app.id);
+            let principal = match binding? {
+                Binding::Service(bound) => bound.credential_owner(),
+                Binding::Process(process) => &Address::from(process),
+            };
+            prop_assert_eq!((got, principal), (BTreeSet::from([&want]), &want.principal), "whose credentials {} of {} holds", key, app.id);
         }
     }
     prop_assert!(instances.iter().all(|instance| instance.declared.is_some() || instance.shares.len() < 2), "resources share a server nobody declared: {:?}", instances);

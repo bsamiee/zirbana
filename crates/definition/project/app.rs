@@ -50,10 +50,11 @@ pub struct App {
 }
 
 impl App {
-    pub fn environment<'app>(&'app self, process: Option<&'app Process>) -> impl Iterator<Item = (&'app VariableName, &'app ProgramValue)> {
-        let process = process.map(|process| &process.env);
-        let app = self.env.iter().filter(move |(name, _)| process.is_none_or(|env| !env.contains_key(*name)));
-        app.chain(process.into_iter().flatten())
+    pub fn environment<'app>(&'app self, process: Option<&'app Process>) -> impl Iterator<Item = (&'app VariableName, &'app ProgramValue)> { self.variables(process).map(|(_, entry)| entry) }
+
+    fn variables<'app>(&'app self, process: Option<&'app Process>) -> impl Iterator<Item = (Option<&'app Process>, (&'app VariableName, &'app ProgramValue))> {
+        let inherited = self.env.iter().filter(move |(name, _)| process.is_none_or(|process| !process.env.contains_key(*name)));
+        inherited.map(|entry| (None, entry)).chain(process.into_iter().flat_map(|process| process.env.iter().map(move |entry| (Some(process), entry))))
     }
 
     pub fn processes(&self) -> impl Iterator<Item = (&Name, &Process)> {
@@ -331,28 +332,33 @@ fn check_links(document: &Document, apps: &DeclarationIndex<'_, Id<{ Kind::App }
         })
     });
     let links = links.collect_vec();
-    let calls = links.iter().filter_map(|(app, _, reference, target)| match target {
-        Ok(Some(target)) if target.id != app.id && !matches!(app.source, Source::Files(_)) && matches!(apps.find(&app.id), Ok(Some(_))) =>
-            Some(((&app.id, None), *reference, Site::from(&app.id).key("resources"))),
-        _ => None,
-    });
+    let served = links
+        .iter()
+        .filter(|(app, _, _, target)| matches!(target, Ok(Some(_))) && !matches!(app.source, Source::Files(_)) && matches!(apps.find(&app.id), Ok(Some(_))))
+        .map(|(app, key, reference, _)| ((&app.id, *key), (*app, *reference)))
+        .collect::<BTreeMap<_, _>>();
+    let calls = served.iter().filter(|(_, (app, reference))| reference.app != app.id).map(|((_, key), &(app, reference))| ((&app.id, None), reference, app.request_site(key)));
     let programs = || document.apps.iter().flat_map(|app| app.processes().map(move |(name, process)| (app, name, process)));
     let starts = programs().filter(|(_, _, process)| !process.run.is_task()).map(|(app, name, _)| ((&app.id, Some(name)), (&app.id, None)));
     let inputs = programs().filter(|(_, _, process)| !process.run.is_deferred()).flat_map(|(app, name, process)| {
         let caller = (&app.id, (!process.run.is_task()).then_some(name));
-        app.environment(Some(process)).flat_map(move |(variable, value)| {
-            value.connections().filter_map(move |(producer, key, field)| {
-                let producer = apps.find(producer.unwrap_or(&app.id)).ok()??;
-                let reference = producer.resources.get(key)?.try_as_process_ref()?;
-                let target = (&reference.app, Some(&reference.process));
-                (caller != target && Interface::Process.properties().contains(&field)).then(|| {
-                    let at = match process.env.get(variable) {
-                        Some(_) => Site::from(&app.id).keys(&["processes", name.as_ref()]),
-                        None => Site::from(&app.id),
-                    };
-                    (caller, reference, at.key("env").key(variable))
+        let served = &served;
+        app.variables(Some(process)).flat_map(move |(owner, (variable, value))| {
+            let at = move || {
+                let root = Site::from(&app.id);
+                match owner {
+                    Some(_) => root.keys(&["processes", name.as_ref(), "env", variable.as_ref()]),
+                    None => root.keys(&["env", variable.as_ref()]),
+                }
+            };
+            value
+                .located(at, move |part| {
+                    let (producer, key, field) = part.connection()?;
+                    let &(_, reference) = served.get(&(producer.unwrap_or(&app.id), key))?;
+                    let target = (&reference.app, Some(&reference.process));
+                    (caller != target && Interface::Process.properties().contains(&field)).then_some(reference)
                 })
-            })
+                .map(move |(site, reference)| (caller, reference, site))
         })
     });
     let waits = calls.chain(inputs).collect_vec();

@@ -26,6 +26,7 @@ cfg_select! {
         pub use service::{FileKind, Readiness, Service, ServiceId};
         pub use status::{ActiveState, Observation, ProcessState, ServiceStatus};
         pub use supervision::{Field, Manager};
+        pub use systemd::EnvironmentUpdate;
     }
     _ => {}
 }

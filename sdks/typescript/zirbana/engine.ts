@@ -1,19 +1,27 @@
 import { type ChildProcessByStdio, spawn, type SpawnOptions, type StdioOptions, type StdioPipe } from 'node:child_process';
 import { addAbortListener, once } from 'node:events';
 import { realpathSync } from 'node:fs';
-import { createInterface } from 'node:readline';
 import { Readable, type Writable } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
 import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { decodeInteger, encodeNumber } from '#exchange';
-import { PROGRESS_PREFIX, type OperationResult, type Operations, type Progress } from '#operations';
+import type { OperationResult, Operations, Progress } from '#operations';
+import { isResult, OperationError, readProgress } from '#reply';
 import manifest from 'zirbana/package.json' with { type: 'json' };
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-export interface EngineOptions {
+type Invocation = {
+    [Name in keyof Operations]: [name: Name, input: Operations[Name]['input'], options?: OperationOptions | undefined];
+}[keyof Operations];
+
+type Piped<Stdio, Place extends 0 | 1 | 2, Stream> = (Stdio extends readonly unknown[] ? Stdio[Place] : Stdio) extends StdioPipe ? Stream : null;
+
+type Child<Stdio extends StdioOptions = 'pipe'> = ChildProcessByStdio<Piped<Stdio, 0, Writable>, Piped<Stdio, 1, Readable>, Piped<Stdio, 2, Readable>>;
+
+interface EngineOptions {
     /** Folder its commands start in, this program's own when omitted. */
     readonly directory?: string | URL | undefined;
     /** Variables its commands get beyond this program's own. A variable set to `undefined` is withheld from them. */
@@ -22,23 +30,22 @@ export interface EngineOptions {
     readonly executable?: string | undefined;
 }
 
-export interface StartOptions<Stdio extends StdioOptions = 'pipe'> extends Pick<SpawnOptions, 'detached' | 'killSignal' | 'signal' | 'timeout'> {
+interface StartOptions<Stdio extends StdioOptions = 'pipe'> extends Pick<SpawnOptions, 'detached' | 'killSignal' | 'signal' | 'timeout'> {
     /** Where the streams go. Each is a pipe to this program when omitted, and `'inherit'` gives the command this program's terminal. */
     readonly stdio?: Stdio | undefined;
 }
 
-export interface RunOptions {
-    /** The engine stops when aborted. The call rejects with the signal's reason after the engine ends. */
+interface RunOptions {
     readonly signal?: AbortSignal | undefined;
     /** Milliseconds after which the engine is asked to stop. */
     readonly timeout?: number | undefined;
 }
 
-export interface OperationOptions extends RunOptions {
+interface OperationOptions extends RunOptions {
     readonly onProgress?: ((progress: Progress) => void | Promise<void>) | undefined;
 }
 
-export interface Output {
+interface Output {
     /** Exit status, or `null` when a signal ended the engine. */
     readonly status: number | null;
     readonly signal: NodeJS.Signals | null;
@@ -48,13 +55,8 @@ export interface Output {
     readonly stderr: string;
 }
 
-type Piped<Stdio, Place extends 0 | 1 | 2, Stream> = (Stdio extends readonly unknown[] ? Stdio[Place] : Stdio) extends StdioPipe ? Stream : null;
-
-/** A started command. A stream is `null` where `stdio` gives it no pipe. */
-export type Child<Stdio extends StdioOptions = 'pipe'> = ChildProcessByStdio<Piped<Stdio, 0, Writable>, Piped<Stdio, 1, Readable>, Piped<Stdio, 2, Readable>>;
-
 /** The engine, and the folder and environment its commands start in. */
-export class Engine {
+class Engine {
     readonly directory: string | URL;
     readonly environment: Readonly<NodeJS.ProcessEnv>;
     readonly #executable: string | undefined;
@@ -99,28 +101,29 @@ export class Engine {
         return { status: child.exitCode, signal: child.signalCode, timedOut: child.killed, stdout: stdout.join(''), stderr: stderr.join('') };
     }
 
-    async invoke<Name extends keyof Operations>(name: Name, input: NoInfer<Operations[Name]['input']>, { signal, timeout, onProgress }: OperationOptions = {}): Promise<OperationResult<Operations[Name]['output']>> {
+    async invoke<Call extends Invocation>(...args: Call): Promise<OperationResult<Operations[Call[0]]['output']>> {
+        const [name, input, { signal, timeout, onProgress } = {}] = args;
         signal?.throwIfAborted();
         const request = JSON.stringify(input, encodeNumber);
         const child = this.start(['--progress', onProgress === undefined ? 'none' : 'json', 'internal', 'operation', name], { timeout });
         const ended = once(child, 'close');
         using _stopping = signal && addAbortListener(signal, () => { child.kill(); });
         const response = text(child.stdout);
-        const progress = onProgress === undefined ? text(child.stderr) : readProgress(child.stderr, onProgress);
-        const sent = pipeline(Readable.from([request]), child.stdin).catch((error: unknown) => {
-            if (!Error.isError(error) || !('code' in error) || error.code !== 'EPIPE') throw error;
-        });
-        const [output, diagnostics] = await Promise.all([response, progress, ended, sent]).catch(async (error: unknown) => {
+        const progress = readProgress(child.stderr, args);
+        const sent = pipeline(Readable.from([request]), child.stdin).catch((error: unknown) => error);
+        const [output, { diagnostics, follow }, , interrupted] = await Promise.all([response, progress, ended, sent]).catch(async (error: unknown) => {
             child.kill();
             child.stderr.resume();
             await ended.catch(() => {});
             throw error;
         });
-        signal?.throwIfAborted();
         try {
-            return JSON.parse(output, decodeInteger) as OperationResult<Operations[Name]['output']>;
+            const reply: unknown = JSON.parse(output, decodeInteger);
+            if (isResult(reply)) return reply as OperationResult<Operations[Call[0]]['output']>;
+            throw new SyntaxError('Incomplete operation result');
         } catch (cause) {
-            throw new Error(`Operation ${name} ended with ${child.signalCode ?? child.exitCode} before returning a result${diagnostics.length > 0 ? `\n${diagnostics}` : ''}`, { cause });
+            signal?.throwIfAborted();
+            throw new OperationError(name, child, diagnostics, follow, interrupted === undefined ? cause : new AggregateError([interrupted, cause]));
         }
     }
 }
@@ -133,15 +136,6 @@ const collectOutput = (stream: Readable): readonly string[] => {
     return chunks;
 };
 
-async function readProgress(stream: Readable, onProgress: NonNullable<OperationOptions['onProgress']>): Promise<string> {
-    using lines = createInterface({ input: stream, crlfDelay: Infinity });
-    const diagnostics: string[] = [];
-    for await (const line of lines) {
-        if (line.startsWith(PROGRESS_PREFIX)) {
-            await onProgress(JSON.parse(line.slice(PROGRESS_PREFIX.length), decodeInteger) as Progress);
-        } else {
-            diagnostics.push(line);
-        }
-    }
-    return diagnostics.join('\n');
-}
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+export { type Child, Engine, type EngineOptions, type Invocation, OperationError, type OperationOptions, type Output, type RunOptions, type StartOptions };

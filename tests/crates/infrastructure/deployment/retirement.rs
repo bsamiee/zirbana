@@ -18,9 +18,11 @@ use zirbana::quantities::Size;
 use zirbana::reference::{Address, Adoption, Id, Origin};
 use zirbana::{decoding::read, environment::Environment, errors::Subject, literal, machine::Retirement};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Request, Shelf};
+use zirbana_compute::machines::DiskRetention;
+use zirbana_deployment::retirement::report::{Effect, Settlement, Target};
 use zirbana_deployment::retirement::{Selection, plan};
 use zirbana_deployment::state::Snapshot;
-use zirbana_deployment::{DeploymentError, host::Run, plan::Proposal, retirement::report::Settlement};
+use zirbana_deployment::{DeploymentError, host::Run, plan::Proposal};
 use zirbana_provisioning::{execution::Outputs, graph::Action, record::Record};
 
 use crate::environments::Checkout;
@@ -121,11 +123,12 @@ impl Account {
             objects.stock("resources", "resources", &json!({"cpu": {"architecture": "x86_64", "total": 8}, "memory": {"total": 34_359_738_368_u64, "used": 1_073_741_824}}));
             objects.stock("state", "projects/studio/state", &json!({"resources": {}}));
             objects.stock("instances", "instances/build-03", &json!({"name": "build-03", "config": {"user.owning-request": ELSEWHERE, "volatile.uuid": ORIGINAL}}));
+            let boot = json!({"type": "disk", "pool": "fast", "path": "/"});
             let attached = json!({"type": "disk", "pool": "fast", "source": "ledger"});
             objects.stock(
                 "instances",
                 "instances/build-04",
-                &json!({"name": "build-04", "config": {"user.owning-request": ELSEWHERE, "volatile.uuid": ORIGINAL}, "expanded_devices": {"data": attached}}),
+                &json!({"name": "build-04", "config": {"user.owning-request": ELSEWHERE, "volatile.uuid": ORIGINAL}, "expanded_devices": {"root": boot, "data": attached}}),
             );
         }));
         shelf.reset().await?;
@@ -193,13 +196,14 @@ impl Account {
     async fn apply(&self, document: &Document, refused: Option<&str>) -> Outcome<String> {
         let Checkout { environment, host, .. } = &self.checkout;
         let proposal = Proposal::prepare(&Run::new("plan", Timestamp::now()), document, environment, &BTreeSet::new(), host).await?;
-        let failures = Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()), None)).await?.outcome.failures;
+        let failures = Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()))).await?.outcome.failures;
+        let expected = refused.into_iter().chain(["machine:web"]).map(str::parse::<Address>).collect::<Result<BTreeSet<_>, _>>()?;
         let failed = failures.iter().map(|failure| match failure {
-            DeploymentError::At { subject: Subject::Declared(address), .. } => address.to_string(),
-            DeploymentError::Change(error) => error.address.to_string(),
-            other => other.to_string(),
+            DeploymentError::At { subject: Subject::Declared(address), .. } => Some(address),
+            DeploymentError::Change(error) => Some(&error.address),
+            _ => None,
         });
-        assert_eq!(failed.collect::<BTreeSet<_>>(), refused.into_iter().chain(["machine:web"]).map(str::to_owned).collect(), "{failures:#?}");
+        assert_eq!(failed.collect::<Option<BTreeSet<_>>>(), Some(expected.iter().collect()), "{failures:#?}");
         let whole = BTreeSet::from(["release".parse::<Address>()?]);
         self.checkout.update(|state| state.commit_release(&whole).map(drop)).await??;
         Ok(failures.iter().map(Report::new).join("\n"))
@@ -249,7 +253,15 @@ async fn a_retired_server_takes_its_boot_disk_along_and_leaves_every_other() -> 
     let document = emptied(vec![account.retiring("worker", "studio", "build-04").await?])?;
     let Checkout { environment, host, .. } = &account.checkout;
     let planned = Box::pin(plan(&Run::new("destroy", Timestamp::now()), &document, environment, host, Selection::Obsolete { data: BTreeSet::new() })).await?;
-    assert!(planned.to_string().contains("fast/ledger"), "the plan names the disk that stays: {planned}");
+    let machine = Target::Resource("machine:worker".parse()?);
+    let allocation = planned.actions.iter().find_map(|(target, effect)| match effect {
+        Effect::Machine(impact) if *target == machine => impact.allocation.as_ref(),
+        _ => None,
+    });
+    let disks = &allocation.ok_or("the plan omitted the retired server")?.disks;
+    let ledger = disks.iter().find(|disk| disk.id.as_deref() == Some("fast/ledger")).ok_or("the attached disk is absent")?;
+    assert_eq!(ledger.retention, DiskRetention::Retain);
+    assert!(disks.iter().any(|disk| disk.boot && disk.retention == DiskRetention::Delete));
     let plain = BTreeMap::new();
     let removed = account.destroy(&document, &BTreeSet::new(), [&plain, &plain]).await?;
     assert_eq!((removed, account.peer().removed.as_slice()), (Some(BTreeSet::from(["machine:worker".to_owned()])), ["instances/build-04".to_owned()].as_slice()));
@@ -309,7 +321,8 @@ async fn a_disk_whose_adoption_failed_stays_until_it_is_named() -> Outcome {
 
     let (dropped, Checkout { environment, host, .. }) = (emptied(Vec::new())?, &account.checkout);
     let planned = Box::pin(plan(&Run::new("destroy", Timestamp::now()), &dropped, environment, host, Selection::Obsolete { data: BTreeSet::new() })).await?;
-    let told = planned.outcomes.iter().find(|outcome| outcome.target.to_string() == address).map(|outcome| &outcome.settlement);
+    let disk = Target::Resource(address.parse()?);
+    let told = planned.outcomes.iter().find(|outcome| outcome.target == disk).map(|outcome| &outcome.settlement);
     assert!(matches!(told, Some(Settlement::Kept(_))), "{told:?}");
     let unnamed = account.destroy(&dropped, &BTreeSet::new(), [&plain, &plain]).await?;
     assert_eq!((unnamed, account.peer().removed.len()), (Some(BTreeSet::new()), 0));

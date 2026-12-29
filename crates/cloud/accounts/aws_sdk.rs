@@ -3,6 +3,8 @@ use std::sync::LazyLock;
 
 use aws_credential_types::{Credentials, provider::error::CredentialsError};
 use aws_runtime::retries::classifiers::THROTTLING_ERRORS;
+#[cfg(feature = "aws")]
+use aws_sdk_sts::operation::{assume_role::AssumeRoleError, assume_role_with_web_identity::AssumeRoleWithWebIdentityError};
 use aws_smithy_http_client::{Builder, Connector, proxy::ProxyConfig, tls, tls::rustls_provider::CryptoMode};
 use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpClient, SharedHttpConnector, http_client_fn};
 use aws_smithy_runtime_api::client::interceptors::context::InterceptorContext;
@@ -13,15 +15,17 @@ use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
 use aws_smithy_types::{byte_stream::ByteStream, error::metadata::ProvideErrorMetadata, retry::ErrorKind};
 use reqwest::StatusCode;
 
-use crate::errors::{Answer, ProviderError};
+use crate::errors::{Answer, ProviderError, causes};
 use crate::{http::retry_after, provider::Provider};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(derive_more::Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccessKey<'credential> {
     pub id: &'credential str,
+    #[debug(skip)]
     pub secret: &'credential str,
+    #[debug(skip)]
     pub session_token: Option<&'credential str>,
 }
 
@@ -100,19 +104,25 @@ pub fn status(code: &str) -> Option<StatusCode> {
 }
 
 pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
-    let failure = cause.downcast_ref()?;
-    Some(Answer::unissued(matches!(
-        failure,
-        CredentialsError::CredentialsNotLoaded(_) | CredentialsError::InvalidConfiguration(_) | CredentialsError::NonRecoverable(_) | CredentialsError::SourceExpired(_)
-    )))
+    let failure = cause.downcast_ref::<CredentialsError>()?;
+    let status = causes(failure).find_map(|source| match source.downcast_ref() {
+        Some(CredentialsError::CredentialsNotLoaded(_) | CredentialsError::InvalidConfiguration(_) | CredentialsError::NonRecoverable(_) | CredentialsError::SourceExpired(_)) =>
+            Some(StatusCode::UNAUTHORIZED),
+        #[cfg(feature = "aws")]
+        None => source
+            .downcast_ref::<SdkError<AssumeRoleError, HttpResponse>>()
+            .and_then(response_status)
+            .or_else(|| source.downcast_ref::<SdkError<AssumeRoleWithWebIdentityError, HttpResponse>>().and_then(response_status)),
+        _ => None,
+    });
+    Some(Answer { status, is_unsent: true, .. })
 }
 
 pub fn read_error<E>(provider: Provider, operation: &'static str) -> impl Fn(SdkError<E, HttpResponse>) -> ProviderError
 where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
     move |source| {
-        let (answered, failure) = (source.raw_response(), Answer::of(&source));
-        let status = code(&source).and_then(status).or_else(|| StatusCode::from_u16(answered?.status().as_u16()).ok()).or(failure.status);
-        let after = answered.and_then(|answer| retry_after(|name| answer.headers().get(name)));
+        let status = response_status(&source).or_else(|| Answer::of(&source).status);
+        let after = source.raw_response().and_then(|answer| retry_after(|name| answer.headers().get(name)));
         ProviderError::unreachable(&source).unwrap_or_else(|| ProviderError::Sdk { provider, operation, status, after, source: Box::new(source) })
     }
 }
@@ -127,3 +137,7 @@ where E: ProvideErrorMetadata + error::Error + Send + Sync + 'static {
 }
 
 fn code<E: ProvideErrorMetadata>(source: &SdkError<E, HttpResponse>) -> Option<&str> { source.as_service_error()?.code() }
+
+fn response_status<E: ProvideErrorMetadata>(source: &SdkError<E, HttpResponse>) -> Option<StatusCode> {
+    code(source).and_then(status).or_else(|| StatusCode::from_u16(source.raw_response()?.status().as_u16()).ok())
+}

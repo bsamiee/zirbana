@@ -16,8 +16,8 @@ use zirbana::route::Route;
 use zirbana::{environment::Environment, machine::assets::Asset};
 use zirbana_accounts::{Provider, Recorded, is_same};
 use zirbana_code_hosts::Commit;
-use zirbana_docker::{Project, projects::Observation};
-use zirbana_placement::services::{NativeNames, reverse_proxy};
+use zirbana_docker::{Project, projects};
+use zirbana_placement::services::{DeliveryMode, MessageBinding, NativeNames, reverse_proxy};
 use zirbana_provisioning::execution::{ChangeError, Exposed, Outputs, Step};
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Fingerprint, Revision};
@@ -85,6 +85,10 @@ pub struct Committed {
     pub(crate) basis: BTreeMap<Address, Fingerprint>,
 }
 
+impl Committed {
+    fn without_basis(&self) -> Self { Self { release: self.release.clone(), at: self.at, covers: self.covers.clone(), apps: self.apps.clone(), basis: BTreeMap::new() } }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Progress<'state> {
     Unstarted,
@@ -137,12 +141,6 @@ pub struct Snapshot {
     pub(crate) journal: Vec<zirbana::project::Renames>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Committed {
-    fn without_basis(&self) -> Self { Self { basis: BTreeMap::new(), ..self.clone() } }
-}
-
 impl Disclose for Snapshot {
     fn disclosed(self) -> Self {
         let instances =
@@ -180,10 +178,11 @@ impl Snapshot {
     pub(crate) fn forget_machine(&mut self, name: &Name) {
         self.hosts.remove(name);
         self.ssh_keys.remove(name);
+        self.upkeep.iter_mut().for_each(|progress| progress.forget(name));
         self.volumes.0.retain(|record::MountPoint { replica, .. }, _| replica.machine.as_ref() != Some(name) || replica.owner.kind() == Kind::Volume || self.services.server(&replica.owner).is_some());
     }
 
-    pub(crate) fn forget_gone(&mut self, observed: &Observation, is_forgotten: impl Fn(&record::Replica) -> bool) -> Vec<String> {
+    pub(crate) fn forget_gone(&mut self, observed: &projects::Observation, is_forgotten: impl Fn(&record::Replica) -> bool) -> Vec<String> {
         let gone = self.volumes.0.extract_if(.., |point, held| point.replica.owner.kind() != Kind::Volume && is_forgotten(&point.replica) && observed.lacks_volume(&held.volume)).collect::<Vec<_>>();
         let emptied = self.services.instances.iter_mut().filter(|(name, server)| gone.iter().any(|(point, _)| point.replica.owner == server.address(name)));
         emptied.for_each(|(_, server)| *server = record::Instance { ports: core::mem::take(&mut server.ports), ..record::Instance::default() });
@@ -231,9 +230,19 @@ impl Snapshot {
     }
 
     pub(crate) fn native(&self) -> NativeNames {
-        let NativeNames { instances, resources } = self.services.native();
-        let named = self.records.iter().filter_map(|(address, record)| Some((address.clone(), record.standing.as_ref()?.work.get("name")?.as_str()?.to_owned())));
-        NativeNames { instances, resources: resources.into_iter().chain(named).collect() }
+        let mut names = self.services.native();
+        let standing = self.records.iter().filter_map(|(address, record)| Some((address, &record.standing.as_ref()?.work)));
+        names.resources.extend(standing.clone().filter_map(|(address, work)| work.get("name")?.as_str().map(|name| (address.clone(), name.to_owned()))));
+        let messages = standing.filter(|(address, _)| matches!(address.kind(), Kind::Database | Kind::Queue | Kind::Stream));
+        let deliveries = messages.flat_map(|(_, work)| {
+            let bindings = ["queues", "streams"].into_iter().filter_map(move |key| work.get(key)?.as_array()).flatten();
+            let nested = bindings.filter_map(|value| MessageBinding::deserialize(value).ok().map(|binding| binding.delivery));
+            nested.chain(work.get("delivery").and_then(|value| DeliveryMode::deserialize(value).ok()))
+        });
+        for delivery in deliveries {
+            names.resources.extend(delivery.senders().into_iter().flatten().map(|(address, sender)| (address.clone(), sender.role.clone())));
+        }
+        names
     }
 
     pub(crate) fn declaration(&self, current: &Environment) -> Environment {
@@ -450,9 +459,12 @@ impl Snapshot {
         self.releases.get(&environment()).is_some_and(|held| held.iter().any(|committed| committed.release.source == Some(source) && committed.release.publication == Some(publication)))
     }
 
-    pub(crate) fn release(&self, revision: Revision) -> Option<&DeploymentIdentity> {
-        self.pending.values().chain(self.releases.values().flat_map(|held| held.iter()).map(|committed| &committed.release)).find(|held| held.revision == revision)
+    pub(crate) fn deployment(&self, id: Uuid) -> Option<&DeploymentIdentity> {
+        let committed = self.releases.values().flat_map(|held| held.iter()).map(|committed| &committed.release);
+        self.pending.values().chain(committed).find(|held| held.revision.id == id)
     }
+
+    pub(crate) fn release(&self, revision: Revision) -> Option<&DeploymentIdentity> { self.deployment(revision.id).filter(|held| held.revision == revision) }
 
     pub(crate) fn progress(&self, revision: Revision) -> Progress<'_> {
         if self.pending.values().any(|held| held.revision == revision) {
@@ -555,10 +567,11 @@ impl Snapshot {
     }
 
     pub fn begin_release(&mut self, identity: &DeploymentIdentity, covered: &BTreeSet<Address>) -> Result<(), StateFailure> {
-        let revision = identity.revision;
-        let taken = self.pending.values().chain(self.releases.values().flat_map(|held| held.iter()).map(|committed| &committed.release)).any(|held| held.revision == revision && held != identity);
-        (!taken).ok_or_else(|| StateFailure::conflict(&format_args!("release {revision}"), "belongs to another deployment"))?;
-        self.pending.retain(|holder, _| !covered.contains(&environment()) && !covered.contains(holder));
+        let id = identity.revision.id;
+        self.deployment(id).is_none_or(|held| held == identity).ok_or_else(|| StateFailure::conflict(&format_args!("release {id}"), "belongs to another deployment"))?;
+        if covered.contains(&environment()) {
+            self.pending.clear();
+        }
         self.pending.extend(covered.iter().map(|holder| (holder.clone(), identity.clone())));
         Ok(())
     }
@@ -592,11 +605,13 @@ impl Snapshot {
         let hosts = differing(&base.hosts, &self.hosts, PartialEq::eq).map(|name| Address::from(Segment::Machine(name.clone())));
         let keys = differing(&base.ssh_keys, &self.ssh_keys, PartialEq::eq).map(|name| Segment::Machine(name.clone()).into());
         let releases = differing(&base.pending, &self.pending, PartialEq::eq).chain(differing(&base.releases, &self.releases, PartialEq::eq));
-        let [held, next] = [base, self].map(|held| (&held.declared, &held.checkout, held.release_key.as_ref().map(ExposeSecret::expose_secret), held.rollback_hold, held.stopped, &held.upkeep));
+        let [held, next] = [base, self].map(|held| {
+            let rotation = held.rotation.as_deref().map(crate::rotation::Rotation::progress);
+            (&held.declared, &held.checkout, held.release_key.as_ref().map(ExposeSecret::expose_secret), held.rollback_hold, held.stopped, rotation, &held.upkeep)
+        });
         let records = differing(&base.records, &self.records, PartialEq::eq).chain(differing(&base.last_runs, &self.last_runs, PartialEq::eq));
         let records = records.chain(releases).chain(differing(&base.archive_owners, &self.archive_owners, PartialEq::eq)).cloned();
-        let rotation = base.rotation.as_ref().map(|run| (run.id, run.phase)) != self.rotation.as_ref().map(|run| (run.id, run.phase));
-        records.chain(hosts).chain(keys).chain(services).chain((held != next || rotation).then(environment)).collect()
+        records.chain(hosts).chain(keys).chain(services).chain((held != next).then(environment)).collect()
     }
 
     fn objects(&self, is_included: impl Fn(&Address) -> bool) -> BTreeMap<Address, Self> {
@@ -616,9 +631,9 @@ impl Snapshot {
         let pending = entries(&self.pending, &is_included, |holder, _| holder.clone(), |pending| Self { pending, ..Self::default() });
         let releases = entries(&self.releases, &is_included, |holder, _| holder.clone(), |releases| Self { releases, ..Self::default() });
         let is_stated = self.declared.is_some() || self.checkout.is_some() || self.rotation.is_some() || self.upkeep.is_some();
-        let own = is_stated
+        let own = (is_stated && is_included(&environment()))
             .then(|| (environment(), Self { declared: self.declared.clone(), checkout: self.checkout.clone(), rotation: self.rotation.clone(), upkeep: self.upkeep.clone(), ..Self::default() }));
-        pending.chain(releases).chain(own.filter(|(address, _)| is_included(address))).fold(self.objects(&is_included), placed)
+        pending.chain(releases).chain(own).fold(self.objects(&is_included), placed)
     }
 
     fn join(
@@ -646,6 +661,8 @@ impl Snapshot {
         self.upkeep = upkeep.or_else(|| self.upkeep.take());
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn entries<K: Clone + Ord, V: Clone>(
     held: &BTreeMap<K, V>,
@@ -700,5 +717,5 @@ fn sustained(recorded: Option<Origin>, stated: &Origin) -> Origin { recorded.fil
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use claims::{Claim, ClaimStore};
+pub use claims::{Claim, ClaimStore, Observation};
 pub(crate) use claims::{Review, state_key};

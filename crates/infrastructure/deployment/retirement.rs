@@ -1,4 +1,4 @@
-use core::{fmt, future::pending};
+use core::fmt;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::nonpoison::Mutex;
@@ -15,13 +15,14 @@ use zirbana_state::{Scope, StateFailure};
 use self::discovery::{Discovery, Inputs};
 use self::report::{Effect, Outcome, Stage, Target};
 use self::{execution::Removing, observation::Runtime};
+use crate::DeploymentError;
+use crate::apply::{Schedule, execute};
 use crate::changes::{self, change};
 use crate::disclosure::Kept;
 use crate::host::{Host, Run};
 use crate::report::ErrorReport;
 use crate::state::{Claim, Snapshot, claimed, environment, is_released};
 use crate::suppliers::Suppliers;
-use crate::{DeploymentError, apply::execute};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -33,6 +34,7 @@ mod observation;
 mod orders;
 pub mod report;
 pub(crate) mod resources;
+mod storage;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -267,29 +269,30 @@ impl Retirement {
             _ => claimed(&changed(target, effect)),
         });
         let emptied = self.actions.iter().filter_map(|(target, _)| match target {
-            Target::Resource(address) =>
-                if let [Segment::Machine(name)] = address.segments() {
-                    Some(name)
-                } else {
-                    None
-                },
-            Target::Container { .. } | Target::Network { .. } | Target::Volume { .. } => None,
+            Target::Resource(address) if address.kind() == Kind::Machine => address.root().try_as_machine_ref(),
+            _ => None,
         });
+        let upkeep = (state.upkeep.is_some() && emptied.clone().next().is_some()).then(environment);
         let left = emptied.flat_map(|machine| state.volumes.on(machine)).map(claimed);
         let storage = self.actions.iter().filter_map(|(_, effect)| match effect {
             Effect::Storage { volumes, data } => Some((volumes, data)),
             _ => None,
         });
-        let mounts = storage
-            .clone()
-            .flat_map(|(volumes, _)| volumes)
-            .flat_map(|(point, volume)| point.replica.machine.iter().map(|on| changes::machine_address(on, None)).chain(volume.backing.iter().map(|backing| Address::from(&backing.disk))));
+        let servers = self.graph.iter().filter_map(|change| change.part_of.as_ref());
+        let services = servers.clone().filter_map(|address| {
+            let (name, _) = state.services.server(address)?;
+            state.service_volume(name)
+        });
+        let selected = storage.clone().flat_map(|(volumes, _)| volumes).map(|(point, held)| (point, held));
+        let mounts = selected.chain(services).flat_map(|(point, volume)| {
+            let machine = point.replica.machine.iter().map(|on| changes::machine_address(on, None));
+            let disk = volume.backing.iter().map(|backing| Address::from(&backing.disk));
+            core::iter::once(point.replica.owner.clone()).chain(machine).chain(disk)
+        });
         let affected = storage.flat_map(|(_, data)| data.iter().map(claimed));
-        let servers = self.graph.iter().filter_map(|change| change.part_of.clone());
         let released = state.records.keys().filter(|address| is_released(address)).map(claimed).chain(state.holders().cloned()).chain([environment()]);
-        Scope::write(touched.chain(left).chain(servers).chain(affected).chain(self.basis.keys().cloned()).chain(released.filter(|_| self.selection.is_whole())))
-            .reading(mounts.chain([environment(), Segment::Backup.into()]))
-            .reading(self.moves.values())
+        let written = touched.chain(upkeep).chain(left).chain(servers.cloned()).chain(affected).chain(self.basis.keys().cloned());
+        Scope::write(written.chain(released.filter(|_| self.selection.is_whole()))).reading(mounts.chain([environment(), Segment::Backup.into()])).reading(self.moves.values())
     }
 
     fn parts(&self, state: &Snapshot, scope: &Scope) -> Result<BTreeMap<Address, Fingerprint>, StateFailure> {
@@ -414,7 +417,7 @@ impl Retirement {
             bound: run.parallel,
             settled: Mutex::default(),
         };
-        let (execution, ended) = execute(run, graph, BTreeMap::new(), claim, false, pending(), async |step| removing.perform(step).await).await;
+        let (execution, ended) = execute(run, graph, claim, Schedule { .. }, async |step| removing.perform(step).await).await;
         let mut applied = removing.report(outcomes, execution, ended);
         let is_finished = self.selection.is_whole() && !applied.is_partial();
         let left = claim.state();

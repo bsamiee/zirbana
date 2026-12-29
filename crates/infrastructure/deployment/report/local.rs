@@ -33,25 +33,24 @@ pub struct Effect {
     pub interruption: Interruption = Interruption::None,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [EFFECTS]
-
 impl Effect {
     #[must_use]
     pub fn of(change: &Change) -> Vec<Self> {
-        let (action, interruption) = match change {
-            Change::Pull(image) => return vec![Self { action: "pull", subject: format!("image {image}"), .. }],
-            Change::Install(members) => return members.iter().map(Self::container).collect(),
-            Change::CreateNetwork(_) | Change::CreateVolume(_) => ("create", Interruption::None),
-            Change::Keep { run: Some(Run::Start), .. } => ("start", Interruption::None),
-            Change::Keep { update: Some(_), .. } => ("update", Interruption::None),
-            Change::Keep { run: Some(Run::Probe), .. } => ("probe", Interruption::None),
-            Change::Keep { update: None, run: None, .. } => return Vec::new(),
-            Change::Settle { .. } => ("settle", Interruption::Unknown),
-            Change::Remove { .. } => ("remove", Interruption::Service),
-        };
-        vec![Self { action, subject: change.resources().first().to_string(), interruption, .. }]
+        let effect = |action, interruption| Self { action, subject: change.resources().first().to_string(), interruption, .. };
+        match change {
+            Change::Pull(image) => vec![Self { action: "pull", subject: format!("image {image}"), .. }],
+            Change::Install(members) => members.iter().map(Self::container).collect(),
+            Change::CreateNetwork(_) | Change::CreateVolume(_) => vec![effect("create", Interruption::None)],
+            Change::Keep { update, run, .. } => {
+                let run = run.map(|run| match run {
+                    Run::Start => "start",
+                    Run::Probe => "probe",
+                });
+                update.iter().map(|_| "update").chain(run).map(|action| effect(action, Interruption::None)).collect()
+            }
+            Change::Settle { .. } => vec![effect("settle", Interruption::Unknown)],
+            Change::Remove { .. } => vec![effect("remove", Interruption::Service)],
+        }
     }
 
     fn container(Member { spec, predecessor, reasons }: &Member) -> Self {
@@ -62,6 +61,10 @@ impl Effect {
         }
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [EFFECTS]
 
 pub fn supervised(kind: &str, plan: &Plan) -> impl Iterator<Item = Effect> {
     plan.stages().flatten().filter_map(move |change| {
@@ -118,9 +121,9 @@ pub fn guest(needs_tools: bool, change: Option<&zirbana_lima::Change>, restarted
 #[must_use]
 pub fn stated<Address>(change: graph::Change<Address, Value>, effects: &[Effect]) -> graph::Change<Address, Value> {
     let Some(first) = effects.first() else { return change };
-    let work = grouped::<_, _, Vec<_>>(effects.iter().map(|effect| (effect.action.to_owned(), [effect.subject.clone()]))).into_iter().collect();
-    let interruption = [Interruption::Service, Interruption::Unknown].into_iter().find(|held| effects.iter().any(|effect| effect.interruption == *held));
-    graph::Change { action: graph::Action::Update, reason: first.reason.clone(), work, interruption: interruption.unwrap_or(Interruption::None), ..change }
+    let work = grouped::<_, _, Vec<_>>(effects.iter().map(|effect| (effect.action, [effect.subject.as_str()]))).into_iter().collect();
+    let interruption = effects.iter().map(|effect| effect.interruption).max_by_key(|&impact| (impact == Interruption::Service, impact));
+    graph::Change { action: graph::Action::Update, reason: first.reason.clone(), work, interruption: interruption.unwrap_or(first.interruption), ..change }
 }
 
 // --- [OBSERVATION]

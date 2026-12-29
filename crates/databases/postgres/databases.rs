@@ -36,6 +36,9 @@ pub enum Acquisition {
     Create,
     Adopt,
     Read,
+    Retain {
+        schema: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -53,6 +56,14 @@ pub struct DatabaseSpec<'spec> {
 }
 
 impl<'spec> DatabaseSpec<'spec> {
+    pub(crate) fn schema_owner(&self) -> Option<&'spec str> {
+        let managed = match self.acquisition {
+            Acquisition::Retain { schema } => schema,
+            Acquisition::Create | Acquisition::Adopt | Acquisition::Read => self.schema.is_some(),
+        };
+        managed.then_some(self.roles.owner.as_str())
+    }
+
     pub(crate) fn setting(&self, name: &str) -> Option<&'spec String> { self.settings.iter().find(|(held, _)| held.eq_ignore_ascii_case(name)).map(|(_, value)| value) }
 
     fn declared(&self) -> Option<Declaration<'spec>> {
@@ -65,7 +76,7 @@ impl<'spec> DatabaseSpec<'spec> {
     fn adopts(&self, held: &Database) -> bool { self.acquisition == Acquisition::Adopt && held.claim != Claim::Own }
 
     fn refusals(&self, server: &ServerSpec<'_>, found: Option<&Database>) -> impl Iterator<Item = Refusal> {
-        let is_created = server.databases.iter().any(|spec| spec.name == self.name && spec.acquisition == Acquisition::Create);
+        let is_created = server.selected().any(|spec| spec.name == self.name && spec.acquisition == Acquisition::Create);
         let schema = self.schema.filter(|_| self.acquisition != Acquisition::Read);
         let is_kept = |held: &Database| self.acquisition == Acquisition::Read || self.adopts(held) || held.schema == SchemaState::Empty || held.schema.is_managed() == schema.is_some();
         let state = match (found, schema) {
@@ -122,12 +133,23 @@ pub struct ServerSpec<'spec> {
     pub databases: &'spec [DatabaseSpec<'spec>],
     pub logins: &'spec [LoginSpec<'spec>],
     pub recorded: &'spec [(String, RoleNames)],
+    pub recorded_logins: &'spec [&'spec str] = &[],
 }
 
-impl ServerSpec<'_> {
+impl<'spec> ServerSpec<'spec> {
+    fn selected(&self) -> impl Iterator<Item = &'spec DatabaseSpec<'spec>> { self.databases.iter().filter(|database| !matches!(database.acquisition, Acquisition::Retain { .. })) }
+
     fn known(&self) -> impl Iterator<Item = (&str, &RoleNames)> {
         let declared = self.databases.iter().map(|database| (database.name, database.roles));
         declared.chain(self.recorded.iter().map(|(name, roles)| (name.as_str(), roles)))
+    }
+
+    fn known_roles(&self) -> impl Iterator<Item = &str> {
+        let retained = self.databases.iter().filter(|database| matches!(database.acquisition, Acquisition::Retain { .. }));
+        let writers = retained.map(|database| database.roles.writer.as_str()).collect::<BTreeSet<_>>();
+        let preserved = self.known().filter(|(_, roles)| writers.contains(roles.writer.as_str())).flat_map(|(_, roles)| roles.iter()).collect::<BTreeSet<_>>();
+        let declared = self.known().flat_map(|(_, roles)| roles.iter()).chain(self.logins.iter().map(|login| login.role));
+        declared.chain(self.recorded_logins.iter().copied()).filter(move |role| !preserved.contains(role)).unique()
     }
 
     fn users(&self, role: &str) -> BTreeSet<&str> {
@@ -138,11 +160,11 @@ impl ServerSpec<'_> {
     #[must_use]
     pub fn plan(&self, observed: &LiveState, concurrency: NonZero<usize>) -> (ServerPlan, Vec<DatabaseRefusal>) {
         let limits = ConnectionLimits::divide(self, observed, concurrency);
-        let (reading, managing): (Vec<&DatabaseSpec<'_>>, Vec<_>) = self.databases.iter().partition(|spec| spec.acquisition == Acquisition::Read);
-        let unpooled = self.databases.iter().filter(|spec| limits.pooled.get(spec.roles.writer.as_str()) == Some(&0));
+        let (reading, managing): (Vec<&DatabaseSpec<'_>>, Vec<_>) = self.selected().partition(|spec| spec.acquisition == Acquisition::Read);
+        let unpooled = self.selected().filter(|spec| limits.pooled.get(spec.roles.writer.as_str()) == Some(&0));
         let unpooled = unpooled.map(|spec| (spec.name, Refusal::Connections { available: limits.available }));
         let repeated = managing.iter().map(|spec| spec.name).duplicates().map(|name| (name, Refusal::Repeated));
-        let stated = self.databases.iter().flat_map(|spec| spec.refusals(self, observed.databases.get(spec.name)).map(move |reason| (spec.name, reason)));
+        let stated = self.selected().flat_map(|spec| spec.refusals(self, observed.databases.get(spec.name)).map(move |reason| (spec.name, reason)));
         let refusals = unpooled.chain(repeated).chain(stated).map(|(name, reason)| DatabaseRefusal { database: name.to_owned(), reason }).collect::<Vec<_>>();
         let is_declared = |name: &str| managing.iter().any(|spec| spec.name == name && spec.declared().is_some());
         let reading = reading.into_iter().filter(|spec| is_declared(spec.name) || !observed.grants(spec.name, spec.roles));
@@ -150,7 +172,7 @@ impl ServerSpec<'_> {
         let managed = managing.iter().flat_map(|spec| spec.changes(observed, limits.temp_files.get(spec.roles.writer.as_str()).copied()).map(move |change| (spec.name.to_owned(), change)));
         let is_active = observed.open_files.is_none() || observed.pooler.as_ref().is_some_and(|active| active.includes(&limits.pooler));
         let plan = ServerPlan {
-            roles: roles::changes(&limits.roles, &observed.roles),
+            roles: roles::changes(self.known_roles(), &limits.roles, &observed.roles),
             databases: managed.chain(reading).into_group_map().into_iter().collect(),
             pooler_limits: (!is_active).then_some(limits.pooler),
         };
@@ -332,7 +354,17 @@ impl ServerPlan {
 impl Server<'_> {
     pub async fn plan(&self, spec: &ServerSpec<'_>, observed: &LiveState, unread: BTreeMap<String, PostgresError>) -> (ServerPlan, BTreeMap<String, PostgresError>) {
         let (plan, refusals) = spec.plan(observed, self.concurrency);
+        let unmanaged = spec
+            .logins
+            .iter()
+            .map(|login| login.role)
+            .unique()
+            .filter(|role| *role != self.endpoints.administrator && observed.roles.get(*role).is_some_and(|held| held.state == RoleState::Unmanaged));
+        let unavailable = unmanaged.flat_map(|role| spec.users(role).into_iter().map(move |database| (database, role)));
         let mut failures = by_database(refusals.into_iter().map(|refusal| (refusal.database.clone(), refusal.into())).chain(unread));
+        unavailable.for_each(|(database, role)| {
+            failures.entry(database.to_owned()).or_insert_with(|| unowned("role", role));
+        });
         let ServerPlan { roles, databases: planned, pooler_limits } = plan.without(spec, |database| failures.contains_key(database));
         let comparing = stream::iter(planned).map(async |(database, changes)| match Box::pin(self.compared_changes(&database, changes, observed)).await {
             Ok(changes) => Ok((database, changes)),
@@ -380,36 +412,44 @@ impl Server<'_> {
 // --- [OBSERVATION]
 
 impl Server<'_> {
+    #[must_use]
+    pub fn pooler_capacity(&self) -> Option<u64> {
+        cfg_select! {
+            feature = "docker" => self.endpoints.container.map(|_| Container::OPEN_FILES),
+            _ => None,
+        }
+    }
+
     pub async fn observe(&self, spec: &ServerSpec<'_>, credentials: &BTreeMap<String, &SecretString>) -> Result<(LiveState, BTreeMap<String, PostgresError>), PostgresError> {
         let known_databases = spec.known().map(|(name, _)| name).unique().collect::<Vec<_>>();
-        let known_roles = spec.known().flat_map(|(_, roles)| roles.iter()).chain(spec.logins.iter().map(|login| login.role)).unique().collect::<Vec<_>>();
-        let reading = self.endpoints.with_session(self.endpoints.database, async |connection| Ok(ClusterCatalog::read(connection, self.endpoints.superuser, (&known_databases, &known_roles)).await?));
+        let known_roles = spec.known_roles().collect::<Vec<_>>();
+        let reading = self.with_cluster(self.endpoints.database, None, async |connection| Ok(ClusterCatalog::read(connection, self.endpoints.superuser, (&known_databases, &known_roles)).await?));
         let measuring = async {
             #[cfg(feature = "docker")]
             if let Some(container) = self.endpoints.container {
-                return Ok((self.endpoints.pooler.map(|_| Container::OPEN_FILES), container.free_bytes().await?));
+                return container.free_bytes().await;
             }
-            Ok::<_, PostgresError>((None, None))
+            Ok::<_, PostgresError>(None)
         };
         let (cluster, measured, console) = tokio::join!(reading, measuring, self.endpoints.with_pooler(PoolerLimits::observe));
-        let (mut cluster, (open_files, free_bytes), (pooler, connected)) = (cluster?, measured?, console?.unzip());
+        let (mut cluster, free_bytes, (pooler, connected)) = (cluster?, measured?, console?.unzip());
         cluster.roles.iter_mut().for_each(|(role, held)| held.is_connected |= connected.as_ref().is_some_and(|roles| roles.contains(role)));
 
-        let own = spec.databases.iter().flat_map(|database| database.roles.runtime().into_iter().chain(database.schema.map(|_| database.roles.owner.as_str())));
+        let own = spec.selected().flat_map(|database| database.roles.runtime().into_iter().chain(database.schema_owner()));
         let required = own.chain(spec.logins.iter().map(|login| login.role)).collect::<BTreeSet<_>>();
         let is_unmarked = |name: &str| cluster.databases.get(name).is_some_and(|held| held.ownership_comment(self.owner).0 == Claim::Nobody);
-        let adopting = spec.databases.iter().filter(|database| database.acquisition == Acquisition::Adopt && is_unmarked(database.name));
+        let adopting = spec.selected().filter(|database| database.acquisition == Acquisition::Adopt && is_unmarked(database.name));
         let adopted = adopting.flat_map(|database| database.roles.iter()).filter(|role| *role != self.endpoints.administrator).collect::<BTreeSet<_>>();
-        let withheld = spec.databases.iter().filter(|database| cluster.withholds_database((database.name, database.roles), self.owner, database.acquisition));
+        let withheld = spec.selected().filter(|database| cluster.withholds_database((database.name, database.roles), self.owner, database.acquisition));
         let withheld = withheld.map(|database| database.name).collect::<BTreeSet<_>>();
-        let is_inspected = |name: &str| spec.databases.iter().any(|database| database.name == name) && !withheld.contains(name);
+        let is_inspected = |name: &str| spec.selected().any(|database| database.name == name) && !withheld.contains(name);
         let inspecting = stream::iter(&cluster.databases).map(async |(name, held)| {
             let inspecting = OptionFuture::from(is_inspected(name).then(|| self.observe_database(spec, &cluster, (name, held))));
             let (database, failure) = inspecting.await.unwrap_or_else(|| (held.observation(self.owner), None));
             ((name.clone(), database), failure.map(|failure| (name.clone(), failure)))
         });
         let (databases, unread): (BTreeMap<_, _>, Vec<_>) = inspecting.buffer_unordered(self.concurrency.get()).collect::<Vec<_>>().await.into_iter().unzip();
-        let resolvable = spec.databases.iter().filter(|database| database.acquisition != Acquisition::Read && !withheld.contains(database.name)).copied().collect::<Vec<_>>();
+        let resolvable = spec.selected().filter(|database| database.acquisition != Acquisition::Read && !withheld.contains(database.name)).copied().collect::<Vec<_>>();
         let (extension_changes, unresolved) = self.extension_changes(&resolvable, &databases).await?;
         let identifying = stream::iter(&cluster.roles).map(async |(role, held)| {
             let role_databases = spec.users(role);
@@ -423,7 +463,7 @@ impl Server<'_> {
             administrator: Some(self.endpoints.administrator.to_owned()),
             max_connections: cluster.max_connections.cast_unsigned(),
             reserved_connections: cluster.reserved_connections.cast_unsigned(),
-            open_files,
+            open_files: self.endpoints.pooler.and(self.pooler_capacity()),
             free_bytes,
             library_paths: cluster.library_paths,
             pooler,
@@ -447,9 +487,9 @@ impl Server<'_> {
             outdated_collation: Option<String>,
             has_objects: bool,
         }
-        let declared = || spec.databases.iter().filter(|database| database.name == name);
+        let declared = || spec.selected().filter(|database| database.name == name);
         let managed = declared().find(|database| database.acquisition != Acquisition::Read);
-        let inspecting = self.endpoints.with_session(name, async |connection| {
+        let inspecting = self.with_cluster(name, None, async |connection| {
             let query = sqlx::query_as::<_, Row>(include_str!("databases.sql")).bind(managed.map_or_else(Vec::new, |database| database.roles.runtime().to_vec())).bind(self.reserved_schemas);
             let Row { temp_file_limits, settings, extensions, outdated_collation, has_objects } = query.fetch_one(&mut *connection).await?;
             let mut granted_writers = BTreeSet::new();
@@ -518,7 +558,7 @@ impl Server<'_> {
                 WHERE held.relkind IN ('r', 'p', 'm', 'f') AND held.relpersistence <> 't'
                   AND NOT starts_with(space.nspname, 'pg_') AND space.nspname <> 'information_schema' AND space.nspname::text <> ALL($2)
                   AND NOT EXISTS (SELECT FROM pg_catalog.pg_depend WHERE classid = 'pg_catalog.pg_class'::regclass AND objid = held.oid AND deptype = 'e'))";
-        let listing = self.endpoints.with_session(self.endpoints.database, async |connection| {
+        let listing = self.with_cluster(self.endpoints.database, None, async |connection| {
             let others = sqlx::query_scalar(OTHERS).bind(known.iter().copied().collect::<Vec<_>>()).bind(self.reserved_schemas);
             Ok(others.fetch_all(connection).await?.into_iter().collect())
         });
@@ -533,7 +573,7 @@ impl Server<'_> {
             FROM pg_catalog.pg_shdepend JOIN pg_catalog.pg_roles role ON refclassid = 'pg_catalog.pg_authid'::regclass AND refobjid = role.oid LEFT JOIN pg_catalog.pg_database held ON held.oid = dbid
             WHERE rolname = ANY($1) AND datname IS DISTINCT FROM $2
               AND NOT (classid = 'pg_catalog.pg_database'::regclass AND objid IN (SELECT oid FROM pg_catalog.pg_database WHERE datname = $2)) GROUP BY 1";
-        let dropping = self.endpoints.with_session(self.endpoints.database, async |connection| {
+        let dropping = self.with_cluster(self.endpoints.database, None, async |connection| {
             let cluster = ClusterCatalog::read(&mut *connection, false, (&[database], &roles.iter().collect::<Vec<_>>())).await?;
             let (owned, unmarked): (Vec<_>, Vec<_>) = cluster.roles.iter().partition_map(|(role, held)| match held.claim(self.owner) {
                 Claim::Own => Either::Left(role.as_str()),
@@ -550,7 +590,7 @@ impl Server<'_> {
             roles::assume(&mut *connection, &owned).await?;
             for (other, holders, _) in &granted {
                 let revoked = holders.iter().map(|role| format!("DROP OWNED BY {}", identifier(role))).join("; ");
-                self.endpoints.with_session(other, async |session| Ok(execute(session, revoked).await?)).await?;
+                self.with_cluster(other, None, async |session| Ok(execute(session, revoked).await?)).await?;
             }
             unless(elsewhere(&mut *connection).await?.iter().map(|(other, holders, _)| format!("{} hold privileges in database {other}", holders.iter().format(", "))).join(", "))?;
             for held in cluster.databases.keys() {
@@ -570,14 +610,27 @@ impl Server<'_> {
         settled: impl AsyncFn(&str, Result<(), E>),
     ) -> Vec<E> {
         let password = |role: &str| credential(role).ok_or_else(|| PostgresError::refused(format_args!("role `{role}`"), "has no recorded password"));
+        let changing = plan.databases.iter().map(|(database, steps)| (database.as_str(), steps.as_slice()));
+        let targets = databases.iter().map(|&database| (database, &[][..])).chain(changing).collect::<BTreeMap<_, _>>();
         let limiting = OptionFuture::from(plan.pooler_limits.as_ref().map(|limits| self.endpoints.limit_pooler(limits)));
-        let (unprepared, limited) = tokio::join!(self.apply_roles(&plan.roles, &password), limiting);
+        let (unprepared, limited) = if plan.roles.is_empty() && self.system.is_none() {
+            (Vec::new(), limiting.await)
+        } else {
+            let preparing = self.with_cluster(self.endpoints.database, None, async |connection| Ok(tokio::join!(self.apply_roles(connection, &plan.roles, &password), limiting)));
+            match Box::pin(preparing).await {
+                Ok(prepared) => prepared,
+                Err(failure) => {
+                    for &database in targets.keys() {
+                        settled(database, Err(PostgresError::refused(database, &failure).into())).await;
+                    }
+                    return vec![failure.into()];
+                }
+            }
+        };
         let is_retired = |role: &str| plan.roles.get(role).is_some_and(|steps| steps.contains(&RoleChange::Disable));
         let unready = unprepared.iter().map(|(role, _)| *role).filter(|role| !is_retired(role)).collect::<BTreeSet<_>>();
         let is_ready = |role: &str| !unready.contains(role);
 
-        let changing = plan.databases.iter().map(|(database, steps)| (database.as_str(), steps.as_slice()));
-        let targets = databases.iter().map(|&database| (database, &[][..])).chain(changing).collect::<BTreeMap<_, _>>();
         let (blocked, unclaimed): (Vec<_>, Vec<_>) = unprepared
             .into_iter()
             .map(|(role, failure)| {
@@ -608,37 +661,34 @@ impl Server<'_> {
 
     async fn apply_roles<'plan, 'credentials>(
         &self,
+        connection: &mut PgConnection,
         roles: &'plan BTreeMap<String, Vec<RoleChange>>,
         password: &(impl Fn(&str) -> Result<&'credentials SecretString, PostgresError> + Sync),
     ) -> Vec<(&'plan str, PostgresError)> {
         let (mut pending, mut failed) = (roles.iter(), Vec::new());
-        let applying = self.endpoints.with_session(self.endpoints.database, async |connection| {
-            for (role, steps) in pending.by_ref() {
-                let applied = async {
-                    for change in steps {
-                        self.change_role(&mut *connection, role, change, password).await?;
-                    }
-                    Ok::<_, PostgresError>(())
-                };
-                if let Err(failure) = applied.await {
-                    failed.push((role.as_str(), failure.with_session_context(self.endpoints.administrator, self.endpoints.database)));
-                    if connection.ping().await.is_err() {
-                        break;
-                    }
+        for (role, steps) in pending.by_ref() {
+            let applied = async {
+                for change in steps {
+                    self.change_role(connection, role, change, password).await?;
+                }
+                Ok::<_, PostgresError>(())
+            };
+            if let Err(failure) = applied.await {
+                failed.push((role.as_str(), failure.with_session_context(self.endpoints.administrator, self.endpoints.database)));
+                if connection.ping().await.is_err() {
+                    break;
                 }
             }
-            Ok(())
-        });
-        let mut unopened = OptionFuture::from((!roles.is_empty()).then_some(applying)).await.and_then(Result::err);
+        }
         let unreached = |role: &str| PostgresError::refused(format_args!("role `{role}`"), "was not reached, as the session that changes roles failed before");
-        failed.extend(pending.map(|(role, _)| (role.as_str(), unopened.take().unwrap_or_else(|| unreached(role)))));
+        failed.extend(pending.map(|(role, _)| (role.as_str(), unreached(role))));
         failed
     }
 
     async fn apply_target(&self, database: &str, changes: &[DatabaseChange]) -> Result<(), PostgresError> {
         for steps in changes.chunk_by(|before, _| !matches!(before, DatabaseChange::Create { .. })) {
             let within = if matches!(steps, [DatabaseChange::Create { .. }]) { self.endpoints.database } else { database };
-            let applying = self.endpoints.with_session(within, async |connection| {
+            let applying = self.with_cluster(within, None, async |connection| {
                 for change in steps {
                     self.change_database(connection, database, change).await?;
                 }

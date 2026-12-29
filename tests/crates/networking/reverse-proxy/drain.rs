@@ -7,8 +7,7 @@ use async_trait::async_trait;
 use rstest::rstest;
 use tokio::time::{Instant, sleep};
 use zirbana_faults::paused;
-use zirbana_reverse_proxy::traefik::{Administration, Host, Proxy};
-use zirbana_reverse_proxy::{RouteError, traefik::proxy::Drain};
+use zirbana_reverse_proxy::traefik::{Administration, Drain, Host, Proxy, RouteError};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 

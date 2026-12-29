@@ -19,9 +19,10 @@ use zirbana::reference::Address;
 use zirbana_faults::{Fault, Line};
 use zirbana_postgres::schema::changes::Step;
 use zirbana_provisioning::graph::{Change, DataEffect};
+use zirbana_provisioning::record::Record;
 use zirbana_state::{Holder, Scope, StateFailure};
 
-use crate::support::machine::{Machine, app};
+use crate::support::machine::{Machine, app, loopback_server, unrouted};
 use crate::support::{BUSYBOX, Report, interrupt_worker, succeeded};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -67,6 +68,103 @@ async fn posts(database: &mut PgConnection) -> Result<Value, Box<dyn Error>> {
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_saved_plan_records_an_existing_engine_once_even_when_nothing_needs_installation() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("saved-engine").await?;
+    machine.define(&json!([]), &json!({}))?;
+    machine.saved(&["plan", "production"]).await?;
+    Report::read(&machine.replayed().await?)?.whole()?;
+    let runtime = "machine:web/runtime".parse::<Address>()?;
+    let state = machine.state().await?;
+    state.record(&runtime).and_then(Record::basis).ok_or("the observed engine has no standing request")?;
+    state.applied().ok_or("the first deployment was not recorded")?;
+
+    Report::read(&machine.replayed().await?)?.whole()?;
+    assert_eq!(machine.state().await?.basis()?, state.basis()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_saved_app_release_starts_an_absent_dependency_and_replays_without_replacing_it() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("saved-dependency").await?;
+    let serve = loopback_server()?;
+    let api = app("api", &json!({}), &json!({ "serve": serve("api") }));
+    let web = app("web", &json!({ "api": { "process": "app:api/process:serve" } }), &json!({ "serve": unrouted("web") }));
+    machine.define(&json!([api, web]), &json!({}))?;
+    machine.saved(&["plan", "production", "app:web"]).await?;
+    Report::read(&machine.replayed().await?)?.whole()?;
+    let partial = machine.state().await?;
+    let release = partial.history().next().ok_or("the reviewed apps have no release")?;
+    assert_eq!((partial.is_operated(), release.covers), (false, BTreeSet::from([literal!(Name, "api"), literal!(Name, "web")])));
+
+    let running = machine.running().await?;
+    let (replayed, changed) = machine.changes(async { Report::read(&machine.replayed().await?) }).await?;
+    replayed.whole()?;
+    assert!(changed.is_empty(), "{changed:?}");
+    assert_eq!(machine.running().await?, running);
+
+    machine.saved(&["plan", "production"]).await?;
+    Report::read(&machine.replayed().await?)?.whole()?;
+    let operated = machine.state().await?;
+    assert!(operated.is_operated(), "the first whole deployment must activate controller duties even when all apps already run");
+    Report::read(&machine.replayed().await?)?.whole()?;
+    assert_eq!((machine.state().await?.basis()?, machine.running().await?), (operated.basis()?, running));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_saved_caller_cannot_publish_its_running_dependency_or_restart_it_after_loss() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("saved-caller").await?;
+    let serve = loopback_server()?;
+    let api = app("api", &json!({}), &json!({ "serve": serve("api") }));
+    machine.define(&json!([api]), &json!({}))?;
+    machine.converge().await?;
+    let release = "app:api/release".parse::<Address>()?;
+    let prior = machine.state().await?.record(&release).and_then(Record::basis).ok_or("no release for the running dependency")?;
+
+    let web = app("web", &json!({ "api": { "process": "app:api/process:serve" } }), &json!({ "serve": unrouted("web") }));
+    let routes = json!({
+        "ingress": { "machine": "machine:web" },
+        "zone": { "cloudflare.zone": { "id": "zone:example.org", "credential": "API" } },
+        "routes": [{ "target": "app:api/process:serve", "edge": { "cloudflare.tunnel": { "credential": "EDGE" } } }]
+    });
+    machine.define(&json!([api, web]), &routes)?;
+    machine.saved(&["plan", "production", "app:web"]).await?;
+    Report::read(&machine.replayed().await?)?.whole()?;
+    let state = machine.state().await?;
+    let committed = state.history().next().ok_or("no release for the caller")?;
+    assert_eq!(committed.covers, BTreeSet::from([literal!(Name, "web")]));
+    assert_eq!(state.record(&release).and_then(Record::basis), Some(prior));
+    assert!(state.record(&"zone:example.org/tunnel".parse()?).is_none());
+
+    removed(&machine, &machine.project.container_name("app.api.serve.1")).await?;
+    let (refused, changed) = machine.changes(machine.replayed()).await?;
+    assert_eq!(ExitCode::try_from(refused.status), Ok(ExitCode::DataErr), "{}", String::from_utf8_lossy(&refused.stderr));
+    assert!(changed.is_empty(), "{changed:?}");
+    assert_eq!(machine.state().await?.basis()?, state.basis()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_saved_app_release_does_not_read_an_unrelated_daemon_binary() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("saved-daemon").await?;
+    let deployed = json!({ "id": "daemon:exporter", "command": ["sleep", "infinity"] });
+    machine.define(&json!([]), &json!({ "daemons": [deployed] }))?;
+    machine.converge().await?;
+    let exporter = "daemon:exporter".parse::<Address>()?;
+    let original = machine.state().await?.record(&exporter).and_then(Record::basis).ok_or("the installed daemon has no standing request")?;
+    let web = app("web", &json!({ "hot": { "cache": {} } }), &json!({ "serve": unrouted("web") }));
+    let daemon = json!({ "id": "daemon:exporter", "command": ["exporter"], "binary": { "file": "./bin/exporter" } });
+    machine.define(&json!([web]), &json!({ "daemons": [daemon] }))?;
+    machine.saved(&["plan", "production", "app:web"]).await?;
+    Report::read(&machine.replayed().await?)?.whole()?;
+    let state = machine.state().await?;
+    assert_eq!(state.record(&exporter).and_then(Record::basis), Some(original));
+    let release = "app:web/release".parse::<Address>()?;
+    state.record(&release).and_then(Record::basis).ok_or("the selected app has no release")?;
+    Ok(())
+}
 
 #[tokio::test]
 async fn a_saved_plan_applies_from_another_checkout_and_its_replay_changes_nothing() -> Result<(), Box<dyn Error>> {

@@ -160,14 +160,14 @@ fn with_application_name(options: &PgConnectOptions) -> PgConnectOptions { optio
 async fn with_connection<T, E>(pool: &PgPool, limit: Duration, question: impl AsyncFnOnce(&mut PgConnection) -> Result<T, E>) -> Result<T, JobsError>
 where JobsError: From<E> {
     let until = Instant::now() + limit;
-    let asking = async {
+    let request = async {
         let connection = timeout_at(until, pool.acquire()).await.unwrap_or(Err(sqlx::Error::PoolTimedOut))?;
-        let mut connection = DropGuard::new(connection, |mut connection| connection.close_on_drop());
-        let answer = question(&mut connection).await;
-        drop(tokio::spawn(timeout(RESPONSE_LIMIT, DropGuard::dismiss(connection).return_to_pool())));
-        Ok::<_, JobsError>(answer?)
+        let mut connection = DropGuard::new(connection, |cancelled| drop(cancelled.detach()));
+        let answer = timeout_at(until, question(&mut connection)).await.map_err(|elapsed| sqlx::Error::from(io::Error::from(elapsed)))?;
+        let _released = timeout_at(until.min(Instant::now() + RESPONSE_LIMIT), DropGuard::dismiss(connection).return_to_pool()).await;
+        answer.map_err(JobsError::from)
     };
-    with_timeout(limit, asking).await.inspect_err(|error| tracing::warn!(error = %Report::new(error), "Job store request failed"))
+    request.await.inspect_err(|error| tracing::warn!(error = %Report::new(error), "Job store request failed"))
 }
 
 async fn retry_transient<T, Asked: Future<Output = Result<T, JobsError>>>(asking: impl FnMut() -> Asked) -> Result<T, JobsError> {

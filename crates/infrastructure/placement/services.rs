@@ -153,7 +153,7 @@ pub fn reverse_proxy<P>(machine: Option<&Name>, placed: impl FnOnce(ServiceEngin
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub(crate) use assignment::{instances, local_instances};
+pub(crate) use names::collisions;
 pub use names::{NativeNames, resource_name};
-pub(crate) use names::{collisions, sender_role};
 pub(crate) use requests::owned;
-pub use shares::{BucketPolicy, DeliveryMode, MessageBinding, Share, ShareKind};
+pub use shares::{BucketPolicy, DeliveryMode, DirectSender, MessageBinding, Share, ShareKind};

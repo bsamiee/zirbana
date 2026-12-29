@@ -1,4 +1,4 @@
-use core::{fmt, future::pending};
+use core::fmt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::error::Report;
 
@@ -20,7 +20,7 @@ use zirbana_provisioning::record::{Record, Request};
 use crate::DeploymentError;
 use crate::accounts::compute::provider;
 use crate::application::task::{self, Attempt, TaskRun};
-use crate::apply::{completed, execute};
+use crate::apply::{Schedule, completed, execute};
 use crate::changes::{self, acquisition_action, change, object_input, object_outputs};
 use crate::host::{Host, Run};
 use crate::ingress::{Publication, publications};
@@ -76,7 +76,7 @@ impl fmt::Display for Decision {
     }
 }
 
-#[derive(Debug, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct RepairReport {
     pub environment: Name,
     pub machine: Option<Name>,
@@ -247,7 +247,7 @@ async fn settle(
         dockers: &dockers,
         ..operator.suppliers(&connections, claim, &state)
     };
-    let settling = execute(run, graph, BTreeMap::new(), claim, true, pending(), async |step| match step.change.address.segments() {
+    let settling = execute(run, graph, claim, Schedule { settles: true, .. }, async |step| match step.change.address.segments() {
         [Segment::Machine(name), Segment::Runtime] if let Some((engine, docker)) = engines.get(name).zip(dockers.get(name)) => {
             let held = engine.interrupted.values().filter(|owner| waiting.contains(*owner) || !waiting.is_empty() && **owner == step.change.address);
             DeploymentError::all(held.map(|owner| refused(owner, "finish restoring its data before resuming an interrupted replacement")))?;
@@ -319,7 +319,7 @@ pub async fn adopt(run: &Run, document: &Document, host: &Host, environment: &Na
         let login = Change { recorded: false, basis: None, ..change(state, runtime.clone(), Action::Run, Value::Null) };
         let changes = if is_held { vec![login] } else { vec![order, Change { dependencies: [address.clone()].into(), inputs: [object_input(&address)].into(), ..login }] };
         let suppliers = operator.suppliers(connections, claim, state);
-        let adopted = execute(run, Graph::new(changes, [])?, BTreeMap::new(), claim, false, pending(), async |step| match step.change.address.segments() {
+        let adopted = execute(run, Graph::new(changes, [])?, claim, Schedule { .. }, async |step| match step.change.address.segments() {
             [Segment::Machine(_)] => Box::pin(suppliers.perform(step, None)).await,
             _ => {
                 let identities = Identities::of(state, step);

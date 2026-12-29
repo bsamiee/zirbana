@@ -16,11 +16,13 @@ use reqwest::{Method, StatusCode, Url};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 use zirbana_accounts::compute_engine::{self, Native, Path};
-use zirbana_accounts::{Location, Observation, Provider, ProviderError, Scope, azure, digitalocean, google, http};
+use zirbana_accounts::{Location, Observation, Provider, ProviderError, Scope, Supplier, azure, digitalocean, google, http};
 use zirbana_accounts_tests::{Bytes, Cloud, Internet, Loss, Outcome, Reply, Request, Shelf, bought, converges, google_key, keeps_the_contract, online, reply, swept};
 use zirbana_faults::{Fault, Line};
 use zirbana_virtual_networks::networks::Reach;
-use zirbana_virtual_networks::resources::{Firewall, IngressRule, NatGateway, NatGatewayRequest, Network, Peering, PeeringRequest, Ports, Protocol, Subnet, SubnetRequest, TimeoutSeconds};
+use zirbana_virtual_networks::resources::{
+    Firewall, FirewallRequest, IngressRule, NatGateway, NatGatewayRequest, Network, Peering, PeeringRequest, Ports, Protocol, Subnet, SubnetRequest, TimeoutSeconds,
+};
 use zirbana_virtual_networks::topology::{NatSpec, NetworkSpec, Observed, Part, ResourceKey, Source, SubnetSpec};
 use zirbana_virtual_networks::{Networks, Topology};
 
@@ -235,9 +237,13 @@ async fn edit_azure_fixture(id: &str, field: &str, change: impl FnOnce(Value) ->
     Ok(account.client.change(azure_core::http::Method::Put, &url, None, Uuid::new_v4(), Some(&native)).await.map(drop)?)
 }
 
-async fn deny_at_azure(first: u64, denied: &[(&str, &[&str])]) -> Outcome {
+async fn edit_azure_rules(change: impl FnOnce(Value) -> Value) -> Outcome {
     let groups = subscription()?.resources::<Value>(azure::ResourceType { namespace: "Microsoft.Network", name: "networkSecurityGroups", version: azure::NETWORK_API }).try_collect::<Vec<_>>().await?;
     let group = groups.iter().find_map(|group| group.id.as_deref()).ok_or("no group stands in front of the network")?;
+    edit_azure_fixture(group, "securityRules", change).await
+}
+
+async fn deny_at_azure(first: u64, denied: &[(&str, &[&str])]) -> Outcome {
     let denials = (first..).zip(denied).map(|(priority, (port, sources))| {
         json!({ "name": format!("by-hand-{port}"), "properties": {
             "priority": priority, "direction": "Inbound", "access": "Deny", "protocol": "Tcp", "sourceAddressPrefixes": sources, "sourcePortRange": "*",
@@ -249,7 +255,7 @@ async fn deny_at_azure(first: u64, denied: &[(&str, &[&str])]) -> Outcome {
         priorities.filter(|priority| priority.as_u64() >= Some(first)).for_each(|priority| *priority = json!(priority.as_u64().map(|held| held + 100)));
         rules.as_array().into_iter().flatten().cloned().chain(denials).collect()
     };
-    edit_azure_fixture(group, "securityRules", behind).await
+    edit_azure_rules(behind).await
 }
 
 #[derive(Debug)]
@@ -275,6 +281,15 @@ impl Cloud for Busy {
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[test]
+fn an_empty_address_space_still_needs_the_declared_blocks_where_networks_hold_them() -> Outcome {
+    let wanted = spec("10.20.0.0/16")?;
+    let observed = Network::default();
+    let covered = [Provider::Aws, Provider::Azure, Provider::Digitalocean, Provider::Google].map(|provider| observed.covers(&wanted.prefixes, wanted.ipv6, provider));
+    assert_eq!(covered, [false, false, false, true]);
+    Ok(())
+}
 
 #[test]
 fn digitalocean_keeps_the_contract() -> Outcome {
@@ -304,10 +319,15 @@ fn every_droplet_stands_behind_the_firewall_and_a_rule_for_one_opens_nothing_for
     });
     online(shelf, async |_| {
         let team = team()?;
-        let observed = shop(Arc::new(team.clone()), &["10.20.0.0/16"])?(Some(&[rule(22, "203.0.113.7/32")?]))?.reconcile(None, RECONCILE_TIMEOUT).await?;
+        let shared = rule(8080, "203.0.113.7/32")?;
+        let declared = shop(Arc::new(team.clone()), &["10.20.0.0/16"])?(Some(&[rule(22, "203.0.113.7/32")?, shared]))?;
+        let observed = declared.reconcile(None, RECONCILE_TIMEOUT).await?;
         let held = firewall(&observed)?;
         let told = (&held.unmanaged, held.undecoded.len());
         assert_eq!(told, (&BTreeSet::from([rule(8080, "0.0.0.0/0")?]), 2), "a rule for one Droplet is none of the network, and a denial of one port hides no other: {held:?}");
+        team.client.delete(["firewalls", "every"]).await?;
+        let changed = declared.observe(declared.keys()).await?;
+        assert!(!firewall(&changed)?.admits(&shared), "opening SSH copied another owner's rule");
         for (query, kind) in [([].as_slice(), "a Droplet"), ([("type", "gpus")].as_slice(), "a GPU Droplet")] {
             let droplets = team.client.list::<Value>(["droplets"], query.iter().copied()).await?;
             let tagged = droplets.iter().filter(|droplet| droplet["tags"].as_array().is_some_and(|tags| tags.contains(&json!(format!("vpc:{}", Uuid::from_u128(1)))))).count();
@@ -413,6 +433,41 @@ fn a_rule_azure_admits_stays_before_a_denial_when_another_opens() -> Outcome {
             let observed = declared(Some(&[held, added]))?.reconcile(None, RECONCILE_TIMEOUT).await?;
             assert!(firewall(&observed)?.admits(&held), "{held} went behind a denial that stood after it: {observed:?}");
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn azure_leaves_shared_access_with_its_owner_when_opening_another_port() -> Outcome {
+    online(Shelf::azure(|_| ()), async |internet| {
+        let account = subscription()?;
+        let declared = shop(Arc::new(account.clone()), &["10.20.0.0/20"])?;
+        let initial = declared(Some(&[]))?.reconcile(None, RECONCILE_TIMEOUT).await?;
+        let subnet = initial.values().find(|found| found.observed.try_as_subnet_ref().is_some()).ok_or("the network has no subnet")?;
+        let before = Supplier::<Firewall>::list(&account).try_next().await?.ok_or("the network has no firewall")?;
+        edit_azure_fixture(&subnet.identity.id, "networkSecurityGroup", |_| Value::Null).await?;
+        edit_azure_rules(|_| {
+            json!([{ "name": "office", "properties": {
+            "priority": 150, "direction": "Inbound", "access": "Allow", "protocol": "Tcp", "sourceAddressPrefix": "203.0.113.0/24",
+            "sourcePortRange": "*", "destinationAddressPrefix": "*", "destinationPortRange": "22"
+        } }])
+        })
+        .await?;
+        deny_at_azure(101, &[("443", &["0.0.0.0/0"])]).await?;
+        let (ssh, web) = (rule(22, "203.0.113.7/32")?, rule(443, "0.0.0.0/0")?);
+        let wanted = FirewallRequest { network: &before.identity.id, subnets: BTreeMap::new(), private: BTreeSet::new(), ingress: BTreeSet::from([ssh]), closes: false };
+        internet.written();
+        let pending = account.apply(&before, &wanted, Uuid::new_v4()).await?;
+        assert_eq!((pending, internet.written()), (None, 0), "the office rule appeared after discovery and already covers SSH");
+        let observed = declared(Some(&[ssh, web]))?.reconcile(None, RECONCILE_TIMEOUT).await?;
+        let held = firewall(&observed)?;
+        assert_eq!((held.admits(&ssh), &held.ingress), (true, &BTreeSet::from([web])));
+        edit_azure_fixture(&subnet.identity.id, "networkSecurityGroup", |_| Value::Null).await?;
+        let wanted = FirewallRequest { subnets: BTreeMap::from([("10.20.0.0/20".parse()?, subnet.identity.id.as_str())]), ..wanted };
+        internet.written();
+        drop(account.apply(&before, &wanted, Uuid::new_v4()).await?);
+        let attached = Supplier::<Firewall>::list(&account).try_next().await?.ok_or("the network has no firewall")?;
+        assert_eq!((attached.observed.covers(wanted.subnets.keys()), internet.written()), (true, 1), "the subnet lost its group after discovery");
         Ok(())
     })
 }

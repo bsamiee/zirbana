@@ -2,16 +2,16 @@ use core::{iter, net::IpAddr, time::Duration};
 use std::{collections::BTreeSet, sync::Arc};
 
 use futures::future::{OptionFuture, join_all};
-use itertools::Itertools;
+use itertools::{Itertools, izip};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use zirbana::project::{Rename, Renames};
 use zirbana::reference::{Address, Id, Kind, Origin, Segment};
 use zirbana::route::{Addressed, Visibility};
 use zirbana::{environment::Environment, names::Domain, provider::DnsZone};
 use zirbana_accounts::{Identity, Recorded, Refusal};
-use zirbana_dns::records::{RecordKey, RecordSet, Ttl};
+use zirbana_dns::records::{RecordSet, Ttl};
 use zirbana_dns::zones::{Zone, ZoneClient};
 use zirbana_dns::{
     DnsError,
@@ -91,17 +91,21 @@ impl Ingress<'_> {
         let address = &step.change.address;
         let (sent, standing) = (step.receipt::<Published>()?, state.output::<Published>(address, PUBLISHED)?);
         let is_open = sent.is_some() || standing.as_ref().is_some_and(|held| held.publication.previous != held.publication.desired);
-        let held = sent.or(standing);
         let account = zone.account().await?;
-        if let Some(Published { publication: Publication { zone: other, .. }, .. }) = held.as_ref().filter(|held| !held.belongs_to(zone, account.as_deref())) {
-            let now = &zone.zone().observed;
-            return Err(refused(address, format!("has records in {}, where {now} serves it now. Leave the route out, withdraw it with `destroy` and declare it again", other.observed)));
-        }
-        let is_moving = held.as_ref().is_some_and(|held| held.leaves(desired.iter().any(RecordSet::is_proxied)));
         let owner = ownership::owner(self.gateway.project);
-        let earlier = held.map_or_else(|| Publication::new(zone.zone().clone(), owner, Vec::new()), |held| held.publication);
+        let (earlier, is_moving) = match sent.or(standing) {
+            None => (Publication::new(zone.zone().clone(), owner, Vec::new()), false),
+            Some(held) if held.belongs_to(zone, account.as_deref()) => {
+                let moving = held.leaves(desired.iter().any(RecordSet::is_proxied));
+                (held.publication, moving)
+            }
+            Some(held) => {
+                let (other, now) = (&held.publication.zone.observed, &zone.zone().observed);
+                return Err(refused(address, format!("has records in {other}, where {now} serves it now. Leave the route out, withdraw it with `destroy` and declare it again")));
+            }
+        };
         let is_resumed = is_open && earlier.desired == desired;
-        let begun = if is_open && !is_resumed { Some(zone.plan(&earlier, true).await?).filter(RecordPlan::is_begun) } else { None };
+        let begun = OptionFuture::from((is_open && !is_resumed).then(|| zone.plan(&earlier, true))).await.transpose()?.filter(RecordPlan::is_begun);
         let earlier = match begun {
             Some(plan) => zone.settle(&plan, step.remaining()?).await?,
             None => earlier,
@@ -146,11 +150,13 @@ pub(super) fn standing(state: &Snapshot, address: &Address) -> Result<Vec<Record
 }
 
 pub(super) fn addresses(environment: &Environment, host: &Domain, origins: &BTreeSet<IpAddr>) -> Result<Vec<RecordSet>, DnsError> {
-    let ttl = environment.ingress.as_ref().and_then(|entry| entry.ttl).map_or(Ttl::Automatic, |seconds| Ttl::Seconds(seconds.get()));
-    RecordSet::addresses(host.as_ref(), ttl, origins.iter().copied())
+    let ttl = environment.ingress.as_ref().and_then(|entry| entry.ttl);
+    RecordSet::addresses(host.as_ref(), ttl.into(), origins.iter().copied())
 }
 
 pub(super) fn tunnel(host: &Domain, hostname: &str) -> Result<Vec<RecordSet>, DnsError> { Ok(vec![RecordSet::parse(host.as_ref(), "CNAME", Ttl::Automatic, [hostname])?.proxied()?]) }
+
+// --- [DRIFT]
 
 pub(crate) fn drifted(environment: &Environment, state: &Snapshot, host: &Domain, origins: Option<&BTreeSet<IpAddr>>) -> Result<Option<ResourceObservation>, DeploymentError> {
     let held = standing(state, &Segment::Route(host.clone()).into())?;
@@ -209,35 +215,43 @@ pub(crate) async fn observe(
         _ => RecordSets::default(),
     };
     let observations = [desired.as_deref(), settled, Some(observed.as_slice())];
-    let compare = |key: &RecordKey| {
-        let parts = observations.map(|sets| sets.map(|records| records.iter().filter(|set| set.key() == key).collect::<Vec<_>>()));
-        let [stated, held, live] = parts.try_map(|parts| parts.map(|parts| parts.into_iter().map(serde_json::to_value).collect::<Result<Vec<_>, _>>()).transpose())?;
-        let external = zone.as_ref().is_some_and(|zone| zone.zone().observed.provider.is_none());
-        let reading = |records: Option<&Vec<serde_json::Value>>, field: &str| {
-            records.map_or(Reading::Unknown, |values| match values.as_slice() {
-                [] => Reading::Absent,
-                [value] => match field {
-                    "ttl" if external && value.get(field).is_none() => Reading::Unknown,
-                    "ttl" => value.get(field).cloned().unwrap_or_else(|| json!("automatic")).into(),
-                    "proxied" => value.get(field).cloned().unwrap_or(serde_json::Value::Bool(false)).into(),
-                    _ => value.get(field).cloned().into(),
-                },
-                values => json!(values.iter().map(|value| value.get(field)).collect::<Vec<_>>()).into(),
-            })
-        };
-        Ok::<_, serde_json::Error>(
-            ["values", "ttl", "proxied"]
-                .into_iter()
-                .filter_map(|field| {
-                    let held = held.as_ref().filter(|sets| !sets.is_empty());
-                    Field::compared(format!("{key}.{field}"), [reading(stated.as_ref(), field), reading(held, field), reading(live.as_ref(), field)])
-                })
-                .collect::<Vec<_>>(),
-        )
+    let external = zone.as_ref().is_some_and(|zone| zone.zone().observed.provider.is_none());
+    let keys = requested.iter().chain(&observed).map(RecordSet::key).unique();
+    let fields = keys.flat_map(|key| {
+        let [stated, held, live] = observations.map(|sets| sets.map(|records| records.iter().filter(|set| set.key() == key)));
+        let known = [stated, held.filter(|sets| sets.clone().next().is_some()), live.filter(|_| !unread.contains_key(key))];
+        let [declared, prior, actual] = known.map(|sets| readings(sets, external));
+        izip!(["values", "ttl", "proxied"], declared, prior, actual).filter_map(move |(field, declared, prior, actual)| Field::compared(format!("{key}.{field}"), [declared, prior, actual]))
+    });
+    let difference = Difference::of(address.clone(), None, fields);
+    Ok((difference, unread.into_values().collect()))
+}
+
+fn readings<'set>(sets: Option<impl Iterator<Item = &'set RecordSet> + Clone>, external: bool) -> [Reading; 3] {
+    let Some(sets) = sets else { return [const { Reading::Unknown }; 3] };
+    let Some(_) = sets.clone().next() else { return [const { Reading::Absent }; 3] };
+    let values = sets.clone().flat_map(RecordSet::zone_values).sorted_unstable().map(Value::String).collect();
+    let per_value = |read: fn(&RecordSet) -> Value| {
+        let fields = sets.clone().flat_map(|set| set.zone_values().map(move |value| (value, read(set))));
+        Reading::from(Value::Object(fields.collect()))
     };
-    let keys = requested.iter().chain(&observed).map(RecordSet::key).unique().filter(|key| !unread.contains_key(*key));
-    let fields = keys.map(compare).collect::<Result<Vec<_>, _>>()?;
-    Ok((Difference::of(address.clone(), None, fields.into_iter().flatten()), unread.into_values().collect()))
+    let ttl = match sets.clone().map(RecordSet::ttl).all_equal_value() {
+        Ok(Ttl::Automatic) if external => Reading::Unknown,
+        Ok(shared) => Reading::from(lifetime(shared)),
+        Err(_) => per_value(|set| lifetime(set.ttl())),
+    };
+    let proxied = match sets.clone().map(RecordSet::is_proxied).all_equal_value() {
+        Ok(shared) => Reading::from(Value::Bool(shared)),
+        Err(_) => per_value(|set| set.is_proxied().into()),
+    };
+    [Value::Array(values).into(), ttl, proxied]
+}
+
+fn lifetime(ttl: Ttl) -> Value {
+    match ttl {
+        Ttl::Automatic => json!("automatic"),
+        Ttl::Seconds(seconds) => seconds.into(),
+    }
 }
 
 // --- [ENTRANCES]

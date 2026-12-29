@@ -11,9 +11,9 @@ use futures::{FutureExt, StreamExt, future::OptionFuture, stream::FuturesUnorder
 use jiff::Timestamp;
 use object_store::{UpdateVersion, path};
 use tokio::sync::Mutex;
-use tokio::time::{Interval, MissedTickBehavior, interval, sleep, timeout};
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval, sleep, timeout};
 use tokio_util::sync::CancellationToken;
-use zirbana::names::Name;
+use uuid::Uuid;
 use zirbana::project::Document;
 use zirbana::reference::Address;
 use zirbana_machine::Machine;
@@ -60,6 +60,26 @@ impl Store for Connection {
     async fn remove(&self, key: &path::Path) -> object_store::Result<()> { self.current().main.store.remove(key).await }
 }
 
+#[derive(Default)]
+struct Review(Cell<Option<(Uuid, Instant)>>);
+
+impl Review {
+    fn record(&self, revision: Uuid, result: Result<bool, DeploymentError>) -> Result<(), DeploymentError> {
+        self.0.set(result.as_ref().is_ok_and(|healthy| *healthy).then(|| (revision, Instant::now())));
+        result.map(drop)
+    }
+
+    fn fresh(&self, revision: Uuid, period: Duration) -> bool {
+        let horizon = period.saturating_mul(2);
+        self.0.get().is_some_and(|(release, at)| release == revision && at.elapsed() <= horizon)
+    }
+}
+
+enum Cadence<'review> {
+    Every(Duration),
+    Review(&'review Review),
+}
+
 struct Controller {
     connection: Arc<Connection>,
     leadership: Environment,
@@ -72,12 +92,16 @@ struct Controller {
 }
 
 impl Controller {
+    fn heartbeat_period(&self) -> Duration { self.leadership.lease / 6 }
+
+    // --- [MEMBERSHIP]
+
     fn member<'roster>(&self, enrollment: &'roster Enrollment) -> Option<&'roster Member> {
-        enrollment.machines.get(&self.configuration.machine).filter(|member| member.id == self.configuration.member && Some(member.location) == self.connection.current().location)
+        enrollment.machines.get(&self.configuration.machine).filter(|member| member.id == self.configuration.member && self.connection.current().installed(member))
     }
 
     async fn heartbeat(&self, run: &Run, lease: Option<&Claim<String, ()>>) -> Result<Option<Enrollment>, DeploymentError> {
-        let within = self.leadership.lease / 6;
+        let within = self.heartbeat_period();
         let poll = async || {
             OptionFuture::from(lease.map(Claim::require_current)).await.transpose()?;
             self.announce().await
@@ -113,16 +137,19 @@ impl Controller {
         Ok(OptionFuture::from(reporting).await.transpose()?.map(|_| enrollment))
     }
 
-    async fn watch(&self, run: &Run, lease: &Claim<String, ()>, pending: &Cell<Option<Enrollment>>) -> Result<Exit, DeploymentError> {
-        let mut cadence = cadence(self.leadership.lease / 6);
+    async fn watch(&self, run: &Run, lease: &Claim<String, ()>, pending: &Cell<Option<Enrollment>>, report: &Cell<Option<(Uuid, Timestamp)>>) -> Result<Exit, DeploymentError> {
+        let mut cadence = cadence(self.heartbeat_period());
+        cadence.reset();
         loop {
             cadence.tick().await;
-            match self.heartbeat(run, Some(lease)).await? {
-                Some(roster) => pending.set(Some(roster)),
-                None => break Ok(Exit::Stop),
-            }
+            let through = Timestamp::now();
+            let Some(roster) = self.heartbeat(run, Some(lease)).await? else { break Ok(Exit::Stop) };
+            report.set(Some((roster.id, through)));
+            pending.set(Some(roster));
         }
     }
+
+    // --- [UPGRADES]
 
     async fn upgrade(&self, enrollment: &Enrollment) -> Result<Option<Exit>, DeploymentError> {
         let configuration = &self.configuration;
@@ -162,19 +189,18 @@ impl Controller {
         Ok(OptionFuture::from(upgrade).await.transpose()?.flatten())
     }
 
+    // --- [DUTIES]
+
     async fn available(&self, run: &Run, main: &Environment) -> Result<bool, DeploymentError> {
         let scope = Scope::default().reading([crate::state::environment()]);
         let holder = self.host.claimant("resume controller work");
-        run.bounded(async || match main.claim::<Address, Snapshot>(scope, &holder).await {
-            Err(StateFailure::Held { .. }) => Ok(false),
-            result => {
-                let claim = result?;
-                let available = upkeep::unavailable(&Snapshot::from(claim.found())).is_none();
-                claim.release().await?;
-                Ok(available)
-            }
-        })
-        .await
+        let claim = match run.bounded(async || main.claim::<Address, Snapshot>(scope, &holder).await.map_err(DeploymentError::from)).await {
+            Err(DeploymentError::Store(StateFailure::Held { .. })) => return Ok(false),
+            acquired => acquired?,
+        };
+        let available = upkeep::unavailable(&Snapshot::from(claim.found())).is_none();
+        claim.release().await?;
+        Ok(available)
     }
 
     async fn dispatch(&self, lifetime: &Run, pending: &Cell<Option<Enrollment>>, changes: &Mutex<()>) -> Result<Exit, DeploymentError> {
@@ -189,7 +215,11 @@ impl Controller {
             let invoking = Host { started: Timestamp::now(), ..self.host.clone() };
             let handled = current
                 .connected(async |run| {
-                    let _change = changes.lock().await;
+                    let _change = tokio::select! {
+                        biased;
+                        _ = run.interrupted() => return Ok(None),
+                        held = changes.lock() => held,
+                    };
                     let fleet = self.connection.current();
                     Box::pin(runs::drive_pending(run, &self.document, environment, &fleet.main, &invoking, async || self.available(run, &fleet.main).await)).await
                 })
@@ -209,10 +239,14 @@ impl Controller {
         lifetime: &Run,
         cache: &Mutex<Option<Arc<runs::Deployed>>>,
         changes: Option<&Mutex<()>>,
-        period: Duration,
-        (description, healthy): (&'static str, Option<&Cell<bool>>),
-        duty: impl AsyncFn(&Run, &Document, &Name, &Host) -> Result<(), DeploymentError>,
+        schedule: Cadence<'_>,
+        description: &'static str,
+        duty: impl AsyncFn(&Run, &runs::Deployed, &Host) -> Result<(), DeploymentError>,
     ) -> Result<Exit, DeploymentError> {
+        let (period, review) = match schedule {
+            Cadence::Every(period) => (period, None),
+            Cadence::Review(review) => (self.leadership.lease, Some(review)),
+        };
         let mut cadence = cadence(period);
         loop {
             let _change = tokio::select! {
@@ -232,69 +266,95 @@ impl Controller {
                             let mut cache = cache.lock().await;
                             runs::deployment(&self.document, environment, &self.connection.current().main, &self.host, &mut cache).await
                         })
-                        .await?;
-                    let work = selected.map(async |deployed| {
-                        let host = Host { started: Timestamp::now(), ..deployed.host.clone() };
-                        duty(&run.within(deployed.document.timeout), &deployed.document, environment, &host).await
-                    });
-                    OptionFuture::from(work).await.transpose().map(drop)
+                        .await;
+                    let Ok(Some(deployed)) = selected else {
+                        review.into_iter().for_each(|review| review.0.set(None));
+                        return selected.map(drop);
+                    };
+                    let host = Host { started: Timestamp::now(), ..deployed.host.clone() };
+                    duty(&run.within(deployed.document.timeout), &deployed, &host).await
                 })
                 .await;
-            healthy.into_iter().for_each(|health| health.set(performed.is_ok()));
             self.report(description, performed);
         }
     }
 
+    // --- [LEADERSHIP]
+
     async fn active(&self, lifetime: &Run, lease: Claim<String, ()>) -> Result<Exit, DeploymentError> {
-        tracing::info!(environment = %self.configuration.environment, machine = %self.configuration.machine, "controller acquired leadership");
-        let cancellation = CancellationToken::new();
-        let worker = lifetime.clone().with_cancellation(cancellation.clone());
-        let cache = Mutex::new(None);
-        let pending = Cell::new(None);
-        let changes = Mutex::new(());
-        let (queues, backups, drift) = (Cell::new(false), Cell::new(false), Cell::new(true));
-        let period = self.leadership.lease;
-        let reconcile = async |run: &Run, document: &Document, environment: &Name, host: &Host| {
-            let ready = self.available(run, &self.connection.current().main).await?.then(async || {
-                drift.set(self.report("observe drift", crate::drift::tick(run, document, environment, host).await).unwrap_or(false));
-                crate::rollback::reconcile(run, document, environment, host).await
-            });
-            OptionFuture::from(ready).await.transpose().map(drop)
-        };
-        let health =
-            async |run: &Run, document: &Document, environment: &Name, host: &Host| crate::monitoring::controller(run, document, environment, host, queues.get() && backups.get() && drift.get()).await;
-        let mut duties = FuturesUnordered::from_iter([
-            self.dispatch(&worker, &pending, &changes).boxed_local(),
-            self.periodic(&worker, &cache, None, POLL, ("run due commands", None), crate::workloads::tick).boxed_local(),
-            self.periodic(&worker, &cache, None, period / 6, ("report monitoring health", None), health).boxed_local(),
-            self.periodic(&worker, &cache, None, period, ("evaluate queue alerts", Some(&queues)), crate::monitoring::dead_letters).boxed_local(),
-            self.periodic(&worker, &cache, None, period, ("evaluate backup alerts", Some(&backups)), crate::monitoring::archives).boxed_local(),
-            self.periodic(&worker, &cache, Some(&changes), period, ("maintain machines", None), upkeep::tick).boxed_local(),
-            self.periodic(&worker, &cache, Some(&changes), period, ("repair the last release", None), reconcile).boxed_local(),
-        ]);
-        let result = tokio::select! {
-            biased;
-            _ = lifetime.interrupted() => Ok(Exit::Stop),
-            stopped = self.watch(lifetime, &lease, &pending) => stopped,
-            Some(stopped) = duties.next() => stopped,
-        };
-        cancellation.cancel();
-        match &result {
-            Ok(_) => {
-                self.report("drain controller work", timeout(period / 3, duties.for_each(|_| ready(()))).await.map_err(io::Error::from).map_err(DeploymentError::from));
-            }
-            Err(_) => drop(duties),
-        }
-        match timeout(period / 6, lease.release()).await {
+        let result = self.lead(lifetime, &lease).await;
+        match timeout(self.heartbeat_period(), lease.release()).await {
             Ok(Err(StateFailure::Ended { .. })) => result,
             Ok(other) => DeploymentError::cleaned(result, other.map_err(Into::into)),
             Err(elapsed) => DeploymentError::cleaned(result, Err(io::Error::from(elapsed).into())),
         }
     }
 
+    async fn lead(&self, lifetime: &Run, lease: &Claim<String, ()>) -> Result<Exit, DeploymentError> {
+        let acquired = Timestamp::now();
+        let membership = tokio::select! {
+            biased;
+            _ = lifetime.interrupted() => return Ok(Exit::Stop),
+            roster = self.heartbeat(lifetime, Some(lease)) => roster?,
+        };
+        let Some(roster) = membership else { return Ok(Exit::Stop) };
+        tracing::info!(environment = %self.configuration.environment, machine = %self.configuration.machine, "controller acquired leadership");
+        let cancellation = CancellationToken::new();
+        let worker = lifetime.clone().with_cancellation(cancellation.clone());
+        let cache = Mutex::new(None);
+        let report = Cell::new(Some((roster.id, acquired)));
+        let pending = Cell::new(Some(roster));
+        let changes = Mutex::new(());
+        let (queues, backups, drift) = (Review::default(), Review::default(), Review::default());
+        let environment = &self.configuration.environment;
+        let period = self.leadership.lease;
+        let commands = async |run: &Run, deployed: &runs::Deployed, host: &Host| crate::workloads::tick(run, &deployed.document, environment, host).await;
+        let maintain = async |run: &Run, deployed: &runs::Deployed, host: &Host| upkeep::tick(run, &deployed.document, environment, host).await;
+        let dead_letters = async |run: &Run, deployed: &runs::Deployed, host: &Host| {
+            queues.record(deployed.revision, crate::monitoring::dead_letters(run, &deployed.document, environment, host).await.map(|()| true))
+        };
+        let archives =
+            async |run: &Run, deployed: &runs::Deployed, host: &Host| backups.record(deployed.revision, crate::monitoring::archives(run, &deployed.document, environment, host).await.map(|()| true));
+        let reconcile = async |run: &Run, deployed: &runs::Deployed, host: &Host| {
+            let available = self.available(run, &self.connection.current().main).await;
+            let Ok(true) = available else { return drift.record(deployed.revision, available) };
+            let observed = crate::drift::tick(run, &deployed.document, environment, host).await;
+            drift.record(deployed.revision, observed).map_err(|error| error.during("observe drift"))?;
+            crate::rollback::reconcile(run, &deployed.document, environment, host, deployed.revision).await
+        };
+        let health = async |run: &Run, deployed: &runs::Deployed, host: &Host| {
+            let Some((enrollment, through)) = report.take() else { return Ok(()) };
+            let healthy = [&queues, &backups, &drift].into_iter().all(|review| review.fresh(deployed.revision, period));
+            crate::monitoring::controller(run, &deployed.document, environment, host, enrollment, through, healthy).await
+        };
+        let mut duties = FuturesUnordered::from_iter([
+            self.dispatch(&worker, &pending, &changes).boxed_local(),
+            self.periodic(&worker, &cache, None, Cadence::Every(POLL), "run due commands", commands).boxed_local(),
+            self.periodic(&worker, &cache, None, Cadence::Every(self.heartbeat_period()), "report monitoring health", health).boxed_local(),
+            self.periodic(&worker, &cache, None, Cadence::Review(&queues), "evaluate queue alerts", dead_letters).boxed_local(),
+            self.periodic(&worker, &cache, None, Cadence::Review(&backups), "evaluate backup alerts", archives).boxed_local(),
+            self.periodic(&worker, &cache, Some(&changes), Cadence::Every(period), "maintain machines", maintain).boxed_local(),
+            self.periodic(&worker, &cache, Some(&changes), Cadence::Review(&drift), "repair the last release", reconcile).boxed_local(),
+        ]);
+        let stop = cancellation.drop_guard();
+        let result = tokio::select! {
+            biased;
+            _ = lifetime.interrupted() => Ok(Exit::Stop),
+            stopped = self.watch(lifetime, lease, &pending, &report) => stopped,
+            Some(stopped) = duties.next() => stopped,
+        };
+        drop(stop);
+        let draining = duties.for_each(|outcome| {
+            self.report("finish controller work", outcome);
+            ready(())
+        });
+        self.report("drain controller work", timeout(period / 3, draining).await.map_err(io::Error::from).map_err(DeploymentError::from));
+        result
+    }
+
     async fn serve(&self, run: &Run) -> Result<Exit, DeploymentError> {
         let leader = self.host.claimant(&self.configuration.machine);
-        let mut cadence = cadence(self.leadership.lease / 6);
+        let mut cadence = cadence(self.heartbeat_period());
         loop {
             let waiting = run
                 .bounded(async || {

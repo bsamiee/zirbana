@@ -4,44 +4,46 @@ import { inspect } from 'node:util';
 
 // --- [VALUES] --------------------------------------------------------------------------
 
-export const declaration: unique symbol = Symbol.for('backend declaration');
+const declaration: unique symbol = Symbol.for('backend declaration');
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-export interface Declaration {
+type Undeclared = { readonly [declaration]?: never };
+
+type Plain<Value> = Value extends { valueOf(): infer Primitive } ? Primitive : never;
+
+type SettingValue<Value> = Value extends { readonly localSetting: { readonly value: infer Deployed } } ? Deployed : Value;
+
+type Keyed<Table, Row> = { readonly [Key in keyof Table as Extract<SettingValue<Table[Key]>, Row> extends never ? never : Key]?: Plain<Extract<SettingValue<Table[Key]>, Row>> };
+
+type Interfaces = Readonly<Record<'process' | 'identityPublicClient' | 'identityConfidentialClient', object>>;
+
+type Fields<Properties extends Interfaces, Resource, Source> = string & keyof (
+    Resource extends { readonly identity: { readonly callback: string } }
+        ? Properties[Source extends { readonly files: unknown } ? 'identityPublicClient' : 'identityConfidentialClient']
+    : keyof Resource extends keyof Properties ? Properties[keyof Resource] : Properties['process']
+);
+
+type Selection = { readonly connectionField: unknown } | { readonly appSetting: unknown };
+
+type Scoped<Value, Properties extends Interfaces, Resources, Settings, Source> =
+    | Exclude<Value, Selection | { readonly join: unknown }>
+    | (Extract<Value, Selection> & { readonly [declaration]: Declaration })
+    | { readonly connectionField: { [Key in keyof Resources & string]: { readonly app?: never; readonly key: Key; readonly field: Fields<Properties, Resources[Key], Source> } }[keyof Resources & string] }
+    | { readonly appSetting: { readonly app?: never; readonly key: keyof Settings } }
+    | { readonly join: { readonly parts: ReadonlyArray<Scoped<Value, Properties, Resources, Settings, Source>> } };
+
+type Rows<Row> = Readonly<Record<string, Row>>;
+
+type Child = Readonly<Record<'kind' | 'implied' | 'field' | 'row' | 'builder', string>>;
+
+interface Declaration {
     readonly kind: string;
     readonly name: string;
     readonly reference: string | undefined;
     readonly rows?: ReadonlyMap<string | undefined, unknown>;
     readonly call?: Error;
 }
-
-export type Undeclared = { readonly [declaration]?: never };
-
-export type Plain<Value> = Value extends { valueOf(): infer Primitive } ? Primitive : never;
-
-type SettingValue<Value> = Value extends { readonly localSetting: { readonly value: infer Deployed } } ? Deployed : Value;
-
-export type Keyed<Table, Row> = { readonly [Key in keyof Table as Extract<SettingValue<Table[Key]>, Row> extends never ? never : Key]?: Plain<Extract<SettingValue<Table[Key]>, Row>> };
-
-type Interfaces = Readonly<Record<'process' | 'identityPublicClient' | 'identityConfidentialClient', string>>;
-
-export type Fields<Properties extends Interfaces, Resource, Source> =
-    Resource extends { readonly identity: { readonly callback: string } }
-        ? Properties[Source extends { readonly files: unknown } ? 'identityPublicClient' : 'identityConfidentialClient']
-    : Resource extends unknown ? keyof Resource extends keyof Properties ? Properties[keyof Resource] : Properties['process'] : never;
-
-export type Scoped<Value, App, Properties extends Interfaces, Resources, Settings, Source> =
-    | Exclude<Value, { readonly connectionField: unknown } | { readonly appSetting: unknown } | { readonly join: unknown }>
-    | { readonly [declaration]: Declaration; readonly connectionField: { readonly app: App; readonly key: string; readonly field: Properties[keyof Properties] } }
-    | { readonly [declaration]: Declaration; readonly appSetting: { readonly app: App; readonly key: string } }
-    | { readonly connectionField: { [Key in keyof Resources]: { readonly app?: never; readonly key: Key; readonly field: Fields<Properties, Resources[Key], Source> } }[keyof Resources] }
-    | { readonly appSetting: { readonly app?: never; readonly key: keyof Settings } }
-    | { readonly join: { readonly parts: ReadonlyArray<Scoped<Value, App, Properties, Resources, Settings, Source>> } };
-
-type Rows<Row> = Readonly<Record<string, Row>>;
-
-type Child = Readonly<Record<'kind' | 'implied' | 'field' | 'row' | 'builder', string>>;
 
 interface Conversion {
     readonly children: Child;
@@ -67,16 +69,16 @@ interface Call {
 
 // --- [READING]
 
-export const isRecord = (value: unknown): value is Rows<unknown> => ['[object Object]', '[object Module]'].includes(Object.prototype.toString.call(value));
+const isRecord = (value: unknown): value is Rows<unknown> => ['[object Object]', '[object Module]'].includes(Object.prototype.toString.call(value));
 
-export const mapped = (rows: unknown, change: (row: unknown, key: string | number) => unknown): unknown =>
+const mapped = (rows: unknown, change: (row: unknown, key: string | number) => unknown): unknown =>
     Array.isArray(rows) ? Array.from(rows, change)
     : isRecord(rows) ? Object.fromEntries(Object.entries(rows).map(([key, row]) => [key, change(row, key)] as const))
     : rows;
 
-export const declared = (value: unknown): Declaration | undefined => (value as { readonly [declaration]?: Declaration } | null | undefined)?.[declaration];
+const declared = (value: unknown): Declaration | undefined => (value as { readonly [declaration]?: Declaration } | null | undefined)?.[declaration];
 
-export const shown = (value: unknown): string => declared(value)?.name ?? (typeof value === 'function' ? `the uncalled \`${value.name}\`` : inspect(value, { depth: -1 }));
+const shown = (value: unknown): string => declared(value)?.name ?? (typeof value === 'function' ? `the uncalled \`${value.name}\`` : inspect(value, { depth: -1 }));
 
 const choice = (words: Iterable<string>): string => new Intl.ListFormat('en', { type: 'disjunction' }).format(words);
 
@@ -121,7 +123,7 @@ const collectDeclarations = (builder: string, declarations: Rows<string | readon
     return { rows, fields };
 };
 
-export const build = (call: Call, stated: ReadonlyArray<unknown>): unknown => {
+const build = (call: Call, stated: ReadonlyArray<unknown>): unknown => {
     const { builder, kind, tag, leading, identity, shared, constants, declarations, converted: changes = {}, arguments: positional = [] } = call;
     const names = leading === undefined || isRecord(stated[0]) ? positional : [leading];
     const options = stated.slice(names.length);
@@ -137,3 +139,7 @@ export const build = (call: Call, stated: ReadonlyArray<unknown>): unknown => {
     const mark = { kind, name: reference ?? `${builder}(...)`, reference, rows: new Map<string | undefined, unknown>([...rows, ...parts]), call: new Error(builder) };
     return markDeclaration(tag === undefined ? record : { [tag]: record }, mark);
 };
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+export { build, type Declaration, declaration, declared, type Fields, isRecord, type Keyed, mapped, type Plain, type Scoped, shown, type Undeclared };

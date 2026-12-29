@@ -6,7 +6,7 @@ use futures::{FutureExt, Stream, TryStreamExt, future, future::BoxFuture, stream
 use itertools::{Either, Itertools};
 use oci_client::manifest::{IMAGE_CONFIG_MEDIA_TYPE, IMAGE_DOCKER_CONFIG_MEDIA_TYPE};
 use oci_spec::distribution::Reference;
-use oci_spec::image::{Descriptor, Digest, ImageIndex, ImageManifest, MediaType, Platform, Sha256Digest};
+use oci_spec::image::{Arch, Descriptor, Digest, ImageIndex, ImageManifest, MediaType, Os, Platform, Sha256Digest};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use serde_path_to_error::Track;
@@ -83,8 +83,9 @@ impl ManifestDocument {
                     all(children).await?.into_iter().flatten().collect()
                 }
             };
-            let is_stated = |named: String| !matches!(named.as_str(), "" | "unknown");
-            Ok(found.into_iter().filter(|Variant { platform, .. }| is_stated(platform.os().to_string()) && is_stated(platform.architecture().to_string())).collect())
+            let unknown = |name: &str| matches!(name, "" | "unknown");
+            let stated = |Variant { platform, .. }: &Variant| !matches!(platform.os(), Os::Other(name) if unknown(name)) && !matches!(platform.architecture(), Arch::Other(name) if unknown(name));
+            Ok(found.into_iter().filter(stated).collect())
         }
         .boxed()
     }
@@ -168,11 +169,8 @@ pub(crate) fn decode_oci<T: DeserializeOwned>(subject: &str, bytes: &[u8]) -> Re
 
 fn rename_platform_fields(mut document: Value, source_keys: [&str; 2], destination_keys: [&str; 2]) -> Value {
     let rename = |fields: &mut serde_json::Map<String, Value>| {
-        for (from, to) in iter::zip(source_keys, destination_keys) {
-            if let Some(value) = fields.remove(from) {
-                drop(fields.insert(to.to_owned(), value));
-            }
-        }
+        let removed = source_keys.map(|from| fields.remove(from));
+        fields.extend(iter::zip(destination_keys, removed).filter_map(|(name, value)| value.map(|field| (name.to_owned(), field))));
     };
     match document.get_mut("manifests").and_then(Value::as_array_mut) {
         Some(entries) => entries.iter_mut().filter_map(|entry| entry.get_mut("platform")).filter_map(Value::as_object_mut).for_each(rename),

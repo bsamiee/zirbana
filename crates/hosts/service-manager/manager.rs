@@ -166,10 +166,19 @@ impl ServiceManager {
         }
     }
 
-    pub(crate) fn identify(&self, scope: Scope, path: &Path) -> Option<(ServiceId, FileKind)> {
+    #[must_use]
+    pub fn identify(&self, scope: Scope, path: &Path) -> Option<(ServiceId, FileKind)> {
+        let folders = self.folders(scope);
         let id = ServiceId::new(path.file_stem()?.to_str()?.to_owned(), scope);
-        let kind = if path == self.state_path(&id, "journal") { Some(FileKind::Journal) } else { self.owned_paths(&id).remove(path) };
-        kind.map(|kind| (id, kind))
+        let kind = match FileKind::of(path) {
+            Some(FileKind::Journal) if path.parent()? == folders.state => Some(FileKind::Journal),
+            _ => self.owned_paths(&id).remove(path),
+        };
+        match kind {
+            Some(kind) => Some((id, kind)),
+            None if folders.programs != folders.state && path.parent()? == folders.programs => Some((ServiceId::new(path.file_name()?.to_str()?.to_owned(), scope), FileKind::Programs)),
+            None => None,
+        }
     }
 
     pub(crate) fn state_path(&self, ServiceId { name, scope }: &ServiceId, extension: &str) -> PathBuf { self.folders(*scope).state.join(format!("{name}.{extension}")) }

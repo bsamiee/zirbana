@@ -8,18 +8,22 @@ use std::sync::Arc;
 use std::sync::nonpoison::Mutex;
 
 use aws_sdk_s3::primitives::ByteStream;
+use bollard::models::{ContainerCreateBody, HostConfig, Mount, MountType};
+use bollard::query_parameters::CreateContainerOptions;
 use hyper::Method;
+use itertools::Itertools;
 use rstest::rstest;
 use rustix::process::Signal;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sysexits::ExitCode;
 use tokio::process::Command;
 use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_backup::{Archive, Subject};
 use zirbana_deployment::machines::daemons::service_prefix;
 use zirbana_docker::containers::id_of;
-use zirbana_docker_tests::{Store, docker, store};
+use zirbana_docker_tests::{Object, Store, docker, store};
 use zirbana_faults::{Broken, Fault, Line, sweep};
 use zirbana_object_storage::{AddressingStyle, ObjectStorage};
 use zirbana_placement::catalog::{Generated, REGION, ServiceEngine};
@@ -29,11 +33,10 @@ use zirbana_valkey::{ADMINISTRATOR, container::Engine, key_prefix};
 use crate::database::server::{login, sqlstate};
 use crate::support::checkout::Checkout;
 use crate::support::endpoint::local_docker;
-use crate::support::interrupt_worker;
 use crate::support::machine::{Machine, app, with};
 use crate::support::services::{recorded_port, secret};
 use crate::support::shared::archive_store;
-use crate::support::succeeded;
+use crate::support::{BUSYBOX, interrupt_worker, own, succeeded, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -344,10 +347,12 @@ async fn a_removal_killed_after_any_deletion_is_finished_by_the_same_command_and
         deploy(&machine, &json!([])).await?;
 
         machine.through(line, |method, _| *method == Method::DELETE)?;
-        interrupt_worker(line, &mut removal(&machine, &DATA), Signal::KILL).await?;
+        let interrupted = interrupt_worker(line, &mut removal(&machine, &DATA), Signal::KILL).await?;
         machine.reconnect()?;
-        succeeded(removal(&machine, &DATA).output().await?)?;
-        assert_eq!(machine.volumes().await?, BTreeSet::new());
+        if interrupted {
+            succeeded(removal(&machine, &DATA).output().await?)?;
+        }
+        assert_eq!(machine.volumes().await?, BTreeSet::new(), "removal after {line}, interrupted={interrupted}");
 
         deploy(&machine, &web).await?;
         assert_eq!(machine.volumes().await?, volumes, "the app has both servers again");
@@ -444,30 +449,95 @@ async fn a_docker_that_stops_answering_after_the_release_leaves_the_result_of_th
 
 #[tokio::test]
 async fn a_server_of_the_team_that_left_the_definition_is_emptied_and_keeps_data_until_it_is_named() -> Result<(), Box<dyn Error>> {
+    use zirbana_deployment::machines::removal::{DockerStanding, Emptying};
+    use zirbana_deployment::retirement::{Retirement, report::Effect};
+
     const DATA: &str = "app:web/database:db";
     let machine = Machine::start("departed").await?;
-    let units = || machine.exec(&["find", "/etc/systemd/system", "-name", &format!("{}*", service_prefix(&machine.project))]);
-    machine.define(&json!([holding("web", &json!({ "db": { "postgres": {} } }))]), &json!({ "daemons": [{ "id": "daemon:agent", "command": ["sleep", "infinity"] }] }))?;
-    machine.converge().await?;
+    let prefix = service_prefix(&machine.project);
+    let agent = format!("{prefix}agent");
+    let peer = format!("{prefix}other.agent");
+    let unit = |name: &str| format!("/etc/systemd/system/{name}.service");
+    let units = || {
+        let services = machine.exec(&["find", "/etc/systemd/system", "-type", "f", "-name", &format!("{prefix}*.service")])?;
+        Ok::<_, io::Error>(services.lines().map(str::to_owned).collect::<BTreeSet<_>>())
+    };
+    let daemon = json!({ "id": "daemon:agent", "command": ["sleep", "infinity"], "keep": { "ready": { "exec": ["true"] } } });
+    machine.define(&json!([holding("web", &json!({ "db": { "postgres": {} } }))]), &json!({ "daemons": [daemon] }))?;
+    machine.converge().await.map_err(|error| {
+        let service = format!("{agent}.service");
+        let startup = machine.exec(&["systemctl", "show", "--property=ExecStartPost", &service]).unwrap_or_else(|failure| failure.to_string());
+        let journal = machine.exec(&["journalctl", "--no-pager", "-n", "20", "-u", &service]).unwrap_or_else(|failure| failure.to_string());
+        format!("{error}\n{startup}\n{journal}")
+    })?;
     let stored = machine.volumes().await?;
-    assert_eq!((units()?.is_empty(), stored.len()), (false, 1));
+    machine.exec(&["sh", "-ec", r#"sed '/^EnvironmentFile=/d' "$1" > "$2""#, "sh", &unit(&agent), &unit(&peer)])?;
+    machine.exec(&["systemctl", "daemon-reload"])?;
 
     machine.define(&json!([]), &json!({ "machines": [] }))?;
     machine.converge().await?;
-    let review = printed(&machine.engine(&["destroy", "production"]).output().await?);
-    assert!(review.contains(&format!("unit {}agent", service_prefix(&machine.project))) && review.contains("Docker stays, as the engine did not install it"), "{review}");
-    assert_eq!((units()?.is_empty(), machine.running().await?.is_empty()), (false, false), "a review changes nothing");
+    let running = machine.running().await?;
+    let review = succeeded(machine.engine(&["destroy", "production", "--json"]).output().await?)?;
+    let plan = zirbana::decoding::read::<Retirement>(review.as_bytes())?;
+    let removals = plan.actions.into_iter().filter_map(|(_, effect)| match effect {
+        Effect::Host { emptying, .. } => Some(emptying),
+        _ => None,
+    });
+    assert_eq!(removals.exactly_one()?, Emptying { units: BTreeSet::from([agent.clone()]), paths: BTreeSet::new(), docker: DockerStanding::Found });
+    assert_eq!((units()?, machine.running().await?, stored.len()), (BTreeSet::from([unit(&agent), unit(&peer)]), running, 1));
 
     for (named, left) in [(&[][..], &stored), (&[DATA], &BTreeSet::new())] {
-        let removed = removal(&machine, named).output().await?;
+        succeeded(removal(&machine, named).output().await?)?;
+        machine.exec(&["systemctl", "restart", &format!("{peer}.service")])?;
         let is_recorded = !machine.state().await?.hosts.is_empty();
-        let found = (removed.status.success(), units()?, machine.running().await?.len(), machine.volumes().await?, is_recorded);
-        assert_eq!(found, (true, String::new(), 0, left.clone(), !left.is_empty()), "after {named:?} was named: {}", printed(&removed));
+        let found = (units()?, machine.running().await?, machine.volumes().await?, is_recorded);
+        assert_eq!(found, (BTreeSet::from([unit(&peer)]), BTreeMap::new(), left.clone(), !left.is_empty()), "after {named:?} was named");
     }
     Ok(())
 }
 
 // --- [CONTAINERS]
+
+#[tokio::test]
+async fn a_stopped_container_outside_the_project_blocks_volume_deletion_at_preview() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("shared-volume").await?;
+    let files = "volume:files";
+    let declaration = json!({ "id": "container:writer", "image": BUSYBOX, "command": ["tail", "-f", "/dev/null"], "mounts": { "/data": files }, "keep": { "stop": { "signal": "KILL" } } });
+    machine.define(&json!([]), &json!({ "volumes": [{ "id": files }], "containers": [declaration] }))?;
+    machine.converge().await?;
+    let writer = machine.docker.container(&machine.project.container_name("writer")).await?.ok_or("the volume writer did not start")?;
+    let volume = writer.mounts.into_iter().flatten().filter_map(|mount| mount.name).exactly_one()?;
+    machine.define(&json!([]), &json!({}))?;
+    machine.converge().await?;
+    let retained = machine.state().await?.volumes;
+    let preview = ["destroy", "production", "--delete", files];
+    machine.saved(&preview).await?;
+
+    let reader = unique("reader");
+    own(&machine.docker, &[Object::Named(&reader)])?;
+    let mount = Mount { typ: Some(MountType::VOLUME), source: Some(volume.clone()), target: Some("/data".into()), read_only: Some(true), ..Mount::default() };
+    let host = HostConfig { mounts: Some(vec![mount]), ..HostConfig::default() };
+    let body = ContainerCreateBody { image: writer.image, cmd: Some(vec!["true".into()]), host_config: Some(host), ..ContainerCreateBody::default() };
+    let options = CreateContainerOptions { name: Some(reader), ..CreateContainerOptions::default() };
+    let id = machine.docker.api().create_container(Some(options), body).await?.id;
+    machine.docker.launch(&id).await?;
+    machine.docker.wait_exit(&id, None).await?;
+
+    let deletions = Arc::new(Line::intact());
+    let target = format!("/volumes/{volume}");
+    machine.through(&deletions, move |method, uri| *method == Method::DELETE && uri.path().ends_with(&target))?;
+    let replay = machine.replayed().await?;
+    let refused = machine.engine(&preview).output().await?;
+    let consumers = machine.docker.volume_consumers(&volume).await?;
+    let statuses = [replay.status, refused.status].map(ExitCode::try_from);
+    let kept = machine.state().await?.volumes;
+    machine.docker.remove_stopped(&id).await?;
+    assert_eq!((statuses, consumers, deletions.met(), kept), ([ExitCode::DataErr; 2].map(Ok), vec![(id, false)], 0, retained), "{replay:?} {refused:?}");
+
+    succeeded(machine.replayed().await?)?;
+    assert_eq!((deletions.met(), machine.volumes().await?, machine.state().await?.volumes.0), (1, BTreeSet::new(), BTreeMap::new()));
+    Ok(())
+}
 
 #[tokio::test]
 async fn what_a_dropped_container_stored_stays_and_each_plan_names_it() -> Result<(), Box<dyn Error>> {

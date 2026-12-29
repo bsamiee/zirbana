@@ -8,9 +8,9 @@
 - Keep the model, invariants and operations of a capability together when they share private state or form one operation for a caller
 - Split a package where one part is useful alone, with the dependencies and assets its operations need
 - When `deployment` assembles steps that outside callers need too, give the capability an operation that owns them
-- Take plain inputs, never a project document. The packages that [know the definition](../ARCHITECTURE.md#031-boundaries) translate it into operations
+- Take domain values as inputs. Packages that [know the definition](../ARCHITECTURE.md#031-boundaries) translate it into operations
 - Keep the definition model and its schema in `definition/project`
-- State the arguments of a request once, in [`requests.rs`](../../crates/infrastructure/deployment/requests.rs) of `deployment`, for CLI and MCP
+- Declare arguments in their request module. Register each operation [once](../../crates/infrastructure/deployment/requests.rs) for CLI and MCP
 - Keep exit status and terminal output in `cli/`
 
 [`networking/dns`](../../crates/networking/dns/README.md) compares desired with observed records and knows no routes. `deployment` turns routes into records, then calls the package as any other program would.

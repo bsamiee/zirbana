@@ -13,7 +13,7 @@ use zirbana_jobs::postgres::{ConflictResolution, OutboxRelay};
 use zirbana_jobs::{ErrorCode, JobsError, NewJob, Outcome, PositiveDuration, Postgres, WorkerConfig};
 use zirbana_jobs_tests::work;
 
-use super::queue::{installed, local, remote};
+use super::queue::{destination, installed, local, remote};
 use super::server::until;
 use crate::support::shared::{self, Shared};
 
@@ -27,10 +27,23 @@ fn reached(pool: &PgPool) -> PgConnectOptions { PgConnectOptions::clone(&pool.co
 
 fn relay(source: &PgPool, target: &PgPool, port: u16) -> OutboxRelay {
     let relay = OutboxRelay::new(reached(source).port(port), Schema::default());
-    ["mail", "post"].into_iter().fold(relay, |relay, app| relay.with_destination(app.to_owned(), reached(target).port(port), Schema::default()))
+    [MAIL, "post"].into_iter().fold(relay, |relay, app| relay.with_destination(app.to_owned(), reached(target).port(port), Schema::default()))
 }
 
 fn received_by(app: &str, queue: &str) -> QueueDefinition { QueueDefinition { location: QueueLocation::Remote { app: app.to_owned(), database: None, is_stream: false }, ..remote(queue) } }
+
+async fn replace_destination(source: &PgPool, app: &str) -> Result<(), Box<dyn Error>> {
+    let schema = Schema::default();
+    let mut replacing = source.begin().await?;
+    schema.forget_destination(&mut *replacing, MAIL).await?;
+    schema.define(&mut *replacing, &received_by(app, MAIL)).await?;
+    Ok(replacing.commit().await?)
+}
+
+async fn expire_messages(source: &PgPool) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE jobs.outbox SET acknowledged_at = '-infinity' WHERE acknowledged_at IS NOT NULL").execute(source).await?;
+    sqlx::query("SELECT jobs.delete_expired()").execute(source).await.map(drop)
+}
 
 async fn relayed(source: &PgPool, target: &PgPool) -> Result<(), Box<dyn Error>> {
     let relaying = relay(source, target, source.connect_options().get_port()).spawn();
@@ -123,6 +136,35 @@ async fn a_queue_keeps_its_destination_while_a_message_may_have_reached_it_and_t
     Ok(())
 }
 
+#[rstest]
+#[case::same_name(MAIL)]
+#[case::new_name("post")]
+#[tokio::test]
+async fn a_reply_from_a_forgotten_destination_cannot_settle_or_take_a_send_to_its_replacement(#[case] app: &str) -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let ((source, former), schema) = (pair(&server).await?, Schema::default());
+    let next = installed(&server, "next", &[local(MAIL)]).await?;
+    let old = destination(&source, &former, MAIL).await?;
+    let mut open = source.begin().await?;
+    let first = schema.send(&mut *open, MAIL, &NewJob::new(&"first")?).await?;
+    send(&source, MAIL, "expires at the former destination").await?;
+    relayed(&source, &former).await?;
+    open.commit().await?;
+    expire_messages(&source).await?;
+    let batch = sqlx::query_scalar::<_, String>("SELECT batch::text FROM jobs.next_batch($1::json, NULL)").bind(&old).fetch_one(&source).await?;
+    let reply = sqlx::query_scalar::<_, String>("SELECT jobs.accept_messages($1::json)::text").bind(batch).fetch_one(&former).await?;
+    replace_destination(&source, app).await?;
+    let second = send(&source, MAIL, "second").await?;
+    let stale = sqlx::query_scalar::<_, Option<String>>("SELECT batch::text FROM jobs.next_batch($1::json, $2::json)").bind(old).bind(reply).fetch_one(&source).await?;
+    relayed(&source, &next).await?;
+    let delivered = sqlx::query_scalar::<_, Uuid>("SELECT id FROM jobs.job ORDER BY visible_at, id").fetch_all(&next).await?;
+    assert_eq!((stale, delivered), (None, vec![first, second]));
+    for pool in [&source, &former, &next] {
+        server.dropped(pool).await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_refused_destination_holds_back_its_own_messages_and_a_second_relay_takes_over() -> Result<(), Box<dyn Error>> {
     const TEXTS: &str = "texts";
@@ -157,19 +199,18 @@ async fn a_refused_destination_holds_back_its_own_messages_and_a_second_relay_ta
 
 #[tokio::test]
 async fn a_running_relay_reports_a_queue_without_a_login_and_follows_it_to_its_next_destination() -> Result<(), Box<dyn Error>> {
-    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let server = shared::postgres().await?;
     let (source, target) = (installed(&server, "source", &[received_by("texts", MAIL)]).await?, installed(&server, "target", &[local(MAIL)]).await?);
     let relaying = relay(&source, &target, server.port.get()).spawn();
     let mut failures = relaying.failures();
     let waiting = failures.wait_for(|held| !held.is_empty()).await?.clone().into_iter().collect::<Vec<_>>();
     assert_matches!(waiting.as_slice(), [(destination, JobsError::UnknownDestination { queues, .. })] if destination == "texts" && *queues == [MAIL]);
-    for app in ["mail", "post"] {
-        schema.define(&source, &received_by(app, MAIL)).await?;
-        send(&source, MAIL, app).await?;
+    for (app, message) in [(MAIL, "original"), (MAIL, "replacement"), ("post", "moved")] {
+        replace_destination(&source, app).await?;
+        send(&source, MAIL, message).await?;
         until(&source, DELIVERED).await?;
-        schema.forget_destination(&source, MAIL).await?;
     }
-    assert_eq!(received(&target).await?, ["mail", "post"]);
+    assert_eq!(received(&target).await?, ["original", "replacement", "moved"]);
     failures.wait_for(BTreeMap::is_empty).await?;
     drop(relaying.close().await);
     server.dropped(&source).await?;
@@ -177,6 +218,85 @@ async fn a_running_relay_reports_a_queue_without_a_login_and_follows_it_to_its_n
 }
 
 // --- [RESTORES]
+
+#[tokio::test]
+async fn a_later_receipt_cannot_cover_an_earlier_acknowledgment_on_another_receiver_history() -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let ((source, target), schema) = (pair(&server).await?, Schema::default());
+    let job = NewJob::new(&"paid")?.with_key("order".to_owned());
+    let first = schema.send(&source, MAIL, &job).await?;
+    schema.send(&source, MAIL, &job).await?;
+    relayed(&source, &target).await?;
+    let sender = schema.relay_progress(&mut *source.acquire().await?).await?;
+    let outgoing = sender.outgoing.get(MAIL).ok_or("no route for the acknowledged sends")?;
+    let live = schema.relay_progress(&mut *target.acquire().await?).await?;
+    sqlx::query("DELETE FROM jobs.inbox WHERE id = $1").bind(first).execute(&target).await?;
+    let receiver = schema.relay_progress(&mut *target.acquire().await?).await?;
+    assert_eq!(
+        (sender.crosses(MAIL, outgoing, Some(&live)), receiver.behind(&live), sender.crosses(MAIL, outgoing, Some(&receiver))),
+        (false, true, true),
+        "two receipts for one job, before and after losing {first}"
+    );
+    server.dropped(&source).await?;
+    Ok(server.dropped(&target).await?)
+}
+
+#[tokio::test]
+async fn a_late_commit_excludes_an_earlier_archive_but_can_recover_its_own_lost_reply() -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let ((source, target), schema) = (pair(&server).await?, Schema::default());
+    let mut open = source.begin().await?;
+    let delayed = schema.send(&mut *open, MAIL, &NewJob::new(&"held")?).await?;
+    let early = send(&source, MAIL, "early").await?;
+    relayed(&source, &target).await?;
+    expire_messages(&source).await?;
+    let archive = schema.relay_progress(&mut *source.acquire().await?).await?;
+    let peer = destination(&source, &target, MAIL).await?;
+    let next = || sqlx::query_scalar::<_, Option<String>>("SELECT batch::text FROM jobs.next_batch($1::json, NULL)").bind(&peer).fetch_one(&source);
+    let pruning = next().await?;
+    sqlx::query("SELECT jobs.accept_messages($1::json) WHERE $1::json IS NOT NULL").bind(pruning).execute(&target).await?;
+    open.commit().await?;
+    let sender = schema.relay_progress(&mut *source.acquire().await?).await?;
+    let batch = next().await?.ok_or("the late commit was not forwarded")?;
+    sqlx::query("SELECT jobs.accept_messages($1::json)").bind(batch).execute(&target).await?;
+    let receiver = schema.relay_progress(&mut *target.acquire().await?).await?;
+    let archived = archive.outgoing.get(MAIL).ok_or("no route in the archive")?;
+    let outgoing = sender.outgoing.get(MAIL).ok_or("no route for the delayed send")?;
+    assert_eq!(
+        (archive.behind(&sender), archive.crosses(MAIL, archived, Some(&receiver)), sender.crosses(MAIL, outgoing, Some(&receiver))),
+        (false, true, false),
+        "only the receiver saw {delayed} reach its destination"
+    );
+    relayed(&source, &target).await?;
+    let delivered = sqlx::query_scalar::<_, Uuid>("SELECT id FROM jobs.job ORDER BY visible_at, id").fetch_all(&target).await?;
+    assert_eq!(delivered, [early, delayed]);
+    server.dropped(&source).await?;
+    Ok(server.dropped(&target).await?)
+}
+
+#[tokio::test]
+async fn a_sender_rewound_past_a_pruned_receipt_leaves_the_repeat_for_resolution() -> Result<(), Box<dyn Error>> {
+    let server = shared::postgres().await?;
+    let ((source, target), schema) = (pair(&server).await?, Schema::default());
+    let original = send(&source, MAIL, "paid").await?;
+    taken_back(&server, &source, async || {
+        relayed(&source, &target).await?;
+        sqlx::query("DELETE FROM jobs.job").execute(&target).await?;
+        expire_messages(&source).await?;
+        let relaying = relay(&source, &target, server.port.get()).spawn();
+        until(&target, "NOT EXISTS (SELECT FROM jobs.inbox)").await?;
+        drop(relaying.close().await);
+        Ok(())
+    })
+    .await?;
+    let later = send(&source, MAIL, "later").await?;
+    relayed(&source, &target).await?;
+    let held = schema.conflicts(&source, MAIL, NonZero::<u16>::MAX, None).await?;
+    let delivered = sqlx::query_scalar::<_, Uuid>("SELECT id FROM jobs.job").fetch_all(&target).await?;
+    assert_eq!((held.iter().map(|message| message.id).collect::<Vec<_>>(), delivered), (vec![original], vec![later]));
+    server.dropped(&source).await?;
+    Ok(server.dropped(&target).await?)
+}
 
 #[tokio::test]
 async fn a_restored_destination_receives_what_it_lost_and_nothing_it_had_finished() -> Result<(), Box<dyn Error>> {

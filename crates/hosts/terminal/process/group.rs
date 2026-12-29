@@ -1,8 +1,9 @@
+use core::future::ready;
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll};
 use core::time::Duration;
 use std::io::{self, ErrorKind};
-use std::{os::fd::AsFd, path::Path, process::Stdio, thread::sleep};
+use std::{ffi::OsStr, os::fd::AsFd, process::Stdio};
 
 use rustix::io::{Errno, ioctl_fionread};
 use rustix::process::{Pid, Signal, kill_process_group};
@@ -11,7 +12,30 @@ use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use super::{ExitStatus, drain_output, relay_input_until, spawn_child, spawn_watchdog};
+use super::watchdog::{Scope, elevated};
+use super::{ExitStatus, drain_output, relay_input_until, spawn_child};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(super) const GROUP_SCRIPT: &str = r#"
+    signal_group() {
+        signal=$1
+        shift
+        case $# in
+            0) kill -s "$signal" 0 ;;
+            *) "$@" kill -s "$signal" -- "-$$" ;;
+        esac
+    }
+    trap '' HUP INT QUIT TERM
+    read -r root && test -n "$root" || exit 0
+    grace=$1
+    shift
+    read -r end <&1 || {
+        signal_group TERM "$@"
+        signal_group CONT "$@"
+        sleep "$grace"
+    }
+    signal_group KILL "$@""#;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -20,31 +44,21 @@ pub struct Group {
     pub(super) child: Child,
     exited: CancellationToken,
     is_elevated: bool,
-    watchdog: Option<Child>,
+    leader: Option<Pid>,
 }
 
 impl Group {
-    pub fn spawn(command: &mut Command) -> io::Result<Self> { Self::spawn_with_watchdog(command, None) }
-
-    fn spawn_with_watchdog(command: &mut Command, grace: Option<Duration>) -> io::Result<Self> {
-        const SCRIPT: &str = r#"
-            trap '' HUP INT QUIT TERM
-            read -r end
-            $2 kill -s TERM -- "-$$"
-            $2 kill -s CONT -- "-$$"
-            sleep "$(($1 / 10)).$(($1 % 10))"
-            $2 kill -s KILL -- "-$$""#;
-        let is_elevated = Path::new(command.as_std().get_program()).ends_with("sudo");
-        let watchdog = grace.map(|grace| spawn_watchdog(SCRIPT, grace, if is_elevated { "sudo -n" } else { "" })).transpose()?;
-        let leader = watchdog.as_ref().and_then(Child::id).unwrap_or_default();
-        Ok(Self { child: spawn_child(command.process_group(leader.cast_signed()))?, exited: CancellationToken::new(), is_elevated, watchdog })
+    pub fn spawn(command: &mut Command) -> io::Result<Self> {
+        let child = spawn_child(command.process_group(0))?;
+        Ok(Self::new(child, elevated(command), None))
     }
 
-    pub(super) fn piped(command: &mut Command, grace: Option<Duration>) -> io::Result<(Self, OutputPipe<ChildStdout>, OutputPipe<ChildStderr>)> {
-        let mut group = Self::spawn_with_watchdog(command.stdout(Stdio::piped()).stderr(Stdio::piped()), grace)?;
-        let (stdout, stderr) = group.child.stdout.take().zip(group.child.stderr.take()).ok_or(ErrorKind::NotConnected)?;
-        let exited = Some(group.exited.clone());
-        Ok((group, OutputPipe { reader: stdout.take(u64::MAX), exited: exited.clone() }, OutputPipe { reader: stderr.take(u64::MAX), exited }))
+    fn new(child: Child, is_elevated: bool, leader: Option<Pid>) -> Self { Self { child, exited: CancellationToken::new(), is_elevated, leader } }
+
+    pub(super) fn piped(mut self) -> io::Result<(Self, OutputPipe<ChildStdout>, OutputPipe<ChildStderr>)> {
+        let (stdout, stderr) = self.child.stdout.take().zip(self.child.stderr.take()).ok_or(ErrorKind::NotConnected)?;
+        let exited = Some(self.exited.clone());
+        Ok((self, OutputPipe { reader: stdout.take(u64::MAX), exited: exited.clone() }, OutputPipe { reader: stderr.take(u64::MAX), exited }))
     }
 
     pub async fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
@@ -54,13 +68,28 @@ impl Group {
     }
 
     pub async fn capture<Reason>(
-        command: &mut Command,
+        program: impl AsRef<OsStr>,
+        configure: impl FnOnce(&mut Command),
         input: Option<&[u8]>,
         (mut stdout, mut stderr): (impl AsyncWrite + Unpin, impl AsyncWrite + Unpin),
         grace: Duration,
         interrupted: impl Future<Output = Reason>,
     ) -> io::Result<Result<ExitStatus, Reason>> {
-        let (mut group, mut output, mut errors) = Self::piped(command.stdin(input.map_or_else(Stdio::null, |_| Stdio::piped())), Some(grace))?;
+        let mut interrupted = pin!(interrupted);
+        tokio::select! {
+            biased;
+            reason = &mut interrupted => return Ok(Err(reason)),
+            () = ready(()) => (),
+        }
+        let capture = |command: &mut Command| {
+            configure(command);
+            command.stdin(input.map_or_else(Stdio::null, |_| Stdio::piped())).stdout(Stdio::piped()).stderr(Stdio::piped());
+        };
+        let (watchdog, child) = match Scope::Group.launch(program.as_ref(), capture, grace, interrupted.as_mut()).await? {
+            Ok(started) => started,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        let (mut group, mut output, mut errors) = Self::new(child, watchdog.is_elevated, Some(watchdog.leader)).piped()?;
         let stdin = group.child.stdin.take();
         let signal = group.signaller();
         let result = {
@@ -76,14 +105,17 @@ impl Group {
                 ended = &mut running => ended.map(Ok),
             }
         };
-        if let Some(mut watchdog) = group.watchdog.take_if(|_| matches!(&result, Ok(Ok(_)))) {
-            watchdog.kill().await?;
-        }
-        result
+        let stopped = match &result {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(_)) | Err(_) => signal(Signal::KILL).and(group.child.kill().await),
+        };
+        group.leader = None;
+        let reaped = watchdog.close().await;
+        result.and_then(|outcome| stopped.and(reaped).map(|()| outcome))
     }
 
     fn signaller(&self) -> impl Fn(Signal) -> io::Result<()> + use<> {
-        let leader = self.watchdog.as_ref().unwrap_or(&self.child).id().and_then(|leader| Pid::from_raw(leader.cast_signed()));
+        let leader = self.leader.or_else(|| self.child.id().and_then(|id| Pid::from_raw(id.cast_signed())));
         let elevated = self.is_elevated;
         move |signal| match leader {
             None => Ok(()),
@@ -92,24 +124,23 @@ impl Group {
                 sending.args(["-n", "kill", &format!("-{}", signal.as_raw()), "--", &format!("-{group}")]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
                 sending.status()?.success().ok_or_else(|| ErrorKind::PermissionDenied.into())
             }
-            Some(group) => {
-                let sent = kill_process_group(group, signal);
-                if cfg!(target_os = "macos") && signal == Signal::KILL {
-                    let retries = (0..1_000).take_while(|_| {
-                        sleep(Duration::from_millis(1));
-                        kill_process_group(group, signal).is_ok()
+            Some(group) => match kill_process_group(group, signal) {
+                Err(Errno::SRCH) => Ok(()),
+                #[cfg(target_os = "macos")]
+                Ok(()) if signal == Signal::KILL => {
+                    let interval = Duration::from_millis(1);
+                    let attempts = Duration::from_secs(1).as_millis() / interval.as_millis();
+                    _ = (0..attempts).any(|_| {
+                        std::thread::sleep(interval);
+                        kill_process_group(group, signal).is_err()
                     });
-                    _ = retries.count();
+                    Ok(())
                 }
-                match sent {
-                    Err(Errno::SRCH) => Ok(()),
-                    sent => sent.map_err(Into::into),
-                }
-            }
+                sent => sent.map_err(Into::into),
+            },
         }
     }
 }
-
 impl Drop for Group {
     fn drop(&mut self) { self.signaller()(Signal::KILL).unwrap_or_else(|error| tracing::warn!(%error, "could not stop a command")); }
 }
@@ -122,10 +153,8 @@ pub(super) struct OutputPipe<Reader> {
 
 impl<Reader: AsyncRead + AsFd + Unpin> AsyncRead for OutputPipe<Reader> {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, target: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        if self.exited.take_if(|exited| exited.is_cancelled()).is_some() {
-            let queued = ioctl_fionread(self.reader.get_ref())?;
-            self.reader.set_limit(queued);
-        }
-        Pin::new(&mut self.reader).poll_read(cx, target)
+        let Self { reader, exited } = &mut *self;
+        exited.take_if(|exited| exited.is_cancelled()).map_or(Ok(()), |_| ioctl_fionread(reader.get_ref()).map(|queued| reader.set_limit(queued)))?;
+        Pin::new(reader).poll_read(cx, target)
     }
 }

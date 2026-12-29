@@ -24,15 +24,15 @@ pub(crate) const WHOLE: &str = "Every resource and setting at once. An error nam
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Record {
     pub(crate) interface: Interface,
-    pub(crate) is_public: bool,
+    pub(crate) public_only: bool,
 }
 
 impl Record {
-    pub(crate) fn shared() -> impl Iterator<Item = Self> { Interface::VARIANTS.iter().map(|&interface| Self { interface, is_public: false }) }
+    pub(crate) fn shared() -> impl Iterator<Item = Self> { Interface::VARIANTS.iter().map(|&interface| Self { interface, public_only: false }) }
 
     pub(crate) fn fields(self) -> impl Iterator<Item = Field> {
         let fields = self.interface.properties().iter().map(move |&property| Field { property, encoding: self.interface.encoding(property), description: self.interface.describe(property) });
-        fields.filter(move |field| !(self.is_public && field.encoding == Encoding::Secret))
+        fields.filter(move |field| !self.public_only || field.encoding.is_public())
     }
 }
 
@@ -76,14 +76,15 @@ pub(crate) struct Variables<'app> {
 impl<'app> From<&'app App> for Variables<'app> {
     fn from(app: &'app App) -> Self {
         let browser = matches!(app.source, Source::Files(_));
-        let connection_record = |interface| Record { interface, is_public: browser };
         let connections = app.connections().map(|(key, connection)| {
             let fixture = match (connection.request, browser) {
                 (Request::Postgres(postgres), false) => Some(format!("{:#}", json!(Request::Postgres(app.fixture(postgres))))),
                 _ => None,
             };
-            let message = (!browser).then_some(key).and_then(|key| app.address(key)).zip(connection.request.message());
-            Entry { key, variable: connection.variable, value_type: VariableType::Record(connection_record(connection.interface)), message, fixture }
+            let message = connection.request.message().filter(|_| !browser).map(|message| (connection.request.address(&app.id, key), message));
+            let interface = connection.interface;
+            let value_type = VariableType::Record(Record { interface, public_only: connection.fields.len() != interface.properties().len() });
+            Entry { key, variable: connection.variable, value_type, message, fixture }
         });
         let settings =
             app.settings.iter().map(|(key, setting)| Entry { key, variable: VariableName::from(key), value_type: VariableType::Value(Encoding::from(setting)), message: None, fixture: None });
@@ -103,7 +104,7 @@ impl Variables<'_> {
     pub(crate) fn description(&self) -> String { format!("Resources and settings of app `{}`.", self.app) }
 
     pub(crate) fn referenced_and_embedded(&self, library: Library) -> (Vec<Record>, Vec<Record>) {
-        self.records.iter().copied().partition(|record| library == Library::Referenced && record.fields().count() == record.interface.properties().len())
+        self.records.iter().copied().partition(|record| library == Library::Referenced && !record.public_only)
     }
 }
 

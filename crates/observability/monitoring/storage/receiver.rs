@@ -1,5 +1,6 @@
-use core::{fmt, iter, time::Duration};
+use core::{fmt, iter, ops::ControlFlow, time::Duration};
 
+use itertools::{Either, Itertools};
 use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
 use lettre::message::{Mailbox, header::ContentType};
 use lettre::transport::smtp;
@@ -40,9 +41,9 @@ pub enum DeliveryError {
     },
     #[error("the alert receiver did not confirm acceptance before the deadline")]
     Timeout,
-    #[error("could not record delivery outcome ‘{outcome}’ · {source}")]
+    #[error("could not record delivery outcome ‘{}’ · {source}", outcome.as_ref().map_or_else(Either::Left, Either::Right))]
     Record {
-        outcome: String,
+        outcome: Result<String, Box<Self>>,
         #[source]
         source: StoreError,
     },
@@ -81,6 +82,12 @@ pub struct Receiver {
     transport: Transport,
     pub(super) timeout: Duration,
     pub(super) endpoint: String,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct SlackProgress {
+    pub(super) completed: u32,
+    pub(super) dispatched: Option<u32>,
 }
 
 impl fmt::Debug for Receiver {
@@ -159,14 +166,24 @@ impl Receiver {
         Ok(Self { transport: Transport::Http { client, endpoint, format }, timeout, endpoint: fingerprint })
     }
 
-    pub async fn send(&self, notification: &Notification) -> Result<String, DeliveryError> { self.resume(notification, &mut 0, async |_| Ok(())).await }
-
-    pub(super) async fn resume(&self, notification: &Notification, completed: &mut u32, confirm: impl AsyncFn(u32) -> Result<(), StoreError>) -> Result<String, DeliveryError> {
-        tokio::time::timeout(self.timeout, self.dispatch(notification, completed, confirm)).await.map_err(|_| DeliveryError::Timeout)?
+    pub async fn send(&self, notification: &Notification) -> Result<String, DeliveryError> {
+        let (ControlFlow::Continue(receipt) | ControlFlow::Break(receipt)) = self.resume(notification, &mut SlackProgress::default(), async |_| Ok(true)).await?;
+        Ok(receipt)
     }
 
-    async fn dispatch(&self, notification: &Notification, completed: &mut u32, confirm: impl AsyncFn(u32) -> Result<(), StoreError>) -> Result<String, DeliveryError> {
-        match &self.transport {
+    pub(super) const fn is_slack(&self) -> bool { matches!(self.transport, Transport::Http { format: Format::Slack, .. }) }
+
+    pub(super) async fn resume(
+        &self,
+        notification: &Notification,
+        progress: &mut SlackProgress,
+        confirm: impl AsyncFn(u32) -> Result<bool, StoreError>,
+    ) -> Result<ControlFlow<String, String>, DeliveryError> {
+        tokio::time::timeout(self.timeout, self.dispatch(notification, progress, confirm)).await.map_err(|_| DeliveryError::Timeout)?
+    }
+
+    async fn dispatch(&self, notification: &Notification, progress: &mut SlackProgress, confirm: impl AsyncFn(u32) -> Result<bool, StoreError>) -> Result<ControlFlow<String, String>, DeliveryError> {
+        let receipt = match &self.transport {
             Transport::Http { client, endpoint, format } => {
                 let post = async |request: reqwest::RequestBuilder| format.receipt(request.send().await.map_err(|error| DeliveryError::Request(error.without_url()))?, notification).await;
                 match format {
@@ -178,15 +195,19 @@ impl Receiver {
                     }
                     Format::Slack => {
                         let message = notification.message();
-                        let mut parts = slack_parts(&message, &notification.occurrence).skip(*completed as usize).peekable();
+                        let mut parts = slack_parts(&message, &notification.occurrence)?.skip(progress.completed as usize).peekable();
                         loop {
                             let text = parts.next().ok_or(DeliveryError::Reply("Slack"))?;
                             let request = client.post(endpoint.clone()).json(&json!({ "text": text, "mrkdwn": false, "unfurl_links": false, "unfurl_media": false }));
+                            let part = progress.completed + 1;
+                            progress.dispatched = Some(part);
                             let receipt = post(request).await?;
-                            *completed += 1;
-                            match parts.peek() {
-                                None => break Ok(receipt),
-                                Some(_) => confirm(*completed).await.map_err(|source| DeliveryError::Record { outcome: receipt, source })?,
+                            progress.completed = part;
+                            let Some(_) = parts.peek() else { break Ok(receipt) };
+                            match confirm(part).await {
+                                Ok(true) => {}
+                                Ok(false) => return Ok(ControlFlow::Break(receipt)),
+                                Err(source) => break Err(DeliveryError::Record { outcome: Ok(receipt), source }),
                             }
                         }
                     }
@@ -205,7 +226,8 @@ impl Receiver {
                 let response = mail.client.send(message).await.map_err(|source| DeliveryError::Smtp { source })?;
                 Ok(format!("{} {message_id}", response.code()))
             }
-        }
+        };
+        receipt.map(ControlFlow::Continue)
     }
 }
 
@@ -273,33 +295,32 @@ impl Notification {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn slack_parts(message: &str, occurrence: &str) -> impl Iterator<Item = String> {
-    let occurrence = format!("\nOccurrence {}", occurrence.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"));
-    let limit = 4_000_usize.saturating_sub(occurrence.chars().count());
-    let mut characters = message.chars().peekable();
-    iter::from_fn(move || {
+fn slack_parts<'message>(message: &'message str, occurrence: &str) -> Result<impl Iterator<Item = String> + use<'message>, InvalidSetting> {
+    const ESCAPES: [(char, &str); 3] = [('&', "&amp;"), ('<', "&lt;"), ('>', "&gt;")];
+    let encode = |character| {
+        let escape = ESCAPES.iter().find_map(|&(symbol, entity)| (symbol == character).then_some(entity));
+        escape.map_or((Either::Left(character), 1), |entity| (Either::Right(entity), entity.len()))
+    };
+    let label = "\nOccurrence ";
+    let identifier = occurrence.chars().map(encode);
+    let limit = identifier
+        .clone()
+        .try_fold(4_000 - label.len(), |left, (_, width)| left.checked_sub(width))
+        .filter(|&space| space > 0 && ESCAPES.iter().all(|&(symbol, entity)| entity.len() <= space || !message.contains(symbol)))
+        .ok_or_else(|| InvalidSetting::new("Slack occurrence", "leaves too little room for an escaped message character"))?;
+    let suffix = format!("{label}{}", identifier.map(|(text, _)| text).format(""));
+    let mut characters = message.chars().map(encode).peekable();
+    Ok(iter::from_fn(move || {
+        characters.peek()?;
         let mut part = String::new();
         let mut remaining = limit;
-        while let Some(&character) = characters.peek() {
-            let mut bytes = [0; 4];
-            let escaped: &str = match character {
-                '&' => "&amp;",
-                '<' => "&lt;",
-                '>' => "&gt;",
-                other => other.encode_utf8(&mut bytes),
-            };
-            match remaining.checked_sub(escaped.chars().count()) {
-                Some(left) => remaining = left,
-                None => break,
-            }
-            part.push_str(escaped);
-            _ = characters.next();
+        while let Some((text, width)) = characters.next_if(|&(_, width)| width <= remaining) {
+            remaining -= width;
+            text.either_with(&mut part, String::push, String::push_str);
         }
-        (!part.is_empty()).then(|| {
-            part.push_str(&occurrence);
-            part
-        })
-    })
+        part.push_str(&suffix);
+        Some(part)
+    }))
 }
 
 async fn reply(response: &mut Response, truncate: bool) -> Result<Vec<u8>, DeliveryError> {

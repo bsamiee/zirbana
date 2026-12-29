@@ -8,10 +8,14 @@ use serde_json::json;
 use uuid::Uuid;
 use zirbana_accounts::digitalocean::{Answer, Team};
 use zirbana_accounts::http::stated;
-use zirbana_accounts::{CONCURRENT_READS, Discovery, Lookup, Observation, Operation, Owner, Provider, ProviderError, Refusal, Resource, Scope, Standing, Submission, Supplier};
+use zirbana_accounts::{CONCURRENT_READS, Discovery, Identity, Lookup, Observation, Operation, Owner, Provider, ProviderError, Recorded, Refusal, Resource, Scope, Standing, Submission, Supplier};
 
 use crate::servers::digitalocean::{Cluster, Credentials, slug};
 use crate::servers::{Endpoint, Engine, Role, Server};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const MODE: &str = "transaction";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -24,6 +28,19 @@ pub struct Pool {
     pub size: NonZero<u32>,
     pub endpoints: Vec<Endpoint>,
     pub connection_name: String,
+}
+
+impl Pool {
+    #[must_use]
+    pub fn record(server: &Recorded, owner: Uuid, user: &str) -> Recorded {
+        let identity = Self::identity(&server.identity.id, &Owner::name("pool", owner), MODE, Some(user));
+        Recorded { identity, owner: Some(owner), account: server.account.clone(), scope: server.scope.clone() }
+    }
+
+    fn identity(server: &str, name: &str, mode: &str, user: Option<&str>) -> Identity {
+        let id = format!("{server}/{name}");
+        Identity { immutable: user.map_or_else(|| format!("{id}/{mode}"), |user| format!("{id}/{mode}/{user}")), id }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -73,9 +90,10 @@ impl ConnectionPool {
         let connections = [(&self.connection, false), (&self.private_connection, true)];
         let endpoints = connections.into_iter().filter_map(|(access, private)| access.as_ref()?.endpoint(Role::Primary, private)).collect();
         let connection_name = self.connection.and_then(|access| access.database).filter(|name| !name.is_empty()).unwrap_or_else(|| self.name.clone());
-        let (id, owner) = (format!("{server}/{}", self.name), Owner::named("pool", &self.name));
+        let Identity { id, immutable } = Pool::identity(server, &self.name, &self.mode, self.user.as_deref());
+        let owner = Owner::named("pool", &self.name);
         let pool = Pool { server: server.to_owned(), database: self.db, user: self.user, size: self.size, endpoints, connection_name };
-        Observation { name: Some(self.name), ..Observation::new(&id, &id, owner, self.mode == "transaction", pool) }
+        Observation { name: Some(self.name), ..Observation::new(id, immutable, owner, self.mode == MODE, pool) }
     }
 }
 
@@ -127,13 +145,13 @@ impl Supplier<Pool> for Team {
         self.location.contains(Provider::Digitalocean, &request.server.location).ok_or_else(|| Provider::Digitalocean.refuse(server, Refusal::State("the cluster is outside the selected region")))?;
         request.server.ready.ok_or_else(|| Provider::Digitalocean.refuse(server, Refusal::State("the cluster is not ready")))?;
         request.server.observed.runs(Engine::Postgres, None).ok_or_else(|| Provider::Digitalocean.refuse(server, Refusal::Unsupported("connection pools require a PostgreSQL cluster")))?;
-        let body = json!({ "name": name, "mode": "transaction", "db": request.database, "user": request.user, "size": request.size });
+        let body = json!({ "name": name, "mode": MODE, "db": request.database, "user": request.user, "size": request.size });
         self.client.submit(Method::POST, ["databases", server, "pools"], Some(&body)).await.map(|()| Submission::new(format!("{server}/{name}"), None))
     }
 
     async fn apply(&self, found: &Observation<Pool>, change: &Change<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let Request { database, user, size, .. } = change.target;
-        let body = json!({ "mode": "transaction", "db": database, "user": user, "size": size });
+        let body = json!({ "mode": MODE, "db": database, "user": user, "size": size });
         self.client.submit(Method::PUT, pool_path(&found.identity.id)?, Some(&stated(body))).await.map(|()| None)
     }
 

@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use clap::ValueEnum;
 use heck::ToKebabCase;
 use itertools::{Either, Itertools};
 use schemars::JsonSchema;
@@ -73,6 +74,8 @@ struct Remote {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [DISCOVERY]
+
 pub(super) async fn init(request: Init, run: &Run, host: &Host) -> Result<Installation, DeploymentError> {
     let Init { name, language, app, port, host: server, user, ssh_port, environment: destination, domain: public_name } = request;
     let root = &host.root;
@@ -87,58 +90,74 @@ pub(super) async fn init(request: Init, run: &Run, host: &Host) -> Result<Instal
         None if user.is_some() || ssh_port.is_some() || destination.is_some() || public_name.is_some() => return Err(refused("name the deployment machine with `host`".to_owned())),
         None => None,
     };
-    let selected = app.as_ref().map(|path| path.strip_prefix(".").unwrap_or(path));
-    let projects = run.bounded(async || Ok::<_, DeploymentError>(WorkingTree::read(root).await?.discover(selected).await?)).await?;
+    let selected = app.as_deref();
+    let (folder, projects) = run
+        .bounded(async || {
+            let directory = root.clone();
+            let folder = tokio::task::spawn_blocking(move || vacant(directory)).await.map_err(io::Error::from)??;
+            let projects = WorkingTree::read(root).await?.discover(selected).await?;
+            Ok::<_, DeploymentError>((folder, projects))
+        })
+        .await?;
     let (found, skipped): (Vec<_>, BTreeMap<_, _>) = projects.into_iter().partition_map(|(path, candidate)| match candidate {
         Ok(candidate) => Either::Left((path, candidate)),
         Err(error) => Either::Right((path, Report::new(error).to_string())),
     });
     (!found.is_empty()).ok_or_else(|| {
         let faults = skipped.iter().format_with("\n", |(path, error), out| out(&format_args!("  {}: {error}", path.display())));
-        let location = selected.map_or_else(String::new, |folder| format!(" at `{}`", folder.display()));
+        let location = selected.map_or_default(|path| format!(" at `{}`", path.display()));
         refused(format!("found no runnable project{location}. Supply a project with a start command and lockfile, a Dockerfile, or `--app public` for a separate folder with index.html\n{faults}"))
     })?;
     (port.is_none() || found.len() == 1).ok_or_else(|| refused("choose one app with `app` before stating its port".to_owned()))?;
     let language = language.unwrap_or_else(|| {
-        let python = found.iter().all(|(_, candidate)| matches!(candidate.content, Content::Application(Application { ecosystem: Ecosystem::Python { .. }, .. })));
-        if python { Language::Python } else { Language::TypeScript }
+        found
+            .iter()
+            .map(|(_, candidate)| match candidate.content {
+                Content::Application(Application { ecosystem: Ecosystem::Python { .. }, .. }) => Language::Python,
+                Content::Application(_) | Content::Dockerfile(_) | Content::Files { .. } => Language::TypeScript,
+            })
+            .all_equal_value()
+            .unwrap_or(Language::TypeScript)
     });
-    let backend = name.map_or_else(|| project_name(filename(root).unwrap_or_default(), root), Ok)?;
-    let mut used = BTreeSet::new();
-    let apps = found
+    let backend = name.map_or_else(|| project_name(filename(root).unwrap_or_default()), Ok)?;
+    let mut apps = BTreeMap::<Name, PathBuf>::new();
+    let declarations = found
         .into_iter()
         .map(|(path, candidate)| {
             let label = match &candidate.content {
                 Content::Application(application) if !application.project.is_empty() => application.project.as_str(),
                 _ => path.parent().and_then(filename).unwrap_or(backend.as_ref()),
             };
-            let base = project_name(label, &path)?;
-            let numbered = (2..=u32::MAX).filter_map(|index| format!("{base}-{index}").parse().or_else(|_| format!("app-{index}").parse()).ok());
-            let id = iter::once(base.clone()).chain(numbered).find(|id| used.insert(id.clone())).ok_or_else(|| refused(format!("could not name the app at `{}`", path.display())))?;
+            let base = project_name(label)?;
+            let id = apps.get_key_value(&base).map_or(Ok(base), |(taken, _)| {
+                (2..=apps.len() + 1)
+                    .filter_map(|index| Name::try_new(format!("{taken}-{index}")).or_else(|_| Name::try_new(format!("app-{index}"))).ok())
+                    .find(|id| !apps.contains_key(id))
+                    .ok_or_else(|| refused(format!("could not name the app at `{}`", path.display())))
+            })?;
             let entry = candidate.entry.map(|entry| ("entry".to_owned(), json!(entry)));
             let process = Map::from_iter(iter::chain(entry, port.map(|port| ("port".to_owned(), json!(port)))));
             let options = (!process.is_empty()).then(|| ("processes", json!({ "web": process }).to_string()));
             let (builder, source) = source(language, candidate.content);
             let declaration = call(language, "app", [quote(id.as_ref()), source], options);
-            Ok::<_, DeploymentError>((id, path, builder, declaration))
+            apps.insert(id, path);
+            Ok::<_, DeploymentError>((builder, declaration))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let lines = apps.iter().map(|(_, _, _, source)| source.as_str());
-    let sources = apps.iter().map(|(_, _, builder, _)| *builder);
-    let text = render(language, &backend, lines, sources, remote.as_ref());
-    let file = root.join(language.file());
-    let output = file.clone();
-    tokio::task::spawn_blocking(move || write(&output, &text)).await.map_err(io::Error::from)??;
+    let text = render(language, &backend, &declarations, remote.as_ref());
+    let file = tokio::task::spawn_blocking(move || write(&folder, language, &text)).await.map_err(io::Error::from)??;
     let (environment, domain) = remote.map_or((None, None), |Remote { environment, domain, .. }| (Some(environment), domain));
-    Ok(Installation { file, backend, apps: apps.into_iter().map(|(id, path, ..)| (id, path)).collect(), skipped, environment, domain })
+    Ok(Installation { file, backend, apps, skipped, environment, domain })
 }
 
 fn filename(path: &Path) -> Option<&str> { path.file_name().and_then(std::ffi::OsStr::to_str) }
 
-fn project_name(text: &str, path: &Path) -> Result<Name, DeploymentError> {
+fn project_name(text: &str) -> Result<Name, DeploymentError> {
     let name = text.rsplit('/').next().unwrap_or_default().to_kebab_case();
-    name.parse().or_else(|_| Name::derived(&zirbana::literal!(Name, "app"), &path.display().to_string(), None)).map_err(DeploymentError::from)
+    Name::try_new(name).or_else(|_| Name::derived(&zirbana::literal!(Name, "app"), text, None)).map_err(DeploymentError::from)
 }
+
+// --- [DECLARATIONS]
 
 fn source(language: Language, content: Content) -> (&'static str, String) {
     let (builder, path, binary) = match content {
@@ -149,37 +168,37 @@ fn source(language: Language, content: Content) -> (&'static str, String) {
         Content::Dockerfile(Dockerfile { path, .. }) => ("dockerfile", path, None),
         Content::Files { folder, .. } => ("files", folder, None),
     };
-    let source = quote(&format!("./{}", path.display()));
-    (builder, call(language, builder, [source], binary.map(|binary| ("bin", quote(&binary)))))
+    let source = quote(format!("./{}", path.display()));
+    (builder, call(language, builder, [source], binary.map(|binary| ("bin", quote(binary)))))
 }
 
 fn call<'key>(language: Language, builder: &str, arguments: impl IntoIterator<Item = String>, values: impl IntoIterator<Item = (&'key str, String)>) -> String {
-    let separator = match language {
-        Language::TypeScript => ": ",
-        Language::Python => "=",
+    let (open, separator, close) = match language {
+        Language::TypeScript => ("{ ", ": ", " }"),
+        Language::Python => ("", "=", ""),
     };
-    let fields = values.into_iter().format_with(", ", |(key, value), out| out(&format_args!("{key}{separator}{value}"))).to_string();
-    let options = (!fields.is_empty()).then(|| match language {
-        Language::TypeScript => format!("{{ {fields} }}"),
-        Language::Python => fields,
+    let mut values = values.into_iter().peekable();
+    let options = values.peek().is_some().then(|| {
+        let fields = values.format_with(", ", |(key, value), out| out(&format_args!("{key}{separator}{value}")));
+        format!("{open}{fields}{close}")
     });
-    format!("{builder}({})", iter::chain(arguments, options).join(", "))
+    format!("{builder}({})", iter::chain(arguments, options).format(", "))
 }
 
-fn quote(text: &str) -> String { Value::String(text.to_owned()).to_string() }
+fn quote(text: impl Into<String>) -> String { Value::String(text.into()).to_string() }
 
-fn render<'part>(language: Language, backend: &Name, apps: impl IntoIterator<Item = &'part str>, sources: impl IntoIterator<Item = &'part str>, remote: Option<&Remote>) -> String {
+fn render(language: Language, backend: &Name, apps: &[(&str, String)], remote: Option<&Remote>) -> String {
     let zone_builder = match language {
         Language::TypeScript => "externalZone",
         Language::Python => "external_zone",
     };
     let routed = remote.and_then(|remote| remote.domain.as_ref());
-    let imports = iter::chain(["app", "backend", "local"], sources)
+    let imports = iter::chain(["app", "backend", "local"], apps.iter().map(|&(builder, _)| builder))
         .chain(remote.into_iter().flat_map(|_| ["environment", "machine", "ssh"]))
         .chain(routed.into_iter().flat_map(|_| ["ingress", zone_builder]))
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .join(", ");
+        .format(", ");
     let (imports, binding, export, end) = match language {
         Language::TypeScript => (format!("import {{ {imports} }} from 'zirbana';"), "const server = ", "export default ", ";"),
         Language::Python => (format!("from zirbana import {imports}"), "server = ", "project = ", ""),
@@ -194,26 +213,29 @@ fn render<'part>(language: Language, backend: &Name, apps: impl IntoIterator<Ite
         let declarations = iter::chain([quote(environment.as_ref()), "server".to_owned()], domain.as_ref().map(|_| "ingress(server)".to_owned()));
         call(language, "environment", declarations, destination)
     });
-    let line = |text: &str| format!("    {text},\n");
-    let declared = iter::chain(apps, ["local()"]).map(line).chain(environment.as_deref().map(line)).collect::<String>();
+    let declarations = apps.iter().map(|(_, text)| text.as_str()).chain(["local()"]).chain(environment.as_deref());
+    let declared = declarations.format_with("", |text, out| out(&format_args!("    {text},\n")));
     format!("{imports}\n\n{machine}{export}backend(\n    {},\n{declared}){end}\n", quote(backend.as_ref()))
 }
 
-fn vacant(root: &Path) -> Result<(), DeploymentError> {
-    [Language::TypeScript, Language::Python].into_iter().try_for_each(|language| {
-        let path = root.join(language.file());
+// --- [DESTINATION]
+
+fn vacant(root: PathBuf) -> Result<fs_err::File, DeploymentError> {
+    let folder = fs_err::File::open(root)?;
+    folder.try_lock().map_err(|source| DeploymentError::from(io::Error::from(source)).during(format!("initialize `{}`", folder.path().display())))?;
+    Language::value_variants().iter().try_for_each(|language| {
+        let path = folder.path().join(language.file());
         existing(fs_err::symlink_metadata(&path))?.is_none().ok_or_else(|| DeploymentError::Destination { name: path.display().to_string(), reason: "a definition already exists there".to_owned() })
-    })
+    })?;
+    Ok(folder)
 }
 
-fn write(path: &Path, text: &str) -> Result<(), DeploymentError> {
-    let root = path.parent().unwrap_or_else(|| Path::new("."));
-    let folder = fs_err::File::open(root)?;
-    folder.file().lock()?;
-    vacant(root)?;
-    let mut file = Builder::new().permissions(std::fs::Permissions::from_mode(0o666)).tempfile_in(root)?;
+fn write(folder: &fs_err::File, language: Language, text: &str) -> io::Result<PathBuf> {
+    let path = folder.path().join(language.file());
+    let mut file = Builder::new().permissions(std::fs::Permissions::from_mode(0o666)).tempfile_in(folder.path())?;
     file.write_all(text.as_bytes())?;
     file.as_file().sync_all()?;
-    file.persist_noclobber(path).map_err(io::Error::from)?;
-    Ok(folder.sync_all()?)
+    file.persist_noclobber(&path).map_err(io::Error::from)?;
+    folder.sync_all()?;
+    Ok(path)
 }

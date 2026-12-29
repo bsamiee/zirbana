@@ -27,7 +27,7 @@ required-features = ["tenants"]
 
 [features]
 tenants = ["dep:aws-sdk-iam", "dep:aws-smithy-http-client", "dep:aws-smithy-runtime-api", "uuid/v4"]
-transfers = ["dep:aws-s3-transfer", "dep:fs-err", "dep:schemars", "dep:serde_path_to_error", "dep:sha2", "dep:tar", "dep:tempfile", "dep:thiserror", "dep:zirbana-filesystem", "tokio/rt", "tokio/sync"]
+transfers = ["dep:aws-s3-transfer", "dep:fs-err", "dep:schemars", "dep:serde_path_to_error", "dep:sha2", "dep:strum", "dep:tar", "dep:tempfile", "dep:thiserror", "dep:zirbana-filesystem", "tokio/rt", "tokio/sync"]
 
 [dependencies]
 async-trait.workspace = true
@@ -49,6 +49,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+strum = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }

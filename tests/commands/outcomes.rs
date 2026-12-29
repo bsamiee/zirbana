@@ -1,24 +1,46 @@
-use core::error::Error;
+use core::{assert_matches, error::Error};
 #[cfg(target_os = "linux")]
 use std::net::TcpListener;
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixListener;
+use std::path::Path;
 use std::process::Stdio;
 use std::{collections::BTreeSet, io};
 
+use axum::http::StatusCode;
 use rstest::rstest;
-use rustix::io::Errno;
 use secrecy::ExposeSecret;
-use uuid::Uuid;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use sysexits::ExitCode;
 use walkdir::WalkDir;
-use zirbana::{literal, reference::Segment};
-use zirbana_deployment::DeploymentError;
-use zirbana_deployment::retirement::{Difference, RemovalError, Selection};
-use zirbana_deployment::rollback::RestoreError;
-use zirbana_provisioning::execution::{ChangeError, Fault};
-use zirbana_state::StateKey;
+use zirbana::names::Name;
+use zirbana_deployment::requests::{CapturedStream, CapturedText, Execution, Failure, OperationResult, Progress};
+use zirbana_deployment::runs::{RunReport, RunState};
+use zirbana_deployment::{FailureClass, drift};
+use zirbana_state::{Holder, StateKey};
 
-use super::{CommandOutput, Project, http_refusal, parse_json};
+use super::{CommandOutput, Project, http_refusal};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+enum ApplyReport {
+    PartialPlan {
+        environment: Name,
+        drift: drift::Report,
+        #[serde(flatten)]
+        details: Map<String, Value>,
+    },
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct EmptyDeployment<H> {
+    environment: Name,
+    holders: H,
+    state: (),
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -27,115 +49,145 @@ const HOSTS: &str = r#"apps: [{ id: "app:web", source: { node: { path: "./web" }
 
 const STORE: &str = r#"state: { "s3Compatible": { bucket: "studio", endpoint: "http://127.0.0.1:1", region: "here" } }"#;
 
-const PROBE: [&str; 11] = ["telemetry", "probe", "tcp://127.0.0.1:1", "--name", "cart", "--location", "office", "--namespace", "tools", "--environment", "production"];
-
-fn unsettled(fault: Fault) -> DeploymentError { ChangeError { address: Segment::Machine(literal!(Name, "web")).into(), request: Some(Uuid::nil()), fault }.into() }
-
-fn removal(selection: Selection) -> DeploymentError { RemovalError::Stale { difference: Difference::Observed, selection }.into() }
-
-fn obsolete(data: &[&str]) -> Selection { Selection::Obsolete { data: data.iter().map(|&named| named.to_owned()).collect() } }
-
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-#[case::order_without_an_answer(unsettled(Fault::Unresolved("no answer".to_owned())), "state inspect production")]
-#[case::order_of_a_former_definition(unsettled(Fault::Open), "state repair production")]
-#[case::plan_of_an_older_state(unsettled(Fault::Stale), "plan production")]
-#[case::removal_of_an_older_state(removal(obsolete(&[])), "destroy production")]
-#[case::removal_of_named_data(removal(obsolete(&["app:shop/database:db", "bucket:media"])), "destroy production --delete app:shop/database:db --delete bucket:media")]
-#[case::removal_of_the_workloads(removal(Selection::Workloads), "destroy production --workloads")]
-#[case::rollback_of_an_older_state(RestoreError::Changed(literal!(Name, "production")).into(), "state history production")]
-#[case::archive(DeploymentError::IncompleteBackup, "backup list production")]
-fn the_command_a_failure_advises_runs_as_printed(#[case] failure: DeploymentError, #[case] command: &str) -> Result<(), Box<dyn Error>> {
-    let advised = failure.at(Segment::Environment(literal!(Name, "production"))).advice().ok_or("no advice")?.to_string();
-    let answer = CommandOutput::capture(Project::declaring(HOSTS)?.engine(&[]).args(advised.split(' ')))?;
-    assert_eq!((advised.as_str(), answer.status == Some(64)), (command, false), "{}", answer.stderr);
-    Ok(())
-}
+// --- [FAILURES]
 
 #[rstest]
-#[case::unknown_command(HOSTS, &["deploy"], 64)]
-#[case::unknown_log_filter(HOSTS, &["plan", "--log", "zirbana=loud"], 64)]
-#[case::argument_out_of_grammar(HOSTS, &["state", "unlock", "container/web"], 64)]
-#[case::undeclared_environment(HOSTS, &["plan", "staging"], 65)]
-#[case::same_store("", &["state", "move", "--to", "local"], 65)]
-#[case::store_without_conditions("", &["state", "move", "--to", r#"{"backblaze.b2":{"bucket":"studio"}}"#], 65)]
-#[case::absent_program(HOSTS, &["exec", "app:web", "--", "./absent"], 65)]
-#[case::unresolved_plan(HOSTS, &["plan", "production"], 69)]
-#[case::endpoint_that_is_down("", &PROBE, 69)]
-#[case::store_without_a_credential(STORE, &["state", "inspect", "production"], 77)]
-fn a_failure_states_its_class_and_reads_alike_as_text_and_as_json(#[case] definition: &str, #[case] arguments: &[&str], #[case] status: i32) -> io::Result<()> {
+#[case::adoption(HOSTS, &["state", "adopt", "production", "machine:web"])]
+#[case::whole_environment(r#"environments: [{ id: "environment:production" }]"#, &["apply", "production"])]
+fn claim_advice_preserves_the_holder_and_refuses_a_retry(#[case] definition: &str, #[case] claiming: &[&str]) -> Result<(), Box<dyn Error>> {
     let project = Project::declaring(definition)?;
-    let text = CommandOutput::capture(&mut project.engine(arguments))?;
-    assert_eq!((text.status, text.stderr.starts_with("error: ")), (Some(status), true), "{text:?}");
-    if status != 64 && arguments.first() != Some(&"exec") {
-        let json = CommandOutput::capture(project.engine(arguments).arg("--json"))?;
-        assert_eq!((json.status, &json.stderr, json.stdout.is_empty()), (text.status, &text.stderr, text.stdout.is_empty()));
-    }
+    let folder = "-team's checkout";
+    fs_err::os::unix::fs::symlink(project.folder.path(), project.home.path().join(folder))?;
+    let directory = format!("--directory={folder}");
+    let _claim = project.claim("production")?;
+    let held = CommandOutput::capture(&mut project.engine(&["state", "inspect", "production", "--json"]))?.report::<EmptyDeployment<[Holder; 1]>>(ExitCode::Ok)?;
+    let claim = || CommandOutput::capture(project.engine(claiming).current_dir(&project.home).arg(&directory).env("ZIRBANA_MACHINE_WEB_KEY", "trial"));
+    let refused = claim()?;
+    let next = refused.stderr.lines().find_map(|line| line.strip_prefix("next: zirbana ")).and_then(shlex::split).ok_or_else(|| io::Error::other(format!("{refused:?}")))?;
+    let advised = CommandOutput::capture(project.engine(&[]).current_dir(&project.home).args(next).arg("--json"))?.report::<EmptyDeployment<[Holder; 1]>>(ExitCode::Ok)?;
+    let retried = claim()?;
+    assert_eq!((refused.status, advised, retried.status), (Ok(ExitCode::TempFail), held, Ok(ExitCode::TempFail)), "{claiming:?}: {} then {}", refused.stderr, retried.stderr);
     Ok(())
 }
 
 #[rstest]
-fn what_a_supplier_answers_decides_the_status_whichever_request_met_it(
-    #[values(&["state", "inspect", "production"], &["backup", "list", "production"])] arguments: &[&str],
-    #[values(("401 Unauthorized", 77), ("403 Forbidden", 77), ("429 Too Many Requests", 75), ("500 Internal Server Error", 69))] (answer, status): (&'static str, i32),
+#[case::unknown_command(HOSTS, &["deploy"], ExitCode::Usage)]
+#[case::invalid_address(HOSTS, &["state", "unlock", "container/web"], ExitCode::Usage)]
+#[case::undeclared_environment(HOSTS, &["plan", "staging", "--json"], ExitCode::DataErr)]
+#[case::same_store("", &["state", "move", "--to", "local"], ExitCode::DataErr)]
+#[case::store_without_conditions("", &["state", "move", "--to", r#"{"backblaze.b2":{"bucket":"studio"}}"#], ExitCode::DataErr)]
+#[case::absent_program(HOSTS, &["exec", "app:web", "--", "./absent"], ExitCode::DataErr)]
+#[case::store_without_a_credential(STORE, &["state", "inspect", "production", "--json"], ExitCode::NoPerm)]
+fn failure_before_a_report_preserves_stdout(#[case] definition: &str, #[case] arguments: &[&str], #[case] status: ExitCode) -> io::Result<()> {
+    let answer = Project::declaring(definition)?.engine(arguments).output()?;
+    assert_matches!((ExitCode::try_from(answer.status), answer.stdout.as_slice(), answer.stderr.as_slice()), (Ok(code), [], [_, ..]) if code == status, "{arguments:?}");
+    Ok(())
+}
+
+#[rstest]
+#[case::state(&["state", "inspect", "production"], Some("state"))]
+#[case::archives(&["backup", "list", "production"], None)]
+fn a_supplier_refusal_sets_the_command_status(
+    #[case] arguments: &[&str],
+    #[case] state: Option<&str>,
+    #[values(
+        (StatusCode::UNAUTHORIZED, ExitCode::NoPerm),
+        (StatusCode::FORBIDDEN, ExitCode::NoPerm),
+        (StatusCode::TOO_MANY_REQUESTS, ExitCode::TempFail),
+        (StatusCode::INTERNAL_SERVER_ERROR, ExitCode::Unavailable),
+    )]
+    (answer, status): (StatusCode, ExitCode),
 ) -> io::Result<()> {
-    let peer = http_refusal(answer)?;
+    let (peer, _server) = http_refusal(answer)?;
     let store = |bucket: &str| format!(r#"{{ "s3Compatible": {{ bucket: "{bucket}", endpoint: "http://{peer}", region: "here" }} }}"#);
-    let state = if arguments.first() == Some(&"state") { format!("state: {},", store("state")) } else { String::new() };
+    let state = state.map_or_default(|bucket| format!("state: {},", store(bucket)));
     let project = Project::declaring(&format!(r#"{state} environments: [{{ id: "environment:production", backup: {{ store: {} }} }}]"#, store("archives")))?;
-    let asked = project.engine(arguments).envs([("S3_ACCESS_KEY_ID", "trial"), ("S3_SECRET_ACCESS_KEY", "trial"), ("ZIRBANA_ROOT_KEY", StateKey::generate().expose_secret())]).output();
-    let ended = CommandOutput::from(asked?);
-    assert_eq!(ended.status, Some(status), "{arguments:?} met {answer}: {}", ended.stderr);
+    let asked = project.engine(arguments).envs([("S3_ACCESS_KEY_ID", "trial"), ("S3_SECRET_ACCESS_KEY", "trial"), ("ZIRBANA_ROOT_KEY", StateKey::generate().expose_secret())]).output()?;
+    assert_eq!(ExitCode::try_from(asked.status).map_err(io::Error::other)?, status, "{arguments:?} met {answer}: {asked:?}");
     Ok(())
 }
 
 #[rstest]
-#[case::undeclared(&["plan"])]
-#[case::named(&["plan", "production"])]
-#[case::claims(&["state", "unlock", "production"])]
-#[case::history(&["telemetry", "retention"])]
-#[case::files(&["generate"])]
-fn standard_output_holds_the_answer_alone(#[case] arguments: &[&str]) -> io::Result<()> {
-    let project = Project::declaring(HOSTS)?;
-    let answer = CommandOutput::capture(project.engine(arguments).args(["--json", "-vvvv"]))?;
-    parse_json(&answer.stdout).map(drop)
+fn an_invalid_log_filter_stops_before_evaluation(#[values("text", "json")] progress: &str) -> io::Result<()> {
+    let project = Project::new(&[("backend.ts", r#"import { writeFileSync } from "node:fs"; writeFileSync("evaluated", "");"#)])?;
+    let answer = project.engine(&["plan", "--progress", progress, "--log", "zirbana=loud"]).output()?;
+    assert_eq!((ExitCode::try_from(answer.status).map_err(io::Error::other)?, fs_err::exists(project.path("evaluated"))?), (ExitCode::Usage, false), "{progress} progress: {answer:?}");
+    Ok(())
 }
 
 #[test]
-fn a_request_with_a_wrong_argument_evaluates_no_definition() -> io::Result<()> {
-    let project = Project::new(&[("backend.ts", r#"import { writeFileSync } from "node:fs"; writeFileSync("evaluated", "");"#)])?;
-    let answer = CommandOutput::capture(&mut project.engine(&["plan", "--log", "zirbana=loud"]))?;
-    assert_eq!((answer.status, fs_err::exists(project.path("evaluated"))?), (Some(64), false), "{}", answer.stderr);
+fn an_input_deadline_returns_an_operation_failure_to_the_sdk() -> io::Result<()> {
+    let (reader, _writer) = io::pipe()?;
+    let answer = Project::new(&[])?.engine(&["--timeout", "1ms", "internal", "operation", "plan"]).stdin(reader).output()?;
+    let outcome = zirbana::decoding::read::<OperationResult<Value>>(&answer.stdout);
+    assert_matches!(
+        (ExitCode::try_from(answer.status), outcome),
+        (Ok(ExitCode::Ok), Ok(OperationResult::Failed { failure: deref!(Failure { class: FailureClass::Retry, partial: None, run: None, .. }) })),
+        "deadline while waiting for the SDK to finish writing: {answer:?}"
+    );
     Ok(())
 }
+
+// --- [DEPLOYMENT]
 
 #[test]
 fn a_plan_leaves_the_project_and_the_home_as_they_were() -> io::Result<()> {
     let project = Project::declaring(HOSTS)?;
     let held = || [&project.folder, &project.home].into_iter().flat_map(WalkDir::new).map(|entry| Ok(entry?.into_path())).collect::<io::Result<BTreeSet<_>>>();
     let before = held()?;
-    let local = CommandOutput::capture(&mut project.engine(&["plan"]))?;
-    let named = CommandOutput::capture(&mut project.engine(&["plan", "production"]))?;
-    assert_eq!((local.status, named.status, held()?), (Some(0), Some(69), before), "{local:?}, {named:?}");
+    let local = project.engine(&["plan"]).output()?;
+    let named = project.engine(&["plan", "production"]).output()?;
+    assert_eq!(
+        (ExitCode::try_from(local.status).map_err(io::Error::other)?, ExitCode::try_from(named.status).map_err(io::Error::other)?, held()?),
+        (ExitCode::Ok, ExitCode::Unavailable, before),
+        "{local:?}, {named:?}"
+    );
+    Ok(())
+}
 
-    let inspect = || CommandOutput::capture(&mut project.engine(&["state", "inspect", "production", "--json"]));
-    let state = inspect()?;
-    assert_eq!(state.status, Some(0), "{state:?}");
-    let applied = CommandOutput::capture(&mut project.engine(&["apply", "production", "--json"]))?;
-    let partial = parse_json(&applied.stdout)?;
-    let run = applied
-        .stderr
-        .strip_prefix("error: run ")
-        .and_then(|failure| failure.split_once(": "))
-        .map(|(id, _)| id)
-        .ok_or_else(|| io::Error::other(format!("expected the identity of the failed run, got {}", applied.stderr)))?;
-    let followed = CommandOutput::capture(&mut project.engine(&["run", "follow", run, "production", "--json"]))?;
-    let recorded = parse_json(&followed.stdout)?;
-    assert_eq!((applied.status, followed.status, recorded.pointer("/status/state").and_then(serde_json::Value::as_str)), (Some(69), Some(0), Some("failed")), "{applied:?}, {followed:?}");
-    assert_eq!(recorded.pointer("/status/failure/partial/kind").and_then(serde_json::Value::as_str), Some("partialPlan"));
-    assert_eq!(recorded.pointer("/status/failure/partial/value"), Some(&partial));
-    assert_eq!(inspect()?, state);
+#[test]
+fn a_failed_apply_retains_the_partial_report_without_changing_state() -> io::Result<()> {
+    let project = Project::declaring(HOSTS)?;
+    let applied = project.invoke::<ApplyReport>("apply", json!({"environment": "production"}))?;
+    let (run, partial) = match &applied {
+        OperationResult::Failed { failure: deref!(Failure { class: FailureClass::Unavailable, run: Some(run), partial: Some(partial), .. }) } => (run, partial),
+        other => return Err(io::Error::other(format!("expected a partial deployment, received {other:?}"))),
+    };
+    let ApplyReport::PartialPlan { environment: target, .. } = partial;
+    let output = CommandOutput::capture(&mut project.engine(&["-q", "--progress", "json", "run", "follow", &run.id.to_string(), target.as_ref(), "--json"]))?;
+    let followed = output.report::<RunReport>(ExitCode::Ok)?;
+    let progress = output.stderr.lines().map(|line| zirbana::decoding::read::<Progress>(line.as_bytes())).collect::<Result<Vec<_>, _>>().map_err(io::Error::other)?;
+    assert_matches!(progress.as_slice(), [Progress::Run { id, environment }, ..] if *id == run.id && environment == &run.environment, "following {run}");
+    let retained = match &followed.status {
+        RunState::Failed { failure: Failure { class: FailureClass::Unavailable, partial: Some(report), .. } } =>
+            serde_path_to_error::deserialize::<_, ApplyReport>(report).map_err(io::Error::other)?,
+        other => return Err(io::Error::other(format!("expected the retained failure of {run}, received {other:?}"))),
+    };
+    let inspected = CommandOutput::capture(&mut project.engine(&["state", "inspect", "production", "--json", "-vvvv"]))?.report::<EmptyDeployment<[Holder; 0]>>(ExitCode::Ok)?;
+    assert_eq!((followed.run.id, &followed.run.environment, &retained, &inspected.environment), (run.id, &run.environment, partial, target), "after {applied:?}");
+    Ok(())
+}
+
+// --- [STREAMS]
+
+#[test]
+fn a_nonzero_exit_reaches_the_sdk_with_both_command_streams() -> io::Result<()> {
+    let project = Project::declaring(HOSTS)?;
+    let code = u8::from(ExitCode::TempFail);
+    let command = ["sh", "-c", r#"cat; printf %s "$PWD" >&2; exit "$1""#, "sh", &code.to_string()];
+    let result = project.invoke::<Execution>("exec", json!({ "app": "app:web", "command": command, "stdin": project.home.path() }))?;
+    let folder = fs_err::canonicalize(project.path("web"))?;
+    assert_matches!(
+        &result,
+        OperationResult::Completed { result: Execution {
+            exit_code: Some(status), signal: None, interruption: None,
+            stdout: CapturedStream { value: CapturedText::Whole(output), omitted_bytes: 0 },
+            stderr: CapturedStream { value: CapturedText::Whole(error), omitted_bytes: 0 },
+        } } if *status == u32::from(code) && Path::new(output) == project.home.path() && Path::new(error) == folder,
+        "child command {command:?}"
+    );
     Ok(())
 }
 
@@ -143,21 +195,25 @@ fn a_plan_leaves_the_project_and_the_home_as_they_were() -> io::Result<()> {
 fn logs_and_a_report_that_nobody_reads_keep_the_status_of_the_failure() -> io::Result<()> {
     let (reader, writer) = io::pipe()?;
     drop(reader);
-    let status = Project::new(&[])?.engine(&PROBE).arg("-vvvv").stderr(writer).stdout(Stdio::null()).status()?;
-    assert_eq!(status.code(), Some(69));
+    let status = Project::new(&[])?.probing(["probe", "tcp://127.0.0.1:1"]).arg("-vvvv").stderr(writer).stdout(Stdio::null()).status()?;
+    assert_eq!(ExitCode::try_from(status).map_err(io::Error::other)?, ExitCode::Unavailable, "closed standard error after the probe failed");
     Ok(())
 }
 
 #[test]
-fn a_reader_that_left_ends_a_command_as_a_success_and_a_full_disk_does_not() -> io::Result<()> {
-    let project = Project::declaring(r#"local: { daemons: [{ id: "daemon:exporter", command: ["exporter", "a".repeat(200_000)] }] }"#)?;
+fn a_closed_reader_and_a_read_only_destination_have_different_outcomes() -> io::Result<()> {
+    let project = Project::declaring("")?;
     let (reader, writer) = io::pipe()?;
     drop(reader);
-    let left = CommandOutput::from(project.engine(&["config"]).stdout(writer).stderr(Stdio::piped()).spawn()?.wait_with_output()?);
-    assert_eq!((left.status, left.stderr.as_str()), (Some(0), ""));
+    let write = |destination: Stdio| project.engine(&["config"]).stdout(destination).output();
+    let left = write(writer.into())?;
     let unwritable = fs_err::File::open(project.path("backend.ts"))?.into_file();
-    let full = CommandOutput::from(project.engine(&["config"]).stdout(unwritable).stderr(Stdio::piped()).spawn()?.wait_with_output()?);
-    assert_eq!((full.status, full.stderr.contains(&io::Error::from(Errno::BADF).to_string())), (Some(69), true), "{}", full.stderr);
+    let denied = write(unwritable.into())?;
+    assert_matches!(
+        (ExitCode::try_from(left.status), left.stderr.as_slice(), ExitCode::try_from(denied.status), denied.stderr.as_slice()),
+        (Ok(ExitCode::Ok), [], Ok(ExitCode::Unavailable), [_, ..]),
+        "writing the configuration"
+    );
     Ok(())
 }
 
@@ -168,10 +224,10 @@ fn local_work_asks_this_computer_and_never_the_engine_docker_host_names(#[values
     let (here, elsewhere) = (UnixListener::bind(project.docker())?, TcpListener::bind(("127.0.0.1", 0))?);
     elsewhere.set_nonblocking(true)?;
     let named = format!("{scheme}://{}", elsewhere.local_addr()?);
-    let engine = project.engine(&["--timeout", "2s", "plan"]).env("DOCKER_HOST", named).env("XDG_RUNTIME_DIR", project.home.path()).stderr(Stdio::piped()).spawn()?;
+    here.set_nonblocking(true)?;
+    let ended = project.engine(&["--timeout", "2s", "plan"]).env("DOCKER_HOST", named).env("XDG_RUNTIME_DIR", project.home.path()).output()?;
     let _asking = here.accept()?;
-    let ended = CommandOutput::from(engine.wait_with_output()?);
     let asked = elsewhere.accept().map(drop).map_err(|error| error.kind());
-    assert_eq!((ended.status, asked), (Some(75), Err(io::ErrorKind::WouldBlock)), "{}", ended.stderr);
+    assert_eq!((ExitCode::try_from(ended.status).map_err(io::Error::other)?, asked), (ExitCode::TempFail, Err(io::ErrorKind::WouldBlock)), "{ended:?}");
     Ok(())
 }

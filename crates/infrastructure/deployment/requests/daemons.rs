@@ -2,7 +2,7 @@ use core::fmt::{self, Display, Formatter};
 use core::marker::ConstParamTy;
 use std::path::PathBuf;
 
-use futures::future::{OptionFuture, join_all};
+use futures::future::join_all;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
@@ -14,6 +14,7 @@ use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, LOCAL, Segment};
 use zirbana_docker::Project;
+use zirbana_filesystem::locks::Lock;
 use zirbana_machine::Machine;
 use zirbana_service_manager::supervision::Scope;
 use zirbana_service_manager::{Control, Manager, ProcessState, ServiceId, ServiceManager, ServiceStatus};
@@ -27,7 +28,7 @@ use crate::machines::daemons::{manager, service_prefix};
 use crate::operator::Operator;
 use crate::ownership::checkout;
 use crate::plan::Target;
-use crate::state::{ClaimStore, Snapshot};
+use crate::state::{Claim, ClaimStore, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -77,23 +78,9 @@ struct Unit {
     path: PathBuf,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-pub(super) async fn operate<const ACTION: DaemonAction>(request: Daemon<ACTION>, lifetime: &Run, host: &Host) -> Result<(Report, Vec<DeploymentError>), DeploymentError> {
-    let (instances, failures) = declared(lifetime, host, request.environment.name(), async |run, document| {
-        let Some(named) = request.environment.environment(document)? else { return request.local(run, document, host).await };
-        let operator = Operator::connecting(run, document, Some(named), host);
-        match ACTION {
-            DaemonAction::Status => run.bounded(async || request.remote(run, &operator, named, &operator.state().await?).await).await,
-            DaemonAction::Restart => {
-                let scope = zirbana_state::Scope::write([Address::from(&request.name)]).reading([Segment::Backup]);
-                operator.claimed(run, scope, format!("daemon restart {}", request.name), async |claim| run.bounded(async || request.remote(run, &operator, named, &claim.state()).await).await).await
-            }
-        }
-    })
-    .await?;
-    let environment = request.environment.name().map_or(LOCAL, AsRef::as_ref).to_owned();
-    Ok((Report { action: ACTION, name: request.name.into(), environment, machine: request.machine.map(Name::from), instances }, failures))
+enum Restart<'held> {
+    Local { _holding: Lock },
+    Remote(&'held Claim),
 }
 
 impl<const ACTION: DaemonAction> Daemon<ACTION> {
@@ -103,35 +90,47 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
         self.machine.is_none().ok_or_else(|| self.refused("select a named environment to use --machine"))?;
         let project = checkout(&document.backend, &host.root);
         run.bounded(async || {
-            let _holding = OptionFuture::from((ACTION == DaemonAction::Restart).then(|| locked(EngineHome::User(&host.home), &project.name))).await.transpose()?;
-            if ACTION == DaemonAction::Restart {
-                let state = ClaimStore::local(document, host).read(&zirbana::literal!(Name, LOCAL)).await?;
-                self.restartable(&state)?;
-            }
-            self.act(run, self.installed(None, &manager(Machine::Local, &host.home), &project).await).await
+            let restart = match ACTION {
+                DaemonAction::Status => None,
+                DaemonAction::Restart => {
+                    let holding = locked(EngineHome::User(&host.home), &project.name).await?;
+                    self.restartable(&ClaimStore::local(document, host).read(&zirbana::literal!(Name, LOCAL)).await?)?;
+                    Some(Restart::Local { _holding: holding })
+                }
+            };
+            self.act(run, self.installed(None, &manager(Machine::Local, &host.home), &project).await, restart).await
         })
         .await
     }
 
-    async fn remote(&self, run: &Run, operator: &Operator<'_>, named: &Environment, state: &Snapshot) -> Result<(Vec<Installation>, Vec<DeploymentError>), DeploymentError> {
-        if ACTION == DaemonAction::Restart {
-            self.restartable(state)?;
-            crate::continuity::service_restore::ensure_idle(state)?;
-            crate::continuity::data::ensure_idle(state)?;
-            let dependencies = crate::plan::placement(operator.document, named, &state.native())?.dependencies;
-            let waiting = crate::continuity::replacement::writers(state, &dependencies)?;
-            let relay = self.name.name().as_ref() == zirbana::daemon::OUTBOX_RELAY
-                && crate::continuity::lost_machine::databases_awaiting(state)?
-                    .iter()
-                    .any(|database| state.home(&database.instance).is_some_and(|home| self.machine.as_ref().is_none_or(|selected| selected.name() == home)));
-            (!relay && !waiting.contains_key(&Address::from(&self.name))).ok_or_else(|| self.refused("waits for data restoration"))?;
-        }
+    async fn remote(&self, run: &Run, operator: &Operator<'_>, named: &Environment, claim: Option<&Claim>) -> Result<(Vec<Installation>, Vec<DeploymentError>), DeploymentError> {
+        let (observed, held);
+        let (state, restart) = match claim {
+            None => {
+                observed = operator.state().await?;
+                (&observed, None)
+            }
+            Some(claim) => {
+                held = claim.state();
+                let current = held.as_ref();
+                self.restartable(current)?;
+                crate::continuity::service_restore::ensure_idle(current)?;
+                crate::continuity::data::ensure_idle(current)?;
+                let dependencies = crate::plan::placement(operator.document, named, &current.native())?.dependencies;
+                let waiting = crate::continuity::replacement::writers(current, &dependencies)?;
+                let relay = self.name.name().as_ref() == zirbana::daemon::OUTBOX_RELAY
+                    && crate::continuity::lost_machine::databases_awaiting(current)?
+                        .iter()
+                        .any(|database| current.home(&database.instance).is_some_and(|home| self.machine.as_ref().is_none_or(|selected| selected.name() == home)));
+                (!relay && !waiting.contains_key(&Address::from(&self.name))).ok_or_else(|| self.refused("waits for data restoration"))?;
+                (current, Some(Restart::Remote(claim)))
+            }
+        };
         let is_held = |machine: &&zirbana::machine::Machine| state.record(&(&machine.id).into()).is_none_or(|record| !record.is_vacant());
         let recorded = state.declared.iter().flat_map(|prior| &prior.machines).filter(is_held);
         let machines = recorded.chain(&named.machines).unique_by(|machine| &machine.id).cloned().collect();
         let deployment = Environment { machines, ..named.clone() };
-        let eligible = deployment.machines.iter().filter(|machine| machine.reach() != Reach::Priced && self.machine.as_ref().is_none_or(|selected| machine.id == *selected));
-        let targets = NEVec::try_from_vec(eligible.collect()).ok_or_else(|| self.refused(format!("{} has no SSH machine{}", named.id, on(self.machine.as_ref().map(Id::name)))))?;
+        let targets = NEVec::try_from_vec(self.targets(&deployment).collect()).ok_or_else(|| self.refused(format!("{} has no SSH machine{}", named.id, on(self.machine.as_ref().map(Id::name)))))?;
         let connections = operator.connections(&deployment);
         let reached = stream::iter(targets.iter().copied()).map(async |machine| {
             let name = machine.id.name();
@@ -143,7 +142,11 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
             let found = reaching.await.unwrap_or_else(|error: DeploymentError| vec![Err(error)]);
             found.into_iter().map(|unit| unit.map_err(|error| error.at(Segment::Machine(name.clone())))).collect::<Vec<_>>()
         });
-        self.act(run, reached.buffered(run.parallel.get()).flat_map(stream::iter).collect().await).await
+        self.act(run, reached.buffered(run.parallel.get()).flat_map(stream::iter).collect().await, restart).await
+    }
+
+    fn targets<'named>(&self, named: &'named Environment) -> impl Iterator<Item = &'named zirbana::machine::Machine> {
+        named.machines.iter().filter(|machine| machine.reach() != Reach::Priced && self.machine.as_ref().is_none_or(|selected| machine.id == *selected))
     }
 
     fn restartable(&self, state: &Snapshot) -> Result<(), DeploymentError> {
@@ -154,51 +157,58 @@ impl<const ACTION: DaemonAction> Daemon<ACTION> {
         let name = format!("{}{}", service_prefix(project), self.name.name());
         let discover = async |scope| {
             let id = ServiceId::new(name.clone(), scope);
-            let files = services.installed(&name, scope).await?.into_iter().filter(|file| file.service == id).map(|file| file.path).collect::<Vec<_>>();
-            match files.as_slice() {
-                [] => Ok(None),
-                [path] => Ok(Some(Unit { machine: machine.cloned(), services: services.clone(), id, path: path.clone() })),
-                several => {
-                    let places = several.iter().map(|path| path.display()).join(", ");
-                    Err(DeploymentError::Destination { name: id.to_string(), reason: format!("it has several files, at {places}") })
-                }
-            }
+            let files = services.installed(&name, scope).await?.into_iter().filter(|file| file.service == id);
+            let held = files.at_most_one().map_err(|several| {
+                let places = several.format_with(", ", |file, write| write(&file.path.display()));
+                DeploymentError::Destination { name: id.to_string(), reason: format!("it has several files, at {places}") }
+            })?;
+            Ok::<_, DeploymentError>(held.map(|file| Unit { machine: machine.cloned(), services: services.clone(), id: file.service, path: file.path }))
         };
         join_all(Scope::ALL.map(discover)).await.into_iter().filter_map(Result::transpose).collect()
     }
 
-    async fn act(&self, run: &Run, found: Vec<Result<Unit, DeploymentError>>) -> Result<(Vec<Installation>, Vec<DeploymentError>), DeploymentError> {
-        match ACTION {
-            DaemonAction::Status => {
-                let observing = stream::iter(found).map(async |unit| unit?.operated(ACTION).await);
+    async fn act(&self, run: &Run, found: Vec<Result<Unit, DeploymentError>>, restart: Option<Restart<'_>>) -> Result<(Vec<Installation>, Vec<DeploymentError>), DeploymentError> {
+        match restart {
+            None => {
+                let observing = stream::iter(found).map(async |unit| unit?.operated(None).await);
                 Ok(observing.buffered(run.parallel.get()).collect::<Vec<_>>().await.into_iter().partition_result())
             }
-            DaemonAction::Restart => {
+            Some(restart) => {
                 let (units, failures): (Vec<_>, Vec<_>) = found.into_iter().partition_result();
                 DeploymentError::all(failures)?;
                 let [unit] = <[Unit; 1]>::try_from(units).map_err(|units| match units.as_slice() {
                     [] => self.refused(format!("it has no installed unit{}", on(self.machine.as_ref().map(Id::name)))),
                     several => {
-                        let places = several.iter().map(|unit| format!("{} ({})", place(unit.machine.as_ref()), unit.id.scope)).join(", ");
+                        let places = several.iter().format_with(", ", |unit, write| write(&format_args!("{} ({})", place(unit.machine.as_ref()), unit.id.scope)));
                         self.refused(format!("it has installations in {places}. Select one machine with --machine when they are on separate hosts"))
                     }
                 })?;
-                Ok((vec![unit.operated(ACTION).await?], Vec::new()))
+                Ok((vec![unit.operated(Some(restart)).await?], Vec::new()))
             }
         }
     }
 }
 
 impl Unit {
-    async fn operated(self, action: DaemonAction) -> Result<Installation, DeploymentError> {
+    async fn operated(self, restart: Option<Restart<'_>>) -> Result<Installation, DeploymentError> {
         let Self { machine, services, id, path } = self;
         let operating = async {
             let status = services.status(id.scope, &id.name).await?.unwrap_or_default();
-            match (&status.fragment, action) {
-                (Some(loaded), _) if !status.masked && !services.owned_paths(&id).contains_key(loaded) =>
+            match (restart, &status.fragment) {
+                (None, Some(loaded)) if !status.masked && !services.owned_paths(&id).contains_key(loaded) =>
                     Err(DeploymentError::Destination { name: id.to_string(), reason: format!("it loads `{}`, and the project installed `{}`", loaded.display(), path.display()) }),
-                (_, DaemonAction::Status) => Ok(Some(status)),
-                (_, DaemonAction::Restart) => Ok(services.control(&id, Control::Restart).await.map(|()| None)?),
+                (None, _) => Ok(Some(status)),
+                (Some(_), _) if status.needs_reload => Err(DeploymentError::Destination { name: id.to_string(), reason: "reload the supervisor before restarting it".to_owned() }),
+                (Some(_), _) if services.manager == Manager::Systemd && services.loaded(&id, &status).is_none() =>
+                    Err(DeploymentError::Destination { name: id.to_string(), reason: format!("systemd must load the project's unit at `{}` without overrides before restart", path.display()) }),
+                (Some(held), _) => {
+                    let current = async || match &held {
+                        Restart::Local { .. } => Ok(()),
+                        Restart::Remote(claim) => claim.admit().await.map_err(DeploymentError::from),
+                    };
+                    services.control_with(&id, Control::Restart, current).await?;
+                    Ok(None)
+                }
             }
         };
         match (operating.await, machine) {
@@ -208,10 +218,6 @@ impl Unit {
         }
     }
 }
-
-fn place(machine: Option<&Name>) -> &str { machine.map_or("this machine", AsRef::as_ref) }
-
-fn on(machine: Option<&Name>) -> String { machine.map_or_else(String::new, |machine| format!(" on {machine}")) }
 
 impl Display for Report {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
@@ -234,3 +240,27 @@ impl Display for Report {
         })
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(super) async fn operate<const ACTION: DaemonAction>(request: Daemon<ACTION>, lifetime: &Run, host: &Host) -> Result<(Report, Vec<DeploymentError>), DeploymentError> {
+    let (instances, failures) = declared(lifetime, host, request.environment.name(), async |run, document| {
+        let Some(named) = request.environment.environment(document)? else { return request.local(run, document, host).await };
+        let operator = Operator::connecting(run, document, Some(named), host);
+        match ACTION {
+            DaemonAction::Status => run.bounded(async || request.remote(run, &operator, named, None).await).await,
+            DaemonAction::Restart => {
+                let duties = request.targets(named).map(|machine| Address::from(&machine.id).child(Segment::Daemon(request.name.name().clone())));
+                let scope = zirbana_state::Scope::write([Address::from(&request.name)]).reading([Segment::Backup]).reading(duties);
+                operator.claimed(run, scope, format!("daemon restart {}", request.name), async |claim| run.bounded(async || request.remote(run, &operator, named, Some(claim)).await).await).await
+            }
+        }
+    })
+    .await?;
+    let environment = request.environment.name().map_or(LOCAL, AsRef::as_ref).to_owned();
+    Ok((Report { action: ACTION, name: request.name.into(), environment, machine: request.machine.map(Name::from), instances }, failures))
+}
+
+fn place(machine: Option<&Name>) -> &str { machine.map_or("this machine", AsRef::as_ref) }
+
+fn on(machine: Option<&Name>) -> String { machine.map_or_else(String::new, |machine| format!(" on {machine}")) }

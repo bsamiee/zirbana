@@ -1,7 +1,7 @@
-use rstest::rstest;
-use secrecy::{ExposeSecret, SecretString};
+use core::assert_matches;
+
 use serde_json::{Value, json};
-use zirbana_accounts::{ProviderError, Refusal, doppler::Client};
+use zirbana_accounts::{Provider, ProviderError, Refusal, doppler::Client};
 use zirbana_accounts_tests::{Answers, Bytes, Outcome, Request, online};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -14,16 +14,24 @@ fn download(request: &Request<Bytes>) -> Option<Value> {
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-#[case::matching_config("shop", "production", Ok(Some("postgres://db")))]
-#[case::missing_config("shop", "gone", Ok(None))]
-#[case::wrong_config("shop", "staging", Err(Refusal::Invalid("the token belongs to another config")))]
-#[case::wrong_project("blog", "production", Err(Refusal::Invalid("the token belongs to another config")))]
-fn download_matches_the_requested_project_and_config(#[case] project: &str, #[case] config: &str, #[case] want: Result<Option<&str>, Refusal>) -> Outcome {
+#[test]
+fn download_matches_the_requested_project_and_config() -> Outcome {
     online(Answers(download), async |_| {
-        let read = Client::connect("dp.st.production.1")?.download(project, config).await;
-        let url = read.as_ref().map(|secrets| secrets.as_ref()?.get("DATABASE_URL").map(SecretString::expose_secret));
-        assert_eq!(url.map_err(ProviderError::refusal), want.map_err(Some), "{project}/{config}");
+        let client = Client::connect("dp.st.production.1")?;
+        assert_matches!(client.download("shop", "production").await?, Some(values) if values.contains_key("DATABASE_URL"));
+        assert_matches!(client.download("shop", "gone").await?, None);
+        for (project, config) in [("shop", "staging"), ("blog", "production")] {
+            assert_matches!(client.download(project, config).await, Err(ProviderError::Refused { refusal: Refusal::Invalid(_), .. }));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_service_token_cannot_supply_an_unidentified_config() -> Outcome {
+    online(Answers(|_| Some(json!({ "DOPPLER_CONFIG": "production", "DATABASE_URL": "postgres://db" }))), async |_| {
+        let read = Client::connect("dp.st.production.1")?.download("shop", "production").await;
+        assert_matches!(read, Err(ProviderError::Unusable { provider: Provider::Doppler, .. }));
         Ok(())
     })
 }

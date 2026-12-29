@@ -7,9 +7,8 @@ use crate::app::Setting;
 use crate::app::source::Source;
 use crate::hosting::{ResourceKind, ServiceKind};
 use crate::names::{Key, VariableName};
-use crate::resource::Request;
-use crate::resource::identity::Identity;
 use crate::resource::queue::Queue;
+use crate::resource::{Identity, Request};
 use crate::schema::Annotation;
 use crate::values::SettingValue;
 
@@ -32,7 +31,7 @@ impl<'app> Connection<'app> {
             .iter()
             .filter_map(|&property| {
                 let encoding = interface.encoding(property);
-                (encoding != Encoding::Secret || !matches!(source, Source::Files(_))).then(|| Field { property, variable: variable.suffixed(property), encoding })
+                (encoding.is_public() || !matches!(source, Source::Files(_))).then(|| Field { property, variable: variable.suffixed(property), encoding })
             })
             .collect();
         Self { kind: interface.kind(), interface, variable, fields, request }
@@ -71,7 +70,7 @@ impl Interface {
                 (_, ServiceKind::Resource(kind)) => kind.to_string(),
                 (_, kind) => kind.to_string(),
             };
-            (tag, interface.properties().iter().map(|field| field.to_string().to_lower_camel_case()))
+            (tag, interface.properties().iter().map(move |&field| (field.to_string().to_lower_camel_case(), interface.encoding(field))))
         });
         Annotation::Program(crate::errors::grouped(fields))
     }
@@ -166,13 +165,24 @@ impl Interface {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, derive_more::Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize, derive_more::Display)]
+#[serde(rename_all = "camelCase")]
 pub enum Encoding {
     Text,
     Secret,
     Port,
     Flag,
     Integer,
+}
+
+impl Encoding {
+    #[must_use]
+    pub const fn is_public(self) -> bool {
+        match self {
+            Self::Secret => false,
+            Self::Text | Self::Port | Self::Flag | Self::Integer => true,
+        }
+    }
 }
 
 impl From<&Setting> for Encoding {

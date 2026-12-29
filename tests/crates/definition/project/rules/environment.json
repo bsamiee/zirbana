@@ -91,7 +91,13 @@
             ],
             "containers": [{ "id": "container:search", "image": "busybox:1.37.0" }],
             "daemons": [
-                { "id": "daemon:sync", "command": ["sync"], "user": "sync", "keep": { "start": "boot", "ready": "notify" } },
+                {
+                    "id": "daemon:sync",
+                    "command": ["sync"],
+                    "user": "sync",
+                    "env": { "REGION": { "refused": { "appSetting": { "key": "region" } } } },
+                    "keep": { "start": "boot", "ready": "notify" }
+                },
                 { "id": "daemon:agent", "command": ["agent"], "keep": { "start": { "refused": "login" } } },
                 { "id": { "refused": "daemon:outbox-relay" }, "command": ["relay"] }, { "id": { "refused": "daemon:backup" }, "command": ["backup"] }],
             "place": [

@@ -1,25 +1,21 @@
-use core::{assert_matches, pin::pin, time::Duration};
-use std::sync::Arc;
+use core::{assert_matches, pin::pin};
+use std::{path::Path, sync::Arc};
 
-use bollard::models::{ContainerCreateBody, HostConfig};
+use http::Method;
 use jiff::Timestamp;
+use nonempty_collections::nev;
 use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
+use tokio::time;
+use zirbana_docker::client::hosts::SYSTEM_SOCKET;
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::containers::helpers::{HelperContainer, IMAGES};
-use zirbana_docker::{ConflictOwner, ContainerSpec, Docker, DockerError, Namespace, Project};
-use zirbana_faults::{Fault, Line};
+use zirbana_docker::containers::temporary;
+use zirbana_docker::projects::{plan::Change, replacement::Member};
+use zirbana_docker::{Conflict, ConflictOwner, ContainerSpec, Docker, DockerError, Host, NotReady, Project};
+use zirbana_faults::{Fault, Line, wire};
 
 use crate::{ENDING, Outcome, PORT, at_each_write, cut, echoing, engine, planned, printing, project, refusal, remove_expired, removed, shown, with_settings};
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-async fn start_helper(engine: &Docker, namespace: &Namespace, network_mode: Option<String>) -> Outcome<HelperContainer> {
-    let image = Some(engine.acquire(&IMAGES.curl, None).await?.id.to_string());
-    let body = ContainerCreateBody { image, host_config: Some(HostConfig { network_mode, ..HostConfig::default() }), ..ContainerCreateBody::default() };
-    Ok(HelperContainer::start(engine, namespace, body, None).await?)
-}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -32,7 +28,7 @@ async fn interrupted_readiness_probes_leave_no_helper_containers(#[values(Fault:
         let id = engine.converge(&plain).await.map_err(shown)?;
         let (docker, wire) = cut(home.path(), line)?;
         let probed = ContainerSpec { probe: Probe { check: Some(Check::Tcp(PORT)), within: ENDING, .. }, ..plain };
-        drop(Box::pin(line.until_killed(docker.wait_ready(&probed, &id))).await);
+        let readiness = Box::pin(line.until_killed(docker.wait_ready(&probed, &id))).await;
         drop(docker);
         let helpers = async || engine.project_containers(&Project::helper(project.namespace.clone())).await;
         let left = helpers().await?;
@@ -41,34 +37,44 @@ async fn interrupted_readiness_probes_leave_no_helper_containers(#[values(Fault:
         for helper in left.into_iter().chain(helpers().await?).filter_map(|held| held.id) {
             removed(&engine, &helper).await?;
         }
+        assert_matches!((line.intercepted(), readiness), (true, _) | (false, Some(Ok(()))), "readiness of {id} at {line}");
         Ok(())
     };
     at_each_write(fault, trial).await
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn readiness_timeouts_remove_helpers_even_during_creation() -> Outcome<()> {
-    let (engine, project) = (engine()?, project("helpers")?);
+    let (engine, project, home) = (engine()?, project("helpers")?, TempDir::new_in("/tmp")?);
     let spec = echoing(&project, "web");
     let id = engine.converge(&spec).await.map_err(shown)?;
-    for within in [1, 10, 40, 100, 200, 400, 800].map(Duration::from_millis) {
-        let unanswered = Probe { check: Some(Check::Tcp(PORT.saturating_add(1))), within, .. };
-        let refused = engine.wait_ready(&ContainerSpec { probe: unanswered, ..spec.clone() }, &id).await;
-        assert_matches!(refused, Err(DockerError::NotReady { .. }), "{within:?}");
-        engine.finished().await;
-        for left in engine.project_containers(&Project::helper(project.namespace.clone())).await?.into_iter().filter_map(|held| held.id) {
-            removed(&engine, &left).await?;
-        }
-    }
+    let socket = home.path().join("probe");
+    let attach = Arc::new(Line::new(Fault::Held, 0));
+    let _wire = wire::http(&socket, Path::new(SYSTEM_SOCKET), &attach, |method, uri| *method == Method::POST && uri.path().ends_with("/attach"))?;
+    let docker = Docker::connect(Host::socket(&socket))?;
+    let probed = ContainerSpec { probe: Probe { check: Some(Check::Tcp(PORT)), within: ENDING, .. }, ..spec };
+    let mut waiting = pin!(docker.wait_ready(&probed, &id));
+    assert_matches!(time::timeout(ENDING, attach.until_killed(&mut waiting)).await?, None, "attach for {id}");
+    let helpers = engine.project_containers(&Project::helper(project.namespace)).await?;
+    let [created] = helpers.as_array::<1>().ok_or_else(|| format!("expected one helper for {id}, found {helpers:?}"))?;
+    let helper = created.id.as_deref().ok_or("the probe helper has no ID")?;
+    time::pause();
+    time::advance(probed.probe.within).await;
+    time::resume();
+    let refused = time::timeout(ENDING, waiting).await;
+    attach.release();
+    time::timeout(ENDING, docker.finished()).await?;
+    removed(&engine, helper).await?;
+    assert_matches!(refused?, Err(DockerError::NotReady { name, reason: NotReady::Unprobed }) if name == probed.name);
     Ok(())
 }
 
 #[tokio::test]
 async fn dropping_a_helper_removes_it_even_when_its_command_ignores_signals() -> Outcome<()> {
     let (engine, project) = (engine()?, project("helpers")?);
-    let helper = start_helper(&engine, &project.namespace, None).await?;
+    let helper = temporary::Container::in_network(&engine, &project.namespace, "none".to_owned()).await?;
     let id = helper.id().to_owned();
-    let _command = printing(&engine, &id, "trap '' TERM INT HUP; echo; sleep 600").await?;
+    let _command = printing(&engine, &id, "trap '' TERM INT HUP; echo; exec tail -f /dev/null").await?;
     drop(helper);
     removed(&engine, &id).await
 }
@@ -79,20 +85,15 @@ async fn planning_allows_transient_project_helpers_and_refuses_foreign_endpoints
     let network = project.network().name;
     let spec = with_settings(echoing(&project, "web"), json!({ "NetworkingConfig": { "EndpointsConfig": { (network.as_str()): {} } } }))?;
     engine.ensure_network(&project.namespace, project.network()).await?;
-    let mut working = pin!(async {
-        for _ in 0..10 {
-            start_helper(&engine, &project.namespace, Some(network.clone())).await?.close().await?;
-        }
-        Outcome::Ok(())
-    });
-    loop {
-        tokio::select! {
-            worked = &mut working => break worked?,
-            change = planned(&engine, &spec) => drop(change?),
-        }
-    }
-    let beside = start_helper(&engine, &stranger.namespace, Some(network.clone())).await?;
+    let helper = temporary::Container::in_network(&engine, &project.namespace, network.clone()).await?;
+    let change = planned(&engine, &spec).await;
+    helper.close().await?;
+    assert_eq!(change?, Change::Install(nev![Member { spec: spec.clone(), .. }]));
+
+    let beside = temporary::Container::in_network(&engine, &stranger.namespace, network.clone()).await?;
     let refused = refusal(engine.converge(&spec).await)?;
-    assert_matches!(refused, DockerError::Conflict(conflicts) if conflicts.first().owner == ConflictOwner::ForeignEndpoint(beside.id().to_owned()));
-    Ok(beside.close().await?)
+    let expected = Conflict { name: network, owner: ConflictOwner::ForeignEndpoint(beside.id().to_owned()) };
+    beside.close().await?;
+    assert_matches!(refused, DockerError::Conflict(conflicts) if conflicts == nev![expected]);
+    Ok(())
 }

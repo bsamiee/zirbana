@@ -11,6 +11,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use url::Url;
+use uuid::Uuid;
 use zirbana::daemon::MONITOR;
 use zirbana::environment::Environment;
 use zirbana::machine::Reach;
@@ -19,7 +20,6 @@ use zirbana::names::Name;
 use zirbana::reference::{Id, Kind};
 use zirbana::route::{Addressed, Target};
 use zirbana::telemetry::Alert;
-use zirbana_docker::Project;
 use zirbana_machine::{Machine, commands::Privilege};
 use zirbana_monitoring::MonitoringStore;
 use zirbana_monitoring::alerts::AlertIdentity;
@@ -48,7 +48,7 @@ mod heartbeat;
 pub(crate) mod notifications;
 
 pub(crate) use continuity::{archives, controller, dead_letters, drift, share, transfer};
-pub(crate) use heartbeat::heartbeat_prerequisite;
+pub(crate) use heartbeat::{Membership, heartbeat_prerequisite, moved, require_controller};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -90,11 +90,16 @@ struct Route {
 pub(crate) struct Unit {
     path: PathBuf,
     contents: Vec<u8>,
+    controllers: Option<(zirbana_state::Environment, zirbana_state::Holder)>,
     pub(crate) service: Service,
 }
 
 impl Unit {
     pub(crate) async fn write(self, machine: &Machine) -> Result<Service, DeploymentError> {
+        let enrolled = self.controllers.map(async |(main, holder)| {
+            crate::controller::observe_enrollment(&main, &holder, async |enrollment, reader| Membership::Set(enrollment).write(machine, &self.path, main.lease, reader.require_current()).await).await
+        });
+        OptionFuture::from(enrolled).await.transpose()?;
         write_settings(machine, &self.path, &self.contents).await?;
         Ok(self.service)
     }
@@ -107,7 +112,8 @@ pub(crate) enum Message {
     Acknowledge { occurrence: String },
     Observe { definition: String, evaluation: Evaluation, through: Timestamp },
     ObservePage { definition: String, rule: String, page: EvaluationPage, through: Timestamp, pending: Vec<AlertIdentity> },
-    ControllerHealth { through: Timestamp, healthy: bool },
+    Membership { expected: Option<Uuid>, next: heartbeat::Leadership },
+    ControllerHealth { enrollment: Uuid, through: Timestamp, healthy: bool },
 }
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -178,11 +184,12 @@ pub(crate) async fn unit(
         let period = named.collection.as_ref().map_or_else(|| zirbana::telemetry::Collection::default().every, |collection| collection.every).into();
         let receivers = named.alert_receivers().map(|receiver| ReceiverSettings::resolve(receiver, &operator.held, NOTIFY_TIMEOUT));
         let routes = placement.routes.iter().filter(|route| probe_from == Some(id) && heartbeat::public(route)).map(|route| route_probe(route, named));
+        let path = settings_path(&operator.project, MONITOR);
         let settings = Settings {
             namespace: operator.document.backend.clone(),
             environment: named.id.name().clone(),
             machine: id.name().clone(),
-            database: database(&operator.project),
+            database: database(&path),
             collection: evaluates_metrics(named, id).then(|| Measurements {
                 database: collection::path(&operator.project),
                 hosts: machines(named)
@@ -208,9 +215,8 @@ pub(crate) async fn unit(
             receivers: receivers.collect::<Result<_, _>>()?,
             routes: routes.collect::<Result<_, _>>()?,
             objectives: named.objectives.iter().filter(|objective| objective.on.as_ref().or(probe_from) == Some(id)).cloned().collect(),
-            health: Health::configure(operator, named, id, gateway, &placement.routes, period).await?,
+            health: Health::configure(operator, named, id, gateway, &placement.routes, period),
         };
-        let path = settings_path(&operator.project, MONITOR);
         let contents = serde_json::to_vec(&settings)?;
         let revision = settings_revision(&contents);
         let service = Service {
@@ -222,7 +228,10 @@ pub(crate) async fn unit(
             start: Start::Boot,
             ..
         };
-        Ok(Unit { path, contents, service })
+        let central = settings.health.as_ref().and_then(|health| health.report.as_ref());
+        let controllers =
+            OptionFuture::from(central.map(|_| operator.store())).await.transpose()?.map(|store| (store.environment(named.id.name()), operator.host.claimant("configure controller heartbeat")));
+        Ok(Unit { path, contents, controllers, service })
     }))
     .await
     .transpose()
@@ -235,7 +244,7 @@ fn route_probe(route: &Addressed, named: &Environment) -> Result<Route, Deployme
     Ok(Route { endpoint, target: route.route.target.clone() })
 }
 
-fn database(project: &Project) -> PathBuf { settings_path(project, MONITOR).with_file_name("monitoring.sqlite3") }
+fn database(settings: &Path) -> PathBuf { settings.with_file_name("monitoring.sqlite3") }
 
 pub(crate) async fn run(run: &Run, path: &Path) -> Result<(), DeploymentError> {
     let settings: Settings = zirbana::decoding::read(&fs_err::tokio::read(path).await?)?;
@@ -272,9 +281,10 @@ pub async fn request(path: &Path, mut input: impl AsyncRead + Unpin, mut output:
             store.observe_page(&definition, &rule, page, through, &settings.destinations()).await?;
             serde_json::to_value(store.accepted(&pending).await?)?
         }
-        Message::ControllerHealth { through, healthy } => {
+        Message::Membership { expected, next } => serde_json::Value::Bool(next.replace(path, expected).await?),
+        Message::ControllerHealth { enrollment, through, healthy } => {
             let settings = settings().await?;
-            let report = settings.health.as_ref().map(async |health| health.record(&health.store(), &settings, heartbeat::CONTROLLER.to_owned(), through, healthy).await);
+            let report = settings.health.as_ref().map(async |health| health.record(&health.store(), &settings, heartbeat::leader(enrollment), through, healthy).await);
             OptionFuture::from(report).await.transpose()?;
             serde_json::Value::Null
         }
@@ -284,10 +294,18 @@ pub async fn request(path: &Path, mut input: impl AsyncRead + Unpin, mut output:
     Ok(())
 }
 
-async fn exchange<Answer: DeserializeOwned>(operator: &Operator<'_>, named: &Environment, state: &Snapshot, id: &Id<{ Kind::Machine }>, message: &Message) -> Result<Answer, DeploymentError> {
+async fn connection(operator: &Operator<'_>, named: &Environment, state: &Snapshot, id: &Id<{ Kind::Machine }>) -> Result<Machine, DeploymentError> {
     let declared = named.machines.iter().find(|machine| machine.id == *id).ok_or_else(|| DeploymentError::Unplanned { name: id.name().clone() })?;
-    let machine = Machine::from(operator.connections(named).client(declared, state).await?);
-    let (engine, path) = (engine_path(EngineHome::System), database(&operator.project));
+    Ok(Machine::from(operator.connections(named).client(declared, state).await?))
+}
+
+async fn exchange<Answer: DeserializeOwned>(operator: &Operator<'_>, named: &Environment, state: &Snapshot, id: &Id<{ Kind::Machine }>, message: &Message) -> Result<Answer, DeploymentError> {
+    let machine = connection(operator, named, state, id).await?;
+    send(&machine, &settings_path(&operator.project, MONITOR), message).await
+}
+
+async fn send<Answer: DeserializeOwned>(machine: &Machine, settings: &Path, message: &Message) -> Result<Answer, DeploymentError> {
+    let (engine, path) = (engine_path(EngineHome::System), database(settings));
     let (engine, path) = (engine.as_os_str(), path.as_os_str());
     let answer = machine.exec([engine, "internal".as_ref(), "alert-request".as_ref(), path], &serde_json::to_vec(message)?, Privilege::Root).await?;
     Ok(zirbana::decoding::read(&answer)?)

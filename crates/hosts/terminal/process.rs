@@ -1,7 +1,7 @@
 use core::future::{pending, poll_fn};
 use core::pin::{Pin, pin};
 use core::task::{Context, Poll, Waker, ready};
-use core::{fmt, iter, time::Duration};
+use core::{fmt, iter};
 use std::ffi::OsStr;
 use std::io::{self, ErrorKind};
 use std::{os::unix::process::ExitStatusExt, process::Stdio, task::waker_fn};
@@ -20,6 +20,7 @@ use crate::{capture::Capture, console::copy_input};
 
 mod foreground;
 mod group;
+mod watchdog;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -95,7 +96,7 @@ pub struct Process<Error> {
 
 impl Process<io::Error> {
     pub fn spawn(command: &mut Command) -> io::Result<Self> {
-        let (mut group, output, mut errors) = Group::piped(command.stdin(Stdio::piped()), None)?;
+        let (mut group, output, mut errors) = Group::spawn(command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()))?.piped()?;
         let input = group.child.stdin.take().ok_or(ErrorKind::NotConnected)?;
         let completion = async move {
             let mut stderr = Capture::default();
@@ -228,16 +229,11 @@ pub fn line(words: impl IntoIterator<Item: AsRef<OsStr>>) -> String {
 }
 
 fn spawn_child(command: &mut Command) -> io::Result<Child> {
-    command.kill_on_drop(true).spawn().map_err(|source| {
+    command.spawn().map_err(|source| {
         let (program, folder) = (command.as_std().get_program().display(), command.as_std().get_current_dir());
         let within = fmt::from_fn(|out| folder.map_or(Ok(()), |folder| write!(out, " in `{}`", folder.display())));
         io::Error::new(source.kind(), format!("could not start `{program}`{within}: {source}"))
     })
-}
-
-fn spawn_watchdog(script: &str, grace: Duration, elevation: &str) -> io::Result<Child> {
-    let tenths = grace.as_millis().div_ceil(100).to_string();
-    spawn_child(Command::new("sh").args(["-c", script, "sh", &tenths, elevation]).current_dir("/").process_group(0).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()))
 }
 
 #[must_use]
@@ -263,10 +259,9 @@ async fn relay_input_until<Received, Error: From<io::Error>>(
     writer: Option<impl AsyncWrite>,
     receiving: impl Future<Output = Result<Received, Error>>,
 ) -> Result<Received, Error> {
+    let Some(writer) = writer else { return receiving.await };
     let sending = async {
-        if let Some(writer) = writer {
-            copy_input(input, writer).await.map_err(|failure| failure.source)?;
-        }
+        copy_input(input, writer).await.map_err(|failure| failure.source)?;
         pending().await
     };
     tokio::select! {

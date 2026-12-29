@@ -4,17 +4,17 @@ use std::{error::Report, sync::Arc};
 
 use bytesize::ByteSize;
 use futures::{StreamExt, future::OptionFuture, stream};
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use oci_spec::image::Arch;
 use rust_decimal::Decimal;
 use serde::Serialize;
 use serde_with::{DisplayFromStr, serde_as};
 use zirbana::environment::Environment;
-use zirbana::errors::{Refusal, Subject};
+use zirbana::errors::{Subject, grouped};
 use zirbana::hosting::{HostedService, Replicas};
 use zirbana::network::{Mesh, Vpc};
-use zirbana::reference::{Address, Kind, Origin, Segment};
+use zirbana::reference::{Address, Origin, Segment, ZoneId};
 use zirbana::{machine::Reach, names::Name};
 use zirbana_accounts::{Lookup, Observation, Resource, Standing};
 use zirbana_compute::{machines, quotas::Quota};
@@ -29,6 +29,7 @@ use zirbana_provisioning::graph::Action;
 
 use self::holdings::Surveying;
 use crate::accounts::compute::provider;
+use crate::accounts::requirements::Missing;
 use crate::accounts::{AccountError, Accounts, AssetDetails, Offering};
 use crate::changes::ResourceObservation;
 use crate::ingress::{Exposure, dns, edge};
@@ -74,7 +75,7 @@ pub struct Inventory {
     pub buckets: Vec<BucketEvidence>,
     #[serde_as(as = "Vec<DisplayFromStr>")]
     #[schemars(with = "Vec<String>")]
-    pub missing: Vec<Refusal>,
+    pub missing: Vec<Missing>,
     #[serde(rename = "declaredNetworks")]
     pub networks: Vec<Vpc>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -84,6 +85,8 @@ pub struct Inventory {
     #[schemars(with = "BTreeMap<String, Vec<String>>")]
     pub platforms: BTreeMap<String, Vec<Arch>>,
     pub zones: Vec<Observation<Zone>>,
+    #[serde(skip)]
+    unsupported_ttls: BTreeMap<ZoneId, DeploymentError>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub holdings: Vec<holdings::Holdings>,
     pub overlay: Option<String>,
@@ -123,6 +126,8 @@ pub struct Inventory {
     pub(crate) coverage: Option<crate::continuity::Coverage>,
     #[serde(skip)]
     outside: BTreeSet<Name>,
+    #[serde(skip)]
+    excluded: BTreeMap<Name, Vec<Name>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, derive_more::Display, schemars::JsonSchema)]
@@ -319,26 +324,32 @@ pub(crate) async fn each<Subject, Found>(subjects: impl IntoIterator<Item = Subj
     stream::iter(subjects).map(|subject| read(subject)).buffered(bound.get()).collect().await
 }
 
-async fn offered(Planner { operator, named, bound, .. }: &Planner<'_>, placement: &Intent, missing: Vec<Refusal>) -> Inventory {
+async fn offered(Planner { operator, named, bound, .. }: &Planner<'_>, placement: &Intent, missing: Vec<Missing>, concerns: impl Fn(&Subject) -> bool) -> Inventory {
     let (document, accounts, bound) = (operator.document, &operator.accounts, *bound);
     let (at, instances) = (Timestamp::now(), &placement.resources.instances);
     let is_offered = |machine: &&zirbana::machine::Machine| !matches!(machine.origin, Origin::Existing(_));
     let capacities = named.machines.iter().filter(is_offered).map(|machine| &machine.capacity).collect::<BTreeSet<_>>();
     let boots = named.machines.iter().filter_map(|machine| Some((machine, machine.boot.as_ref()?)));
+    let zones = named.served_zones(&placement.routes).into_iter().filter(|zone| concerns(&zone.id().into()));
+    let hosted = instances.iter().filter_map(|instance| Some((instance, instance.placed.provider()?))).filter(|(instance, _)| concerns(&instance.address().into()));
     let (capacities, disks, boots, zones, hosted) = tokio::join!(
         each(capacities, bound, async |capacity| (capacity, accounts.offering(capacity, at).await.map_err(Arc::new))),
         accounts.disk_prices(named, at, bound),
         each(boots, bound, async |(machine, boot)| (machine.id.name(), accounts.boot_price(&machine.capacity, boot, at).await)),
-        each(named.served_zones(&placement.routes), bound, async |zone| {
+        each(zones, bound, async |zone| {
+            let opened = accounts.zone_client(zone).await;
+            let ingress = zone.managed().and(named.ingress.as_ref());
+            let refusal = ingress.and_then(|ingress| opened.as_ref().ok()?.check_ttl(ingress.ttl.into()).err());
             let found = async {
-                let client = accounts.zone_client(zone).await?;
+                let client = opened?;
                 let account = client.account().await?;
                 Ok::<_, AccountError>(client.zone().clone().map(|native| Zone { account, ..native }))
             };
-            (zone.id(), found.await)
+            (zone.id(), found.await, refusal)
         }),
-        each(instances.iter().filter_map(|instance| Some((instance, instance.placed.provider()?))), bound, async |(instance, offering)| {
-            let (offer, buckets) = tokio::join!(accounts.database_offer(offering, instance.placed.major, at), buckets(accounts, offering, &instance.shares, bound));
+        each(hosted, bound, async |(instance, offering)| {
+            let shares = instance.shares.iter().filter(|share| concerns(&share.owner.clone().into()));
+            let (offer, buckets) = tokio::join!(accounts.database_offer(offering, instance.placed.major, at), buckets(accounts, offering, shares, bound));
             (instance, offer, buckets)
         }),
     );
@@ -360,14 +371,20 @@ async fn offered(Planner { operator, named, bound, .. }: &Planner<'_>, placement
     });
     inventory.machines = machines.collect();
     inventory.notes.extend(boots.into_iter().filter_map(|(name, price)| Some(format!("the price of the boot disk of machine:{name} could not be read: {}", Report::new(price.err()?)))));
-    for (disk, price) in disks {
+    for (disk, _, price) in disks {
         match price {
             Ok(price) => inventory.disks.extend(price.map(|price| (disk.id.name().clone(), price))),
             Err(error) if inventory.explains(&(&disk.id).into(), &error) => (),
             Err(error) => inventory.notes.push(format!("the price of {} could not be read: {}", disk.id, Report::new(&error))),
         }
     }
-    inventory.zones = zones.into_iter().filter_map(|(zone, answer)| inventory.settle(zone, answer)).collect();
+    inventory.zones = zones
+        .into_iter()
+        .filter_map(|(zone, answer, refusal)| {
+            inventory.unsupported_ttls.extend(refusal.map(|error| (zone.clone(), DeploymentError::from(error))));
+            inventory.settle(zone, answer)
+        })
+        .collect();
     for (instance, offer, buckets) in hosted {
         match offer {
             Ok(offer) => inventory.databases.extend(offer.map(|offer| (instance.name().clone(), offer))),
@@ -394,12 +411,15 @@ async fn offered(Planner { operator, named, bound, .. }: &Planner<'_>, placement
 async fn buckets<'placed>(
     accounts: &Accounts,
     offering: &HostedService,
-    shares: &'placed [Share],
+    shares: impl Iterator<Item = &'placed Share>,
     bound: NonZero<usize>,
 ) -> Result<Vec<(&'placed Share, Result<Option<BucketEvidence>, DeploymentError>)>, DeploymentError> {
     let Some(storage) = accounts.service_storage(offering).await? else { return Ok(Vec::new()) };
-    let policies = shares.iter().filter_map(|share| if let ShareKind::Bucket(policy) = &share.kind { Some((share, policy)) } else { None });
-    let read = async |share: &Share, policy: &BucketPolicy| match storage.find(Lookup::Id(share.object())).await? {
+    let policies = shares.filter_map(|share| match &share.kind {
+        ShareKind::Bucket(policy) => Some((share, policy)),
+        ShareKind::Database { .. } | ShareKind::Identity(_) | ShareKind::Prefix => None,
+    });
+    let read = async |share: &Share, policy: &BucketPolicy| match storage.read(Lookup::Id(share.object())).await? {
         Some(found) => {
             let standing = Bucket::compare(&found, &bucket_spec(policy), storage.provider());
             Ok(Some(BucketEvidence { owner: share.owner.clone(), offering: offering.clone(), name: share.object().to_owned(), standing, bucket: found.observed }))
@@ -423,6 +443,7 @@ fn is_about(held: Option<&Subject>, subject: Option<&Subject>) -> bool {
 
 fn causes(failure: &DeploymentError) -> Vec<(Option<&Subject>, String)> {
     match failure {
+        DeploymentError::Failed(errors) => errors.iter().flat_map(causes).collect(),
         DeploymentError::At { subject, source } => vec![(Some(subject), Report::new(source.as_ref()).to_string())],
         DeploymentError::Refused { refusals, .. } => refusals.iter().map(|refusal| (Some(&refusal.at.subject), refusal.reason.to_string())).collect(),
         failure => vec![(None, Report::new(failure).to_string())],
@@ -454,13 +475,13 @@ impl Inventory {
 
     fn explains(&self, subject: &Subject, error: &AccountError) -> bool {
         let AccountError::MissingCredential { credential, .. } = error else { return false };
-        self.missing.iter().any(|refusal| is_about(Some(&refusal.at.subject), Some(subject)) && refusal.reason.contains(&credential.to_string()))
+        self.missing.iter().any(|missing| missing.credential.as_ref() == Some(credential) && is_about(Some(&missing.refusal.at.subject), Some(subject)))
     }
 
     pub(crate) fn narrow(&mut self, concerns: impl Fn(&Subject) -> bool) {
         let is_ours = |address: &Address| concerns(&address.clone().into());
         self.failures.retain(|failure| causes(failure).into_iter().any(|(subject, _)| subject.is_none_or(&concerns)));
-        self.missing.retain(|refusal| concerns(&refusal.at.subject));
+        self.missing.retain(|missing| concerns(&missing.refusal.at.subject));
         self.assets.retain(|(address, _)| is_ours(address));
         self.quotas.retain(|address, _| is_ours(address));
         self.disks.retain(|name, _| is_ours(&Segment::Disk(name.clone()).into()));
@@ -470,21 +491,32 @@ impl Inventory {
         self.outside = self.machines.keys().filter(|name| !is_ours(&Segment::Machine((*name).clone()).into())).cloned().collect();
     }
 
-    pub(crate) async fn observe(planner: &Planner<'_>, requested: &Intent, missing: Vec<Refusal>, stored: Result<Snapshot, DeploymentError>) -> Result<(Self, Observed), DeploymentError> {
+    pub(crate) async fn observe(
+        planner: &Planner<'_>,
+        requested: &Intent,
+        missing: Vec<Missing>,
+        stored: Result<Snapshot, DeploymentError>,
+        concerns: impl Fn(&Subject) -> bool,
+    ) -> Result<(Self, Observed), DeploymentError> {
         let Planner { operator, named, bound, .. } = planner;
         let topology = Topology { ingress: named.public_ingress(&requested.routes), ..operator.topology(named) };
         let (accounts, unrecorded, bound, mesh) = (&operator.accounts, Snapshot::default(), *bound, operator.document.network.as_ref());
         let instances = &requested.resources.instances;
+        let selected = |address: &Address| concerns(&address.clone().into());
         let look_up = async |held: &Snapshot| {
             let databases = instances.iter().filter_map(|instance| Some((instance.address(), hosted::managed(instance)?))).collect();
+            let tunnels = edge::tunnels(named).into_keys().filter(selected);
             tokio::join!(
-                each(instances, bound, async |instance| hosted::major(instance, named, accounts, held).await),
+                each(instances, bound, async |instance| {
+                    let needed = hosted::managed(instance).is_none() || concerns(&instance.address().into());
+                    OptionFuture::from(needed.then(|| hosted::major(instance, named, accounts, held))).await
+                }),
                 storage::observe(named, accounts, held, bound),
-                each(edge::tunnels(named).into_keys(), bound, async |tunnel| {
+                each(tunnels, bound, async |tunnel| {
                     let found = async { edge::observe(named, accounts, &tunnel, held.held(&tunnel)?).await }.await;
                     (tunnel, found)
                 }),
-                async { Surveying { planner, topology, state: held, databases, .. }.read().await },
+                async { Surveying { planner, topology, state: held, databases, .. }.read(selected).await },
             )
         };
         let observing = async {
@@ -498,7 +530,7 @@ impl Inventory {
                 OptionFuture::from(held.map(|held| Box::pin(look_up(held)))),
             )
         };
-        let (mut inventory, (seen, networks, peers, recorded)) = tokio::join!(offered(planner, requested, missing), Box::pin(observing));
+        let (mut inventory, (seen, networks, peers, recorded)) = tokio::join!(offered(planner, requested, missing, &concerns), Box::pin(observing));
         let state = inventory.settle(&named.id, stored);
         let machines = seen.into_iter().flatten().filter_map(|(name, seen)| inventory.admit(name, seen)).collect::<BTreeMap<_, _>>();
         if let Some((mesh, peers)) = mesh.zip(peers) {
@@ -506,11 +538,11 @@ impl Inventory {
         }
         let networks = inventory.settle(&named.id, networks).unwrap_or_default();
         inventory.connectivity = networks.into_iter().filter_map(|(name, result)| Some((name.clone(), inventory.settle(Segment::Network(name), result)?))).collect();
-        let shut_out = inventory.shut_out(named).filter(|_| planner.is_whole()).collect::<Vec<_>>();
-        inventory.fail(shut_out);
+        inventory.operator_access(named, planner.is_whole());
         inventory.standing.extend(inventory.machines.iter().filter(|(_, machine)| machine.stands()).map(|(name, _)| Address::from(Segment::Machine(name.clone()))));
         let Some((held, (majors, assets, tunnels, (holdings, conflicts)))) = state.as_ref().zip(recorded) else { return Ok((inventory, Observed { machines, state, majors: Vec::new() })) };
         let majors = iter::zip(instances, majors).map(|(instance, major)| {
+            let Some(major) = major else { return instance.placed.major };
             let latest = || inventory.databases.get(instance.name()).and_then(offers::Offer::latest_major);
             let major = major.and_then(|major| match major.or_else(latest) {
                 None if hosted::managed(instance).is_some() && !inventory.unoffered.contains_key(instance.name()) =>
@@ -577,7 +609,7 @@ impl Inventory {
                 inventory.tunnels.insert(address, found);
             });
         }
-        for (address, zone, origin) in dns::followed(named, held) {
+        for (address, zone, origin) in dns::followed(named, held).filter(|(address, ..)| selected(address)) {
             let serving = inventory.zones.iter().find(|found| found.observed.serves(zone.id().domain().as_ref())).cloned();
             let stated = serving.as_ref().map_or_else(|| origin.clone(), |found| dns::selected(origin, &found.identity));
             let provider = serving.as_ref().and_then(|found| found.observed.provider);
@@ -636,23 +668,32 @@ impl Inventory {
         }
     }
 
-    fn shut_out(&self, named: &Environment) -> impl Iterator<Item = DeploymentError> {
+    fn operator_access(&mut self, named: &Environment, whole: bool) {
         let exposed = named.networks.iter().flat_map(|network| named.public_ssh(network).map(move |(machine, port)| (network, &machine.id, port)));
-        exposed.filter_map(|(network, machine, port)| {
+        let affected = exposed.filter_map(|(network, machine, port)| {
             let access = self.connectivity.get(network.id.name())?.internet_access.as_ref()?;
-            let caller = self.machines.get(machine.name())?.host.as_ref()?.login?.0.ip();
-            let closing = Address::from(&network.id).child(Segment::Ingress).child(Segment::Release);
-            let reason = format!("closing its former rules would shut out {caller}, from where this run logs in to {machine}. Add it to `operators`, or run `apply` from an address in them");
-            (!access.guarded.contains_key(machine.name()) && access.shuts_out(caller, port)).then(|| unread(closing, reason))
-        })
+            let member = self.machines.get(machine.name())?;
+            match &member.host {
+                None if member.server.is_some() && member.provision.is_none() && !access.admits_operators(port) => Some(Either::Left((network.id.name().clone(), [machine.name().clone()]))),
+                Some(host) if whole => {
+                    let caller = host.login?.0.ip();
+                    access.shuts_out(caller, port).then(|| {
+                        let closing = Address::from(&network.id).child(Segment::Ingress).child(Segment::Release);
+                        let reason =
+                            format!("closing its former rules would shut out {caller}, from where this run logs in to {machine}. Add it to `operators`, or run `apply` from an address in them");
+                        Either::Right(unread(closing, reason))
+                    })
+                }
+                Some(_) | None => None,
+            }
+        });
+        let (excluded, shut_out): (Vec<_>, Vec<_>) = affected.partition_map(core::convert::identity);
+        self.excluded = grouped(excluded);
+        self.fail(shut_out);
     }
 
-    pub(crate) fn excludes_operators(&self) -> bool {
-        self.networks.iter().any(|network| {
-            let access = self.connectivity.get(network.id.name()).and_then(|observed| observed.internet_access.as_ref());
-            let mut members = network.subnets.iter().flat_map(|subnet| &subnet.machines).filter(|id| !self.outside.contains(id.name())).filter_map(|id| self.machines.get(id.name()));
-            access.is_some_and(|access| !access.admits_operators()) && members.any(|machine| machine.server.is_some() && machine.provision.is_none() && machine.host.is_none())
-        })
+    pub(crate) fn excluded_operators(&self) -> impl Iterator<Item = &Name> {
+        self.excluded.iter().filter(|(_, members)| members.iter().any(|member| !self.outside.contains(member))).map(|(name, _)| name)
     }
 
     #[must_use]
@@ -663,11 +704,11 @@ impl Inventory {
 
     pub(crate) fn unresolved(&self) -> impl Iterator<Item = (Option<Address>, String)> {
         let scoped = |subject: &Subject| match subject {
-            Subject::Declared(address) if !matches!(address.kind(), Kind::Environment | Kind::Daemon) => Some(address.clone()),
+            Subject::Declared(address) if !matches!(address.root(), Segment::Environment(_)) => Some(address.clone()),
             Subject::Declared(_) | Subject::Backend | Subject::Local => None,
         };
         let failures = self.failures.iter().flat_map(causes).map(move |(subject, reason)| (subject.and_then(scoped), reason));
-        let missing = self.missing.iter().map(move |refusal| (scoped(&refusal.at.subject), refusal.reason.to_string()));
+        let missing = self.missing.iter().map(move |Missing { refusal, .. }| (scoped(&refusal.at.subject), refusal.reason.to_string()));
         let buckets = self.buckets.iter().filter(|evidence| evidence.standing != Standing::Settled);
         let buckets = buckets.map(|BucketEvidence { owner, name, standing, .. }| (Some(owner.clone()), format!("its bucket {name} {standing}")));
         let is_ordered = |name: &Name| self.managed.get(name).is_none_or(|change| !matches!(change.action, Action::Keep | Action::Read));

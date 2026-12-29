@@ -32,7 +32,7 @@ pub struct VacuumPriority {
 impl Server<'_> {
     pub async fn extension_indexes(&self, database: &str) -> Result<Vec<ExtensionIndex>, PostgresError> {
         let indexes = sqlx::query_as(include_str!("maintenance/extension_indexes.sql"));
-        self.endpoints.with_session(database, async |connection| Ok(indexes.fetch_all(connection).await?)).await
+        self.with_cluster(database, None, async |connection| Ok(indexes.fetch_all(connection).await?)).await
     }
 
     pub async fn vacuum_priorities(&self, database: &str) -> Result<Vec<VacuumPriority>, PostgresError> {
@@ -40,15 +40,16 @@ impl Server<'_> {
             "SELECT relid::regclass::text AS table, score, for_wraparound, do_vacuum AS needs_vacuum, do_analyze AS needs_analyze
              FROM pg_catalog.pg_stat_autovacuum_scores ORDER BY do_vacuum OR do_analyze DESC, score DESC, 1",
         );
-        self.endpoints.with_session(database, async |connection| Ok(priorities.fetch_all(connection).await?)).await
+        self.with_cluster(database, None, async |connection| Ok(priorities.fetch_all(connection).await?)).await
     }
+
     pub async fn rebuild_indexes(&self, database: &str, indexes: &[String]) -> Result<(), PostgresError> {
-        self.endpoints.with_session(database, async |connection| rebuild(connection, database, indexes).await).await
+        self.with_cluster(database, None, async |connection| rebuild(connection, database, indexes).await).await
     }
 
     pub async fn repack(&self, database: &str, table: &str, index: Option<&str>, lock_timeout: Duration) -> Result<(), PostgresError> {
         let statement = sqlx::query_scalar("SELECT concat('REPACK (CONCURRENTLY, ANALYZE) ', $1::text::regclass, ' USING INDEX ' || quote_ident($2::text))").bind(table).bind(index);
-        let repacking = self.endpoints.with_session(database, async |connection| {
+        let repacking = self.with_cluster(database, None, async |connection| {
             execute(connection, format!("SET lock_timeout = {}", milliseconds(lock_timeout))).await?;
             Ok(execute_formatted(connection, statement).await?)
         });

@@ -54,21 +54,32 @@ pub(crate) enum Duty {
     Collect { path: PathBuf, revision: String },
     Monitor { path: PathBuf, revision: String },
     Workloads(Box<crate::workloads::Local>),
-    Command(crate::workloads::TimedContainer),
+    Command(crate::workloads::Command),
 }
 
 impl Duty {
     pub(crate) fn command() -> Vec<String> { ["internal", "maintain"].map(str::to_owned).into() }
+
+    pub(crate) fn replace_service_credentials(&mut self, instances: &BTreeSet<&Name>, record: &Record) -> bool {
+        match self {
+            Self::Archive(archive) => archive.record.replace_administrators(instances, record),
+            Self::Relay(logins) =>
+                logins
+                    .iter_mut()
+                    .filter(|login| instances.contains(&login.database.instance))
+                    .filter_map(|login| {
+                        let logical = engine_role(&login.database.name, EngineRole::Mover);
+                        let next = record.instances.get(&login.database.instance)?.credentials.logins.get(&logical)?;
+                        login.user = Some(next.user.clone());
+                        login.password = next.password.clone();
+                        Some(())
+                    })
+                    .count()
+                    != 0,
+            Self::Liveness(_) | Self::Prune(_) | Self::Collect { .. } | Self::Monitor { .. } | Self::Workloads(_) | Self::Command(_) => false,
+        }
+    }
 }
-
-pub(crate) fn settings_path(project: &Project, duty: &str) -> PathBuf { EngineHome::System.path(Location::Directory(Directory::Store)).join(project.to_string()).join(format!("{duty}.json")) }
-
-pub(crate) async fn write_settings(machine: &Machine, path: &Path, contents: &[u8]) -> Result<String, DeploymentError> {
-    machine.write(path, contents, 0o600, Privilege::Root).await?;
-    Ok(settings_revision(contents))
-}
-
-pub(crate) fn settings_revision(contents: &[u8]) -> String { hex::encode(Sha256::digest(contents)) }
 
 #[derive(Debug, Default)]
 pub(crate) struct Transfers {
@@ -101,40 +112,29 @@ impl Login {
     }
 }
 
-impl Duty {
-    pub(crate) fn replace_service_credentials(&mut self, instances: &BTreeSet<&Name>, record: &Record) -> bool {
-        match self {
-            Self::Archive(archive) => archive.record.replace_administrators(instances, record),
-            Self::Relay(logins) =>
-                logins
-                    .iter_mut()
-                    .filter(|login| instances.contains(&login.database.instance))
-                    .filter_map(|login| {
-                        let logical = engine_role(&login.database.name, EngineRole::Mover);
-                        let next = record.instances.get(&login.database.instance)?.credentials.logins.get(&logical)?;
-                        login.user = Some(next.user.clone());
-                        login.password = next.password.clone();
-                        Some(())
-                    })
-                    .count()
-                    != 0,
-            Self::Liveness(_) | Self::Prune(_) | Self::Collect { .. } | Self::Monitor { .. } | Self::Workloads(_) | Self::Command(_) => false,
-        }
-    }
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [SETTINGS]
+
+pub(crate) fn settings_path(project: &Project, duty: &str) -> PathBuf { EngineHome::System.path(Location::Directory(Directory::Store)).join(project.to_string()).join(format!("{duty}.json")) }
+
+pub(crate) async fn write_settings(machine: &Machine, path: &Path, contents: &[u8]) -> Result<String, DeploymentError> {
+    machine.write(path, contents, 0o600, Privilege::Root).await?;
+    Ok(settings_revision(contents))
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+pub(crate) fn settings_revision(contents: &[u8]) -> String { hex::encode(Sha256::digest(contents)) }
 
 // --- [OBSERVATION]
 
-fn databases<'definition>(instances: impl IntoIterator<Item = &'definition Instance>) -> impl Iterator<Item = (Database, &'definition Share)> {
+fn databases<'definition, P: 'definition>(instances: impl IntoIterator<Item = &'definition Instance<P>>) -> impl Iterator<Item = (Database, &'definition Share)> {
     instances.into_iter().flat_map(|instance| {
         let messaging = instance.shares.iter().filter(|share| share.kind.messages().next().is_some());
         messaging.map(|share| (Database { instance: instance.name().clone(), name: share.native_name.clone() }, share))
     })
 }
 
-fn homes(instances: &[Instance]) -> BTreeMap<&str, Database> {
+fn homes<'definition, P: 'definition>(instances: impl IntoIterator<Item = &'definition Instance<P>>) -> BTreeMap<&'definition str, Database> {
     let stored = databases(instances).flat_map(|(database, share)| {
         let received = share.kind.messages().filter(|message| matches!(message.delivery, DeliveryMode::Stored { .. }));
         received.map(move |message| (message.native_name.as_str(), database.clone()))
@@ -163,9 +163,9 @@ async fn observed<'record>(
 ) -> (BTreeMap<Database, BTreeMap<String, StoredQueue>>, BTreeMap<Database, DeploymentError>) {
     let reading = stream::iter(databases).map(async |(stored, name)| {
         let work = async {
-            let endpoints = ServiceTarget { docker, project, stored, bound }.postgres()?.endpoints;
+            let server = ServiceTarget { docker, project, stored, bound }.postgres()?;
             let mover = engine_role(&name, EngineRole::Mover);
-            Box::pin(session(endpoints, &name, async |connection| stored_queues(connection, &mover).await)).await
+            Box::pin(session(&server, &name, None, async |connection| stored_queues(connection, &mover).await)).await
         };
         let work = work.await;
         (Database { instance: stored.name.clone(), name }, work)
@@ -211,15 +211,15 @@ fn home(held: &StoredQueue) -> Option<Database> {
     Some(Database { instance: instance.parse().ok()?, name: name.to_owned() })
 }
 
-pub(crate) async fn transfers<'run>(
+pub(crate) async fn transfers<'run, P: 'run>(
     runtime: (&Docker, &Project),
     own: impl Iterator<Item = &'run Name>,
-    instances: &'run [Instance],
+    instances: impl IntoIterator<Item = &'run Instance<P>> + Clone,
     record: &'run Record,
     bound: NonZero<usize>,
 ) -> Result<Transfers, DeploymentError> {
-    let (own, homes) = (own.collect::<BTreeSet<_>>(), &homes(instances));
-    let wanted = &grouped::<_, _, BTreeSet<_>>(databases(instances).map(|(database, share)| (database, share.kind.messages().map(|message| message.native_name.as_str()))));
+    let (own, homes) = (own.collect::<BTreeSet<_>>(), &homes(instances.clone()));
+    let wanted = &grouped::<_, _, BTreeSet<_>>(databases(instances.clone()).map(|(database, share)| (database, share.kind.messages().map(|message| message.native_name.as_str()))));
     let is_declared = |holder: &Database, queue: &str| wanted.get(holder).is_some_and(|queues| queues.contains(queue));
     let (known, silent) = observed(runtime, historical(own.iter().copied(), record), bound).await;
     let moving = {
@@ -250,7 +250,7 @@ pub(crate) async fn transfers<'run>(
         return Ok(Transfers { partners: partners(&known, &silent), ..Transfers::default() });
     }
 
-    let named = instances.iter().map(Instance::name).collect::<BTreeSet<_>>();
+    let named = instances.into_iter().map(Instance::name).collect::<BTreeSet<_>>();
     let (beside, left): (Vec<_>, Vec<_>) = historical(record.instances.keys().filter(|name| !own.contains(name)), record).partition(|(stored, _)| named.contains(stored.name));
     let left = running(runtime, left).await?;
     let (others, unread) = observed(runtime, beside.into_iter().chain(left), bound).await;

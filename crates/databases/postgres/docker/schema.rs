@@ -44,7 +44,7 @@ impl Server<'_> {
     async fn read_comparison_input(&self, database: &str, creating: bool) -> Result<ComparisonInput, PostgresError> {
         let container = self.container()?;
         let unit = container.primary_name();
-        let reading = self.endpoints.with_session(if creating { "template1" } else { database }, async |connection| {
+        let reading = self.with_cluster(if creating { "template1" } else { database }, None, async |connection| {
             Ok((Catalog::read(&mut *connection, self.reserved_schemas, None).await?, Replica::read(&mut *connection, creating).await?, configuration::configured_settings(connection).await?))
         });
         let (held, image) = tokio::join!(reading, container.docker.image_of(&unit));

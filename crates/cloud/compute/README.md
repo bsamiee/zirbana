@@ -157,6 +157,9 @@ When you reclaim a marked machine, its disks with the same former mark must repo
 At Google Cloud:
 - With OS Login in a project, `create` adds the key to the profile of the signed-in account, where it stays
 - `Launch::user` has no effect there, and `Compute::user` names the login
+- `Compute::key_authority` distinguishes guest keys from keys in instance metadata. It fails if required project metadata is unreadable
+- OS Login, inherited project keys and expiring keys return `KeyAuthority::Shared` and stay under provider control
+- `Compute::place_key` adds or removes one key in instance metadata, preserves other entries and refuses changes to shared keys
 - Regional disks and global addresses have their resource path as ID. `create` orders zonal disks and regional addresses
 - Select the machine's zone to compare attachments. Machines in other zones keep their full paths to distinguish matching names
 - Reserved IPv6 addresses are /96 ranges of a subnet with external IPv6. Pass the machine one is for, or state its subnet and user in `SubnetRange`

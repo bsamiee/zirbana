@@ -1,17 +1,39 @@
+use core::assert_matches;
 use core::error::Error;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::process::Output;
+use std::sync::Arc;
 
 use bollard::models::ExecConfig;
 use futures::future::join_all;
+use hyper::Method;
+use itertools::Itertools;
 use rstest::rstest;
+use secrecy::ExposeSecret;
+use serde::Deserialize;
 use serde_json::{Value, json};
-use zirbana_placement::catalog::ServiceEngine;
+use uuid::Uuid;
+use zirbana::decoding::read;
+use zirbana::errors::Subject;
+use zirbana::literal;
+use zirbana::reference::Address;
+use zirbana::secrets::{Identity, Source};
+use zirbana_backup::Archive;
+use zirbana_deployment::accounts::requirements::{self, Scope};
+use zirbana_deployment::host::Run;
+use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
+use zirbana_deployment::plan::{Apps, Proposal};
+use zirbana_deployment::rollback::{self, RestoreError};
+use zirbana_deployment::{Definition, DeploymentError, RecordError};
+use zirbana_faults::Line;
+use zirbana_placement::catalog::{REGION, ServiceEngine};
+use zirbana_state::StateKey;
 
 use crate::support::machine::{Machine, answering, app, with};
+use crate::support::shared::archive_store;
+use crate::support::{BUSYBOX, succeeded};
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 fn placed(name: &str, on: &str) -> Value { json!({ "place": [copies(name, on, 2)] }) }
 
@@ -43,6 +65,28 @@ async fn marks(machine: &Machine, name: &str, replicas: usize) -> Result<Vec<Str
 async fn run(machine: &Machine, name: &str, script: &str) -> Result<String, Box<dyn Error>> {
     let command = ExecConfig { cmd: Some(["sh", "-c", script].map(str::to_owned).into()), ..ExecConfig::default() };
     Ok(String::from_utf8(machine.docker.output(&machine.project.container_name(name), command).await?)?)
+}
+
+async fn refused_transfers(machine: &Machine) -> Result<BTreeSet<Address>, Box<dyn Error>> {
+    let host = machine.host()?;
+    let run = Run::new("plan", host.started);
+    let mut document = Definition::load(&run, &host).await?.into_document();
+    let production = literal!(Name, "production");
+    let credentials = requirements::required(&document, document.environment(&production).ok_or("no production environment")?, Scope::Access);
+    let logins = credentials.iter().flat_map(|(secret, _)| secret.variables()).map(|name| (name, &machine.key)).collect::<BTreeMap<_, _>>();
+    let identity = StateKey::generate();
+    let (file, key) = (literal!(Folder, "logins.age"), literal!(Folder, "identity"));
+    fs_err::write(host.home.join(&*key), identity.expose_secret())?;
+    fs_err::write(host.root.join(&*file), identity.expose_secret().parse::<StateKey>()?.readers().seal(&serde_json::to_vec(&logins)?)?)?;
+    document.secrets.suppliers = Some(Source::Sealed { file, identity: Identity::File { file: key } });
+    let proposal = Box::pin(Proposal::prepare(&run, &document, &production, &Apps::new(), &host)).await?;
+    let inventory = proposal.report().inventory().ok_or("missing inventory")?;
+    let owners = inventory.failures.iter().filter_map(|failure| match failure {
+        DeploymentError::At { subject: Subject::Declared(owner), source: deref!(DeploymentError::Foreign(error)) } if matches!(error.downcast_ref(), Some(RecordError::Retained(_))) =>
+            Some(owner.clone()),
+        _ => None,
+    });
+    Ok(owners.collect())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -119,10 +163,99 @@ async fn a_rename_keeps_the_data_the_containers_the_route_and_the_history_of_an_
         assert_eq!((machine.running().await?, changed), (running.clone(), Vec::new()), "again, with its former names: {is_first}");
     }
 
-    let Output { status, stderr, .. } = machine.engine(&["rollback", "production", "--apply"]).output().await?;
-    let (reason, word) = (String::from_utf8_lossy(&stderr), request.map_or("first", |_| "second"));
-    assert_eq!((status.success(), reason.contains("app:shop/database:db was renamed or removed after that release")), (request.is_none(), request.is_some()), "{reason}");
+    let word = match request {
+        Some(_) => {
+            let host = machine.host()?;
+            let run = Run::new("rollback", host.started);
+            let definition = Definition::load(&run, &host).await?;
+            let database = "app:shop/database:db".parse::<Address>()?;
+            let refused = Box::pin(rollback::plan(&run, definition.document(), &literal!(Name, "production"), &host, None)).await;
+            assert_matches!(refused, Err(DeploymentError::Foreign(error)) if matches!(error.downcast_ref(), Some(RestoreError::Unrecorded(owner)) if **owner == database));
+            "second"
+        }
+        None => {
+            succeeded(machine.engine(&["rollback", "production", "--apply"]).output().await?)?;
+            "first"
+        }
+    };
     assert_eq!((machine.served("example.org").await?.as_str(), (services().await?, stored().await?)), (word, held), "a release from before the rename returns with its database, or not at all");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_renamed_volume_and_its_namesake_keep_separate_data_without_repeat_creation() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("named-volumes").await?;
+    let declare = |volumes: Value, mounts: Value| {
+        let store = json!({ "id": "container:store", "image": BUSYBOX, "command": ["tail", "-f", "/dev/null"], "mounts": mounts, "keep": { "stop": { "signal": "KILL" } } });
+        machine.define(&json!([]), &json!({ "containers": [store], "volumes": volumes }))
+    };
+    let mark = async |script: &str| -> Result<Uuid, Box<dyn Error>> { Ok(run(&machine, "store", script).await?.trim().parse()?) };
+    let files = "volume:files".parse::<Address>()?;
+    let archive = "volume:archive".parse::<Address>()?;
+    declare(json!([{ "id": files }]), json!({ "/data": files }))?;
+    machine.converge().await?;
+    let native = machine.volumes().await?.into_iter().exactly_one()?;
+    let original = mark("tee /data/mark < /proc/sys/kernel/random/uuid").await?;
+
+    declare(json!([{ "id": archive, "aliases": [files] }]), json!({ "/data": archive }))?;
+    machine.converge().await?;
+    let store = EngineHome::User(&machine.path("home")).path(Location::Directory(Directory::Store));
+    fs_err::remove_dir_all(&store)?;
+    let creates = Arc::new(Line::intact());
+    machine.through(&creates, |method, uri| *method == Method::POST && uri.path().ends_with("/volumes/create"))?;
+    declare(json!([{ "id": archive }, { "id": files }]), json!({ "/data": archive, "/new": files }))?;
+    machine.converge().await?;
+    let fresh = mark("test ! -e /new/mark && tee /new/mark < /proc/sys/kernel/random/uuid").await?;
+    let held = machine.state().await?.volumes;
+    let added = machine.volumes().await?.into_iter().filter(|name| *name != native).exactly_one().map_err(|_| "expected one new Docker volume after reusing the former name")?;
+    let owners = held.0.iter().map(|(point, volume)| (&point.replica.owner, &volume.volume)).counts();
+    let requests_before_recovery = creates.met();
+    assert_eq!((owners, requests_before_recovery), ([(&archive, &native), (&files, &added)].into_iter().counts(), 1));
+
+    fs_err::remove_dir_all(store)?;
+    machine.converge().await?;
+    assert_eq!(machine.state().await?.volumes, held, "both Docker volumes survive a second loss of deployment state");
+    machine.converge().await?;
+    let marks = (mark("cat /data/mark").await?, mark("cat /new/mark").await?);
+    assert_eq!((marks, machine.state().await?.volumes, creates.met()), ((original, fresh), held, requests_before_recovery));
+    Ok(())
+}
+
+#[tokio::test]
+async fn after_state_loss_a_reused_bucket_name_cannot_take_another_servers_archives() -> Result<(), Box<dyn Error>> {
+    #[derive(Deserialize)]
+    struct History {
+        archives: Vec<Archive>,
+    }
+
+    let machine = Machine::start("bucket-history").await?;
+    let (_storage, endpoint, [writer, _]) = archive_store("archives", false).await?;
+    let backup = json!({ "store": { "s3Compatible": { "bucket": "archives", "endpoint": endpoint, "region": REGION } } });
+    let declare = |assignments: &[(&str, &str, Value)]| {
+        let serve = json!({ "serve": { "entry": ["sleep", "infinity"], "keep": { "stop": { "signal": "KILL" } } } });
+        let apps = assignments.iter().map(|(_, name, options)| with(app(name, &json!({ "files": { "bucket": {} } }), &serve), options));
+        let instances = assignments.iter().map(|(server, name, _)| json!({ "service": "bucket", "id": format!("instance:{server}"), "serves": [format!("app:{name}")] }));
+        machine.define(&json!(apps.collect::<Vec<_>>()), &json!({ "instances": instances.collect::<Vec<_>>(), "backup": backup }))
+    };
+    let history = async |operation: &str, name: &str| -> Result<_, Box<dyn Error>> {
+        let address = format!("app:{name}/bucket:files");
+        let output = machine.engine(&["backup", operation, "production", "--resource", &address, "--json"]).envs(writer).output().await?;
+        Ok(read::<History>(succeeded(output)?.as_bytes())?.archives)
+    };
+    let renamed = json!({ "aliases": ["app:web"] });
+    declare(&[("first", "web", Value::Null)])?;
+    machine.converge().await?;
+    let kept = history("create", "web").await?.into_iter().exactly_one()?;
+    declare(&[("first", "archive", renamed.clone())])?;
+    machine.converge().await?;
+    declare(&[("first", "archive", Value::Null), ("second", "web", Value::Null)])?;
+    machine.converge().await?;
+
+    fs_err::remove_dir_all(EngineHome::User(&machine.path("home")).path(Location::Directory(Directory::Store)))?;
+    declare(&[("first", "archive", Value::Null), ("second", "shop", renamed)])?;
+    machine.converge().await?;
+    let histories = (history("list", "archive").await?, history("list", "shop").await?);
+    assert_eq!(histories, (vec![kept], Vec::new()));
     Ok(())
 }
 
@@ -145,9 +278,8 @@ async fn what_an_app_keeps_in_a_volume_follows_its_rename_and_holds_it_to_its_ma
     assert!(marks(&machine, "web", 2).await?.iter().all(|mark| !kept.contains(mark)), "another app under the former name has volumes of its own");
 
     machine.define(&both, &with(place("machine:edge"), &json!({ "machines": [machine.named("machine:edge")] })))?;
-    let Output { status, stdout, stderr } = machine.engine(&["plan", "production"]).output().await?;
-    let printed = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
-    assert!(!status.success() && printed.lines().any(|line| line.contains("app:shop") && line.contains("volume")), "a move leaves the volume behind: {printed}");
+    assert_eq!(refused_transfers(&machine).await?, BTreeSet::from(["app:shop/release".parse()?, "app:web/release".parse()?]));
+    assert_eq!(marks(&machine, "shop", 2).await?, kept);
     Ok(())
 }
 
@@ -178,21 +310,18 @@ async fn what_a_declared_container_keeps_in_a_volume_follows_its_rename() -> Res
     let declare = |containers: &[(&str, Value)]| machine.define(&json!([]), &storing(containers));
     declare(&[("store", json!({}))])?;
     machine.converge().await?;
-    run(&machine, "store", "printf kept > /data/mark").await?;
+    let kept = run(&machine, "store", "hostname | tee /data/mark").await?;
 
     for aliases in [json!({ "aliases": ["container:store"] }), json!({})] {
         declare(&[("archive", aliases.clone())])?;
         machine.converge().await?;
-        assert_eq!(run(&machine, "archive", "cat /data/mark").await?, "kept", "the renamed container finds what it wrote, with {aliases}");
+        assert_eq!(run(&machine, "archive", "cat /data/mark").await?, kept, "the renamed container finds what it wrote, with {aliases}");
         assert_eq!(machine.running().await?.into_keys().collect::<Vec<_>>(), ["archive"], "the former container is gone");
     }
     declare(&[("archive", json!({})), ("store", json!({}))])?;
     machine.converge().await?;
-    assert_eq!(
-        (run(&machine, "archive", "cat /data/mark").await?.as_str(), run(&machine, "store", "ls /data").await?.contains("mark")),
-        ("kept", false),
-        "another container under the former name has a volume of its own"
-    );
+    run(&machine, "store", "test ! -e /data/mark").await?;
+    assert_eq!(run(&machine, "archive", "cat /data/mark").await?, kept);
     Ok(())
 }
 
@@ -202,12 +331,11 @@ async fn a_container_starts_empty_on_another_machine_only_after_an_apply_without
     let on = |name: &str, containers: &[(&str, Value)]| machine.define(&json!([]), &with(storing(containers), &json!({ "machines": [machine.named(name)] })));
     on("machine:web", &[("store", json!({}))])?;
     machine.converge().await?;
-    run(&machine, "store", "printf kept > /data/mark").await?;
+    let kept = run(&machine, "store", "hostname | tee /data/mark").await?;
 
     on("machine:edge", &[("store", json!({}))])?;
-    let Output { status, stdout, stderr } = machine.engine(&["plan", "production"]).output().await?;
-    let printed = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
-    assert!(!status.success() && printed.lines().any(|line| line.contains("container:store") && line.contains("requires a volume transfer")), "a move leaves the volume behind: {printed}");
+    assert_eq!(refused_transfers(&machine).await?, BTreeSet::from(["container:store".parse()?]));
+    assert_eq!(run(&machine, "store", "cat /data/mark").await?, kept);
 
     on("machine:web", &[])?;
     machine.converge().await?;
@@ -216,8 +344,9 @@ async fn a_container_starts_empty_on_another_machine_only_after_an_apply_without
     }
     on("machine:edge", &[("store", json!({}))])?;
     machine.converge().await?;
-    let homes = machine.state().await?.volumes.0.into_keys().filter_map(|point| point.replica.machine).map(|name| name.to_string()).collect::<BTreeSet<_>>();
-    assert_eq!((run(&machine, "store", "ls /data").await?.contains("mark"), homes), (false, BTreeSet::from(["edge".to_owned()])), "what it left on the first machine holds nothing back");
+    run(&machine, "store", "test ! -e /data/mark").await?;
+    let homes = machine.state().await?.volumes.0.into_keys().map(|point| point.replica.machine).collect::<BTreeSet<_>>();
+    assert_eq!(homes, BTreeSet::from([Some(literal!(Name, "edge"))]));
     Ok(())
 }
 
@@ -235,17 +364,16 @@ async fn what_a_renamed_owner_left_stays_its_own_when_another_takes_its_first_na
     keeper.declare(&machine, &[("archive", json!({ "aliases": [keeper.owner("store")] }))])?;
     machine.converge().await?;
     let mounts = machine.docker.container(&machine.project.container_name(keeper.unit("archive"))).await?.and_then(|held| held.mounts).unwrap_or_default();
-    let volumes = mounts.into_iter().filter_map(|mount| mount.name).collect::<Vec<_>>();
+    let volumes = mounts.into_iter().filter_map(|mount| mount.name).collect::<BTreeSet<_>>();
     assert_eq!((mark("archive").await?, volumes.is_empty()), (kept.clone(), false), "the renamed one finds what it wrote, in a volume the image declares");
     keeper.declare(&machine, &[])?;
     machine.converge().await?;
 
     keeper.declare(&machine, &[("store", json!({}))])?;
-    let Output { stdout, stderr, .. } = machine.engine(&["plan", "production"]).output().await?;
-    let (printed, failed) = (String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
-    let is_told = |volume: &String| printed.lines().any(|line| line.contains(&keeper.owner("archive")) && line.contains(volume.as_str()));
-    assert!(volumes.iter().all(is_told), "the plan names what the one that left keeps, {volumes:?}: {printed}{failed}");
     machine.converge().await?;
+    let archive = keeper.owner("archive").parse::<Address>()?;
+    let retained = machine.state().await?.volumes.0.into_iter().filter(|(point, _)| archive.contains(&point.replica.owner)).map(|(_, held)| held.volume);
+    assert_eq!(retained.collect::<BTreeSet<_>>(), volumes);
     keeper.declare(&machine, &[("store", json!({})), ("archive", json!({}))])?;
     machine.converge().await?;
     assert_eq!((mark("store").await? == kept, mark("archive").await?), (false, kept), "the one under the first name starts empty, and the renamed one that returns finds what it wrote");

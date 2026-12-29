@@ -31,8 +31,9 @@ pub mod connections;
 pub mod exec;
 pub mod files;
 pub mod health;
-pub mod helpers;
 pub mod ports;
+pub mod supervision;
+pub mod temporary;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -164,7 +165,7 @@ impl ContainerSpec {
 // --- [LIFECYCLE]
 
 impl Docker {
-    pub(crate) async fn containers(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<ContainerSummary>, DockerError> {
+    pub async fn containers(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<ContainerSummary>, DockerError> {
         Ok(self.api().list_containers(Some(ListContainersOptions { all: true, filters: Some(filters), ..ListContainersOptions::default() })).await?)
     }
 
@@ -300,6 +301,11 @@ impl Docker {
         }
     }
 
+    pub async fn remove_stopped(&self, id: &str) -> Result<(), DockerError> {
+        let options = RemoveContainerOptions { v: true, ..RemoveContainerOptions::default() };
+        allow_missing(self.api().remove_container(id, Some(options)).await).map(drop)
+    }
+
     async fn remove_with(&self, container: &str, volumes: bool) -> Result<(), DockerError> {
         let options = RemoveContainerOptions { force: true, v: volumes, ..RemoveContainerOptions::default() };
         match self.api().remove_container(container, Some(options)).await {
@@ -346,6 +352,11 @@ pub fn instant(subject: &str, stated: Option<&str>) -> Result<Option<Timestamp>,
 pub fn is_running(held: &ContainerInspectResponse) -> bool { held.state.as_ref().is_some_and(|state| state.running == Some(true) && state.restarting != Some(true) && state.paused != Some(true)) }
 
 pub(crate) fn is_active(held: &ContainerInspectResponse) -> bool { held.state.as_ref().is_some_and(|state| state.running == Some(true)) }
+
+pub(crate) fn has_restarted(held: &ContainerInspectResponse) -> Result<bool, DockerError> {
+    let finished = held.state.as_ref().and_then(|state| state.finished_at.as_deref());
+    Ok(held.restart_count.is_some_and(|count| count > 0) || instant("end of a container", finished)?.is_some())
+}
 
 #[must_use]
 pub fn has_ended(held: &ContainerInspectResponse) -> bool {

@@ -1,5 +1,6 @@
+use core::error::Error;
+use core::pin::pin;
 use core::time::Duration;
-use std::io::{self, ErrorKind};
 
 use bollard::container::LogOutput;
 use bollard::models::{ContainerCreateBody, ContainerCreateResponse, HostConfig, HostConfigLogConfig};
@@ -14,7 +15,7 @@ use super::{own, unique};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-pub(crate) async fn run_image(docker: &Docker, image: &str, command: &[&str]) -> Result<(String, u32, Vec<u8>, Vec<u8>), Box<dyn core::error::Error>> {
+pub(crate) async fn run_image(docker: &Docker, image: &str, command: &[&str]) -> Result<(u32, Vec<u8>, Vec<u8>), Box<dyn Error>> {
     let name = unique("host-image-run");
     own(docker, &[Object::Named(&name)])?;
     let host = HostConfig { log_config: Some(HostConfigLogConfig { typ: Some("local".to_owned()), config: None }), ..HostConfig::default() };
@@ -26,31 +27,22 @@ pub(crate) async fn run_image(docker: &Docker, image: &str, command: &[&str]) ->
         ..ContainerCreateBody::default()
     };
     let options = CreateContainerOptions { name: Some(name), ..CreateContainerOptions::default() };
-    let running = async {
-        let ContainerCreateResponse { id, warnings } = docker.api().create_container(Some(options), body).await.map_err(io::Error::other)?;
+    timeout(Duration::from_secs(30), async {
+        let ContainerCreateResponse { id, warnings } = docker.api().create_container(Some(options), body).await?;
         warn(&id, warnings);
-        docker.api().start_container(&id, None).await.map_err(io::Error::other)?;
-        let exit = docker.wait_exit(&id, None).await.map_err(io::Error::other)?.status;
-        let used = docker.container(&id).await.map_err(io::Error::other)?.and_then(|held| held.image).ok_or_else(|| io::Error::other(format!("Docker lost container `{id}`")))?;
-        let (stdout, stderr) = output(docker, &id).await?;
-        Ok((used, exit, stdout, stderr))
-    };
-    Ok(timeout(Duration::from_secs(30), running).await.map_err(io::Error::from).flatten()?)
-}
-
-async fn output(docker: &Docker, id: &str) -> io::Result<(Vec<u8>, Vec<u8>)> {
-    let options = LogsOptions { stdout: true, stderr: true, ..LogsOptions::default() };
-    docker
-        .api()
-        .logs(id, Some(options))
-        .map_err(io::Error::other)
-        .try_fold((Vec::new(), Vec::new()), async |(mut stdout, mut stderr), frame| {
+        docker.launch(&id).await?;
+        let exit = docker.wait_exit(&id, None).await?.status;
+        let streams = LogsOptions { stdout: true, stderr: true, ..LogsOptions::default() };
+        let mut logs = pin!(docker.api().logs(&id, Some(streams)));
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        while let Some(frame) = logs.try_next().await? {
             match frame {
                 LogOutput::StdOut { message } => stdout.extend_from_slice(&message),
                 LogOutput::StdErr { message } => stderr.extend_from_slice(&message),
-                other => return Err(io::Error::new(ErrorKind::InvalidData, format!("unexpected Docker log frame for container `{id}`: {other:?}"))),
+                other => return Err(format!("unexpected Docker log frame for container `{id}`: {other:?}").into()),
             }
-            Ok((stdout, stderr))
-        })
-        .await
+        }
+        Ok::<_, Box<dyn Error>>((exit, stdout, stderr))
+    })
+    .await?
 }

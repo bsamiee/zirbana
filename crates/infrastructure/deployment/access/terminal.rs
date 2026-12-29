@@ -5,7 +5,7 @@ use std::error::Report;
 use bollard::container::LogOutput;
 use bollard::models::ExecConfig;
 use bollard::query_parameters::ResizeExecOptions;
-use futures::{Stream, StreamExt, TryStreamExt};
+use futures::{Stream, TryStreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
 use zirbana_docker::Docker;
 use zirbana_docker::containers::exec::Attached;
@@ -25,8 +25,8 @@ pub(super) async fn relay(
     is_terminal: bool,
 ) -> Result<ControlFlow<()>, DeploymentError> {
     let mut messages = pin!(messages);
-    while let Some(frame) = messages.next().await {
-        let written = match frame? {
+    while let Some(frame) = messages.try_next().await? {
+        let written = match frame {
             LogOutput::StdErr { message } => output.stderr(&message).await,
             LogOutput::StdOut { message } | LogOutput::Console { message } => output.stdout(&message).await,
             LogOutput::StdIn { message: _ } => continue,
@@ -35,37 +35,35 @@ pub(super) async fn relay(
             Err(error) if is_terminal => {
                 tracing::error!(error = %Report::new(error), "could not write Docker exec output");
             }
-            outcome => outcome?,
-        }
-        if !is_terminal && output.has_closed_stream() {
-            return Ok(ControlFlow::Break(()));
+            Err(error) => return Err(error.into()),
+            Ok(()) if !is_terminal && output.has_closed_stream() => return Ok(ControlFlow::Break(())),
+            Ok(()) => (),
         }
     }
     Ok(ControlFlow::Continue(()))
 }
 
 pub(super) async fn attached(
+    startup: &Run,
     run: &Run,
     docker: &Docker,
     container: &str,
     execution: ExecConfig,
     console: Console<impl AsyncRead, impl AsyncWrite + Unpin, impl AsyncWrite + Unpin>,
 ) -> Result<ExitStatus, DeploymentError> {
-    let tty = console.terminal().is_some();
     let size = console.terminal().map(Terminal::size).transpose()?;
-    let term = tty.then(|| std::env::var("TERM").ok()).flatten().filter(|value| !value.is_empty());
+    let tty = size.is_some();
+    let term = size.and_then(|_| std::env::var("TERM").ok()).filter(|value| !value.is_empty());
     let env = Some(execution.env.into_iter().flatten().chain(term.map(|value| format!("TERM={value}"))).collect());
     let config = ExecConfig { tty: Some(tty), attach_stdin: Some(true), console_size: size.map(|window| vec![usize::from(window.ws_row), usize::from(window.ws_col)]), env, ..execution };
-    let Attached { id, input, output } = run.bounded(async || Ok::<_, DeploymentError>(docker.attach_exec(container, config).await?)).await?;
+    let Attached { id, input, output } = startup.bounded(async || Ok::<_, DeploymentError>(docker.attach_exec(container, config).await?)).await?;
     let attending = run.bounded(async || {
         let relaying = console.interact(
             input,
             async |streams| relay(output.map_err(DeploymentError::from), streams, tty).await,
             async |window| {
                 let options = ResizeExecOptions { w: window.ws_col.into(), h: window.ws_row.into() };
-                if let Err(error) = docker.api().resize_exec(&id, options).await {
-                    tracing::debug!(error = %Report::new(error), "could not resize the Docker exec terminal");
-                }
+                docker.api().resize_exec(&id, options).await.unwrap_or_else(|error| tracing::debug!(error = %Report::new(error), "could not resize the Docker exec terminal"));
                 Ok(())
             },
             DeploymentError::from,

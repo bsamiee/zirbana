@@ -1,3 +1,4 @@
+use core::pin::pin;
 use std::path::PathBuf;
 
 use clap::ValueHint;
@@ -64,23 +65,25 @@ impl Printable for Evaluated<'_> {}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn document<S: Serializer>(definition: &Definition, serializer: S) -> Result<S::Ok, S::Error> { definition.document().serialize(serializer) }
+// --- [SESSION]
 
 pub(super) async fn up(_: Up, lifetime: &Run, host: &Host, reply: &mut dyn Reply<Up>) -> Result<(), DeploymentError> {
     let edits = lifetime.bounded(async || Ok::<_, DeploymentError>(Edits::open(&host.root).await)).await?;
     declared(lifetime, host, None, async |run, document| {
         let session = Box::pin(Session::start(run, document, host)).await?;
-        let workloads = async {
-            crate::workloads::drive_local(&lifetime.unlimited(), &document.backend, host, true).await;
-            core::future::pending::<()>().await;
-        };
+        let unlimited = lifetime.unlimited();
+        let mut following = pin!(session.follow(lifetime, host, edits, reply));
         tokio::select! {
-            result = session.follow(lifetime, host, edits, reply) => result,
-            () = workloads => Ok(()),
+            result = &mut following => result,
+            () = crate::workloads::drive_local(&unlimited, &document.backend, host, true) => following.await,
         }
     })
     .await
 }
+
+// --- [CONFIGURATION]
+
+fn document<S: Serializer>(definition: &Definition, serializer: S) -> Result<S::Ok, S::Error> { definition.document().serialize(serializer) }
 
 pub(super) async fn config(Config { schema }: Config, lifetime: &Run, host: &Host, reply: &mut dyn Reply<Config>) -> Result<(), DeploymentError> {
     if schema { reply.send(&Evaluated::Schema(Document::schema().to_value())) } else { defined(lifetime, host, async |_, definition| reply.send(&Evaluated::Document(definition))).await }
@@ -91,6 +94,8 @@ pub(super) const fn config_project(config: &Config) -> Project { if config.schem
 pub(super) async fn generate(_: Generate, lifetime: &Run, host: &Host) -> Result<Written, DeploymentError> {
     declared(lifetime, host, None, async |run, document| run.bounded(async || crate::configuration::write(document, &document.apps, host, run.parallel).await).await).await
 }
+
+// --- [CHECKOUTS]
 
 pub(super) async fn prune(Prune { system }: Prune, run: &Run, host: &Host, reply: &mut dyn Reply<Prune>) -> Result<(), DeploymentError> {
     let home = if system { EngineHome::System } else { EngineHome::User(&host.home) };

@@ -286,7 +286,7 @@ async fn provision(server: &Server<'_>, declared: &FixtureDatabase<'_>, name: &s
     let (roles, owner) = (RoleNames::derived(name), random_password());
     let credentials = iter::zip([&roles.writer, &roles.reader, &roles.owner], [writer, reader, &owner]).map(|(role, password)| (role.clone(), password)).collect();
     let database = DatabaseSpec { name, roles: &roles, extensions, settings, schema: schema.map(Into::into), replicas: 1, reserved_connections, temp_file_percent, .. };
-    server.reconcile(&ServerSpec { databases: &[database], logins: &[], recorded: &[] }, &credentials).await.map(drop)
+    server.reconcile(&ServerSpec { databases: &[database], logins: &[], recorded: &[], .. }, &credentials).await.map(drop)
 }
 
 async fn ensure_template(connection: &mut PgConnection, server: &Server<'_>, declared: &FixtureDatabase<'_>, template: &str) -> Result<(), PostgresError> {

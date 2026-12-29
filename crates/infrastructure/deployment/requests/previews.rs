@@ -51,7 +51,7 @@ impl fmt::Display for Listed {
     }
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Removed {
     pub environment: Name,
@@ -82,9 +82,9 @@ pub(super) async fn list(List { environment }: List, lifetime: &Run, host: &Host
 
 pub(super) async fn remove(Remove { environment, preview }: Remove, lifetime: &Run, host: &Host, reply: &mut dyn Reply<Remove>) -> Result<(), DeploymentError> {
     let removed = declared(lifetime, host, Some(&environment), async |run, document| preview::remove(run, document, &environment, &preview, host).await).await?;
-    let pending = removed.as_ref().is_some_and(Applied::is_partial);
-    let outcomes = removed.as_ref().map_or_else(Vec::new, |applied| applied.outcomes.clone());
-    reply.send_partial(Removed { environment, preview, found: removed.is_some(), pending, outcomes }, |_| removed.into_iter().flat_map(Applied::unresolved))
+    let (found, pending) = (removed.is_some(), removed.as_ref().is_some_and(Applied::is_partial));
+    let (outcomes, failures) = removed.map_or_default(|Applied { outcomes, failures }| (outcomes, failures));
+    reply.send_partial(Removed { environment, preview, found, pending, outcomes }, |report| Applied { outcomes: report.outcomes, failures }.unresolved())
 }
 
 pub(super) async fn resume(Resume { environment }: Resume, lifetime: &Run, host: &Host) -> Result<crate::rollback::Resumed, DeploymentError> {

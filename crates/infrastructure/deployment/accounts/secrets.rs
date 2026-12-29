@@ -23,16 +23,25 @@ use super::credentials::{DOPPLER_TOKEN, Secret};
 use super::{AccountError, Accounts};
 use crate::host::Host;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+task_local! {
+    static READS: Reads;
+}
+
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Lookup {
+    source: Source,
+    workspace: Option<PathBuf>,
+    home: Option<PathBuf>,
+}
 
 #[derive(Default)]
 struct Reads {
     inherited: core::cell::OnceCell<Accounts>,
-    sources: RefCell<BTreeMap<(Source, Option<(PathBuf, PathBuf)>), Arc<OnceCell<Result<Secrets, Arc<AccountError>>>>>>,
-}
-
-task_local! {
-    static READS: Reads;
+    sources: RefCell<BTreeMap<Lookup, Arc<OnceCell<Result<Secrets, Arc<AccountError>>>>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -42,6 +51,14 @@ pub struct Secrets {
 }
 
 impl Secrets {
+    #[must_use]
+    pub fn new(mut names: BTreeMap<String, SecretString>, ambient: bool) -> Self {
+        names.retain(|_, value| !value.expose_secret().trim().is_empty());
+        Self { names: Arc::new(names), ambient }
+    }
+
+    // --- [SCOPES]
+
     pub(crate) async fn fresh<T>(work: impl Future<Output = T>) -> T { READS.scope(Reads::default(), work).await }
 
     pub(crate) async fn during<T>(work: impl Future<Output = T>) -> T {
@@ -49,12 +66,6 @@ impl Secrets {
             Ok(()) => work.await,
             Err(_) => Self::fresh(work).await,
         }
-    }
-
-    #[must_use]
-    pub fn new(mut names: BTreeMap<String, SecretString>, ambient: bool) -> Self {
-        names.retain(|_, value| !value.expose_secret().trim().is_empty());
-        Self { names: Arc::new(names), ambient }
     }
 
     pub async fn application(document: &Document, environment: Option<&Environment>, host: &Host) -> Result<Self, AccountError> {
@@ -77,6 +88,8 @@ impl Secrets {
 
     pub async fn state(document: &Document, environment: Option<&Environment>, host: &Host) -> Result<Self, AccountError> { Self::read(document.secret_sources(environment).state, host).await }
 
+    // --- [CLIENTS]
+
     #[must_use]
     pub fn accounts(&self) -> Accounts { Accounts { credentials: self.clone(), ..Accounts::default() } }
 
@@ -95,10 +108,13 @@ impl Secrets {
         Ok(Client::new(credentials).with_connections(connections.collect::<Result<_, _>>()?))
     }
 
+    // --- [SOURCES]
+
     pub(crate) async fn read(source: &Source, host: &Host) -> Result<Self, AccountError> {
         let slot = READS.try_with(|reads| {
-            let roots = matches!(source, Source::Sealed { .. }).then(|| (host.secret_root.as_ref().unwrap_or(&host.root).clone(), host.home.clone()));
-            Arc::clone(reads.sources.borrow_mut().entry((source.clone(), roots)).or_default())
+            let workspace = matches!(source, Source::Sealed { .. }).then(|| host.workspace().to_owned());
+            let home = matches!(source, Source::Sealed { identity: Identity::File { .. }, .. }).then(|| host.home.clone());
+            Arc::clone(reads.sources.borrow_mut().entry(Lookup { source: source.clone(), workspace, home }).or_default())
         });
         match slot {
             Ok(slot) => slot.get_or_init(async || Box::pin(Self::fetch(source, host)).await.map_err(Arc::new)).await.clone().map_err(AccountError::Source),
@@ -108,10 +124,13 @@ impl Secrets {
 
     async fn fetch(source: &Source, host: &Host) -> Result<Self, AccountError> {
         let bootstrap = || READS.try_with(|reads| reads.inherited.get_or_init(Self::inherited).clone()).unwrap_or_else(|_| Self::inherited());
+        let variable = |name: &VariableName, target: String| {
+            bootstrap().credentials.names.get(name.as_ref()).cloned().ok_or_else(|| AccountError::MissingCredential { target, credential: Secret::Named(name.clone()) })
+        };
         let names = match source {
             Source::Environment(_) => return Ok(bootstrap().credentials),
             Source::Sealed { file, identity } => {
-                let path = host.secret_root.as_deref().unwrap_or(&host.root).join(&**file);
+                let path = host.workspace().join(&**file);
                 let target = format!("sealed file `{}`", path.display());
                 let unread = |cause| AccountError::Unusable { target: target.clone(), source: cause };
                 let identity = match identity {
@@ -134,7 +153,7 @@ impl Secrets {
                     .download(project, config)
                     .await
                     .map_err(ProviderError::unread(target()))?
-                    .ok_or_else(|| unavailable(target(), "config"))?
+                    .ok_or_else(|| AccountError::Unavailable { target: target(), missing: "config" })?
             }
             Source::AwsSecretsManager { secret, region, stage, credential } => {
                 let target = format!("AWS Secrets Manager secret `{secret}`");
@@ -158,7 +177,7 @@ impl Secrets {
                     .secret(mount, path, *version, namespace.as_deref())
                     .await
                     .map_err(ProviderError::unread(target()))?
-                    .ok_or_else(|| unavailable(target(), "entry"))?
+                    .ok_or_else(|| AccountError::Unavailable { target: target(), missing: "entry" })?
                     .value
             }
         };
@@ -170,12 +189,8 @@ impl Secrets {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn variable(name: &VariableName, target: String) -> Result<SecretString, AccountError> {
-    env::var(name.as_ref()).ok().filter(|value| !value.trim().is_empty()).map(SecretString::from).ok_or_else(|| AccountError::MissingCredential { target, credential: Secret::Named(name.clone()) })
-}
-
 fn payload<T: AsRef<[u8]> + ?Sized>(reply: Result<Option<SecretVersion<impl ExposeSecret<T>>>, ProviderError>, target: String) -> Result<BTreeMap<String, SecretString>, AccountError> {
-    let SecretVersion { value, version } = reply.map_err(ProviderError::unread(&target))?.ok_or_else(|| unavailable(target.clone(), "secret value"))?;
+    let SecretVersion { value, version } = reply.map_err(ProviderError::unread(&target))?.ok_or_else(|| AccountError::Unavailable { target: target.clone(), missing: "secret value" })?;
     values(value.expose_secret().as_ref(), || match version {
         Some(version) => format!("{target}, version `{version}`"),
         None => target,
@@ -185,5 +200,3 @@ fn payload<T: AsRef<[u8]> + ?Sized>(reply: Result<Option<SecretVersion<impl Expo
 fn values(bytes: &[u8], target: impl FnOnce() -> String) -> Result<BTreeMap<String, SecretString>, AccountError> {
     zirbana::decoding::read(bytes).map_err(|error| AccountError::Unusable { target: target(), source: format!("expected a JSON object of string values at {}", error.path()).into() })
 }
-
-const fn unavailable(target: String, missing: &'static str) -> AccountError { AccountError::Unavailable { target, missing } }

@@ -23,15 +23,16 @@ pub(crate) struct Transfer<'copy, S> {
 impl<'copy, S: ContentSource> Transfer<'copy, S> {
     pub(crate) async fn publish(source: &'copy S, target: &'copy Repository<'copy>, document: &ManifestDocument) -> Result<PinnedImage, RegistryError> {
         let reference = &target.reference;
-        if let Some(expected) = reference.digest().filter(|expected| *expected != document.digest.as_ref()) {
-            return Err(RegistryError::Content { expected: digest(&reference.whole(), expected)?, found: document.digest.clone() });
-        }
         let origin = source.reference().filter(|from| Host::from(*from) == Host::from(reference));
-        if origin.is_none_or(|from| from.repository() != reference.repository()) {
-            let transfer = Self { source, origin, target, copied_blobs: Mutex::default() };
-            let (dependencies, referrers) = future::join(transfer.dependencies(document), transfer.copy_referrers(&document.digest)).await;
-            dependencies.and(referrers)?;
-        }
+        match (reference.digest(), origin) {
+            (Some(expected), _) if expected != document.digest.as_ref() => Err(RegistryError::Content { expected: digest(&reference.whole(), expected)?, found: document.digest.clone() }),
+            (_, Some(from)) if from.repository() == reference.repository() => Ok(()),
+            (_, origin) => {
+                let transfer = Self { source, origin, target, copied_blobs: Mutex::default() };
+                let (dependencies, referrers) = future::join(transfer.dependencies(document), transfer.copy_referrers(&document.digest)).await;
+                dependencies.and(referrers)
+            }
+        }?;
         target.write_manifest(reference.tag(), document).await?;
         Ok(target.pin(document.digest.clone()))
     }

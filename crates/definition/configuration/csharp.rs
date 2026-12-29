@@ -3,7 +3,6 @@ use genco::{quote, tokens::quoted};
 use heck::AsUpperCamelCase;
 use itertools::Itertools;
 use serde_json::Value;
-use zirbana::app;
 use zirbana::resource::connection::{Encoding, Interface, Property};
 use zirbana::values::SettingValue;
 
@@ -15,6 +14,7 @@ use crate::variables::{LIBRARY, Record, VariableType, Variables, WHOLE, format_s
 
 impl Syntax for Csharp {
     const NUMBER: &'static str = "double";
+    const INTEGER: &'static str = "long";
     const NULL: &'static str = "JsonElement?";
 
     fn scalar(encoding: Encoding) -> &'static str {
@@ -23,13 +23,17 @@ impl Syntax for Csharp {
             Encoding::Secret => "Secret",
             Encoding::Port => "int",
             Encoding::Flag => "bool",
-            Encoding::Integer => "long",
+            Encoding::Integer => Self::INTEGER,
         }
     }
 
     fn constant(values: &[SettingValue]) -> csharp::Tokens {
-        let kinds = values.iter().map(|value| quote!($(Self::scalar(Encoding::from(&app::Setting::Plain(value.clone()))))));
-        Self::union(kinds.collect(), false)
+        let encoding = |value: &SettingValue| match value {
+            SettingValue::Text(_) => Encoding::Text,
+            SettingValue::Integer(_) => Encoding::Integer,
+            SettingValue::Boolean(_) => Encoding::Flag,
+        };
+        quote!($(values.iter().map(encoding).all_equal_value().map_or("JsonElement", Self::scalar)))
     }
 
     fn list(item: csharp::Tokens) -> csharp::Tokens { quote!(IReadOnlyList<$item>) }
@@ -66,10 +70,10 @@ impl Syntax for Csharp {
 fn optional(typed: csharp::Tokens) -> csharp::Tokens { if typed.to_string().is_ok_and(|text| text.ends_with('?')) { typed } else { quote!($typed?) } }
 
 fn declaration(record: Record) -> csharp::Tokens {
-    let Record { interface, is_public } = record;
+    let Record { interface, public_only } = record;
     let name = &format!("{interface}Connection");
     let roles = match interface {
-        _ if is_public => "",
+        _ if public_only => "",
         Interface::Queue => " : IJobSender, IJobReceiver",
         Interface::QueueSender | Interface::Stream => " : IJobSender",
         Interface::QueueReceiver => " : IJobReceiver",

@@ -108,7 +108,8 @@ declare
 begin
     perform jobs.prepare_write();
     with ended as (
-        update jobs.job j set outcome = e.outcome, finished_at = clock_timestamp(), failure = e.reason, settled = case when is_withdrawn then j.settled else j.delivery end, delivery = null
+        update jobs.job j set outcome = e.outcome, finished_at = clock_timestamp(), failure = case when is_withdrawn then j.failure else e.reason end,
+                              settled = case when is_withdrawn then j.settled else j.delivery end, delivery = null
             from unnest(finish.ids, finish.outcomes, finish.reasons) e (id, outcome, reason)
             where j.id = e.id and j.id = any(finish.ids) and j.finished_at is null
               and (j.ordering_key is null or pg_advisory_xact_lock(jobs.ordering_lock(j.queue, j.stream_group, j.ordering_key)) is not null)
@@ -170,7 +171,7 @@ begin
                         order by w.visible_at, w.id limit cardinality(lease.deliveries) for update skip locked) l
                   window ordered as (order by l.visible_at, l.id)) c;
         exit when exhausted is null and (missing = 0 or lease.from_start is null) or clock_timestamp() > statement_timestamp() + lease.lease / 2;
-        perform jobs.finish(array_agg(j.id), array_agg('attempts'::jobs.job_outcome), array_agg(j.failure), true) from jobs.job j where j.id = any(exhausted) having count(*) > 0;
+        perform jobs.finish(array_agg(j.id), array_agg('attempts'::jobs.job_outcome), null, true) from jobs.job j where j.id = any(exhausted) having count(*) > 0;
         perform jobs.feed_group(named.name, lease.group_name, missing, lease.from_start, lease.at_position) where lease.from_start is not null;
         lease.from_start := null;
     end loop;
@@ -221,7 +222,7 @@ create or replace function jobs.update_deliveries(ids uuid[], deliveries uuid[],
         select * from unnest(update_deliveries.ids, update_deliveries.deliveries, update_deliveries.changes, update_deliveries.delays, update_deliveries.reasons)
             with ordinality a (id, delivery, change, delay, reason, turn)
     ), held as (
-        select j.id, a.delay, a.reason,
+        select j.id, a.turn, a.delay, a.reason,
                case when a.change in ('renew', 'retry', 'release') then a.change
                     when j.ordering_key is not null and not pg_try_advisory_xact_lock(jobs.ordering_lock(j.queue, j.stream_group, j.ordering_key)) then 'busy'
                     when a.change = 'done' and jobs.unread_steps(j.id, j.delivery, null) then 'diverged'
@@ -241,7 +242,7 @@ create or replace function jobs.update_deliveries(ids uuid[], deliveries uuid[],
     select case when h.change = a.change or j.settled = a.delivery and (a.change = 'renew' or (a.change = 'done') = (j.outcome is not distinct from 'done')) then 'applied'
                 when h.change = 'diverged' or j.settled = a.delivery and a.change = 'done' and j.outcome = 'diverged' then 'diverged'
                 when j.delivery = a.delivery then 'busy' else 'lost' end::jobs.lease_status
-    from asked a left join held h on h.id = a.id left join jobs.job j on j.id = a.id
+    from asked a left join held h on h.turn = a.turn left join jobs.job j on j.id = a.id
         cross join (select count(*) from told) t cross join (select count(*) from ended) e
     order by a.turn
 $$;

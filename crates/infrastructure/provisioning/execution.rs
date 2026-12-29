@@ -133,6 +133,8 @@ pub enum Failure<Address, E> {
 // --- [RECORDING]
 
 pub trait Ledger<Address>: Send + Sync {
+    fn admit_change(&self) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> { Box::pin(core::future::ready(Ok(()))) }
+
     fn read(&self, address: &Address) -> Option<Record<Address>>;
 
     fn write<'write>(&'write self, address: &'write Address, record: Record<Address>) -> BoxFuture<'write, Result<(), Box<dyn Error + Send + Sync>>>;
@@ -140,6 +142,8 @@ pub trait Ledger<Address>: Send + Sync {
 
 #[cfg(feature = "state")]
 impl<Address: zirbana_state::Address> Ledger<Address> for zirbana_state::Claim<Address, Record<Address>> {
+    fn admit_change(&self) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> { Box::pin(async move { self.fence()().await.map_err(Into::into) }) }
+
     fn read(&self, address: &Address) -> Option<Record<Address>> { self.state().get(address).cloned() }
 
     fn write<'write>(&'write self, address: &'write Address, record: Record<Address>) -> BoxFuture<'write, Result<(), Box<dyn Error + Send + Sync>>> {
@@ -251,6 +255,7 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
         self.permit = None;
         let (waited, permit) = self.bounded(async { (waiting.await, self.scheduler.acquire_permit(self.change).await) }).await?;
         self.permit = Some(permit.ok_or_else(|| self.unfinished(Pending::Stopped))?);
+        self.admit().await?;
         Ok(waited)
     }
 
@@ -273,6 +278,13 @@ impl<Address: Clone + Ord, E> Step<'_, Address, E> {
     pub(crate) fn unfinished(&self, pending: Pending) -> ChangeError<Address> { self.refused(Fault::Unfinished(pending)) }
 
     pub(crate) fn refused(&self, fault: Fault) -> ChangeError<Address> { self.change.refused(Some(self.request.id), fault) }
+
+    pub(crate) async fn admit(&self) -> Result<(), ChangeError<Address>> {
+        if let Some(records) = self.scheduler.run.records {
+            self.bounded(records.admit_change()).await?.map_err(|source| self.refused(Fault::Unrecorded(source)))?;
+        }
+        self.time_remaining().map(drop)
+    }
 
     pub(crate) async fn save(&self) -> Result<(), ChangeError<Address>> {
         let writing = self.scheduler.records(self.change).map(|records| records.write(&self.change.address, self.record.clone()));
@@ -378,7 +390,7 @@ impl<'run, Address: Clone + Ord, E: Error + From<ChangeError<Address>>> Step<'ru
             },
         };
         scheduler.report(&change.address, Event::Started { request: request.id, resumed });
-        Ok(ControlFlow::Continue(Self {
+        let step = Self {
             change,
             request,
             record,
@@ -387,7 +399,11 @@ impl<'run, Address: Clone + Ord, E: Error + From<ChangeError<Address>>> Step<'ru
             permit,
             #[cfg(feature = "suppliers")]
             calls: crate::supplier::Calls::default(),
-        }))
+        };
+        if !is_settled {
+            step.admit().await.map_err(failed)?;
+        }
+        Ok(ControlFlow::Continue(step))
     }
 
     async fn conclude(mut self, result: Result<Outputs, E>) -> Result<Outputs, E> {

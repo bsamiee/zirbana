@@ -80,9 +80,9 @@ impl Supplier<Server> for Project {
         match change {
             Change::Resize(capacity) => patch(self, id, resize_settings(capacity, found.observed.capacity.as_ref())?).await.map(Some),
             Change::Admit(sources) => {
-                let held = read_instance(self, id).await?.ok_or_else(|| Provider::Google.refuse(id, Refusal::Absent))?;
-                let settings = held.settings.unwrap_or_default();
-                let access = settings.ip_configuration.clone().unwrap_or_default().set_authorized_networks(networks(sources)?);
+                let held = current_instance(self, found).await?.ok_or_else(|| Provider::Google.refuse(id, Refusal::Absent))?;
+                let mut settings = held.settings.unwrap_or_default();
+                let access = settings.ip_configuration.take().unwrap_or_default().set_authorized_networks(networks(sources)?);
                 let body = DatabaseInstance::new().set_database_version(held.database_version).set_settings(settings.set_ip_configuration(access));
                 SqlInstancesUpdateRequest::new().set_instance(id).set_body(body).submit(self).await.map(Some)
             }
@@ -92,7 +92,8 @@ impl Supplier<Server> for Project {
 
     async fn delete(&self, found: &Observation<Server>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
         let id = &found.identity.id;
-        let is_configured = read_instance(self, id).await?.and_then(|held| held.settings?.final_backup_config?.enabled) == Some(true);
+        let Some(held) = current_instance(self, found).await? else { return Ok(None) };
+        let is_configured = held.settings.and_then(|settings| settings.final_backup_config?.enabled) == Some(true);
         let copy = (found.observed.role != Role::Replica && !is_configured).then_some(true);
         present(SqlInstancesDeleteRequest::new().set_instance(id).set_or_clear_enable_final_backup(copy).submit(self).await)
     }
@@ -132,6 +133,15 @@ async fn patch(project: &Project, id: &str, settings: Settings) -> Result<Operat
 async fn read_instance(project: &Project, id: &str) -> Result<Option<DatabaseInstance>, ProviderError> {
     let client = project.client.open(SqlInstancesService::builder()).await?;
     optional(client.get().set_project(&project.id).set_instance(id).send().await, "read the Cloud SQL instance")
+}
+
+async fn current_instance(project: &Project, found: &Observation<Server>) -> Result<Option<DatabaseInstance>, ProviderError> {
+    let id = &found.identity.id;
+    let Some(native) = read_instance(project, id).await? else { return Ok(None) };
+    let (immutable, owner) = ownership(&native);
+    (native.name == *id && immutable == found.identity.immutable).ok_or_else(|| Provider::Google.refuse(id, Refusal::Replaced))?;
+    (owner.filter(|mark| !mark.is_nobody()) == found.owner).ok_or_else(|| Provider::Google.refuse(id, Refusal::Foreign))?;
+    Ok(Some(native))
 }
 
 async fn restore(project: &Project, request: &Request<'_>, owner: Uuid, server: &str, backup: &str) -> Result<Operation, ProviderError> {
@@ -203,6 +213,12 @@ fn networks(sources: &BTreeSet<Source>) -> Result<Vec<AclEntry>, ProviderError> 
     )
 }
 
+fn ownership(native: &DatabaseInstance) -> (String, Option<Owner>) {
+    let immutable = native.create_time.map_or_else(|| native.name.clone(), |at| format!("{}@{}.{:09}", native.name, at.seconds(), at.nanos()));
+    let owner = native.settings.as_ref().and_then(|settings| settings.user_labels.get(&owner_label(&native.name))).cloned().map(Owner::from);
+    (immutable, owner)
+}
+
 fn observe_instance(native: DatabaseInstance) -> Result<Observation<Server>, ProviderError> {
     let nonempty = |text: String| (!text.is_empty()).then_some(text);
     let (family, version) = native.database_version.name().and_then(|name| name.split_once('_')).ok_or_else(|| ProviderError::incomplete(Provider::Google, &native.name))?;
@@ -211,7 +227,7 @@ fn observe_instance(native: DatabaseInstance) -> Result<Observation<Server>, Pro
         "MYSQL" => (Software::Other("mysql".to_owned()), 3306),
         family => (Software::Other(family.to_ascii_lowercase()), 1433),
     };
-    let immutable = native.create_time.map_or_else(|| native.name.clone(), |at| format!("{}@{}.{:09}", native.name, at.seconds(), at.nanos()));
+    let (immutable, owner) = ownership(&native);
     let role = match native.instance_type {
         SqlInstanceType::ReadReplicaInstance | SqlInstanceType::ReadPoolInstance => Role::Replica,
         SqlInstanceType::CloudSqlInstance => Role::Primary,
@@ -229,7 +245,6 @@ fn observe_instance(native: DatabaseInstance) -> Result<Observation<Server>, Pro
     });
     let endpoints = addresses.chain(names).map(|(host, private)| Endpoint { host, port, role, private: Some(private), .. }).collect();
     let settings = native.settings.unwrap_or_default();
-    let owner = settings.user_labels.get(&owner_label(&native.name)).cloned().map(Owner::from);
     let is_full = native.out_of_disk_report.and_then(|report| report.sql_out_of_disk_state) == Some(SqlOutOfDiskState::SoftShutdown);
     let failure = match native.state {
         _ if is_full => Some("out of storage"),

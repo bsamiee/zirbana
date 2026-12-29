@@ -1,3 +1,4 @@
+use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
 use core::{assert_matches, iter, slice};
@@ -12,13 +13,13 @@ use proptest::sample::select;
 use proptest::test_runner::TestCaseError;
 use proptest::{option, prop_assert, prop_assert_eq, property_test};
 use rstest::rstest;
-use zirbana_machine::files::Entry;
+use zirbana_machine::{MachineError, files::Entry};
 use zirbana_service_manager::plan::{Action, Difference};
 use zirbana_service_manager::supervision::{Attempts, Check, Limits, Logs, Restart, Scope, Signal, Start, Stop};
 use zirbana_service_manager::{ActiveState, Field, FileKind, Manager, Observation, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, ServiceStatus, Timing};
 use zirbana_terminal::process::ExitStatus;
 
-use super::fixtures::{HOURLY, PREFIX, first, home, service, services, sync};
+use super::fixtures::{HOURLY, PREFIX, first, home, service, services, sync, unit};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -132,7 +133,7 @@ fn a_plan_brings_each_service_of_its_owner_to_what_is_stated_and_touches_no_othe
         for (scope, (flipped, status, [is_written, is_copied])) in iter::zip(Scope::ALL, unit.held.clone()).filter_map(|(scope, state)| Some((scope, state?))) {
             let former = unit.stated(manager, scope, flipped, &after);
             let copy = copied(&services, &former);
-            let files = if is_written { services.files(&former)? } else { BTreeMap::new() };
+            let files = is_written.then(|| services.files(&former)).transpose()?.unwrap_or_default();
             observed.files.extend(files.clone());
             observed.digests.extend(copy.clone().map(|path| (path, [u8::from(!is_copied); 32])));
             let seen = status.filter(|_| offline != Some(scope)).map(|state| ServiceStatus { active: state.active.filter(|_| is_systemd), ..state });
@@ -196,14 +197,102 @@ fn a_plan_brings_each_service_of_its_owner_to_what_is_stated_and_touches_no_othe
 }
 
 #[rstest]
+fn an_environment_edit_distinguishes_changed_removed_and_added_variables(#[values(Manager::Systemd, Manager::Launchd)] manager: Manager) -> Result<(), ServiceError> {
+    let services = supervisor(manager);
+    let environment = |entries: [(&str, &str); 3]| Service { environment: entries.map(|(name, value)| (name.to_owned(), value.to_owned())).into(), ..sync() };
+    let declared = environment([("SOURCE", "a=b\nc=\"d\""), ("EMPTY", ""), ("STABLE", "a\\b")]);
+    let installed = environment([("SOURCE", "a=b\nc=d"), ("EXTRA", ""), ("STABLE", "a\\b")]);
+    let observation = Observation { files: services.files(&installed)?, services: [(declared.id.clone(), running())].into(), ..Observation::default() };
+    let applied = supervisor(Manager::Systemd).settings(&declared)?;
+    let compared = services.compare(&declared, &observation)?;
+    let variable = |name: &str| Difference::Variable(name.to_owned());
+    assert_eq!(compared.differences, BTreeSet::from(["SOURCE", "EMPTY", "EXTRA"].map(variable)));
+    assert_matches!(compared.variables.get("SOURCE"), Some([Some(wanted), Some(found)]) if Some(wanted) == applied.variables.get("SOURCE") && wanted != found);
+    assert_matches!(compared.variables.get("EMPTY"), Some([Some(_), None]));
+    assert_matches!(compared.variables.get("EXTRA"), Some([None, Some(_)]));
+    assert_matches!(compared.variables.get("STABLE"), Some([Some(wanted), Some(found)]) if Some(wanted) == applied.variables.get("STABLE") && wanted == found);
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_job_does_not_report_all_its_settings_as_removed() {
+    let services = supervisor(Manager::Launchd);
+    let job = sync();
+    let path = services.unit_path(&job.id, job.start);
+    let observed = Observation { files: [(path, Entry::File(b"<plist><dict>".to_vec()))].into(), ..Observation::default() };
+    assert_matches!(services.compare(&job, &observed), Err(ServiceError::Machine(MachineError::Io(source))) if source.kind() == std::io::ErrorKind::InvalidData);
+}
+
+#[test]
+fn a_memory_limit_moved_out_of_the_service_section_changes_the_installed_setting() -> Result<(), Box<dyn Error>> {
+    let services = supervisor(Manager::Systemd);
+    let service = confined();
+    let path = services.unit_path(&service.id, service.start);
+    let mut files = services.files(&service)?;
+    let limit = format!("MemoryMax={}\n", service.limits.memory.ok_or("no memory limit")?);
+    let misplaced = unit(&files, &path)?.replace(&limit, "").replace("[Unit]\n", &format!("[Unit]\n{limit}"));
+    files.insert(path, Entry::File(misplaced.into_bytes()));
+    let observed = Observation { files, services: [(service.id.clone(), running())].into(), ..Observation::default() };
+    let compared = services.compare(&service, &observed)?;
+    assert_eq!(compared.differences, BTreeSet::from([Difference::Setting("MemoryMax".to_owned())]));
+    assert_matches!(compared.settings.get("MemoryMax"), Some([Some(wanted), Some(found)]) if wanted != found);
+    Ok(())
+}
+
+#[test]
+fn a_host_environment_directive_stays_private_even_beside_a_variable_with_the_same_name() -> Result<(), Box<dyn Error>> {
+    let services = supervisor(Manager::Systemd);
+    let service = Service { environment: [("Environment".to_owned(), "release".to_owned())].into(), working_directory: Some("/var/lib/example\\\\".into()), ..sync() };
+    let expected = services.settings(&service)?;
+    let mut files = services.files(&service)?;
+    let path = services.unit_path(&service.id, service.start);
+    let contents = unit(&files, &path)?.replace("\\\\\n", "\\\\\n\u{feff}Environment = \"SOURCE=a=b\" \\\n# More variables\nNEXT=value\n");
+    files.insert(path, Entry::File(contents.into_bytes()));
+    let compared = services.compare(&service, &Observation { files, ..Observation::default() })?;
+    assert!(compared.settings.values().all(|[declared, held]| declared == held), "the inline directive must stay out of the public unit fields");
+    assert_matches!(compared.variables.get("Environment"), Some([Some(wanted), Some(found)]) if Some(wanted) == expected.variables.get("Environment") && wanted == found);
+    assert_matches!(compared.variables.values().filter(|[declared, held]| declared != held).exactly_one(), Ok([None, Some(_)]));
+    Ok(())
+}
+
+#[test]
+fn a_service_enabled_elsewhere_is_missing_from_its_login_target() -> Result<(), ServiceError> {
+    let services = supervisor(Manager::Systemd);
+    let job = sync();
+    let files = services.files(&job)?.into_iter().filter(|(_, entry)| !matches!(entry, Entry::Link(_))).collect();
+    let enabled = ServiceStatus { enabled: Some(true), ..running() };
+    let observed = Observation { files, services: [(job.id.clone(), enabled)].into(), ..Observation::default() };
+    let compared = services.compare(&job, &observed)?;
+    assert_eq!((compared.enabled, compared.differences), (Some(false), BTreeSet::from([Difference::Enablement])));
+    Ok(())
+}
+
+#[test]
+fn a_stopped_timer_can_still_have_a_running_command_overridden_on_the_host() {
+    let services = supervisor(Manager::Systemd);
+    let Service { id, start, .. } = sync();
+    let command = services.unit_path(&id, start);
+    let timer = ServiceStatus { active: Some(ActiveState::Inactive), fragment: Some(command.with_extension("timer")), ..running() };
+    assert_eq!((timer.needs_stop(), services.loaded(&id, &timer)), (true, Some(FileKind::Timer)), "{id} with its command still running");
+    let changed = ServiceStatus { drop_ins: vec![command.with_added_extension("d").join("override.conf")], ..timer };
+    assert_eq!(services.loaded(&id, &changed), None, "{id} with an override on its command");
+}
+
+#[rstest]
 #[case::drop_in("/run/systemd/system/example.web.service.d/30-incident.conf", |file| ServiceStatus { drop_ins: vec![file], ..running() })]
+#[case::service_prefix("/run/systemd/system/example.web-.service.d/30-incident.conf", |file| ServiceStatus { drop_ins: vec![file], ..running() }, "web-api")]
 #[case::drop_in_of_its_timer("/etc/systemd/system/example.web.timer.d/10-operator.conf", |file| ServiceStatus { drop_ins: vec![file], ..running() })]
 #[case::unit_of_a_package("/usr/lib/systemd/system/example.web.service", |file| ServiceStatus { fragment: Some(file), ..running() })]
+#[case::enablement_link("/etc/systemd/system/multi-user.target.wants/example.web.service", |file| ServiceStatus { fragment: Some(file), ..running() })]
 #[case::mask("/etc/systemd/system/example.web.service", |_| ServiceStatus { masked: true, ..running() })]
 #[case::mask_of_its_timer("/etc/systemd/system/example.web.timer", |_| ServiceStatus::default())]
-fn a_unit_another_file_overrides_is_left_alone_beside_the_others(#[case] path: PathBuf, #[case] reported: fn(PathBuf) -> ServiceStatus) -> Result<(), ServiceError> {
+fn a_unit_another_file_overrides_is_left_alone_beside_the_others(
+    #[case] path: PathBuf,
+    #[case] reported: fn(PathBuf) -> ServiceStatus,
+    #[case(default("web"))] name: &str,
+) -> Result<(), ServiceError> {
     let services = supervisor(Manager::Systemd);
-    let [web, former, api] = [("web", Scope::System), ("web", Scope::User), ("api", Scope::User)].map(|(name, scope)| service(name, scope, &["/opt/run"]));
+    let [web, former, api] = [(name, Scope::System), (name, Scope::User), ("api", Scope::User)].map(|(name, scope)| service(name, scope, &["/opt/run"]));
     let (status, copy) = (reported(path.clone()), services.files(&former)?);
     let mask = (status == ServiceStatus::default()).then(|| (path.clone(), Entry::Link("/dev/null".into())));
     let global = ServiceStatus { drop_ins: vec!["/usr/lib/systemd/system/service.d/10-all.conf".into()], ..running() };

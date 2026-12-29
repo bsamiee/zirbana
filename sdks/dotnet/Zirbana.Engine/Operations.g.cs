@@ -587,6 +587,12 @@ public sealed record Attachment
     public required string Machine { get; init; }
 }
 
+public sealed record Attempt
+{
+    public required Guid Host { get; init; }
+    public required Guid Id { get; init; }
+}
+
 public union Attempts(string, uint);
 
 [JsonConverter(typeof(JsonStringEnumConverter<Availability>))]
@@ -759,8 +765,10 @@ public sealed record Backends
 
 public sealed record Backing
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Archive { get; init; }
     public required string Directory { get; init; }
     public required string Disk { get; init; }
+    public required string Owner { get; init; }
 }
 
 public sealed record Backup
@@ -1092,6 +1100,7 @@ public sealed record BucketRestore
 {
     public required IReadOnlyList<uint> Archive { get; init; }
     public required string Bucket { get; init; }
+    public required RestoreConditions Conditions { get; init; }
     public required IReadOnlyDictionary<string, BucketRestoreOperationsOperation> Operations { get; init; }
 }
 
@@ -1141,6 +1150,18 @@ public sealed record BucketRestoreOperationsOperationReplaceReplaceCurrentRevisi
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Tuple2<long, uint>? Modified { get; init; }
     public required IReadOnlyList<uint> Properties { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Version { get; init; }
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<BucketStore>))]
+public enum BucketStore
+{
+    [JsonStringEnumMemberName("aws")] Aws,
+    [JsonStringEnumMemberName("backblaze")] Backblaze,
+    [JsonStringEnumMemberName("cloudflare")] Cloudflare,
+    [JsonStringEnumMemberName("digitalocean")] Digitalocean,
+    [JsonStringEnumMemberName("rustfs")] Rustfs,
+    [JsonStringEnumMemberName("seaweedfs")] Seaweedfs,
+    [JsonStringEnumMemberName("s3Compatible")] S3Compatible,
 }
 
 public sealed record BuildImages
@@ -1687,40 +1708,34 @@ public enum DataEffect
 
 public sealed record DataRestoration
 {
-    public required Guid Archive { get; init; }
+    public required Archive Archive { get; init; }
     public required string Backend { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required BucketRestore? Bucket { get; init; }
-    public required string Captured { get; init; }
-    public required string Digest { get; init; }
     public required string Environment { get; init; }
     public required Guid Id { get; init; }
-    public IReadOnlyList<Guid>? InterveningArchives { get; init; }
+    public IReadOnlyList<Preservation>? InterveningArchives { get; init; }
     public required string KeepUntil { get; init; }
     public required string Machine { get; init; }
+    public Guid? Recovery { get; init; }
     public required Store Store { get; init; }
-    public required Subject Subject { get; init; }
     public required Data Target { get; init; }
-    [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Version { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Retained? Volume { get; init; }
 }
 
 public sealed record DataRestored
 {
-    public required Guid Archive { get; init; }
+    public required Archive Archive { get; init; }
     public required string Backend { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required BucketRestore? Bucket { get; init; }
-    public required string Captured { get; init; }
-    public required string Digest { get; init; }
     public required string Environment { get; init; }
     public required Guid FormerArchive { get; init; }
     public required Guid Id { get; init; }
-    public IReadOnlyList<Guid>? InterveningArchives { get; init; }
+    public IReadOnlyList<Preservation>? InterveningArchives { get; init; }
     public required string KeepUntil { get; init; }
     public required string Machine { get; init; }
+    public Guid? Recovery { get; init; }
     public required Store Store { get; init; }
-    public required Subject Subject { get; init; }
     public required Data Target { get; init; }
-    [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Version { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Retained? Volume { get; init; }
 }
 
@@ -1749,46 +1764,10 @@ public sealed record DatabaseActivity
     [JsonPropertyName("transaction_age")] public required ulong TransactionAge { get; init; }
 }
 
-public sealed record DatabaseReportOfArrayOfConflictingMessage
+public sealed record DatabaseReport<T>
 {
     public required Database Database { get; init; }
-    public required IReadOnlyList<ConflictingMessage> Result { get; init; }
-}
-
-public sealed record DatabaseReportOfArrayOfDeadLetter
-{
-    public required Database Database { get; init; }
-    public required IReadOnlyList<DeadLetter> Result { get; init; }
-}
-
-public sealed record DatabaseReportOfBoolean
-{
-    public required Database Database { get; init; }
-    public required bool Result { get; init; }
-}
-
-public sealed record DatabaseReportOfGroupChange
-{
-    public required Database Database { get; init; }
-    public required GroupChange Result { get; init; }
-}
-
-public sealed record DatabaseReportOfInt64
-{
-    public required Database Database { get; init; }
-    public required long Result { get; init; }
-}
-
-public sealed record DatabaseReportOfQueueState
-{
-    public required Database Database { get; init; }
-    public required QueueState Result { get; init; }
-}
-
-public sealed record DatabaseReportOfReplay
-{
-    public required Database Database { get; init; }
-    public required Replay Result { get; init; }
+    public required T Result { get; init; }
 }
 
 public sealed record DatabaseSizes
@@ -1954,6 +1933,7 @@ public sealed record DeliveryStatus
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Accepted { get; init; }
     public required ulong Attempts { get; init; }
+    public required uint CompletedParts { get; init; }
     public required string Delivery { get; init; }
     public required string EndpointId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Failure { get; init; }
@@ -1965,6 +1945,7 @@ public sealed record DeliveryStatus
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? RetryAt { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Suppressed { get; init; }
     public required bool Uncertain { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required uint? UncertainPart { get; init; }
 }
 
 public sealed record Demand
@@ -2073,6 +2054,12 @@ public sealed record DigitaloceanZone
     public required string Id { get; init; }
     public Guid? Mark { get; init; }
     public bool? Protect { get; init; }
+}
+
+public sealed record DirectSender
+{
+    public required ulong Replicas { get; init; }
+    public required string Role { get; init; }
 }
 
 public sealed record Disk
@@ -2300,7 +2287,14 @@ public sealed record EffectContainerContainer
 
 public sealed record EffectHost
 {
-    public required Emptying Host { get; init; }
+    public required EffectHostHost Host { get; init; }
+}
+
+public sealed record EffectHostHost
+{
+    public required Emptying Emptying { get; init; }
+    public required bool Firewall { get; init; }
+    public required bool Sysctls { get; init; }
 }
 
 public sealed record EffectMachine
@@ -2381,6 +2375,14 @@ public sealed record EndpointSample
     public required ReadingOfBatch Outcome { get; init; }
     public IReadOnlyList<string>? Refused { get; init; }
     public required string Target { get; init; }
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<Enforcement>))]
+public enum Enforcement
+{
+    [JsonStringEnumMemberName("supported")] Supported,
+    [JsonStringEnumMemberName("requested")] Requested,
+    [JsonStringEnumMemberName("unsupported")] Unsupported,
 }
 
 public sealed record Environment
@@ -2817,10 +2819,10 @@ public sealed record FormerData
     public required string Environment { get; init; }
     public required Guid Id { get; init; }
     public required string KeepUntil { get; init; }
-    public required bool Replacement { get; init; }
     public IReadOnlyList<DataRestoration>? Resources { get; init; }
     public required IReadOnlyList<Restoring> Restores { get; init; }
     public required IReadOnlyList<RetainedDatabase> Retained { get; init; }
+    public required RestoreScope Scope { get; init; }
     public required Store Store { get; init; }
 }
 
@@ -3910,6 +3912,12 @@ public sealed record LocalDocker
     public string? Start { get; init; }
 }
 
+public sealed record LocalVolume
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Archive { get; init; }
+    public required string Owner { get; init; }
+}
+
 public sealed record Location
 {
     public string? Region { get; init; }
@@ -4074,7 +4082,9 @@ public sealed record MachineStatus
 
 public sealed record MaintainInput
 {
+    public Guid? Completed { get; init; }
     public required string Environment { get; init; }
+    public Guid? Retry { get; init; }
 }
 
 public sealed record Maintained
@@ -4097,6 +4107,7 @@ public sealed record MaintenanceReport
     public required IReadOnlyList<Maintained> Hosts { get; init; }
     public required bool Open { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Pending { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Outstanding? Uncertain { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required Window? Window { get; init; }
 }
 
@@ -4261,7 +4272,7 @@ public sealed record MessageBindingStoredStored
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required uint? Partition { get; init; }
     public required string Retention { get; init; }
-    public required IReadOnlyDictionary<string, ulong> Senders { get; init; }
+    public required IReadOnlyDictionary<string, DirectSender> Senders { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Size { get; init; }
 }
 
@@ -4550,6 +4561,25 @@ public sealed record ObjectDifference
     public required JsonElement Archive { get; init; }
     public required JsonElement Current { get; init; }
     public required string Object { get; init; }
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<ObjectProperty>))]
+public enum ObjectProperty
+{
+    [JsonStringEnumMemberName("contentType")] ContentType,
+    [JsonStringEnumMemberName("contentEncoding")] ContentEncoding,
+    [JsonStringEnumMemberName("contentDisposition")] ContentDisposition,
+    [JsonStringEnumMemberName("contentLanguage")] ContentLanguage,
+    [JsonStringEnumMemberName("cacheControl")] CacheControl,
+    [JsonStringEnumMemberName("expires")] Expires,
+    [JsonStringEnumMemberName("websiteRedirect")] WebsiteRedirect,
+    [JsonStringEnumMemberName("userMetadata")] UserMetadata,
+    [JsonStringEnumMemberName("tags")] Tags,
+    [JsonStringEnumMemberName("versionId")] VersionId,
+    [JsonStringEnumMemberName("lastModified")] LastModified,
+    [JsonStringEnumMemberName("retention")] Retention,
+    [JsonStringEnumMemberName("legalHold")] LegalHold,
+    [JsonStringEnumMemberName("eventHold")] EventHold,
 }
 
 public sealed record ObjectStorage
@@ -4866,6 +4896,13 @@ public sealed record Outputs
     public required IReadOnlyDictionary<string, JsonElement> Values { get; init; }
 }
 
+public sealed record Outstanding
+{
+    public required Attempt Attempt { get; init; }
+    public required PackageCommand Command { get; init; }
+    public required Guid Invocation { get; init; }
+}
+
 [JsonConverter(typeof(JsonStringEnumConverter<Overlap>))]
 public enum Overlap
 {
@@ -4911,6 +4948,17 @@ public sealed record Package
     public SystemPackages? Packages { get; init; }
     public required string Path { get; init; }
     public required IReadOnlyList<string> Secrets { get; init; }
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter<PackageCommand>))]
+public enum PackageCommand
+{
+    [JsonStringEnumMemberName("refresh")] Refresh,
+    [JsonStringEnumMemberName("configure")] Configure,
+    [JsonStringEnumMemberName("repair-security")] RepairSecurity,
+    [JsonStringEnumMemberName("security")] Security,
+    [JsonStringEnumMemberName("repair-docker")] RepairDocker,
+    [JsonStringEnumMemberName("docker")] Docker,
 }
 
 public sealed record PageOfErrorGroup
@@ -5507,6 +5555,12 @@ public sealed record PreparedTransaction
     public required double Transaction { get; init; }
 }
 
+public sealed record Preservation
+{
+    public required Guid Id { get; init; }
+    public required string KeepUntil { get; init; }
+}
+
 public sealed record Pressure
 {
     public IReadOnlyDictionary<string, double>? Full { get; init; }
@@ -5729,11 +5783,19 @@ public sealed record ProgramValuePublicUrlPublicUrl
 }
 
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
+[JsonDerivedType(typeof(ProgressBucketRestore), "bucketRestore")]
 [JsonDerivedType(typeof(ProgressChange), "change")]
 [JsonDerivedType(typeof(ProgressRun), "run")]
 [JsonDerivedType(typeof(ProgressRunEvent), "runEvent")]
 [JsonDerivedType(typeof(ProgressSession), "session")]
+[JsonDerivedType(typeof(ProgressSlackRetry), "slackRetry")]
 public closed record Progress;
+
+public sealed record ProgressBucketRestore : Progress
+{
+    public required string Address { get; init; }
+    public required RestoreConditions Conditions { get; init; }
+}
 
 public sealed record ProgressChange : Progress
 {
@@ -5761,6 +5823,14 @@ public sealed record ProgressRunEvent : Progress
 public sealed record ProgressSession : Progress
 {
     public required Session Value { get; init; }
+}
+
+public sealed record ProgressSlackRetry : Progress
+{
+    public required string Delivery { get; init; }
+    public required string Occurrence { get; init; }
+    public required uint Part { get; init; }
+    public required string Receiver { get; init; }
 }
 
 public sealed record ProjectBilling
@@ -6074,46 +6144,10 @@ public sealed record QueueReplayInput
     public required Guid Job { get; init; }
 }
 
-public sealed record QueueReportOfArrayOfConflictingMessage
+public sealed record QueueReport<T>
 {
     public required string Address { get; init; }
-    public required IReadOnlyList<DatabaseReportOfArrayOfConflictingMessage> Databases { get; init; }
-}
-
-public sealed record QueueReportOfArrayOfDeadLetter
-{
-    public required string Address { get; init; }
-    public required IReadOnlyList<DatabaseReportOfArrayOfDeadLetter> Databases { get; init; }
-}
-
-public sealed record QueueReportOfBoolean
-{
-    public required string Address { get; init; }
-    public required IReadOnlyList<DatabaseReportOfBoolean> Databases { get; init; }
-}
-
-public sealed record QueueReportOfGroupChange
-{
-    public required string Address { get; init; }
-    public required IReadOnlyList<DatabaseReportOfGroupChange> Databases { get; init; }
-}
-
-public sealed record QueueReportOfInt64
-{
-    public required string Address { get; init; }
-    public required IReadOnlyList<DatabaseReportOfInt64> Databases { get; init; }
-}
-
-public sealed record QueueReportOfQueueState
-{
-    public required string Address { get; init; }
-    public required IReadOnlyList<DatabaseReportOfQueueState> Databases { get; init; }
-}
-
-public sealed record QueueReportOfReplay
-{
-    public required string Address { get; init; }
-    public required IReadOnlyList<DatabaseReportOfReplay> Databases { get; init; }
+    public required IReadOnlyList<DatabaseReport<T>> Databases { get; init; }
 }
 
 public sealed record QueueResolveInput
@@ -6755,6 +6789,13 @@ public enum Removal
     [JsonStringEnumMemberName("term-end")] TermEnd,
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter<RemovalTarget>))]
+public enum RemovalTarget
+{
+    [JsonStringEnumMemberName("archive")] Archive,
+    [JsonStringEnumMemberName("markers")] Markers,
+}
+
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
 [JsonDerivedType(typeof(RemoveReportArchiveRemoved), "archiveRemoved")]
 [JsonDerivedType(typeof(RemoveReportPlan), "plan")]
@@ -6782,6 +6823,7 @@ public sealed record RemoveReportPlanRemoval
     public required RemovedSource Source { get; init; }
     public required Store Store { get; init; }
     public required Subject Subject { get; init; }
+    public required RemovalTarget Target { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Version { get; init; }
 }
 
@@ -7117,10 +7159,34 @@ public sealed record Restoration
     public required string Environment { get; init; }
     public required Guid Id { get; init; }
     public required string KeepUntil { get; init; }
-    public required bool Replacement { get; init; }
     public IReadOnlyList<DataRestoration>? Resources { get; init; }
     public required IReadOnlyList<Restoring> Restores { get; init; }
+    public required RestoreScope Scope { get; init; }
     public required Store Store { get; init; }
+}
+
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "header")]
+[JsonDerivedType(typeof(RestoreConditionIfMatchEtag), "ifMatchEtag")]
+[JsonDerivedType(typeof(RestoreConditionIfNoneMatchAny), "ifNoneMatchAny")]
+public closed record RestoreCondition;
+
+public sealed record RestoreConditionIfMatchEtag : RestoreCondition
+{
+    public required Enforcement Enforcement { get; init; }
+}
+
+public sealed record RestoreConditionIfNoneMatchAny : RestoreCondition
+{
+    public required Enforcement Enforcement { get; init; }
+}
+
+public sealed record RestoreConditions
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required UploadConditions? Add { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required RestoreCondition? DeleteObject { get; init; }
+    public required IReadOnlyList<ObjectProperty> EtagOmissions { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required UploadConditions? Replace { get; init; }
+    public required BucketStore Store { get; init; }
 }
 
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
@@ -7185,6 +7251,14 @@ public sealed record RestoreReportServiceRestored : RestoreReport
     public required RestoredService Value { get; init; }
 }
 
+[JsonConverter(typeof(JsonStringEnumConverter<RestoreScope>))]
+public enum RestoreScope
+{
+    [JsonStringEnumMemberName("database")] Database,
+    [JsonStringEnumMemberName("allDatabases")] AllDatabases,
+    [JsonStringEnumMemberName("machineRecovery")] MachineRecovery,
+}
+
 public sealed record Restored
 {
     public required IReadOnlyList<string> Failures { get; init; }
@@ -7206,25 +7280,23 @@ public sealed record RestoredService
     public required string Environment { get; init; }
     public required Guid Id { get; init; }
     public required string KeepUntil { get; init; }
-    public required bool Replacement { get; init; }
     public IReadOnlyList<DataRestoration>? Resources { get; init; }
     public required IReadOnlyList<Restoring> Restores { get; init; }
     public required IReadOnlyList<RetainedDatabase> Retained { get; init; }
+    public required RestoreScope Scope { get; init; }
     public required Store Store { get; init; }
     public IReadOnlyDictionary<string, VerifiedRestore>? Verified { get; init; }
 }
 
 public sealed record Restoring
 {
-    public required Guid Archive { get; init; }
-    public required string Captured { get; init; }
+    public required Archive Archive { get; init; }
     public required Database Database { get; init; }
     public required RestoringDifference Difference { get; init; }
-    public required string Digest { get; init; }
     public required string Machine { get; init; }
+    public Guid? Recovery { get; init; }
     public required IReadOnlyList<string> Resources { get; init; }
     public required RestoringTarget Target { get; init; }
-    public string? Version { get; init; }
 }
 
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "kind")]
@@ -7369,6 +7441,7 @@ public sealed record Retained
 {
     public Backing? Backing { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)] public required string? Created { get; init; }
+    public LocalVolume? Local { get; init; }
     public required string Volume { get; init; }
 }
 
@@ -8941,17 +9014,77 @@ public sealed record Subscription
 
 public sealed record SuggestedArguments
 {
-    public IReadOnlyList<string>? Delete { get; init; }
-    public string? Directory { get; init; }
     public required string Environment { get; init; }
-    public bool? Workloads { get; init; }
 }
 
-public sealed record SuggestedCall
+[JsonPolymorphic(TypeDiscriminatorPropertyName = "name")]
+[JsonDerivedType(typeof(SuggestedCallBackupList), "backup list")]
+[JsonDerivedType(typeof(SuggestedCallDestroy), "destroy")]
+[JsonDerivedType(typeof(SuggestedCallPlan), "plan")]
+[JsonDerivedType(typeof(SuggestedCallStateHistory), "state history")]
+[JsonDerivedType(typeof(SuggestedCallStateInspect), "state inspect")]
+[JsonDerivedType(typeof(SuggestedCallStateRepair), "state repair")]
+public closed record SuggestedCall;
+
+public sealed record SuggestedCallBackupList : SuggestedCall
 {
     public required SuggestedArguments Arguments { get; init; }
     public string? Directory { get; init; }
-    public required string Name { get; init; }
+}
+
+public sealed record SuggestedCallDestroy : SuggestedCall
+{
+    public required SuggestedRemoval Arguments { get; init; }
+    public string? Directory { get; init; }
+}
+
+public sealed record SuggestedCallPlan : SuggestedCall
+{
+    public required SuggestedArguments Arguments { get; init; }
+    public string? Directory { get; init; }
+}
+
+public sealed record SuggestedCallStateHistory : SuggestedCall
+{
+    public required SuggestedArguments Arguments { get; init; }
+    public string? Directory { get; init; }
+}
+
+public sealed record SuggestedCallStateInspect : SuggestedCall
+{
+    public required SuggestedArguments Arguments { get; init; }
+    public string? Directory { get; init; }
+}
+
+public sealed record SuggestedCallStateRepair : SuggestedCall
+{
+    public required SuggestedArguments Arguments { get; init; }
+    public string? Directory { get; init; }
+}
+
+[JsonUnion(TypeClassifier = typeof(SuggestedRemovalClassifier))]
+public union SuggestedRemoval(SuggestedRemovalObsolete, SuggestedRemovalWorkloads);
+
+internal sealed class SuggestedRemovalClassifier : AlternativeClassifier<SuggestedRemoval>
+{
+    protected override Type? Select(JsonElement value) => value switch
+    {
+        _ when value.ValueKind == JsonValueKind.Object && value.TryGetProperty("delete", out _) && value.TryGetProperty("environment", out _) => typeof(SuggestedRemovalObsolete),
+        _ when value.ValueKind == JsonValueKind.Object && value.TryGetProperty("environment", out _) && HasMember(value, "workloads", "true") => typeof(SuggestedRemovalWorkloads),
+        _ => null,
+    };
+}
+
+public sealed record SuggestedRemovalObsolete
+{
+    public required IReadOnlyList<string> Delete { get; init; }
+    public required string Environment { get; init; }
+}
+
+public sealed record SuggestedRemovalWorkloads
+{
+    public required string Environment { get; init; }
+    public bool Workloads => true;
 }
 
 public sealed record Summary
@@ -9235,6 +9368,12 @@ public sealed record Upkeep
     public required bool Firewall { get; init; }
     public required IReadOnlyList<string> Packages { get; init; }
     public required IReadOnlyDictionary<string, string> Sysctls { get; init; }
+}
+
+public sealed record UploadConditions
+{
+    public required RestoreCondition CompleteMultipartUpload { get; init; }
+    public required RestoreCondition PutObject { get; init; }
 }
 
 public sealed record Usage
@@ -9571,17 +9710,17 @@ public static class Requests
     public static Operation<PreviewListInput, Listed> PreviewList { get; } = new("preview list");
     public static Operation<PreviewRemoveInput, PreviewRemoveRemoved> PreviewRemove { get; } = new("preview remove");
     public static Operation<PruneInput, PruneRemoved> Prune { get; } = new("prune");
-    public static Operation<QueueCancelInput, QueueReportOfBoolean> QueueCancel { get; } = new("queue cancel");
-    public static Operation<QueueConflictsInput, QueueReportOfArrayOfConflictingMessage> QueueConflicts { get; } = new("queue conflicts");
-    public static Operation<QueueDeadInput, QueueReportOfArrayOfDeadLetter> QueueDead { get; } = new("queue dead");
-    public static Operation<QueueDiscardInput, QueueReportOfBoolean> QueueDiscard { get; } = new("queue discard");
-    public static Operation<QueuePauseInput, QueueReportOfBoolean> QueuePause { get; } = new("queue pause");
-    public static Operation<QueueReleaseInput, QueueReportOfBoolean> QueueRelease { get; } = new("queue release");
-    public static Operation<QueueReplayInput, QueueReportOfReplay> QueueReplay { get; } = new("queue replay");
-    public static Operation<QueueResolveInput, QueueReportOfBoolean> QueueResolve { get; } = new("queue resolve");
-    public static Operation<QueueSeekInput, QueueReportOfGroupChange> QueueSeek { get; } = new("queue seek");
-    public static Operation<QueueStatusInput, QueueReportOfQueueState> QueueStatus { get; } = new("queue status");
-    public static Operation<QueueVersionInput, QueueReportOfInt64> QueueVersion { get; } = new("queue version");
+    public static Operation<QueueCancelInput, QueueReport<bool>> QueueCancel { get; } = new("queue cancel");
+    public static Operation<QueueConflictsInput, QueueReport<IReadOnlyList<ConflictingMessage>>> QueueConflicts { get; } = new("queue conflicts");
+    public static Operation<QueueDeadInput, QueueReport<IReadOnlyList<DeadLetter>>> QueueDead { get; } = new("queue dead");
+    public static Operation<QueueDiscardInput, QueueReport<bool>> QueueDiscard { get; } = new("queue discard");
+    public static Operation<QueuePauseInput, QueueReport<bool>> QueuePause { get; } = new("queue pause");
+    public static Operation<QueueReleaseInput, QueueReport<bool>> QueueRelease { get; } = new("queue release");
+    public static Operation<QueueReplayInput, QueueReport<Replay>> QueueReplay { get; } = new("queue replay");
+    public static Operation<QueueResolveInput, QueueReport<bool>> QueueResolve { get; } = new("queue resolve");
+    public static Operation<QueueSeekInput, QueueReport<GroupChange>> QueueSeek { get; } = new("queue seek");
+    public static Operation<QueueStatusInput, QueueReport<QueueState>> QueueStatus { get; } = new("queue status");
+    public static Operation<QueueVersionInput, QueueReport<long>> QueueVersion { get; } = new("queue version");
     public static Operation<RebindInput, Rebound> Rebind { get; } = new("rebind");
     public static Operation<ReindexInput, Rebuilt> Reindex { get; } = new("reindex");
     public static Operation<ReleaseResumeInput, Resumed> ReleaseResume { get; } = new("release resume");
@@ -9610,7 +9749,7 @@ public static class Requests
     public static Operation<WorkloadRunsInput, WorkloadHistory> WorkloadRuns { get; } = new("workload runs");
 }
 
-[JsonSourceGenerationOptions(AllowOutOfOrderMetadataProperties = true, GenerationMode = JsonSourceGenerationMode.Metadata, PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSourceGenerationOptions(AllowOutOfOrderMetadataProperties = true, GenerationMode = JsonSourceGenerationMode.Metadata, PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull, RespectNullableAnnotations = true)]
 [JsonSerializable(typeof(Action))]
 [JsonSerializable(typeof(AlertAcknowledgeInput))]
 [JsonSerializable(typeof(AlertListInput))]
@@ -9679,13 +9818,13 @@ public static class Requests
 [JsonSerializable(typeof(OperationResult<PruneRemoved>))]
 [JsonSerializable(typeof(OperationResult<Pruned>))]
 [JsonSerializable(typeof(OperationResult<QueryReport>))]
-[JsonSerializable(typeof(OperationResult<QueueReportOfArrayOfConflictingMessage>))]
-[JsonSerializable(typeof(OperationResult<QueueReportOfArrayOfDeadLetter>))]
-[JsonSerializable(typeof(OperationResult<QueueReportOfBoolean>))]
-[JsonSerializable(typeof(OperationResult<QueueReportOfGroupChange>))]
-[JsonSerializable(typeof(OperationResult<QueueReportOfInt64>))]
-[JsonSerializable(typeof(OperationResult<QueueReportOfQueueState>))]
-[JsonSerializable(typeof(OperationResult<QueueReportOfReplay>))]
+[JsonSerializable(typeof(OperationResult<QueueReport<GroupChange>>))]
+[JsonSerializable(typeof(OperationResult<QueueReport<IReadOnlyList<ConflictingMessage>>>))]
+[JsonSerializable(typeof(OperationResult<QueueReport<IReadOnlyList<DeadLetter>>>))]
+[JsonSerializable(typeof(OperationResult<QueueReport<QueueState>>))]
+[JsonSerializable(typeof(OperationResult<QueueReport<Replay>>))]
+[JsonSerializable(typeof(OperationResult<QueueReport<bool>>))]
+[JsonSerializable(typeof(OperationResult<QueueReport<long>>))]
 [JsonSerializable(typeof(OperationResult<Rebound>))]
 [JsonSerializable(typeof(OperationResult<Rebuilt>))]
 [JsonSerializable(typeof(OperationResult<RemoveReport>))]

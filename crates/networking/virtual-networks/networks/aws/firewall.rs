@@ -57,7 +57,7 @@ impl VpcFirewall {
         let is_public = |range: &IpNet| wanted.is_none_or(|wanted| wanted.subnets.contains_key(range) && !private.contains(range));
         let guards = ranges.iter().filter(|(_, range)| is_public(range)).filter_map(|(subnet, range)| Some((self.acl(subnet)?, range.addr().is_ipv4())));
         let denied = guards.unique_by(|(acl, is_ipv4)| (acl.network_acl_id(), *is_ipv4)).flat_map(|(acl, is_ipv4)| denials(acl, is_ipv4));
-        let firewall = Firewall::new(owner, Some(subnets), rules.into_iter().chain(denied), stated.iter().map(|rule| (*rule, 0)));
+        let firewall = Firewall::new(owner, Some(subnets), rules.into_iter().chain(denied), stated, |_| Some(0));
         let refused = wanted.and_then(|wanted| self.missing_internet_routes(wanted).err()).map(|refused| refused.to_string());
         Observation { failure: refused.or_else(|| firewall.obstacle(stated)), ..Observation::new(&self.network, &self.id, owner.map(Owner::Request), true, firewall) }
     }

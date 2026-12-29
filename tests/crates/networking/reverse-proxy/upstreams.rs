@@ -3,10 +3,11 @@ use core::error::Error;
 use core::net::SocketAddr;
 use std::collections::{BTreeMap, BTreeSet};
 
+use nonempty_collections::NEBTreeSet;
 use rstest::rstest;
 use serde_json::json;
-use zirbana_reverse_proxy::RouteError;
-use zirbana_reverse_proxy::traefik::Routes;
+use zirbana_reverse_proxy::traefik::configuration::{Router, Routes, Service};
+use zirbana_reverse_proxy::traefik::{LoadedConfiguration, Route, RouteError};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -16,6 +17,45 @@ fn routes(urls: [String; 2]) -> Result<Routes, serde_path_to_error::Error<serde_
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [HANDOVER]
+
+#[test]
+fn a_failed_public_switch_never_publishes_a_private_backend() -> Result<(), Box<dyn Error>> {
+    let [internal, public, next] = ["192.0.2.1:8080".parse::<SocketAddr>()?, "192.0.2.2:8080".parse()?, "192.0.2.3:8080".parse()?];
+    let [staff, visitors, replacement] = [internal, public, next].map(NEBTreeSet::new);
+    let route = |host, entry_point, backends| Route { host, entry_point, backends, path: None, terminates_tls: false, response_timeout: None, health: None };
+    let (shared, restricted, withdrawn) = ("orders.example.com", "admin.example.com", "archive.example.com");
+    let previous = Routes::new([route(shared, "private", &staff), route(shared, "public", &visitors), route(restricted, "private", &staff), route(withdrawn, "public", &visitors)])?;
+    let proposed = Routes::new([route(shared, "edge", &replacement), route(restricted, "edge", &replacement), route(withdrawn, "private", &replacement)])?;
+    let restored = previous.with_additional_entry_points(&proposed, ["public", "edge"]);
+    let routed = |host, entry| {
+        let router = restored.routers.get(&Router::identifier(entry, host, None))?;
+        Some(restored.services.get(&router.service).into_iter().flat_map(Service::upstreams).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        (routed(shared, "edge"), routed(restricted, "edge"), routed(restricted, "private"), routed(withdrawn, "private")),
+        (Some(vec![public]), None, Some(vec![internal]), None),
+        "only the former public service of {shared} can move between public entry points"
+    );
+    Ok(())
+}
+
+// --- [HEALTH]
+
+#[test]
+fn a_passing_probe_does_not_cover_a_new_readiness_path() -> Result<(), Box<dyn Error>> {
+    let backend = "http://orders:8080";
+    let balance = |path: &str| json!({ "servers": [{ "url": backend }], "healthCheck": { "hostname": "orders.example.com", "path": path } });
+    let loaded: LoadedConfiguration = serde_path_to_error::deserialize(json!({
+        "services": { "orders@file": { "loadBalancer": balance("/"), "serverStatus": { (backend): "UP" } } }
+    }))?;
+    let expected = |path| serde_path_to_error::deserialize::<_, Routes>(json!({ "services": { "orders": { "loadBalancer": balance(path) } } }));
+    assert_eq!((loaded.healthy(&expected("/")?), loaded.healthy(&expected("/ready")?)), (true, false), "changing the probe of {backend}");
+    Ok(())
+}
+
+// --- [ADDRESS_CHANGES]
 
 #[rstest]
 #[case::address_alone("http", "")]

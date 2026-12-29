@@ -1,6 +1,6 @@
 use core::fmt::{self, Display};
 use core::{future::ready, iter, pin::pin, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -281,19 +281,24 @@ impl Environment {
     }
 
     pub async fn take_over(&self, scope: &Scope) -> Result<Vec<Holder>, StateFailure> {
-        let mut ended = BTreeMap::new();
-        while let Some((version, mut head)) = self.read_head().await? {
-            let mut conflicts = head.claims.iter_mut().filter(|held| !held.ended && scope.write_conflict(&held.scope).is_some()).collect::<Vec<_>>();
-            if conflicts.is_empty() {
-                break;
+        let mut opened = self.read_head().await?;
+        let initial_claims = opened.iter().flat_map(|(_, head)| &head.claims);
+        let targets = initial_claims.filter(|held| !held.ended && scope.write_conflict(&held.scope).is_some()).map(|held| held.id).collect::<BTreeSet<_>>();
+        stream::iter(targets.iter().copied()).map(|id| self.close_claim_log(id)).buffer_unordered(MAX_CONCURRENT_REQUESTS).try_collect::<()>().await?;
+        while let Some((version, mut head)) = opened {
+            let conflicts = head.claims.iter_mut().filter(|held| !held.ended && targets.contains(&held.id));
+            let ended = conflicts
+                .map(|held| {
+                    held.ended = true;
+                    held.holder.clone()
+                })
+                .collect::<Vec<_>>();
+            if ended.is_empty() || self.write_head(Some(&version), &mut head).await?.is_some() {
+                return Ok(ended);
             }
-            stream::iter(conflicts.iter_mut()).map(|held| self.close_claim_log(held)).buffer_unordered(MAX_CONCURRENT_REQUESTS).try_collect::<()>().await?;
-            ended.extend(conflicts.iter().map(|held| (held.id, held.holder.clone())));
-            if self.write_head(Some(&version), &mut head).await?.is_some() {
-                break;
-            }
+            opened = self.read_head().await?;
         }
-        Ok(ended.into_values().collect())
+        Ok(Vec::new())
     }
 
     async fn register_claim<A: Address, V: Value>(&self, id: Uuid, scope: &Scope, holder: &Holder, mut opened: Option<(UpdateVersion, Head)>) -> Result<LoadedSnapshot<A, V>, StateFailure> {
@@ -311,7 +316,8 @@ impl Environment {
             for held in head.claims.iter_mut().filter(|held| held.id != id) {
                 if let Some(refused) = self.claim_conflict(scope, held) {
                     self.is_abandoned(held.id, id).await?.ok_or(refused)?;
-                    self.close_claim_log(held).await?;
+                    self.close_claim_log(held.id).await?;
+                    held.ended = true;
                 }
             }
             let loading = self.load_snapshot(Some((version.clone(), head.clone())), &[], |held| held.id != id);
@@ -339,12 +345,11 @@ impl Environment {
         Some(StateFailure::Held { environment: self.name(), address, holder: Box::new(held.holder.clone()) })
     }
 
-    async fn close_claim_log(&self, held: &mut ClaimRecord) -> Result<(), StateFailure> {
-        let mut sequence = self.last_log_sequence(&self.store.list(&self.log(held.id)).await?, held.id).max(1);
-        while write_confirmed(&*self.store, &self.log_entry(held.id, sequence), None, &CLOSED).await?.is_none() {
+    async fn close_claim_log(&self, claim: Uuid) -> Result<(), StateFailure> {
+        let mut sequence = self.last_log_sequence(&self.store.list(&self.log(claim)).await?, claim).max(1);
+        while write_confirmed(&*self.store, &self.log_entry(claim, sequence), None, &CLOSED).await?.is_none() {
             sequence += 1;
         }
-        held.ended = true;
         Ok(())
     }
 

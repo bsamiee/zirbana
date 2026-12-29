@@ -37,6 +37,8 @@ pub enum Refusal {
 pub enum ProviderError {
     #[error(transparent)]
     Unconfirmed(Box<Self>),
+    #[error("the request was not sent")]
+    NotSent(#[source] Box<dyn error::Error + Send + Sync>),
     #[error("no credential was issued")]
     Unissued(#[source] Box<Self>),
     #[error("{provider} cannot be reached")]
@@ -114,6 +116,7 @@ impl ProviderError {
         match self.origin() {
             Self::Answered { status, after, .. } => Answer { status: Some(*status), after: *after, .. },
             Self::Sdk { status, after, .. } => Answer { status: *status, after: *after, .. },
+            Self::NotSent(_) => Answer { is_unsent: true, .. },
             Self::Unissued(source) => Answer::unissued(source.status().is_some_and(|status| matches!(status.as_u16(), 400 | 401 | 403))),
             _ => Answer::default(),
         }

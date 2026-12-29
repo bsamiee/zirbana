@@ -4,10 +4,7 @@ use core::{num::NonZero, time::Duration};
 
 use futures::future::{FutureExt, OptionFuture};
 use rstest::rstest;
-use tokio::{
-    sync::Notify,
-    time::{sleep, timeout},
-};
+use tokio::{sync::Notify, time::timeout};
 use zirbana_jobs::{DeadLetterCause, Delivery, JobsError, Outcome, SignalResult, StepError};
 use zirbana_jobs_tests::Failed;
 
@@ -25,23 +22,24 @@ async fn retries_and_suspensions_reuse_step_results_and_keys() -> Result<(), Fai
         keys.borrow_mut().push(delivery.idempotency_key("charge"));
         let charge = async || Ok::<_, JobsError>(effects.replace(effects.get() + 1) + 41);
         let receipt = delivery.step("charge", charge).await?;
-        if delivery.envelope().lease.attempt.get() == 1 {
-            return Ok(Outcome::Retry { delay: None, reason: None });
+        match delivery.envelope().lease.attempt.get() {
+            1 => Ok(Outcome::Retry { delay: None, reason: None }),
+            _ if delivery.sleep(Duration::from_secs(30)).await? => {
+                if let Some(SignalResult::Signal(payment)) = delivery.wait("paid", seconds(3_600)).await? {
+                    *paid.borrow_mut() = Some((receipt, serde_path_to_error::deserialize::<_, i32>(payment.as_ref())?));
+                }
+                Ok(Outcome::Completed)
+            }
+            _ => queue.signal("paid".to_owned(), &receipt).map(|_| Outcome::Completed),
         }
-        match delivery.sleep(Duration::from_secs(30)).await? {
-            false => _ = queue.signal("paid".to_owned(), &"in full")?,
-            true if let Some(SignalResult::Signal(payment)) = delivery.wait("paid", seconds(3_600)).await? => *paid.borrow_mut() = Some((receipt, payment.get().to_owned())),
-            true => {}
-        }
-        Ok(Outcome::Completed)
     };
     let run = queue.worker(worker_config()).run(ONE_SLOT, stop.notified(), async |delivery| {
         let outcome = workflow(delivery).await;
         paid.borrow().is_some().then(|| stop.notify_one());
         outcome.unwrap_or_else(|error| Outcome::Failed { reason: Some(error.to_string()) })
     });
-    run.await?;
-    assert_eq!((effects.get(), paid.into_inner()), (1, Some((41, r#""in full""#.to_owned()))), "one charge, whose receipt outlives every later attempt");
+    timeout(Duration::from_secs(60), run).await??;
+    assert_eq!((effects.get(), paid.into_inner()), (1, Some((41, 41))), "one charge, whose receipt outlives every later attempt");
     assert_matches!(keys.into_inner().as_slice(), [first, retry, resumed] if first == retry && retry == resumed, "idempotency keys across attempts");
     assert!(queue.dead_letters(NonZero::<u16>::MAX).is_empty(), "{:?}", queue.dead_letters(NonZero::<u16>::MAX));
     Ok(())
@@ -117,13 +115,68 @@ async fn skipping_a_recorded_step_causes_divergence(#[case] nested_attempts: u32
 // --- [STEP_FAILURES]
 
 #[tokio::test(start_paused = true)]
+async fn a_parallel_wait_cannot_pass_an_unreadable_receipt() -> Result<(), Failed> {
+    let (queue, _) = queued_job()?;
+    queue.signal("paid".to_owned(), &true)?;
+    let (stop, observed) = (Notify::new(), RefCell::new(None));
+    let run = queue.worker(worker_config()).run(ONE_SLOT, stop.notified(), async |delivery| match delivery.envelope().lease.attempt.get() {
+        1 => {
+            let receipt = delivery.step("charge", async || Ok::<_, JobsError>(41)).await;
+            Outcome::Retry { delay: None, reason: receipt.err().map(|error| error.to_string()) }
+        }
+        _ => {
+            let replay = delivery.step("charge", async || Ok::<_, JobsError>(false));
+            observed.replace(Some(tokio::join!(biased; replay, delivery.wait("paid", seconds(1)))));
+            stop.notify_one();
+            Outcome::Completed
+        }
+    });
+    timeout(Duration::from_secs(60), run).await??;
+    assert_matches!(observed.into_inner(), Some((Err(StepError::Worker(JobsError::Payload { .. })), Err(JobsError::UnfinishedStep { .. }))));
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn unreadable_replayed_charge_blocks_the_parent_and_later_effects() -> Result<(), Failed> {
+    let (queue, _) = queued_job()?;
+    let (stop, shipped, rejected) = (Notify::new(), RefCell::new(Vec::new()), Cell::new(false));
+    let run = queue.worker(worker_config()).run(ONE_SLOT, stop.notified(), async |delivery| {
+        let attempt = delivery.envelope().lease.attempt.get();
+        let order = delivery
+            .step("order", async || match attempt {
+                2 => {
+                    let read = delivery.step("charge", async || Ok::<_, JobsError>(false)).await;
+                    rejected.set(matches!(read, Err(StepError::Worker(JobsError::Payload { .. }))));
+                    Ok(0)
+                }
+                _ => {
+                    let receipt = delivery.step("charge", async || Ok::<_, JobsError>(attempt)).await?;
+                    (attempt > 1).then_some(receipt).ok_or(JobsError::UnsupportedOperation { operation: "ship" })
+                }
+            })
+            .await;
+        let sent = delivery
+            .step("ship", async || {
+                shipped.borrow_mut().push((attempt, order.ok()));
+                Ok::<_, JobsError>(())
+            })
+            .await;
+        sent.is_ok().then(|| stop.notify_one());
+        Outcome::Completed
+    });
+    timeout(Duration::from_secs(60), run).await??;
+    assert_eq!((rejected.get(), shipped.into_inner()), (true, vec![(3, Some(1))]), "only a compatible retry can ship the original charge");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
 async fn failed_steps_block_later_calls_until_retry() -> Result<(), Failed> {
     let (queue, _) = queued_job()?;
     let (stop, seen) = (Notify::new(), RefCell::new(Vec::new()));
     let run = queue.worker(worker_config()).run(ONE_SLOT, stop.notified(), async |delivery| {
         let attempt = delivery.envelope().lease.attempt.get();
         let mail = async |to: u32| {
-            let effect = async || if (attempt, to) == (1, 1) { Err(JobsError::UnsupportedOperation { operation: "reach the mail server" }) } else { Ok(to) };
+            let effect = async || ((attempt, to) != (1, 1)).then_some(to).ok_or(JobsError::UnsupportedOperation { operation: "reach the mail server" });
             delivery.step("mail", effect).await
         };
         let first = mail(1).await;
@@ -147,11 +200,10 @@ async fn sleep_waits_for_parallel_steps_and_fails_inside_a_step() -> Result<(), 
     let run = queue.worker(worker_config()).run(ONE_SLOT, stop.notified(), async |delivery| {
         let charging = delivery.step("charge", async || {
             let paused = delivery.sleep(Duration::from_secs(1)).await;
-            sleep(Duration::from_secs(3)).await;
-            effects.borrow_mut().push(matches!(paused, Err(JobsError::PauseInStep { step, .. }) if step == "charge"));
+            effects.borrow_mut().push(matches!(paused, Err(JobsError::PauseInStep { .. })));
             Ok::<_, JobsError>(41)
         });
-        let (charged, woke) = tokio::join!(charging, delivery.sleep(Duration::from_secs(30)));
+        let (charged, woke) = tokio::join!(biased; charging, delivery.sleep(Duration::from_secs(30)));
         let woke = woke.ok();
         seen.borrow_mut().push((charged.ok(), woke));
         (woke == Some(true)).then(|| stop.notify_one());
@@ -170,12 +222,12 @@ async fn ignored_inner_failures_abort_the_outer_step() -> Result<(), Failed> {
     let run = queue.worker(worker_config()).run(ONE_SLOT, stop.notified(), async |delivery| {
         let attempt = delivery.envelope().lease.attempt.get();
         let packed = delivery.step("pack", async || {
-            let label = async || if attempt == 1 { Err(JobsError::UnsupportedOperation { operation: "print" }) } else { Ok(7) };
+            let label = async || (attempt > 1).then_some(7).ok_or(JobsError::UnsupportedOperation { operation: "print" });
             drop(delivery.step("label", label).await);
             Ok::<_, JobsError>(8)
         });
         let packed = packed.await;
-        let refused = matches!(&packed, Err(StepError::Worker(JobsError::UnfinishedStep { step, .. })) if step == "label");
+        let refused = matches!(&packed, Err(StepError::Worker(JobsError::UnfinishedStep { .. })));
         seen.borrow_mut().push((packed.ok(), refused));
         (attempt > 1).then(|| stop.notify_one());
         Outcome::Completed

@@ -1,3 +1,4 @@
+use core::slice;
 use std::io;
 
 use bollard::models::{ExecConfig, HostConfig};
@@ -7,23 +8,28 @@ use futures::{TryStreamExt, future};
 use secrecy::{ExposeSecret, SecretSlice};
 use tar::{Archive, Builder, Header};
 use tokio::fs::File;
-use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, copy_buf, repeat};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, copy_buf, repeat};
 use tokio_util::io::{ReaderStream, StreamReader};
 use uuid::Uuid;
 use zirbana_terminal::process::{CommandError, ExitStatus, line};
 
 use crate::client::{Docker, within};
-use crate::containers::{id_of, is_active};
+use crate::containers::exec::Limits;
+use crate::containers::{id_of, is_active, temporary};
 use crate::errors::{DockerError, allow_missing};
 use crate::projects::Namespace;
-use crate::{containers::exec::Limits, containers::helpers::HelperContainer};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const ARCHIVE_BUFFER: usize = 64 * 1024;
+const FILE_MODE: u32 = 0o600;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
 pub struct Upload {
     pub path: String,
-    pub mode: u32 = 0o600,
+    pub mode: u32 = FILE_MODE,
     pub uid: u32 = 0,
     pub gid: u32 = 0,
     pub bytes: SecretSlice<u8>,
@@ -54,37 +60,46 @@ impl Docker {
     }
 
     pub async fn upload(&self, container: &str, uploads: &[Upload]) -> Result<(), DockerError> {
-        if uploads.is_empty() {
-            return Ok(());
-        }
-        let mut archive = Builder::new(Vec::new());
-        for Upload { path, mode, uid, gid, bytes, .. } in uploads {
+        self.upload_entries(container, uploads, |archive, Upload { path, mode, uid, gid, bytes, .. }| {
             let content = bytes.expose_secret();
             let mut header = Header::new_gnu();
             header.set_size(u64::try_from(content.len()).map_err(io::Error::other)?);
             header.set_mode(*mode);
             header.set_uid(u64::from(*uid));
             header.set_gid(u64::from(*gid));
-            archive.append_data(&mut header, path.trim_matches('/'), content)?;
-        }
-        self.upload_archive(container, "/", io::Cursor::new(archive.into_inner()?)).await
+            archive.append_data(&mut header, path.trim_matches('/'), content)
+        })
+        .await
     }
 
-    pub async fn upload_file(&self, container: &str, path: &str, file: File) -> Result<(), DockerError> {
-        const BLOCK: u64 = 512;
+    pub async fn upload_file(&self, container: &str, path: &str, mut file: File) -> Result<(), DockerError> {
+        file.rewind().await?;
         let bytes = file.metadata().await?.len();
         let mut header = Header::new_gnu();
         header.set_path(path.trim_matches('/'))?;
         header.set_size(bytes);
-        header.set_mode(0o600);
+        header.set_mode(FILE_MODE);
         header.set_cksum();
-        let ending = repeat(0).take(bytes.next_multiple_of(BLOCK) - bytes + 2 * BLOCK);
-        self.upload_archive(container, "/", io::Cursor::new(header.as_bytes().to_vec()).chain(file.take(bytes)).chain(ending)).await
+        let header = *header.as_bytes();
+        let block = u64::try_from(header.len()).map_err(io::Error::other)?;
+        let ending = repeat(0).take(bytes.next_multiple_of(block) - bytes + 2 * block);
+        self.upload_archive(container, "/", io::Cursor::new(header).chain(file.take(bytes)).chain(ending)).await
+    }
+
+    async fn upload_entries<T>(&self, container: &str, entries: &[T], append: impl Fn(&mut Builder<Vec<u8>>, &T) -> io::Result<()>) -> Result<(), DockerError> {
+        match entries {
+            [] => Ok(()),
+            entries => {
+                let mut archive = Builder::new(Vec::new());
+                entries.iter().try_for_each(|entry| append(&mut archive, entry))?;
+                self.upload_archive(container, "/", io::Cursor::new(archive.into_inner()?)).await
+            }
+        }
     }
 
     pub async fn upload_archive(&self, container: &str, root: &str, archive: impl AsyncRead + Unpin + Send + 'static) -> Result<(), DockerError> {
         let options = UploadToContainerOptions { path: root.to_owned(), no_overwrite_dir_non_dir: Some("true".to_owned()), ..UploadToContainerOptions::default() };
-        let body = body_try_stream(ReaderStream::with_capacity(archive, 64 * 1024));
+        let body = body_try_stream(ReaderStream::with_capacity(archive, ARCHIVE_BUFFER));
         self.api().upload_to_container(container, Some(options), body).await.map_err(DockerError::operation("upload files to container", container))
     }
 
@@ -102,16 +117,17 @@ impl Docker {
     async fn read_archived(&self, container: &str, path: &str, limits: Limits) -> Result<Option<Vec<u8>>, DockerError> {
         let limit = limits.bytes;
         let mut archive = Vec::new();
-        let mut download = self.archive(container, path).take(u64::try_from(limit).unwrap_or(u64::MAX));
+        let capacity = limit.saturating_add(ARCHIVE_BUFFER);
+        let mut download = self.archive(container, path).take(u64::try_from(capacity).unwrap_or(u64::MAX));
         match within(limits.within, container, download.read_to_end(&mut archive)).await {
             Err(absent) if absent.status() == Some(404) => return Ok(None),
             downloaded => downloaded?,
         };
         match regular_file(&archive) {
-            Ok(Some(content)) => Ok(Some(content)),
+            Ok(Some(content)) if content.len() <= limit => Ok(Some(content.to_vec())),
             Ok(None) => Err(DockerError::NotRegularFile { container: container.to_owned(), path: path.to_owned() }),
-            Err(_) if archive.len() == limit => Err(DockerError::OutputLimit { container: format!("{container}:{path}"), limit }),
-            Err(source) => Err(DockerError::malformed(format!("archive of `{path}` in container `{container}`"), source)),
+            Err(source) if archive.len() < capacity => Err(DockerError::malformed(format!("archive of `{path}` in container `{container}`"), source)),
+            Ok(Some(_)) | Err(_) => Err(DockerError::OutputLimit { container: format!("{container}:{path}"), limit }),
         }
     }
 
@@ -128,17 +144,13 @@ impl Docker {
             }
         });
         let files = future::join_all(reading).await.into_iter().filter_map(Result::transpose).collect::<Result<Vec<_>, _>>()?;
-        if files.is_empty() {
-            return Ok(());
-        }
-        let mut copied = Builder::new(Vec::new());
-        for (path, file) in &files {
-            for entry in Archive::new(file.as_slice()).entries()? {
+        self.upload_entries(to, &files, |archive, (path, file)| {
+            Archive::new(file.as_slice()).entries()?.try_for_each(|entry| {
                 let entry = entry?;
-                copied.append_data(&mut entry.header().clone(), path.trim_matches('/'), entry)?;
-            }
-        }
-        self.upload_archive(to, "/", io::Cursor::new(copied.into_inner()?)).await
+                archive.append_data(&mut entry.header().clone(), path.trim_matches('/'), entry)
+            })
+        })
+        .await
     }
 
     fn archive(&self, container: &str, path: &str) -> impl AsyncBufRead + Unpin {
@@ -147,27 +159,26 @@ impl Docker {
 
     pub async fn replace_file(&self, namespace: &Namespace, container: &str, upload: Upload) -> Result<(), DockerError> {
         let destination = format!("/{}", upload.path.trim_matches('/'));
-        let (held, file) = future::join(self.container(container), self.file_status(container, &destination)).await;
-        let held = held?.ok_or_else(|| DockerError::missing(container))?;
-        let id = id_of(&held)?.to_owned();
-        let mode = match file? {
-            Some(file) => permissions(&file).ok_or_else(|| DockerError::NotRegularFile { container: id.clone(), path: destination.clone() })?,
+        let held = self.container(container).await?.ok_or_else(|| DockerError::missing(container))?;
+        let id = id_of(&held)?;
+        let mode = match self.file_status(id, &destination).await? {
+            Some(file) => permissions(&file).ok_or_else(|| DockerError::NotRegularFile { container: id.to_owned(), path: destination.clone() })?,
             None => upload.mode,
         };
         if !is_active(&held) {
-            return self.upload(&id, &[Upload { path: destination, mode, ..upload }]).await;
+            return self.upload(id, &[Upload { path: destination, mode, ..upload }]).await;
         }
         let (folder, _) = destination.rsplit_once('/').unwrap_or_default();
-        let staged = format!("{folder}/.{}.staged", Uuid::new_v4().simple());
-        let (docker, namespace, upload) = (self.clone(), namespace.clone(), Upload { path: staged.clone(), mode, ..upload });
+        let staged = Upload { path: format!("{folder}/.{}.staged", Uuid::new_v4().simple()), mode, ..upload };
+        let (docker, namespace, id) = (self.clone(), namespace.clone(), id.to_owned());
         let replacing = async move {
             let replaced = async {
-                docker.upload(&id, &[upload]).await?;
-                docker.run_as_root(&namespace, &id, &["mv", "-fT", "--"], &[&staged, &destination]).await
+                docker.upload(&id, slice::from_ref(&staged)).await?;
+                docker.run_as_root(&namespace, &id, &["mv", "-fT", "--"], &[&staged.path, &destination]).await
             };
             match replaced.await {
                 Ok(()) => Ok(()),
-                failed => DockerError::cleaned(failed, docker.unfenced().run_as_root(&namespace, &id, &["rm", "-f", "--"], &[&staged]).await),
+                failed => DockerError::cleaned(failed, docker.unfenced().run_as_root(&namespace, &id, &["rm", "-f", "--"], &[&staged.path]).await),
             }
         };
         self.finishing(Box::pin(replacing)).await
@@ -196,9 +207,8 @@ impl Docker {
 
     async fn run_within(&self, namespace: &Namespace, container: &str, command: &[&str], paths: &[&str], limits: Limits) -> Result<Vec<u8>, DockerError> {
         let own = words(command, "", paths);
-        let invocation = line(&own);
         let config = ExecConfig { user: Some("0".to_owned()), privileged: Some(true), cmd: Some(own), ..ExecConfig::default() };
-        match self.capture(container, config, None, limits).await?.success(|| invocation).map_err(DockerError::exited(container)) {
+        match self.capture(container, config, None, limits).await?.success(|| line(command.iter().chain(paths))).map_err(DockerError::exited(container)) {
             Err(DockerError::Exited { source: CommandError { status: ExitStatus::Exited(126 | 127), .. }, .. }) => {
                 let host = HostConfig { pid_mode: Some(format!("container:{container}")), cap_add: Some(vec!["SYS_PTRACE".to_owned()]), ..HostConfig::default() };
                 self.run_beside(namespace, container, host, words(command, "/proc/1/root", paths), limits).await
@@ -209,20 +219,20 @@ impl Docker {
 
     pub(super) async fn run_beside(&self, namespace: &Namespace, container: &str, host: HostConfig, command: Vec<String>, limits: Limits) -> Result<Vec<u8>, DockerError> {
         let invocation = line(&command);
-        let started = HelperContainer::with_curl(self, namespace, host).await?;
+        let started = temporary::Container::with_curl(self, namespace, host).await?;
         started.scoped(async |helper| helper.run(command, limits).await?.success(|| invocation).map_err(DockerError::exited(container))).await
     }
 }
 
 fn words(command: &[&str], root: &str, paths: &[&str]) -> Vec<String> { command.iter().map(|&word| word.to_owned()).chain(paths.iter().map(|path| format!("{root}{path}"))).collect() }
 
-fn regular_file(archive: &[u8]) -> io::Result<Option<Vec<u8>>> {
-    let mut archive = Archive::new(archive);
+fn regular_file(bytes: &[u8]) -> io::Result<Option<&[u8]>> {
+    let mut archive = Archive::new(bytes);
     let first = archive.entries()?.next().transpose()?;
-    let Some(mut file) = first.filter(|entry| entry.header().entry_type().is_file()) else { return Ok(None) };
-    let mut content = Vec::new();
-    let copied = io::copy(&mut file, &mut content)?;
-    (copied == file.size()).ok_or(io::ErrorKind::UnexpectedEof)?;
+    let Some(file) = first.filter(|entry| entry.header().entry_type().is_file()) else { return Ok(None) };
+    let offset = usize::try_from(file.raw_file_position()).map_err(io::Error::other)?;
+    let size = usize::try_from(file.size()).map_err(io::Error::other)?;
+    let content = bytes.get(offset..).and_then(|body| body.get(..size)).ok_or(io::ErrorKind::UnexpectedEof)?;
     Ok(Some(content))
 }
 

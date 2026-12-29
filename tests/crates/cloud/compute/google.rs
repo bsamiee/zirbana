@@ -18,7 +18,7 @@ use zirbana_accounts::{Location, Lookup, ProviderError, Recorded, Resource, Supp
 use zirbana_accounts_tests::{Answers, Bytes, Cloud, Outcome, Reply, Request, Shelf, census, google_key, online, reply};
 use zirbana_compute::addresses::Address;
 use zirbana_compute::disks::{self, Disk, DiskKind};
-use zirbana_compute::inventory::Compute;
+use zirbana_compute::inventory::{Compute, KeyAuthority, LoginKey};
 use zirbana_compute::machines::{self, BootDisk, Machine, Size};
 use zirbana_compute::offers::Catalog;
 use zirbana_costs::prices::google::{covers, price};
@@ -284,6 +284,36 @@ fn a_machine_taken_back_by_its_lost_mark_brings_its_boot_disk_along() -> Outcome
         let root = disks.read(Lookup::Id("root")).await?.and_then(|disk| disk.owning_request());
         machines.remove(&held, Uuid::new_v4()).await?;
         assert_eq!((root, machines.read(Lookup::Id("web")).await?, disks.read(Lookup::Id("root")).await?), (Some(owner), None, None), "the disk takes the new owner and leaves with the machine");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_missing_project_leaves_ssh_key_authority_unresolved() -> Outcome {
+    let shelf = Shelf::google(|objects| {
+        objects.stock("instances", "compute/v1/projects/shop/zones/us-central1-a/instances/web", &json!({ "name": "web", "id": "7000", "zone": "zones/us-central1-a" }));
+    });
+    project(shelf, &google_key("shop")?, async |project| {
+        let machines: &dyn Supplier<Machine> = project;
+        let web = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
+        let authority = project.key_authority(&web, LoginKey { user: "deploy", public: "ssh-ed25519 AAAA" }).await;
+        assert!(authority.is_err_and(|error| error.status() == Some(StatusCode::NOT_FOUND)));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_key_comment_containing_the_provider_name_keeps_its_instance_authority() -> Outcome {
+    let shelf = Shelf::google(|objects| {
+        let keys = "deploy:ssh-ed25519 AAAA google-ssh-workstation\ndeploy:ssh-ed25519 BBBB google-ssh {\"userName\":\"deploy\",\"expireOn\":\"2030-04-01T00:00:00+0000\"}";
+        let items = json!([{ "key": "enable-oslogin", "value": "false" }, { "key": "block-project-ssh-keys", "value": "true" }, { "key": "ssh-keys", "value": keys }]);
+        objects.stock("instances", "compute/v1/projects/shop/zones/us-central1-a/instances/web", &json!({ "name": "web", "id": "7000", "metadata": { "items": items } }));
+    });
+    project(shelf, &google_key("shop")?, async |project| {
+        let machines: &dyn Supplier<Machine> = project;
+        let web = machines.read(Lookup::Id("web")).await?.ok_or("the machine is gone")?;
+        let authority = async |public| project.key_authority(&web, LoginKey { user: "deploy", public }).await;
+        assert_eq!((authority("ssh-ed25519 AAAA").await?, authority("ssh-ed25519 BBBB").await?), (KeyAuthority::Machine, KeyAuthority::Shared));
         Ok(())
     })
 }

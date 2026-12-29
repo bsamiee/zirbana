@@ -38,13 +38,29 @@ const PROVIDER: Provider = Provider::Azure;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+#[derive(derive_more::Debug, Clone, Copy)]
 pub enum Credential<'credential> {
-    AccessToken(&'credential str),
-    ClientSecret { tenant: &'credential str, client: &'credential str, secret: &'credential str },
-    WorkloadIdentity { tenant: &'credential str, client: &'credential str, token_file: &'credential Path },
-    GitHub { tenant: &'credential str, client: &'credential str, audience: Option<&'credential str>, identity: &'credential Identity },
-    ManagedIdentity { client: Option<&'credential str> },
+    AccessToken(#[debug(skip)] &'credential str),
+    ClientSecret {
+        tenant: &'credential str,
+        client: &'credential str,
+        #[debug(skip)]
+        secret: &'credential str,
+    },
+    WorkloadIdentity {
+        tenant: &'credential str,
+        client: &'credential str,
+        token_file: &'credential Path,
+    },
+    GitHub {
+        tenant: &'credential str,
+        client: &'credential str,
+        audience: Option<&'credential str>,
+        identity: &'credential Identity,
+    },
+    ManagedIdentity {
+        client: Option<&'credential str>,
+    },
     Environment,
 }
 
@@ -75,23 +91,33 @@ impl Issuer for Login {
 
 impl Client {
     pub fn connect(credential: Credential<'_>, authority_host: Option<&str>) -> Result<Self, ProviderError> {
-        let cloud = cloud(authority_host.map_or_else(|| env::var("AZURE_AUTHORITY_HOST").unwrap_or_default(), str::to_owned).as_str())?;
+        let stated = |name: &str| env::var(name).ok().filter(|value| !value.trim().is_empty());
+        let authority_host = authority_host.filter(|host| !host.trim().is_empty());
+        let ambient = match (credential, authority_host) {
+            (Credential::Environment, None) => stated("AZURE_AUTHORITY_HOST"),
+            _ => None,
+        };
+        let cloud = authority_host.or(ambient.as_deref()).map_or(Ok(CloudConfiguration::AzurePublic), cloud)?;
         let endpoint = Url::parse(cloud.endpoint().unwrap_or_default()).map_err(ProviderError::sdk(PROVIDER, "address Azure Resource Manager"))?;
         let scope = cloud.default_scope().map_err(ProviderError::sdk(PROVIDER, "select the token scope"))?.into_owned();
         let client_options = ClientOptions { cloud: Some(Arc::new(cloud)), ..ClientOptions::default() };
-        let stated = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());
-        let selected = stated("AZURE_TOKEN_CREDENTIALS").unwrap_or_default().to_ascii_lowercase();
-        let is_tried = |name: &str| ["", "prod", name].contains(&&*selected);
-        let variables = ["AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_FEDERATED_TOKEN_FILE"].map(stated);
-        let credential = match (credential, variables.each_ref().map(Option::as_deref)) {
-            (Credential::Environment, [Some(tenant), Some(client), Some(secret), _]) if is_tried("environmentcredential") => Credential::ClientSecret { tenant, client, secret },
-            (Credential::Environment, [tenant, client, _, Some(token_file)]) if is_tried("workloadidentitycredential") => {
-                let (tenant, client) = tenant.zip(client).ok_or_else(|| PROVIDER.refuse(token_file, "a workload identity needs AZURE_TENANT_ID and AZURE_CLIENT_ID beside its token file"))?;
-                Credential::WorkloadIdentity { tenant, client, token_file: Path::new(token_file) }
+        let variables;
+        let credential = match credential {
+            Credential::Environment => {
+                let selected = stated("AZURE_TOKEN_CREDENTIALS").unwrap_or_default();
+                let is_tried = |name: &str| selected.is_empty() || selected.eq_ignore_ascii_case("prod") || selected.eq_ignore_ascii_case(name);
+                variables = ["AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET", "AZURE_FEDERATED_TOKEN_FILE"].map(stated);
+                match variables.each_ref().map(Option::as_deref) {
+                    [Some(tenant), Some(client), Some(secret), _] if is_tried("environmentcredential") => Credential::ClientSecret { tenant, client, secret },
+                    [tenant, client, _, Some(token_file)] if is_tried("workloadidentitycredential") => {
+                        let (tenant, client) = tenant.zip(client).ok_or_else(|| PROVIDER.refuse(token_file, "a workload identity needs AZURE_TENANT_ID and AZURE_CLIENT_ID beside its token file"))?;
+                        Credential::WorkloadIdentity { tenant, client, token_file: Path::new(token_file) }
+                    }
+                    [_, client, ..] if is_tried("managedidentitycredential") && (!selected.is_empty() || stated("IDENTITY_ENDPOINT").is_some()) => Credential::ManagedIdentity { client },
+                    _ => Credential::Environment,
+                }
             }
-            (Credential::Environment, [_, client, ..]) if is_tried("managedidentitycredential") && (!selected.is_empty() || stated("IDENTITY_ENDPOINT").is_some()) =>
-                Credential::ManagedIdentity { client },
-            (credential, _) => credential,
+            explicit => explicit,
         };
         let credential: Arc<dyn TokenCredential> = match credential {
             Credential::AccessToken(token) => Arc::new(IssuedToken(Secret::new(token.to_owned()))),
@@ -106,7 +132,7 @@ impl Client {
                 WorkloadIdentityCredential::new(Some(options)).map_err(ProviderError::sdk(PROVIDER, "use workload identity"))?
             }
             Credential::GitHub { tenant, client, audience, identity } => {
-                let assertion = GitHubAssertion { identity: identity.clone(), audience: audience.filter(|value| !value.is_empty()).unwrap_or("api://AzureADTokenExchange").to_owned() };
+                let assertion = GitHubAssertion { identity: identity.clone(), audience: audience.filter(|value| !value.trim().is_empty()).unwrap_or("api://AzureADTokenExchange").to_owned() };
                 let options = ClientAssertionCredentialOptions { client_options };
                 ClientAssertionCredential::new(tenant.to_owned(), client.to_owned(), assertion, Some(options)).map_err(ProviderError::sdk(PROVIDER, "use GitHub workload identity"))?
             }
@@ -288,7 +314,7 @@ pub(crate) fn answer(cause: &(dyn error::Error + 'static)) -> Option<Answer> {
 
 fn cloud(authority: &str) -> Result<CloudConfiguration, ProviderError> {
     match authority.trim_start_matches("https://").trim_end_matches('/') {
-        "" | "login.microsoftonline.com" => Ok(CloudConfiguration::AzurePublic),
+        "login.microsoftonline.com" => Ok(CloudConfiguration::AzurePublic),
         "login.microsoftonline.us" => Ok(CloudConfiguration::AzureGovernment),
         "login.chinacloudapi.cn" | "login.partner.microsoftonline.cn" => Ok(CloudConfiguration::AzureChina),
         host => Err(PROVIDER.refuse(host, "it names no known Azure authority host")),

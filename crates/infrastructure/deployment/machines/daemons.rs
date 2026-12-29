@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::Value;
 use validated::Validated;
 use zirbana::app::process::Ready;
 use zirbana::daemon::{Binary, CommandLine, Daemon, Program, Supervision};
+use zirbana::decoding::read;
 use zirbana::errors::{Refusal, Site, grouped};
 use zirbana::names::{Name, VariableName};
 use zirbana::quantities::Duration;
@@ -26,7 +28,23 @@ use zirbana_service_manager::{Field, Folders, Observation, Readiness, Service, S
 use super::bootstrap::engine_path;
 use crate::DeploymentError;
 use crate::host::paths::{Directory, EngineHome, Location, RESOURCE_PREFIX};
-use crate::values::{Values, daemon_deferred, environment};
+use crate::values::{Values, deferred, environment};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+pub(crate) const UNIT: &str = "unit";
+const VARIABLES: &str = "variables";
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+pub(crate) struct Located {
+    pub(crate) daemons: Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>,
+    pub(crate) failures: BTreeMap<Address, DeploymentError>,
+}
+
+impl Located {
+    pub(crate) fn complete(self) -> Result<Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, DeploymentError> { DeploymentError::all(self.failures.into_values()).map(|()| self.daemons) }
+}
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
@@ -44,6 +62,19 @@ pub fn manager(machine: Machine, home: &Path) -> ServiceManager {
         Folders { working: engine_home.path(Location::Data), state, programs: engine.with_file_name(Directory::Daemons.to_string()), logs }
     };
     ServiceManager::new(machine, home.to_owned(), folders(EngineHome::User(home)), folders(EngineHome::System))
+}
+
+// --- [SELECTION]
+
+pub(crate) fn related<Keep: Clone>(daemons: &[Daemon<Keep, Scope, Id<{ Kind::Machine }>>], machine: &Id<{ Kind::Machine }>, includes: impl Fn(&Address) -> bool) -> Vec<Daemon<Keep, Scope>> {
+    let mut here = daemons.iter().filter(|daemon| daemon.on == *machine).map(|daemon| (&daemon.id, daemon)).collect::<BTreeMap<_, _>>();
+    let mut pending = here.keys().copied().filter(|id| includes(&Address::from(*id))).collect::<BTreeSet<_>>();
+    core::iter::from_fn(|| {
+        let daemon = here.remove(pending.pop_first()?)?;
+        pending.extend(daemon.after.iter().filter(|id| here.contains_key(*id)));
+        Some(Daemon { on: (), ..daemon.clone() })
+    })
+    .collect()
 }
 
 // --- [CONVERSION]
@@ -102,7 +133,8 @@ pub(crate) fn configured(
     let declared = daemons.iter().map(|daemon| {
         let address = Address::from(&daemon.id);
         let service = service(prefix, daemon, home, root);
-        match (includes(&address) && !daemon_deferred(daemon)).then(|| values.fixed(&address, &daemon.env)) {
+        let fixed = daemon.env.iter().filter(|(_, value)| !deferred([*value]));
+        match includes(&address).then(|| values.fixed(&address, fixed)) {
             Some(Ok(values)) => (Service { environment: environment(values), ..service }, None),
             Some(Err(error)) => (service, Some((address, error))),
             None => (service, None),
@@ -143,33 +175,57 @@ pub(crate) async fn located(
     daemons: Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>,
     environment: Option<&Name>,
     bound: NonZero<usize>,
-) -> Result<Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, DeploymentError> {
-    let bare = daemons.iter().filter(|daemon| matches!(daemon.binary, Binary::Present)).filter_map(|daemon| Some((daemon.scope, [daemon.command.program.bare()?.to_owned()])));
-    let searched = stream::iter(grouped::<_, _, BTreeSet<_>>(bare)).map(async |(scope, names)| {
+) -> Result<Located, DeploymentError> {
+    let bare = daemons.iter().filter(|daemon| matches!(daemon.binary, Binary::Present)).filter_map(|daemon| Some((daemon.scope, [daemon.command.program.bare()?])));
+    let searched = stream::iter(grouped::<_, _, BTreeSet<&str>>(bare)).map(async |(scope, names)| {
         let found = machine.find_programs(folders, names, scope.into()).await.map_err(ServiceError::from)?;
-        Ok::<_, ServiceError>(found.into_iter().map(move |(name, path)| ((scope, name), path)).collect::<Vec<_>>())
+        Ok::<_, DeploymentError>((scope, found))
     });
-    let found = searched.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().collect::<Validated<Vec<_>, _>>().ok()?;
-    resolve_programs(daemons, &found.into_iter().flatten().collect()).map_err(|refusals| DeploymentError::Refused { refusals, environment: environment.cloned() })
+    let (found, failed): (BTreeMap<_, _>, Vec<_>) = searched.buffer_unordered(bound.get()).collect::<Vec<_>>().await.into_iter().partition_result();
+    DeploymentError::all(failed)?;
+    let find = |scope, program: &str| found.get(&scope)?.get(program).map(PathBuf::as_path);
+    let (daemons, refusals): (Vec<_>, Vec<_>) = daemons.into_iter().map(|daemon| resolve(daemon, find)).unzip();
+    let failures = daemons
+        .iter()
+        .zip(refusals)
+        .filter_map(|(daemon, refusal)| {
+            let error = DeploymentError::Refused { refusals: NEVec::new(refusal?), environment: environment.cloned() };
+            Some((Address::from(&daemon.id), error))
+        })
+        .collect();
+    Ok(Located { daemons, failures })
 }
 
 pub fn resolve_programs(
     daemons: Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>,
     found: &BTreeMap<(Scope, String), PathBuf>,
 ) -> Result<Vec<Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope>>, NEVec<Refusal>> {
-    let absolute = |scope: Scope, program: &str| {
-        let path = found.get(&(scope, program.to_owned())).ok_or_else(|| format!("no `{program}` is on the search path of its host"))?;
+    let find = |scope, program: &str| found.get(&(scope, program.to_owned())).map(PathBuf::as_path);
+    daemons
+        .into_iter()
+        .map(|daemon| {
+            let (daemon, refusal) = resolve(daemon, find);
+            refusal.map_or(Ok(daemon), Err)
+        })
+        .collect::<Validated<_, Refusal>>()
+        .ok()
+}
+
+fn resolve<'path, Keep>(daemon: Daemon<Keep, Scope>, find: impl FnOnce(Scope, &str) -> Option<&'path Path>) -> (Daemon<Keep, Scope>, Option<Refusal>) {
+    let Some(bare) = daemon.command.program.bare().filter(|_| matches!(daemon.binary, Binary::Present)) else { return (daemon, None) };
+    let absolute = || {
+        let path = find(daemon.scope, bare).ok_or_else(|| format!("no `{bare}` is on the search path of its host"))?;
         let path = path.to_str().ok_or_else(|| format!("`{}` is not UTF-8 text", path.display()))?;
         let located = path.parse::<Program>().map_err(|invalid| invalid.to_string())?;
         Some(located).filter(|located| located.bare().is_none()).ok_or_else(|| format!("`{path}` is no path from `/`"))
     };
-    let resolved = daemons.into_iter().map(|daemon| {
-        let Some(program) = daemon.command.program.bare().filter(|_| matches!(daemon.binary, Binary::Present)) else { return Ok(daemon) };
-        let program = absolute(daemon.scope, program).map_err(|reason| Site::from(&daemon.id).key("command").index(0).refuse(reason))?;
-        Ok::<_, Refusal>(Daemon { command: CommandLine { program, ..daemon.command }, ..daemon })
-    });
-    let (located, refused): (Vec<_>, Vec<_>) = resolved.partition_result();
-    NEVec::try_from_vec(refused).map_or(Ok(located), Err)
+    match absolute() {
+        Ok(program) => (Daemon { command: CommandLine { program, ..daemon.command }, ..daemon }, None),
+        Err(reason) => {
+            let refusal = Site::from(&daemon.id).key("command").index(0).refuse(reason);
+            (daemon, Some(refusal))
+        }
+    }
 }
 
 // --- [MACHINES]
@@ -190,13 +246,11 @@ pub(crate) async fn supervise(
 ) -> Result<(), DeploymentError> {
     let concerns = |service: &ServiceId| service.name.strip_prefix(prefix).and_then(|name| Id::parse_name(name).ok()).is_some_and(|daemon| is_included(&daemon));
     let reconciled = async {
-        manager.recover(prefix, bound).await?;
+        manager.recover_selected(prefix, bound, concerns).await?;
         manager.apply(&planned(manager, prefix, services).await?.1.of(concerns), bound).await
     };
     reconciled.await.map_err(|failures| refused(failures, prefix, environment))
 }
-
-pub(crate) const UNIT: &str = "unit";
 
 pub(crate) fn outputs(
     manager: &ServiceManager,
@@ -206,15 +260,25 @@ pub(crate) fn outputs(
     previous: Option<&Outputs>,
 ) -> Result<Outputs, DeploymentError> {
     let scheduled = schedule.map(|(schedule, timeout)| crate::workloads::Registration::daemon(manager, machine.cloned(), schedule, timeout, service).and_then(|held| held.outputs(previous)));
-    let process = if service.stopped { "stopped" } else { "running" };
+    let process = match service.start {
+        _ if service.stopped => Some("stopped"),
+        Start::Manual => None,
+        Start::Boot | Start::Login => Some("running"),
+    };
     let status = [
-        (Difference::Process.to_string(), serde_json::json!(process)),
-        (Difference::Enablement.to_string(), serde_json::json!(service.start != Start::Manual)),
-        (Difference::Loaded.to_string(), serde_json::json!(true)),
-        (Difference::Interrupted.to_string(), serde_json::json!(false)),
+        (Difference::Enablement.to_string(), Value::Bool(service.start != Start::Manual)),
+        (Difference::Loaded.to_string(), Value::Bool(true)),
+        (Difference::Interrupted.to_string(), Value::Bool(false)),
     ];
-    let settings = manager.settings(service)?.into_iter().map(|(field, entries)| (field, serde_json::json!(entries)));
-    Ok(scheduled.transpose()?.unwrap_or_default().with(UNIT, &settings.chain(status).collect::<BTreeMap<_, _>>())?)
+    let settings = manager.settings(service)?;
+    let fields = settings.fields.into_iter().map(|(field, entries)| (field, Value::from(entries)));
+    let unit = fields.chain(status).chain(process.map(|state| (Difference::Process.to_string(), Value::from(state))));
+    let outputs = scheduled.transpose()?.unwrap_or_default().with(UNIT, &unit.collect::<BTreeMap<_, _>>())?;
+    Ok(outputs.with_secret(VARIABLES, serde_json::to_string(&settings.variables)?.into()))
+}
+
+pub(crate) fn variables(outputs: Option<&Outputs>) -> Result<Option<BTreeMap<String, [u8; 32]>>, DeploymentError> {
+    Ok(outputs.and_then(|outputs| outputs.secrets.get(VARIABLES)).map(|secret| read(secret.expose_secret().as_bytes())).transpose()?)
 }
 
 pub(crate) async fn supervise_bound(
@@ -226,11 +290,10 @@ pub(crate) async fn supervise_bound(
     values: BTreeMap<VariableName, SecretString>,
     bound: NonZero<usize>,
 ) -> Result<Outputs, DeploymentError> {
-    let name = format!("{prefix}{name}");
-    let current = services.iter_mut().find(|service| service.id.name == name).ok_or_else(|| DeploymentError::Destination { name: name.clone(), reason: "is no longer declared".to_owned() })?;
+    let unit = format!("{prefix}{name}");
+    let current = services.iter_mut().find(|service| service.id.name == unit).ok_or_else(|| DeploymentError::Destination { name: unit, reason: "is no longer declared".to_owned() })?;
     current.environment = crate::values::environment(values);
     let registered = outputs(manager, current, machine, schedule, previous)?;
-    let plan = planned(manager, prefix, &services).await.map_err(|failure| refused(failure, prefix, environment))?.1;
-    manager.apply(&plan.of(|service| service.name == name), bound).await.map_err(|failure| refused(failure, prefix, environment))?;
+    supervise(manager, prefix, environment, &services, &|daemon| daemon.name() == name, bound).await?;
     Ok(registered)
 }

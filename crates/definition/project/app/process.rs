@@ -152,8 +152,9 @@ impl Ready {
         Some(Ready { probe, within: self.within })
     }
 
-    pub(crate) const fn unanswered(&self, port: Option<NonZero<u16>>) -> Option<&'static str> {
+    pub(crate) fn unanswered(&self, port: Option<NonZero<u16>>) -> Option<&'static str> {
         match (&self.probe, port) {
+            (Probe::Http(Http { path, .. }), _) if !Http::is_target(path.as_str()) => Some(Http::EXPECTED),
             (Probe::Http(Http { port: None, .. }), None) => Some("needs a port for HTTP readiness. State one before the path as in `:8080/health`"),
             _ => None,
         }
@@ -234,10 +235,19 @@ impl From<&Probe<NonZero<u16>>> for Check {
 
 #[derive(Debug, Clone, PartialEq, Eq, DeserializeFromStr, SerializeDisplay, JsonSchema)]
 #[schemars(description = "HTTP probe path with an optional port prefix, such as `/health` or `:9100/metrics`.")]
-#[schemars(with = "String", rename = "HttpProbe")]
+#[schemars(with = "String", rename = "HttpProbe", extend("pattern" = format!(r"^(?::[1-9][0-9]*)?{}(?:\?[^\s#]*)?$", Http::PATH)))]
 pub struct Http<P = Option<NonZero<u16>>> {
     pub port: P,
     pub path: PathAndQuery,
+}
+
+impl Http {
+    const EXPECTED: &str = "a path starting with one slash, such as `/health`, with an optional port before it, as in `:9100/health`";
+    pub(crate) const PATH: &str = r"/(?:[^/?#\x00-\x20\x7f][^?#\x00-\x20\x7f]*)?";
+
+    fn is_target(text: &str) -> bool { text.strip_prefix('/').is_some_and(|rest| !rest.starts_with('/') && !rest.contains(char::is_whitespace)) }
+
+    pub(crate) fn parse_path(text: &str) -> Option<PathAndQuery> { text.parse::<PathAndQuery>().ok().filter(|path| path.as_str() == text && Self::is_target(text)) }
 }
 
 impl FromStr for Http {
@@ -246,10 +256,13 @@ impl FromStr for Http {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         let parsed = || {
             let (head, path) = text.split_at(text.find('/')?);
-            Some(Self { port: head.strip_prefix(':').map(str::parse).transpose().ok()?, path: path.parse().ok()? })
+            let port = match head {
+                "" => None,
+                _ => Some(head.strip_prefix(':').filter(|digits| !digits.starts_with(['+', '0']))?.parse().ok()?),
+            };
+            Some(Self { port, path: Self::parse_path(path)? })
         };
-        let kept = parsed().filter(|probe| probe.to_string() == text && !text.contains(char::is_whitespace));
-        kept.ok_or_else(|| InvalidValue::withheld("where an HTTP probe asks: a path such as `/health`, with a port before it where it differs, as in `:9100/health`"))
+        parsed().ok_or_else(|| InvalidValue::withheld(Self::EXPECTED))
     }
 }
 

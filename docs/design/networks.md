@@ -55,6 +55,8 @@ Manage access yourself for networks declared with `existing` or `adopt` and for 
 
 `apply` opens new provider rules before preparing machines. Closing former rules requires a complete environment apply and expiry of prior DNS answers. Failed or selected-app runs can leave both sets open.
 
+`drift` compares observed access with the rules recorded by `apply`, including private access for the network and its peers. Another owner's rule can satisfy a recorded request when it covers the protocol, ports and source range. Losing that coverage counts as drift. Editing `operators` alone changes the declaration.
+
 When closing a managed rule would exclude an observed SSH caller, `plan` names the address. New rules and releases can proceed, but closure fails. Add the address to `operators` or apply from an allowed address. New networks have no observed caller. If the initial login fails, correct `operators` and rerun `apply` to open access before reconnecting.
 
 ### [02.1]-[HOST_FIREWALL]
@@ -62,7 +64,7 @@ When closing a managed rule would exclude an observed SSH caller, `plan` names t
 Set `upkeep: { firewall: true }` on a machine to install one host-wide nftables table under systemd. The table admits traffic allowed by any participating environment across all projects on that host. If one project opens port 80 to everyone, that applies to every listener on that port, including daemons and projects without a policy. Other firewalls can further restrict access.
 
 - Host input drops traffic except established and related connections, loopback, ICMP, DHCP replies, allowed SSH and proxy traffic
-- Private sources include attached and peered network ranges and addresses of ready mesh peers named by the environment
+- Private sources include attached and peered network ranges and [mesh addresses](#04-private_paths) that match the environment's machines
 - `connection.private: true` also admits SSH from private sources. Only machines with this setting in a declared subnet can omit `operators`
 - Private proxy access requires a private source and destination. Public proxy ports accept all sources
 - New forwarded connections with destination NAT require a public proxy port or a private source and destination
@@ -96,11 +98,11 @@ AWS subnets behind a NAT gateway get no IPv6 internet route.
 
 ## [04]-[PRIVATE_PATHS]
 
-Placement needs a path in both directions between machines for app connections to self-hosted services and proxy connections to backends. Eligible addresses belong to `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` or `fc00::/7`. References between processes require one machine.
+Placement needs a path in both directions between machines for app connections to self-hosted services and proxy connections to backends. Both ends must use the same address family. Eligible addresses belong to `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` or `fc00::/7`. References between processes require one machine.
 
 For a VPC, placement uses declared subnets, peerings and static routes. Plans can use subnet ranges provisionally for new machines. Deployment needs an observed address in the declared subnet. A declaration alone establishes no connectivity.
 
-Set `network: tailscale.tailnet('example.com')` or `network: netbird.network('https://api.netbird.io/api')` on the backend for an encrypted mesh. Enroll machines under their declaration names and configure mesh access yourself. Placement requires exactly one ready peer of that name and an address shared by the peer and host observations. An unread mesh supplies no path.
+Set `network: tailscale.tailnet('example.com')` or `network: netbird.network('https://api.netbird.io/api')` on the backend for an encrypted mesh. Enroll machines under their declaration names and configure mesh access yourself. Placement and the host firewall use only private addresses reported by both the host and its peer. Exactly one ready peer must have the machine's name. A matching address cannot resolve duplicate names. An unread mesh supplies no path.
 
 Before supplying a remote service address to a container, deployment tries its ports from the source machine's application network. It selects an address that reaches all required ports. The proxy uses Docker DNS on its own machine and fixed private port bindings on others.
 

@@ -1,15 +1,14 @@
 use core::error::Error;
 use core::num::NonZero;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bollard::models::ContainerInspectResponse;
-use bollard::query_parameters::ListContainersOptions;
 use jiff::Timestamp;
 use nonempty_collections::NEVec;
 use serde_json::{Value, json};
 use zirbana::names::Name;
 use zirbana::values::ProgramValue;
+use zirbana::{literal, reference::LOCAL};
 use zirbana_deployment::containers::declared;
 use zirbana_deployment::host::SYSTEM;
 use zirbana_deployment::ownership::project;
@@ -20,37 +19,28 @@ use zirbana_placement::services::NativeNames;
 use zirbana_registry::PinnedImage;
 
 use crate::support::endpoint::local_docker;
-use crate::support::{own_project, unique};
+use crate::support::{BUSYBOX, own_project, unique};
 
-pub(super) const BASE: &str = "public.ecr.aws/docker/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec";
+// --- [VALUES] --------------------------------------------------------------------------
+
 const BOUND: NonZero<usize> = NonZero::<usize>::MIN.saturating_add(1);
+
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 pub(super) struct Trial {
     pub(super) docker: Docker,
-    backend: String,
+    backend: Name,
     project: Project,
 }
 
 impl Trial {
-    pub(super) fn bridge(&self) -> String { format!("zirbana.{}.local", self.backend) }
-
-    pub(super) fn name(&self, name: &str) -> String { format!("{}.{name}", self.bridge()) }
+    pub(super) fn name(&self, name: &str) -> String { self.project.container_name(name) }
 
     pub(super) async fn inspect(&self, name: &str) -> Result<ContainerInspectResponse, bollard::errors::Error> { self.docker.api().inspect_container(&self.name(name), None).await }
 
     pub(super) async fn containers(&self) -> Result<BTreeSet<String>, Box<dyn Error>> {
-        let prefix = format!("{}.", self.bridge());
-        let options = ListContainersOptions { all: true, filters: Some(HashMap::from([("name".to_owned(), vec![self.bridge()])])), ..ListContainersOptions::default() };
-        Ok(self
-            .docker
-            .api()
-            .list_containers(Some(options))
-            .await?
-            .into_iter()
-            .flat_map(|row| row.names.into_iter().flatten())
-            .map(|name| name.trim_start_matches('/').to_owned())
-            .filter(|name| name.starts_with(&prefix))
-            .collect())
+        let listed = self.docker.project_containers(&self.project).await?;
+        Ok(listed.into_iter().flat_map(|row| row.names.into_iter().flatten()).map(|name| name.trim_start_matches('/').to_owned()).collect())
     }
 
     pub(super) async fn plan(&self, rows: Value) -> Result<Plan, Box<dyn Error>> {
@@ -59,7 +49,7 @@ impl Trial {
         let resources = resolved(&document, SYSTEM, &NativeNames::default()).map_err(|errors| format!("resolve local containers: {errors:?}"))?;
         let (seen, daemon) = tokio::join!(self.docker.observe_project(&self.project, BOUND), self.docker.daemon());
         let (seen, gateway) = (seen.map_err(|errors| format!("observe project: {errors:?}"))?, daemon?.gateway);
-        let (now, image, deadlines) = (Timestamp::now(), PinnedImage::parse(BASE)?, BTreeMap::new());
+        let (now, image, deadlines) = (Timestamp::now(), PinnedImage::parse(BUSYBOX)?, BTreeMap::new());
         let desired = resources
             .containers
             .iter()
@@ -83,15 +73,9 @@ impl Trial {
 pub(super) fn changes(plan: &Plan) -> Vec<&Change> { plan.steps.iter().map(|step| &step.change).collect() }
 
 pub(super) async fn trial(purpose: &str, run: impl AsyncFnOnce(&Trial) -> Result<(), Box<dyn Error>>) -> Result<(), Box<dyn Error>> {
-    let backend = unique(purpose);
-    let project = project(&Name::try_new(backend.clone()).map_err(io::Error::other)?, &Name::try_new("local").map_err(io::Error::other)?);
+    let backend = Name::try_new(unique(purpose))?;
+    let project = project(&backend, &literal!(Name, LOCAL));
     let docker = local_docker().await?;
-    own_project(&docker, &project.to_string())?;
+    own_project(&docker, &project.name)?;
     run(&Trial { docker, backend, project }).await
 }
-
-pub(super) fn id(container: &ContainerInspectResponse) -> Result<&str, io::Error> {
-    container.id.as_deref().filter(|id| !id.is_empty()).ok_or_else(|| io::Error::other(format!("Docker returned no ID for {:?}", container.name)))
-}
-
-pub(super) fn running(container: &ContainerInspectResponse) -> Option<bool> { container.state.as_ref()?.running }

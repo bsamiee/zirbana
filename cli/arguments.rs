@@ -7,10 +7,11 @@ use clap_verbosity_flag::{Verbosity, WarnLevel};
 use futures::future::LocalBoxFuture;
 use itertools::Itertools;
 use jiff::Timestamp;
-use serde_json::Value;
+use serde_json::{Value, json};
 use zirbana::quantities::Duration;
 use zirbana_deployment::requests::{self, Failure, OperationResult, Reply, Request, Visitor, each};
 use zirbana_deployment::{DeploymentError, FailureClass, Language};
+use zirbana_terminal::capture::Capture;
 use zirbana_terminal::program::ignore_broken_pipe;
 
 use crate::commands::servers::{TelemetryServer, telemetry};
@@ -69,9 +70,9 @@ impl RegisteredCommand {
 
     pub(crate) fn execute(self, project: &ProjectOptions) -> Result<ExitCode, CliError> { (self.0)(project) }
 
-    pub(crate) async fn invoke(project: &ProjectOptions, name: &str, data: &[u8]) -> OperationResult<Value> {
+    pub(crate) async fn invoke(project: &ProjectOptions, name: &str) -> OperationResult<Value> {
         match REGISTRATIONS.0.iter().find(|registration| registration.path == name).and_then(|registration| registration.invoke) {
-            Some(invoke) => invoke(project, data).await,
+            Some(invoke) => invoke(project).await,
             None => OperationResult::Failed { failure: Box::new(Failure::diagnostic(FailureClass::Refused, format!("no operation named `{name}`"))) },
         }
     }
@@ -112,22 +113,10 @@ struct Registration {
     about: &'static str,
     arguments: fn(clap::Command) -> clap::Command,
     parse: fn(&ArgMatches) -> Result<RegisteredCommand, clap::Error>,
-    invoke: Option<for<'call> fn(&'call ProjectOptions, &'call [u8]) -> LocalBoxFuture<'call, OperationResult<Value>>>,
+    invoke: Option<fn(&ProjectOptions) -> LocalBoxFuture<'_, OperationResult<Value>>>,
 }
 
 struct Registrations(Vec<Registration>);
-
-static REGISTRATIONS: LazyLock<Registrations> = LazyLock::new(|| {
-    let mut registrations = Registrations(vec![Registration {
-        path: "telemetry serve",
-        about: "Serve the dashboard, Prometheus metrics and OpenTelemetry receiver",
-        arguments: TelemetryServer::augment_args,
-        parse: |matches| RegisteredCommand::parse_with(matches, telemetry),
-        invoke: None,
-    }]);
-    each(&mut registrations);
-    registrations
-});
 
 impl Visitor for Registrations {
     fn request<R: Request>(&mut self) {
@@ -136,7 +125,7 @@ impl Visitor for Registrations {
             about: R::ABOUT,
             arguments: RequestArguments::<R>::augment_args,
             parse: |matches| RegisteredCommand::parse_with(matches, ProjectOptions::answer::<R>),
-            invoke: Some(|project, data| Box::pin(project.invoke(data, requests::invoke::<R>))),
+            invoke: Some(|project| Box::pin(project.invoke(requests::invoke::<R>))),
         });
     }
 
@@ -146,7 +135,12 @@ impl Visitor for Registrations {
             about: C::ABOUT,
             arguments: C::augment_args,
             parse: |matches| RegisteredCommand::parse_with(matches, ProjectOptions::attach::<C>),
-            invoke: Some(|project, data| Box::pin(project.invoke_command::<C>(data))),
+            invoke: Some(|project| {
+                Box::pin(project.invoke(async |command: C, run, host| {
+                    let encode = |execution| json!(execution);
+                    command.capture(run, host, Capture::default).await.map(encode).map_err(|(error, partial)| (error, partial.map(encode)))
+                }))
+            }),
         });
     }
 }
@@ -184,7 +178,23 @@ impl<R: Request> Reply<R> for OutputFormat {
     fn send(&mut self, value: &R::Item<'_>) -> Result<(), DeploymentError> { self.print(value, || R::json(value)) }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 pub(crate) fn print_result(result: fmt::Arguments<'_>) -> Result<(), DeploymentError> {
     let mut out = io::stdout().lock();
     ignore_broken_pipe(out.write_fmt(result).and_then(|()| out.flush())).map_err(|source| DeploymentError::from(source).during("print the result"))
 }
+
+// --- [COMPOSITION] ---------------------------------------------------------------------
+
+static REGISTRATIONS: LazyLock<Registrations> = LazyLock::new(|| {
+    let mut registrations = Registrations(vec![Registration {
+        path: "telemetry serve",
+        about: "Serve the dashboard, Prometheus metrics and OpenTelemetry receiver",
+        arguments: TelemetryServer::augment_args,
+        parse: |matches| RegisteredCommand::parse_with(matches, telemetry),
+        invoke: None,
+    }]);
+    each(&mut registrations);
+    registrations
+});

@@ -1,29 +1,50 @@
+use std::collections::HashMap;
+use std::fs::File;
 use std::path::Path;
-use std::{collections::HashMap, fs::File};
 
 use bollard::models::{HostConfig, Mount, MountType, MountVolumeOptions, Volume, VolumeCreateRequest};
 use bollard::query_parameters::{ListVolumesOptions, RemoveVolumeOptions};
 use futures::{StreamExt, TryStreamExt, stream};
 use secrecy::{ExposeSecret, SecretSlice};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use zirbana_terminal::process::line;
 
 use crate::client::Docker;
 use crate::containers::exec::Limits;
 use crate::containers::files::Upload;
-use crate::containers::helpers::HelperContainer;
-use crate::containers::{is_active, mounted_volumes, summary_id};
+use crate::containers::{is_active, mounted_volumes, summary_id, temporary};
 use crate::errors::{Conflict, ConflictOwner, DockerError, allow_missing};
-use crate::projects::{Namespace, Project, plan::Resource, warn};
+use crate::projects::{Namespace, Project, filters, plan::Resource, warn};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const LOCAL_DRIVER: &str = "local";
+const MOUNT: &str = "/volume";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn local_options(directory: &Path) -> HashMap<String, String> { [("type".into(), "none".into()), ("o".into(), "bind".into()), ("device".into(), directory.display().to_string())].into() }
+fn local_options(directory: &Path) -> Result<[(&str, &str); 3], core::str::Utf8Error> {
+    let device = core::str::from_utf8(directory.as_os_str().as_encoded_bytes())?;
+    Ok([("type", "none"), ("o", "bind"), ("device", device)])
+}
 
 impl Project {
     #[must_use]
     pub fn owns_volume(&self, volume: &Volume, directory: Option<&Path>) -> bool {
-        self.matches(Some(&volume.labels)) && volume.driver == "local" && directory.map_or(volume.options.is_empty(), |path| volume.options == local_options(path))
+        self.matches(Some(&volume.labels))
+            && volume.driver == LOCAL_DRIVER
+            && match directory.map(local_options) {
+                None => volume.options.is_empty(),
+                Some(Ok(options)) => volume.options.len() == options.len() && options.into_iter().all(|(key, value)| volume.options.get(key).is_some_and(|held| held == value)),
+                Some(Err(_)) => false,
+            }
+    }
+}
+
+impl temporary::Container {
+    async fn find_volume_entries(&self, action: &[&str]) -> Result<Vec<u8>, DockerError> {
+        let command = || ["find", MOUNT, "-mindepth", "1", "-maxdepth", "1"].into_iter().chain(action.iter().copied());
+        self.run(command().map(str::to_owned).collect(), Limits { .. }).await?.success(|| line(command())).map_err(DockerError::exited(self.id()))
     }
 }
 
@@ -31,8 +52,12 @@ impl Docker {
     pub async fn volume(&self, name: &str) -> Result<Option<Volume>, DockerError> { allow_missing(self.api().inspect_volume(name).await) }
 
     pub async fn named_volume(&self, project: &Project, name: String, identity: &str, directory: Option<&Path>) -> Result<Volume, DockerError> {
-        let driver_opts = directory.map(local_options);
-        let request = VolumeCreateRequest { name: Some(name), driver: Some("local".into()), labels: Some(project.volume_labels(identity)), driver_opts, ..VolumeCreateRequest::default() };
+        let driver_opts = directory
+            .map(local_options)
+            .transpose()
+            .map_err(|source| DockerError::malformed(format!("device path of volume `{name}` as UTF-8"), source))?
+            .map(|options| options.map(|(key, value)| (key.to_owned(), value.to_owned())).into());
+        let request = VolumeCreateRequest { name: Some(name), driver: Some(LOCAL_DRIVER.into()), labels: Some(project.volume_labels(identity)), driver_opts, ..VolumeCreateRequest::default() };
         self.ensure_volume(&project.namespace, request).await
     }
 
@@ -44,7 +69,7 @@ impl Docker {
         };
         let matches = observed.name == name
             && request.driver.as_deref().filter(|driver| !driver.is_empty()).is_none_or(|driver| observed.driver == driver)
-            && (observed.driver != "local" || observed.options.len() == request.driver_opts.as_ref().map_or(0, HashMap::len))
+            && (observed.driver != LOCAL_DRIVER || observed.options.len() == request.driver_opts.as_ref().map_or(0, HashMap::len))
             && request.driver_opts.iter().flatten().all(|(key, value)| observed.options.get(key) == Some(value));
         let owner = namespace.conflict(request.labels.as_ref(), Some(&observed.labels), ConflictOwner::Volume).or_else(|| (!matches).then_some(ConflictOwner::Volume));
         owner.map_or(Ok(observed), |owner| Err(Conflict { name: name.to_owned(), owner }.into()))
@@ -61,17 +86,12 @@ impl Docker {
     }
 
     pub async fn volume_has_entries(&self, project: &Project, name: &str) -> Result<bool, DockerError> {
-        self.with_volume(project, &self.required_volume(name).await?, true, async |helper| {
-            let command = ["find", "/volume", "-mindepth", "1", "-maxdepth", "1", "-print", "-quit"];
-            let outcome = helper.run(command.map(str::to_owned).into(), Limits { .. }).await?;
-            outcome.success(|| line(command)).map(|listed| !listed.is_empty()).map_err(DockerError::exited(helper.id()))
-        })
-        .await
+        self.with_volume(project, &self.required_volume(name).await?, true, async |helper| helper.find_volume_entries(&["-print", "-quit"]).await.map(|listed| !listed.is_empty())).await
     }
 
     pub async fn read_volume_file(&self, project: &Project, name: &str, path: &str) -> Result<Option<SecretSlice<u8>>, DockerError> {
         self.with_volume(project, &self.required_volume(name).await?, true, async |helper| {
-            let path = format!("/volume/{path}");
+            let path = format!("{MOUNT}/{path}");
             self.read_file(&project.namespace, helper.id(), &path, Limits { .. }).await.map(|contents| contents.map(Into::into))
         })
         .await
@@ -79,7 +99,7 @@ impl Docker {
 
     pub async fn write_volume_file(&self, project: &Project, name: &str, path: &str, bytes: SecretSlice<u8>) -> Result<(), DockerError> {
         self.with_volume(project, &self.required_volume(name).await?, false, async |helper| {
-            let path = format!("/volume/{path}");
+            let path = format!("{MOUNT}/{path}");
             let held = self.read_file(&project.namespace, helper.id(), &path, Limits { .. }).await?;
             match held {
                 Some(held) if held.as_slice() == bytes.expose_secret() => Ok(()),
@@ -93,7 +113,7 @@ impl Docker {
         self.require_volume(volume).await?;
         self.with_volume(project, volume, true, async |helper| {
             let mut output = tokio::fs::File::from_std(output);
-            let bytes = self.download_archive(helper.id(), "/volume/.", &mut output).await?;
+            let bytes = self.download_archive(helper.id(), &format!("{MOUNT}/."), &mut output).await?;
             output.flush().await?;
             Ok(bytes)
         })
@@ -102,23 +122,23 @@ impl Docker {
 
     pub async fn extract_volume(&self, project: &Project, volume: &Volume, contents: File) -> Result<(), DockerError> {
         self.require_volume(volume).await?;
+        let mut contents = tokio::fs::File::from_std(contents);
+        contents.rewind().await?;
         self.with_volume(project, volume, false, async |helper| {
-            let command = ["find", "/volume", "-mindepth", "1", "-maxdepth", "1", "-exec", "rm", "-rf", "--", "{}", "+"];
-            helper.run(command.map(str::to_owned).into(), Limits { .. }).await?.success(|| line(command)).map_err(DockerError::exited(helper.id()))?;
-            self.upload_archive(helper.id(), "/volume", tokio::fs::File::from_std(contents)).await
+            helper.find_volume_entries(&["-exec", "rm", "-rf", "--", "{}", "+"]).await?;
+            self.upload_archive(helper.id(), MOUNT, contents).await
         })
         .await
     }
 
     pub async fn volume_consumers(&self, name: &str) -> Result<Vec<(String, bool)>, DockerError> {
-        let found = self.containers(HashMap::from([("volume".to_owned(), vec![name.to_owned()])])).await?;
+        let found = self.containers(filters("volume", vec![name.to_owned()])).await?;
         stream::iter(found)
-            .then(async |summary| {
-                let id = summary_id(&summary)?.to_owned();
-                let container = self.container(&id).await?.filter(|observed| mounted_volumes(observed).any(|volume| volume == name));
-                Ok(container.map(|observed| (id, is_active(&observed))))
+            .map(Ok::<_, DockerError>)
+            .try_filter_map(async |summary| {
+                let container = self.container(summary_id(&summary)?).await?.filter(|observed| mounted_volumes(observed).any(|volume| volume == name));
+                Ok(summary.id.zip(container.as_ref().map(is_active)))
             })
-            .try_filter_map(async |held| Ok(held))
             .try_collect()
             .await
     }
@@ -129,19 +149,19 @@ impl Docker {
         self.volume(&observed.name).await?.is_some_and(|held| same_volume(observed, &held)).ok_or_else(|| DockerError::InputChanged { resource: Resource::Volume(observed.name.clone()) })
     }
 
-    async fn with_volume<T>(&self, project: &Project, volume: &Volume, read_only: bool, work: impl AsyncFnOnce(&HelperContainer) -> Result<T, DockerError>) -> Result<T, DockerError> {
+    async fn with_volume<T>(&self, project: &Project, volume: &Volume, read_only: bool, work: impl AsyncFnOnce(&temporary::Container) -> Result<T, DockerError>) -> Result<T, DockerError> {
         let name = &volume.name;
         project.conflict(Some(&volume.labels), ConflictOwner::Volume).map_or(Ok(()), |owner| Err(Conflict { name: name.to_owned(), owner }))?;
         let source = Mount {
             typ: Some(MountType::VOLUME),
             source: Some(volume.name.clone()),
-            target: Some("/volume".to_owned()),
+            target: Some(MOUNT.to_owned()),
             read_only: Some(read_only),
             volume_options: Some(MountVolumeOptions { no_copy: Some(true), ..MountVolumeOptions::default() }),
             ..Mount::default()
         };
         let host = HostConfig { mounts: Some(vec![source]), network_mode: Some("none".to_owned()), ..HostConfig::default() };
-        HelperContainer::with_curl(self, &project.namespace, host)
+        temporary::Container::with_curl(self, &project.namespace, host)
             .await?
             .scoped(async |helper| {
                 self.require_volume(volume).await?;
@@ -152,7 +172,7 @@ impl Docker {
 
     pub(crate) async fn volumes(&self, filters: HashMap<String, Vec<String>>) -> Result<Vec<Volume>, DockerError> { Ok(self.volume_inventory(filters).await?.0) }
 
-    pub(crate) async fn volume_inventory(&self, filters: HashMap<String, Vec<String>>) -> Result<(Vec<Volume>, bool), DockerError> {
+    pub async fn volume_inventory(&self, filters: HashMap<String, Vec<String>>) -> Result<(Vec<Volume>, bool), DockerError> {
         let listed = self.api().list_volumes(Some(ListVolumesOptions { filters: Some(filters) })).await?;
         let warnings = listed.warnings.unwrap_or_default();
         let is_complete = warnings.iter().all(String::is_empty);
@@ -161,7 +181,8 @@ impl Docker {
     }
 }
 
-fn same_volume(observed: &Volume, held: &Volume) -> bool {
+#[must_use]
+pub fn same_volume(observed: &Volume, held: &Volume) -> bool {
     observed.name == held.name
         && observed.created_at == held.created_at
         && observed.driver == held.driver

@@ -108,7 +108,7 @@ Restoring creates another server and leaves the source as it is. Order it with `
 
 `Supplier<Pool>` creates a transaction pool on an online DigitalOcean PostgreSQL cluster. After a lost reply, `Supplier::made` looks up the order on that cluster and refuses a different database, login or mode.
 
-`Supplier::change` resizes the pool or moves it from `previous_database` to the requested database on the same cluster with the same login. A retry accepts the requested database if the move already took effect.
+`Pool::record` identifies the pool by cluster, order, mode and login. A change or removal refuses a pool that has switched mode or login. `Supplier::change` resizes the pool or moves it from `previous_database` to the requested database. A retry accepts the requested database if the move already took effect.
 
 ## [06]-[PERMISSIONS]
 

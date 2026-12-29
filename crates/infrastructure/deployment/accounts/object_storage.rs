@@ -1,8 +1,7 @@
-use core::{error::Error, fmt, time::Duration};
-use std::{error::Report, sync::Arc};
+use core::{fmt, time::Duration};
+use std::{borrow::Cow, sync::Arc, time::SystemTime};
 
 use async_trait::async_trait;
-use aws_credential_types::Credentials;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use jiff::{SignedDuration, Timestamp};
 use object_store::aws::{AmazonS3Builder, AwsCredential, resolve_bucket_region};
@@ -19,7 +18,7 @@ use zirbana_object_storage::buckets::{Bucket, backblaze, cloudflare};
 use zirbana_object_storage::{AddressingStyle, ObjectStorage};
 use zirbana_state::{Postgres, StateFailure};
 
-use super::credentials::{self, AWS, AZURE, BACKBLAZE, CredentialSets, GOOGLE, POSTGRES, R2, SPACES, Secret};
+use super::credentials::{self, AWS, AZURE, BACKBLAZE, CredentialSets, GOOGLE, Login, POSTGRES, R2, R2_BUCKETS, SPACES, Secret};
 use super::{AccountError, Accounts};
 use crate::DeploymentError;
 
@@ -49,10 +48,11 @@ impl Opened {
     }
 }
 
-#[derive(Debug)]
+#[derive(derive_more::Debug)]
 struct SharedCredentials {
     provider: SharedCredentialsProvider,
-    held: Mutex<Option<Credentials>>,
+    #[debug(skip)]
+    held: Mutex<Option<(Option<SystemTime>, Arc<AwsCredential>)>>,
 }
 
 impl SharedCredentials {
@@ -66,13 +66,16 @@ impl CredentialProvider for SharedCredentials {
     async fn get_credential(&self) -> object_store::Result<Arc<AwsCredential>> {
         const MARGIN: SignedDuration = SignedDuration::from_mins(5);
         let mut held = self.held.lock().await;
-        let lasting = held.take().filter(|held| held.expiry().is_none_or(|expiry| Timestamp::try_from(expiry).is_ok_and(|expiry| expiry.duration_since(Timestamp::now()) > MARGIN)));
-        let credentials = match lasting {
-            Some(credentials) => credentials,
-            None => self.provider.provide_credentials().await.map_err(ProviderError::sdk(Provider::Aws, "issue credentials")).map_err(unissued)?,
+        let lasting = |expiry: SystemTime| Timestamp::try_from(expiry).is_ok_and(|deadline| deadline.duration_since(Timestamp::now()) > MARGIN);
+        let (_, credentials) = match held.as_ref() {
+            Some(cached) if cached.0.is_none_or(lasting) => cached,
+            _ => {
+                let issued = self.provider.provide_credentials().await.map_err(ProviderError::sdk(Provider::Aws, "issue credentials")).map_err(unissued)?;
+                let key = AwsCredential { key_id: issued.access_key_id().to_owned(), secret_key: issued.secret_access_key().to_owned(), token: issued.session_token().map(str::to_owned) };
+                held.insert((issued.expiry(), Arc::new(key)))
+            }
         };
-        let credentials = held.insert(credentials);
-        Ok(Arc::new(AwsCredential { key_id: credentials.access_key_id().to_owned(), secret_key: credentials.secret_access_key().to_owned(), token: credentials.session_token().map(str::to_owned) }))
+        Ok(Arc::clone(credentials))
     }
 }
 
@@ -95,9 +98,9 @@ impl CredentialProvider for Issued<azure::Client> {
     }
 }
 
-fn unissued(source: ProviderError) -> object_store::Error { object_store::Error::Generic { store: "account", source: source.into() } }
-
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn unissued(source: ProviderError) -> object_store::Error { object_store::Error::Generic { store: "account", source: source.into() } }
 
 impl Accounts {
     pub(crate) async fn service_storage(&self, offering: &HostedService) -> Result<Option<Box<dyn Supplier<Bucket>>>, DeploymentError> {
@@ -107,7 +110,7 @@ impl Accounts {
                 Some(Box::new(ObjectStorage::aws(&accounts.aws(Some(&spec.region), offering).await?, Location { region: Some(spec.region.to_string()), zone: None }))),
             HostedService::DigitaloceanSpaces(spec) => Some(Box::new(ObjectStorage::digitalocean(&spec.region, accounts.access_key(SPACES, offering)?))),
             HostedService::CloudflareR2 {} => {
-                let (endpoint, key) = accounts.r2(offering)?;
+                let (endpoint, key) = accounts.r2(R2_BUCKETS, offering)?;
                 Some(Box::new(cloudflare::Buckets::at(accounts.cloudflare(offering)?, endpoint, key).await?))
             }
             HostedService::AwsRds(_) | HostedService::AzurePostgres(_) | HostedService::GoogleCloudSql(_) | HostedService::DigitaloceanPostgres(_) => None,
@@ -122,22 +125,23 @@ impl Accounts {
         let opened = match store {
             Store::Aws(spec) => {
                 let region = match &spec.region {
-                    Some(region) => region.to_string(),
-                    None => accounts.region_of(name, store).await?,
+                    Some(region) => Cow::Borrowed(region.as_ref()),
+                    None => Cow::Owned(accounts.region_of(name, store).await?),
                 };
                 let config = accounts.aws(Some(&region), store).await?;
-                let credentials = accounts.issuing(SharedCredentials::new(accounts.login(AWS, store, |_, _| config.credentials_provider())?), AWS, store).await?;
+                let provider = config.credentials_provider().ok_or_else(|| AccountError::Unavailable { target: store.to_string(), missing: "AWS credential provider" })?;
+                let credentials = accounts.issuing(SharedCredentials::new(provider), AWS, store).await?;
                 let domain = match aws::home_region(&region) {
                     "cn-northwest-1" => "amazonaws.com.cn",
                     "eusc-de-east-1" => "amazonaws.eu",
                     _ => "amazonaws.com",
                 };
                 let endpoint = config.endpoint_url().map_or_else(|| format!("https://s3.{region}.{domain}"), str::to_owned);
-                let storage = ObjectStorage::aws(&config, Location { region: Some(region.clone()), zone: None });
+                let storage = ObjectStorage::aws(&config, Location { region: Some(region.to_string()), zone: None });
                 Opened::bucket(name, storage, &endpoint, &region, credentials)?
             }
             Store::Cloudflare(_) => {
-                let (endpoint, key) = accounts.r2(store)?;
+                let (endpoint, key) = accounts.r2(R2, store)?;
                 Opened::bucket(name, ObjectStorage::cloudflare(endpoint, key), endpoint, "auto", Arc::new(SharedCredentials::new(key.credentials())))?
             }
             Store::Compatible(spec) => {
@@ -163,7 +167,7 @@ impl Accounts {
                 Opened::objects(|limits, retries| container.clone().with_client_options(limits).with_retry(retries).build(), |archives| Objects::azure(archives, &endpoint, name, client.credential()))?
             }
             Store::Postgres(spec) => {
-                let [password] = accounts.keys(POSTGRES, store)?;
+                let password = accounts.login(POSTGRES, store, Login::secret)?;
                 let options = spec.url.as_ref().as_str().parse::<PgConnectOptions>().map_err(|source| AccountError::Unusable { target: store.to_string(), source: source.into() })?;
                 let database = Postgres::open(options.password(password)).await.map_err(StateFailure::from)?;
                 Opened { state: Some(Arc::new(database)), archives: None }
@@ -183,16 +187,22 @@ impl Accounts {
     }
 
     async fn issuing<C: CredentialProvider>(&self, credentials: C, sets: CredentialSets, store: &Store) -> Result<Arc<C>, AccountError> {
-        let refused = |source: object_store::Error| {
-            let reason = source.source().map_or_else(|| source.to_string(), |cause| Report::new(cause).to_string());
-            AccountError::Unissued { target: store.to_string(), credential: Secret::credential(self.prefix.as_ref(), sets), reason }
+        let refused = |failure| AccountError::Unissued {
+            target: store.to_string(),
+            credential: Secret::credential(self.prefix.as_ref(), sets),
+            source: match failure {
+                object_store::Error::Generic { source, .. } => source,
+                source => source.into(),
+            },
         };
         credentials.get_credential().await.map_err(refused)?;
         Ok(Arc::new(credentials))
     }
 
-    fn r2(&self, target: impl fmt::Display) -> Result<(&str, AccessKey<'_>), AccountError> {
-        let [id, secret, endpoint] = self.keys(R2, target)?;
-        Ok((endpoint, AccessKey { id, secret, session_token: self.beside(R2) }))
+    fn r2(&self, sets: CredentialSets, target: impl fmt::Display) -> Result<(&str, AccessKey<'_>), AccountError> {
+        self.login(sets, target, |login| match login {
+            Login::R2([id, secret, endpoint]) | Login::Buckets([_, id, secret, endpoint]) => Some((endpoint, AccessKey { id, secret, session_token: self.beside(sets) })),
+            _ => None,
+        })
     }
 }

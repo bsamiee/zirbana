@@ -56,11 +56,10 @@ begin
                     when matched and d.is_needed then update set expires_at = clock + d.retention
                     when matched then delete returning merge_action() as action)
     select count(*) filter (where j.action = 'DELETE') into deleted_signals from judged j;
-    with gone as (delete from jobs.outbox o where o.id = any(array(
-                      select w.id from jobs.outbox w where w.acknowledged_at is not null
-                          and (w.acknowledged_at at time zone 'UTC') + coalesce(w.retention, '0') < statement_timestamp() at time zone 'UTC'
-                      order by (w.acknowledged_at at time zone 'UTC') + coalesce(w.retention, '0') limit 1000 for update skip locked))
-                  returning o.queue, o.position, o.accepted_position),
+    with due as (select o.id from jobs.queue q join jobs.outbox o on o.queue = q.name
+                 where o.acknowledged_at is not null and (o.acknowledged_at at time zone 'UTC') + coalesce(o.retention, '0') < statement_timestamp() at time zone 'UTC'
+                 order by (o.acknowledged_at at time zone 'UTC') + coalesce(o.retention, '0') limit 1000 for update skip locked),
+         gone as (delete from jobs.outbox o using due d where o.id = d.id returning o.queue, o.position, o.accepted_position),
          pruned as (update jobs.queue q set pruned_through = greatest(q.pruned_through, g.position),
                       pruned_accepted_position = case when q.pruned_through = 0 or q.pruned_accepted_position is not null then greatest(q.pruned_accepted_position, g.accepted, 0) end
                     from (select queue, max(position) as position, max(accepted_position) as accepted from gone group by queue) g where q.name = g.queue)

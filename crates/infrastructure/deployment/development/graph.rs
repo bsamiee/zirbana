@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 
-use futures::future::{OptionFuture, join_all};
+use futures::future::OptionFuture;
+use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use zirbana::app::process::Trigger;
 use zirbana::daemon::OUTBOX_RELAY;
@@ -14,6 +15,7 @@ use zirbana_docker::{projects::Observation, projects::plan::Change};
 use zirbana_placement::catalog::ServiceEngine;
 use zirbana_placement::dependencies::Dependencies;
 use zirbana_placement::resources::{Resources, runs};
+use zirbana_placement::services::Instance;
 use zirbana_provisioning::graph::{Action, Graph};
 
 use super::guest::{self, Guest};
@@ -61,18 +63,21 @@ impl LocalEnvironment<'_> {
         let (name, resources, record) = (&literal!(Name, LOCAL), &self.resources, &state.services);
         let dependencies = resources.dependencies(self.document);
         let specifications = self.specifications(state)?;
-        let instances = resources.instances.iter().filter(|_| is_docker_used).collect::<Vec<_>>();
-        let engine = (!self.scopes().is_empty()).then(|| DesiredChange::step(here(None), Action::Check));
-        let left = leaving.into_iter().map(|address| DesiredChange { part_of: Some(here(Some(Segment::Daemons))), ..DesiredChange::new(address, DesiredAction::Withdrawn, Value::Null) });
-        let supervised = if self.lifetime == Lifetime::Command { Vec::new() } else { engine.into_iter().chain(changes::daemons(name, &resources.daemons, &dependencies)?).chain(left).collect() };
+        let supervised = (self.lifetime != Lifetime::Command)
+            .then(|| {
+                let engine = (!self.scopes().is_empty()).then(|| DesiredChange::step(here(None), Action::Check));
+                let left = leaving.into_iter().map(|address| DesiredChange { part_of: Some(here(Some(Segment::Daemons))), ..DesiredChange::new(address, DesiredAction::Withdrawn, Value::Null) });
+                changes::daemons(name, &resources.daemons, &dependencies).map(|daemons| engine.into_iter().chain(daemons).chain(left))
+            })
+            .transpose()?;
         let kept = (self.lifetime == Lifetime::Kept).then(|| DesiredChange::step(here(Some(Segment::Release)), Action::Check));
-        let served = if is_docker_used { changes::services(name, &instances, &resources.containers, &dependencies, record, &|_: &Address| true)? } else { Vec::new() };
+        let served = is_docker_used.then(|| changes::services(name, &resources.instances.iter().collect::<Vec<_>>(), &resources.containers, &dependencies, record, &|_| true)).transpose()?;
         let runtime = is_docker_used.then(|| DesiredChange::step(here(Some(Segment::Runtime)), Action::Check));
-        let relayed = instances.iter().filter(|instance| self.lifetime != Lifetime::Kept && uses_messaging(instance, record)).map(|instance| instance.address()).collect::<BTreeSet<_>>();
+        let relayed = resources.instances.iter().filter(|instance| self.lifetime != Lifetime::Kept && uses_messaging(instance, record)).map(Instance::address).collect::<BTreeSet<_>>();
         let relay = (!relayed.is_empty()).then(|| DesiredChange::step(here(Some(Segment::Daemon(literal!(Name, OUTBOX_RELAY)))), Action::Run).needing(relayed));
-        let apps = if self.lifetime == Lifetime::Session && is_docker_used { self.apps(&dependencies)? } else { Vec::new() };
+        let apps = (self.lifetime == Lifetime::Session && is_docker_used).then(|| self.app_changes(&dependencies)).transpose()?;
         let volumes = resources.volumes.iter().map(|volume| crate::volumes::change(volume, here(Some(Segment::Runtime)))).collect::<Result<Vec<_>, _>>()?;
-        let wanted = supervised.into_iter().chain(kept).chain(served).chain(runtime).chain(relay).chain(apps).chain(volumes).collect::<Vec<_>>();
+        let wanted = supervised.into_iter().flatten().chain(kept).chain(served.into_iter().flatten()).chain(runtime).chain(relay).chain(apps.into_iter().flatten()).chain(volumes).collect::<Vec<_>>();
         let standing = state.standing().filter(|address| !effects.contains_key(*address)).cloned().collect();
         let decisions = Reconciliation { state, standing, specifications: &specifications, live: &live, protected: changes::protected(self.document, None), refusals, .. };
         let wholes = wanted.iter().filter_map(|change| Some((&change.address, change.part_of.as_ref()?))).collect::<BTreeMap<_, _>>();
@@ -102,26 +107,24 @@ impl LocalEnvironment<'_> {
         let values = Values { document, environment: None, secrets: &self.held.names };
         let containers = resources.containers.iter().map(|container| {
             let address = Address::from(&container.id);
-            let env = values.specification(&address, &key, &container.env)?;
-            Ok((address, env))
+            values.specification(&address, &key, &container.env).map(|env| (address, env))
         });
         let daemons = resources.daemons.iter().map(|daemon| {
             let address = Address::from(&daemon.id);
-            let env = values.specification(&address, &key, &daemon.env)?;
-            Ok((address, env))
+            values.specification(&address, &key, &daemon.env).map(|env| (address, env))
         });
-        let apps = document.apps.iter().flat_map(|app| app.processes().map(move |(name, process)| (app, name, process)));
+        let apps = self.apps().iter().flat_map(|app| app.processes().map(move |(name, process)| (app, name, process)));
         let apps = apps.filter(|(_, _, process)| !matches!(process.run, Trigger::Seed(_))).map(|(app, name, process)| {
             let address = Address::from(&app.id).child(Segment::Process(name.clone()));
-            let env = values.specification(&address, &key, app.environment(Some(process)))?;
-            Ok((address, env))
+            values.specification(&address, &key, app.environment(Some(process))).map(|env| (address, env))
         });
-        runtimes.chain(containers).chain(daemons).chain(apps).collect()
+        runtimes.chain(containers).chain(daemons).chain(apps).collect::<Result<_, _>>().map_err(DeploymentError::from)
     }
 
-    fn apps(&self, dependencies: &Dependencies) -> Result<Vec<DesiredChange>, DeploymentError> {
-        let wanted = changes::apps(dependencies, &self.document.apps, &runs(&self.document.apps).collect::<Vec<_>>(), |_| true)?;
-        let released = self.document.apps.iter().map(|app| Address::from(&app.id).child(Segment::Release)).chain([here(Some(Segment::Release))]);
+    fn app_changes(&self, dependencies: &Dependencies) -> Result<Vec<DesiredChange>, DeploymentError> {
+        let apps = self.apps();
+        let wanted = changes::apps(dependencies, apps, &runs(apps).collect::<Vec<_>>(), |_| true)?;
+        let released = apps.iter().map(|app| Address::from(&app.id).child(Segment::Release)).chain([here(Some(Segment::Release))]);
         Ok(wanted.into_iter().chain(released.map(|address| DesiredChange::step(address, Action::Remove))).collect())
     }
 
@@ -214,11 +217,11 @@ impl LocalEnvironment<'_> {
                 (Some((_, observed, _)), _) if observed.lacks_volume(named.as_deref().unwrap_or(&unit)) => Reached::New,
                 (Some(_), _) => Reached::Silent("its server does not run"),
             };
-            let reviewed = Review::of(instance, (inputs, state), is_compatible, |_| true, server).await;
+            let reviewed = Review::of(instance, &resources.instances, (inputs, state), is_compatible, |_| true, server).await;
             reviewed.unwrap_or_else(|error| Review { failures: vec![(instance.address(), error)], ..Review::default() })
         });
-        let read = join_all(read).await.into_iter().map(|Review { live, failures, .. }| (live, failures));
-        let (live, failures): (Vec<_>, Vec<_>) = read.unzip();
+        let read = stream::iter(read).buffered(bound.get()).map(|Review { live, failures, .. }| (live, failures));
+        let (live, failures): (Vec<_>, Vec<_>) = read.unzip().await;
         (live.into_iter().flatten().collect(), failures.into_iter().flatten().collect())
     }
 

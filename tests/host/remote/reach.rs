@@ -4,18 +4,23 @@ use std::{env, io};
 
 use bollard::models::ContainerUpdateBody;
 use rstest::rstest;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
+use zirbana::reference::Address;
 use zirbana_accounts::digitalocean::{Client, network_tag};
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, connected, reply};
+use zirbana_deployment::drift;
 use zirbana_docker_tests::docker;
 
 use crate::support::machine::{Machine, app, handover, unrouted, with};
+use crate::support::names::Names;
 use crate::support::{Report, succeeded};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
 const APART: &str = "198.51.100.0/24";
+const OFFICE: &str = "192.168.40.0/24";
 
 const LISTENER: &str = "/run/operators.pid";
 
@@ -84,9 +89,9 @@ async fn droplet(machine: &Machine, supplier: &Client) -> Outcome<Value> {
     Ok(with(named, &droplet))
 }
 
-fn guarded(machine: &Machine, web: &Value, word: &str, operators: &[&str]) -> io::Result<()> {
-    let subnet = json!({ "cidr": "192.168.40.0/24", "machines": ["machine:web"] });
-    let office = json!({ "id": "network:office", "provider": { "digitalocean.vpc": { "region": "nyc3" } }, "blocks": ["192.168.40.0/24"], "operators": operators, "subnets": [subnet] });
+fn guarded(machine: &Machine, web: &Value, word: &str, blocks: &[&str], operators: &[&str]) -> io::Result<()> {
+    let subnet = json!({ "cidr": OFFICE, "machines": ["machine:web"] });
+    let office = json!({ "id": "network:office", "provider": { "digitalocean.vpc": { "region": "nyc3" } }, "blocks": blocks, "operators": operators, "subnets": [subnet] });
     machine.define(&json!([app("web", &json!({}), &json!({ "serve": unrouted(word) }))]), &json!({ "machines": [web], "networks": [office] }))
 }
 
@@ -94,6 +99,21 @@ async fn admitted(supplier: &Client) -> Outcome<BTreeSet<String>> {
     let firewalls = supplier.list::<Value>(["firewalls"], []).await?;
     let rules = firewalls.iter().filter_map(|firewall| firewall.get("inbound_rules")?.as_array()).flatten().filter(|rule| rule.get("ports") == Some(&json!("2222")));
     Ok(rules.filter_map(|rule| rule.pointer("/sources/addresses")?.as_array()).flatten().filter_map(Value::as_str).map(str::to_owned).collect())
+}
+
+async fn shared_ssh(supplier: &Client, source: &str) -> Outcome<String> {
+    let networks = supplier.list::<Value>(["vpcs"], []).await?;
+    let tags = networks.iter().filter_map(|network| network.get("id")?.as_str()).map(network_tag).collect::<Vec<_>>();
+    let theirs = json!({ "name": "theirs", "tags": tags, "inbound_rules": [{ "protocol": "tcp", "ports": "2222", "sources": { "addresses": [source] } }] });
+    let made = supplier.write::<Value>(http::Method::POST, ["firewalls"], &theirs).await?;
+    Ok(made.pointer("/firewall/id").and_then(Value::as_str).ok_or("the supplier names the firewall")?.to_owned())
+}
+
+async fn firewall_changes(machine: &Machine) -> Outcome<Vec<drift::Field>> {
+    let plan = machine.plan().await?;
+    let report = drift::Report::deserialize(plan.get("drift").ok_or("the plan omitted drift")?)?;
+    let firewall = "network:office/ingress".parse::<Address>()?;
+    Ok(report.differences.into_iter().filter(|change| change.address == firewall).flat_map(|change| change.fields).collect())
 }
 
 fn answering(word: &str, port: u16) -> Value {
@@ -111,26 +131,34 @@ pub(super) fn interruptions(plan: &Value) -> BTreeMap<&str, &str> {
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[tokio::test]
-async fn a_plan_says_who_reaches_a_route_and_refuses_one_that_nobody_can() -> Result<(), Box<dyn Error>> {
-    let machine = Machine::start("reach").await?;
-    let apps = Value::from(vec![app("web", &json!({ "files": { "bucket": { "public": true } } }), &json!({ "serve": answering("first", 8080) }))]);
-    let private = machine.routed("app:web/process:serve");
-    let everybody = json!({ "routes": [{ "target": "app:web/process:serve" }] });
-    let refusal = |plan: &Value| texts(plan, "failures").into_iter().filter(|failure| failure.contains("the route example.org")).count();
-    let mut planned = Vec::new();
-    for environment in [&private, &with(private.clone(), &json!({ "networks": [] })), &with(private.clone(), &everybody)] {
-        machine.define(&apps, environment)?;
-        planned.push(machine.plan().await?);
-    }
-    let [reached, unreached, public] = planned.as_slice() else { return Err("three environments were planned".into()) };
-    assert_eq!((reached.pointer("/exposure/private"), refusal(reached)), (Some(&json!([machine.private])), 0), "{reached}");
-    assert_eq!((unreached.pointer("/exposure/private"), refusal(unreached)), (Some(&json!([])), 1), "{unreached}");
-    let open = public.pointer("/exposure/public").and_then(Value::as_array).ok_or_else(|| format!("the plan names no public addresses: {public}"))?;
-    assert!(!open.iter().any(|address| address == &json!(machine.private) || address.as_str().is_some_and(|address| address.starts_with("127."))), "{public}");
-    assert_eq!(refusal(public), usize::from(open.is_empty()), "{public}");
-    assert_eq!(texts(reached, "notes").iter().filter(|note| note.contains("app:web/bucket:files is public")).count(), 1, "{reached}");
-    Ok(())
+#[test]
+fn a_plan_says_who_reaches_a_route_and_refuses_one_that_nobody_can() -> Outcome {
+    const ZONE: &str = "example.org";
+    let names = Names::new(ZONE, Shelf::cloudflare(|objects| objects.stock("zones", "zones/shop", &json!({ "id": "shop", "name": ZONE, "name_servers": ["ns.test"] }))))?;
+    supplied(
+        "reach",
+        |_| names,
+        "CLOUDFLARE_API_TOKEN",
+        async |machine| {
+            let apps = json!([app("web", &json!({ "files": { "bucket": { "public": true } } }), &json!({ "serve": answering("first", 8080) }))]);
+            let planned = async |environment: &Value| {
+                machine.define(&apps, environment)?;
+                machine.plan().await
+            };
+            let private = machine.routed("app:web/process:serve");
+            let reached = planned(&private).await?;
+            let unreached = planned(&with(private.clone(), &json!({ "networks": [] }))).await?;
+            let public = planned(&with(private, &json!({ "routes": [{ "target": "app:web/process:serve" }] }))).await?;
+            let refusal = |plan: &Value| texts(plan, "failures").into_iter().filter(|failure| failure.contains("the route example.org")).count();
+            assert_eq!((reached.pointer("/exposure/private"), refusal(&reached)), (Some(&json!([machine.private])), 0), "{reached}");
+            assert_eq!((unreached.pointer("/exposure/private"), refusal(&unreached)), (Some(&json!([])), 1), "{unreached}");
+            let open = public.pointer("/exposure/public").and_then(Value::as_array).ok_or_else(|| format!("the plan names no public addresses: {public}"))?;
+            assert!(!open.iter().any(|address| address == &json!(machine.private) || address.as_str().is_some_and(|address| address.starts_with("127."))), "{public}");
+            assert_eq!(refusal(&public), usize::from(open.is_empty()), "{public}");
+            assert_eq!(texts(&reached, "notes").iter().filter(|note| note.contains("app:web/bucket:files is public")).count(), 1, "{reached}");
+            Ok(())
+        },
+    )
 }
 
 #[test]
@@ -164,7 +192,7 @@ fn an_apply_never_closes_ssh_to_the_address_it_logs_in_from() -> Outcome {
         async |machine| {
             let supplier = Client::connect("token")?;
             let web = droplet(machine, &supplier).await?;
-            let define = |word: &str, operators: &str| guarded(machine, &web, word, &[operators]);
+            let define = |word: &str, operators: &str| guarded(machine, &web, word, &[OFFICE], &[operators]);
             let is_told = |failures: &[String]| !failures.is_empty() && failures.iter().all(|failure| failure.contains("network:office") && failure.contains(&machine.private));
             let planned = async |operators: &str, is_refused: bool| -> Outcome {
                 define("first", operators)?;
@@ -192,11 +220,60 @@ fn an_apply_never_closes_ssh_to_the_address_it_logs_in_from() -> Outcome {
             let replaced = before.get("app.web.serve.1").zip(after.get("app.web.serve.1")).map(|(former, next)| former != next);
             assert_eq!((replaced, applied.withheld.len()), (Some(true), 0), "the app does not wait for the rule: {applied:?}");
 
-            let networks = supplier.list::<Value>(["vpcs"], []).await?;
-            let tags = networks.iter().filter_map(|network| network.get("id")?.as_str()).map(network_tag).collect::<Vec<_>>();
-            let theirs = json!({ "name": "theirs", "tags": tags, "inbound_rules": [{ "protocol": "tcp", "ports": "2222", "sources": { "addresses": ["10.0.0.0/8"] } }] });
-            supplier.submit(http::Method::POST, ["firewalls"], Some(&theirs)).await?;
+            shared_ssh(&supplier, "10.0.0.0/8").await?;
             planned(APART, false).await
+        },
+    )
+}
+
+#[test]
+fn withdrawing_an_operator_or_a_private_block_leaves_no_firewall_drift() -> Outcome {
+    supplied(
+        "withdraw-operator",
+        |_| Digitalocean { supplier: Shelf::digitalocean(|_| ()), admits: None },
+        "DIGITALOCEAN_TOKEN",
+        async |machine| {
+            let supplier = Client::connect("token")?;
+            let web = droplet(machine, &supplier).await?;
+            let caller = format!("{}/32", machine.private);
+            let blocks = [OFFICE, "192.168.42.0/24"];
+            guarded(machine, &web, "first", &blocks, &[&caller, APART])?;
+            machine.converge().await?;
+            assert_eq!(admitted(&supplier).await?, BTreeSet::from([caller.clone(), APART.to_owned()]));
+            guarded(machine, &web, "first", &blocks, &[&caller])?;
+            machine.converge().await?;
+            assert_eq!((admitted(&supplier).await?, firewall_changes(machine).await?), (BTreeSet::from([caller.clone()]), Vec::new()));
+            guarded(machine, &web, "first", &[OFFICE], &[&caller])?;
+            machine.converge().await?;
+            assert_eq!(firewall_changes(machine).await?, []);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn access_supplied_by_another_firewall_drifts_only_when_that_access_disappears() -> Outcome {
+    supplied(
+        "shared-operator",
+        |_| Digitalocean { supplier: Shelf::digitalocean(|_| ()), admits: None },
+        "DIGITALOCEAN_TOKEN",
+        async |machine| {
+            let supplier = Client::connect("token")?;
+            let web = droplet(machine, &supplier).await?;
+            guarded(machine, &web, "first", &[OFFICE], &[APART])?;
+            machine.converge().await?;
+            let other = shared_ssh(&supplier, "10.0.0.0/8").await?;
+            guarded(machine, &web, "first", &[OFFICE], &[APART, &format!("{}/32", machine.private)])?;
+            let stated = firewall_changes(machine).await?;
+            let proposed = stated.iter().find(|field| field.observed != drift::Reading::Unknown).ok_or("the new operator should change the declaration")?;
+            assert!(!proposed.is_drifted(), "{stated:?}");
+            machine.converge().await?;
+            assert_eq!(firewall_changes(machine).await?, []);
+            supplier.delete(["firewalls", &other]).await?;
+            let lost = firewall_changes(machine).await?;
+            let expected = drift::Field { name: proposed.name.clone(), declared: proposed.declared.clone(), recorded: proposed.declared.clone(), observed: proposed.recorded.clone() };
+            assert_eq!(lost, [expected]);
+            Ok(())
         },
     )
 }
@@ -215,10 +292,10 @@ fn a_saved_plan_opens_ssh_from_a_computer_that_is_shut_out_and_continues_behind_
         async |machine| {
             let supplier = Client::connect("token")?;
             let web = droplet(machine, &supplier).await?;
-            guarded(machine, &web, "first", &["10.0.0.0/8"])?;
+            guarded(machine, &web, "first", &[OFFICE], &["10.0.0.0/8"])?;
             machine.converge().await?;
             let before = machine.running().await?;
-            guarded(machine, &web, "second", &["10.0.0.0/8", APART])?;
+            guarded(machine, &web, "second", &[OFFICE], &["10.0.0.0/8", APART])?;
             machine.saved(&["plan", "production"]).await?;
             machine.exec(&["sh", "-c", &format!("kill \"$(cat {LISTENER})\"")])?;
 

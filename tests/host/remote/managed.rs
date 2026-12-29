@@ -241,16 +241,17 @@ fn a_database_ordered_at_a_provider_is_filled_once_and_admits_the_engine_while_i
         let statement = r#"psql "$ZIRBANA_DB_URL" -X --set=ON_ERROR_STOP=1 --command='CREATE TABLE seeded AS SELECT 1 AS filled'"#;
         let processes = json!({ "serve": serve, "fill": { "entry": ["sh", "-c", statement], "run": { "seed": "db" } } });
         let web = with(app("web", &json!({ "db": { "postgres": {} } }), &processes), &image);
-        machine.define(&json!([web]), &json!({ "hosted": [{ "digitalocean.postgres": { "region": "nyc3", "size": SIZE, "admits": ["203.0.113.0/24"] } }] }))?;
-        for _ in 0..2 {
+        let rule = |value: &str| json!({ "type": "ip_addr", "value": value });
+        let [apps, narrowed] = ["203.0.113.0/24", "203.0.113.0/25"];
+        for range in [apps, narrowed] {
+            machine.define(&json!([web]), &json!({ "hosted": [{ "digitalocean.postgres": { "region": "nyc3", "size": SIZE, "admits": [range] } }] }))?;
             applied(&machine, &trusted).await?;
+            assert_eq!(admitted.lock().last(), Some(&json!([rule(range)])), "only the declared range remains after each apply");
         }
         let [port, _] = own.ports;
         let rows = sqlx::query_scalar::<_, i32>("SELECT filled FROM seeded").fetch_all(&mut own.login(port, "web_db").await?).await?;
         assert_eq!(rows, [1], "the first apply fills the new database, and a second seed would fail on the table that exists");
-        let [apps, engine] = ["203.0.113.0/24", "198.51.100.9"].map(|value| json!({ "type": "ip_addr", "value": value }));
-        let admitted = admitted.lock().clone();
-        assert_eq!((admitted.first(), admitted.last()), (Some(&json!([engine, apps])), Some(&json!([apps]))), "the engine closes behind itself: {admitted:?}");
+        assert_eq!(admitted.lock().first(), Some(&json!([rule("198.51.100.9"), rule(apps)])), "the operator joins the declared range during setup");
         Ok(())
     })
 }

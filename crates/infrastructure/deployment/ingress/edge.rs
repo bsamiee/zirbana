@@ -19,7 +19,7 @@ use zirbana_docker::containers::health::Probe;
 use zirbana_docker::{Docker, Project};
 use zirbana_edge::{Connector, Tunnels, check_certificate};
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::placement::{Addressed, Placement};
+use zirbana_placement::placement::Addressed;
 use zirbana_provisioning::execution::{Outputs, Step};
 
 use super::Ingress;
@@ -39,8 +39,8 @@ pub(crate) fn tunnels(named: &Environment) -> BTreeMap<Address, (&DnsZone, &clou
     tunnelled.map(|(Edge::Tunnel(tunnel), zone)| (tunnel_of(zone), (zone, tunnel))).collect()
 }
 
-pub(crate) async fn uncertified(accounts: &Accounts, zones: &[Observation<Zone>], placement: &Placement) -> Vec<(Subject, DeploymentError)> {
-    let tunnelled = placement.routes.iter().filter(|stated| matches!(stated.route.edge, Some(Edge::Tunnel(_)))).unique_by(|stated| &stated.address.fqdn);
+pub(crate) async fn uncertified<'route>(accounts: &Accounts, zones: &[Observation<Zone>], routes: impl Iterator<Item = &'route Addressed>) -> Vec<(Subject, DeploymentError)> {
+    let tunnelled = routes.filter(|stated| matches!(stated.route.edge, Some(Edge::Tunnel(_)))).unique_by(|stated| &stated.address.fqdn);
     let checking = tunnelled.filter_map(|Addressed { address, .. }| {
         let (zone, domain) = (&address.zone, address.zone.id().domain().as_ref());
         let serving = zones.iter().find(|found| found.observed.serves(domain))?;
@@ -127,7 +127,7 @@ pub(super) async fn withdraw(accounts: &Accounts, state: &Snapshot, zone: &DnsZo
     }
 }
 
-fn connector_name(project: &Project, tunnel: &str) -> String { format!("{}-{tunnel}", proxy_name(project)) }
+pub(crate) fn connector_name(project: &Project, tunnel: &str) -> String { format!("{}-{tunnel}", proxy_name(project)) }
 
 pub(crate) async fn client(named: &Environment, accounts: &Accounts, address: &Address) -> Result<Tunnels, DeploymentError> {
     let (zone, tunnel) = tunnels(named).remove(address).ok_or_else(|| refused(address, "has no recorded declaration"))?;

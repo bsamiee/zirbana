@@ -1,6 +1,6 @@
+use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
-use core::time::Duration;
 use std::io;
 use std::process::Output;
 use std::sync::Arc;
@@ -9,6 +9,7 @@ use axum::Router;
 use axum::http::{StatusCode, Uri};
 use bollard::query_parameters::ListImagesOptions;
 use itertools::Itertools;
+use jiff::Timestamp;
 use redis::aio::MultiplexedConnection;
 use redis::{AsyncTypedCommands, Client, ConnectionAddr, IntoConnectionInfo, RedisConnectionInfo};
 use rustix::process::Signal;
@@ -18,14 +19,18 @@ use sysexits::ExitCode;
 use tempfile::TempDir;
 use tokio::net::UnixListener;
 use tokio::process::Command;
-use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
+use zirbana_deployment::DeploymentError;
+use zirbana_deployment::development::cleanup;
+use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
 use zirbana_deployment::ownership::checkout;
 use zirbana_deployment::record::Instance;
-use zirbana_docker::Host;
+use zirbana_docker::expiry::Deadline;
 use zirbana_docker_tests::Object;
 use zirbana_faults::{Fault, Line, wire};
 use zirbana_placement::catalog::Generated;
+use zirbana_state::StateFailure;
 use zirbana_valkey::PORT;
 
 use super::up::site;
@@ -43,6 +48,8 @@ const WORD: &str = "indigo";
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 fn sessions() -> Value { json!({ "apps": [{ "id": "app:notes", "source": { "image": { "reference": BUSYBOX } }, "resources": { "sessions": { "kv": {} } } }] }) }
+
+fn web() -> Value { json!({ "local": { "containers": [{ "id": "container:web", "image": BUSYBOX, "command": ["httpd", "-f"], "keep": { "stop": { "signal": "KILL" } } }] } }) }
 
 async fn stored(trial: &Checkout) -> Result<Instance, Box<dyn Error>> {
     Ok(trial.state().await?.services.instances.into_values().exactly_one().map_err(|held| format!("{} services recorded for one store", held.len()))?)
@@ -78,6 +85,28 @@ async fn pruned_by(trial: &Checkout, id: &str, volumes: Value) -> Result<Output,
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn prune_reports_an_unreadable_checkout_once_and_removes_its_neighbor() -> Result<(), Box<dyn Error>> {
+    let docker = local_docker().await?;
+    let gone = Checkout::new(&docker, "gone")?;
+    gone.define(&web())?;
+    gone.converge().await?;
+    let root = fs_err::canonicalize(gone.root.path())?;
+    fs_err::remove_dir_all(&root)?;
+
+    let home = EngineHome::User(gone.home.path());
+    let unreadable = checkout(&gone.backend, gone.home.path());
+    let records = home.path(Location::Checkout { project: &unreadable.name });
+    fs_err::create_dir(&records)?;
+    let backend = records.join(gone.backend.as_ref());
+    fs_err::os::unix::fs::symlink(&backend, &backend)?;
+
+    let removed = Box::pin(cleanup::collect(home, &CancellationToken::new())).await?;
+    assert_matches!(removed.failures.as_slice(), [DeploymentError::During { source: deref!(DeploymentError::Store(StateFailure::Store(_))), .. }]);
+    assert_eq!((removed.checkouts, fs_err::exists(records)?, docker.project_containers(&gone.project).await?), (vec![root], true, Vec::new()));
+    Ok(())
+}
+
+#[tokio::test]
 async fn prune_cleans_a_gone_checkout_on_its_own_engine_and_keeps_its_login_and_data_until_that_lists_no_volume_of_it() -> Result<(), Box<dyn Error>> {
     let docker = local_docker().await?;
     let trial = Checkout::new(&docker, "gone")?;
@@ -100,10 +129,10 @@ async fn prune_cleans_a_gone_checkout_on_its_own_engine_and_keeps_its_login_and_
     fs_err::remove_dir_all(trial.root.path())?;
     succeeded(pruning(&trial)?.output().await?)?;
     let held = docker.observe_project(&trial.project, NonZero::<usize>::MIN).await.map_err(|errors| format!("{errors:?}"))?;
-    assert!(!held.volumes.is_empty() && trial.state().await?.checkout.is_some());
-    for volume in held.volumes.iter().filter(|volume| trial.project.owns(Some(&volume.labels))) {
-        docker.remove_observed_volume(volume).await?;
-    }
+    let volume = held.volumes.iter().filter(|volume| trial.project.owns(Some(&volume.labels))).exactly_one().map_err(|_| "expected the store's volume")?;
+    let retained = trial.state().await?.checkout.ok_or("checkout forgotten before its last volume was removed")?;
+    assert_eq!(retained.docker.map(|engine| engine.daemon), Some(own));
+    docker.remove_observed_volume(volume).await?;
     succeeded(pruning(&trial)?.output().await?)?;
     assert_eq!(trial.state().await?.checkout, None, "its own engine accounts for every volume");
     Ok(())
@@ -113,9 +142,12 @@ async fn prune_cleans_a_gone_checkout_on_its_own_engine_and_keeps_its_login_and_
 async fn prune_ends_an_expired_container_of_a_checkout_while_another_engine_is_selected() -> Result<(), Box<dyn Error>> {
     let docker = local_docker().await?;
     let trial = Checkout::new(&docker, "expired")?;
-    trial.define(&json!({ "local": { "containers": [{ "id": "container:web", "image": BUSYBOX, "command": ["sleep", "600"], "lifetime": { "expiring": { "time": "1s" } } }] } }))?;
-    succeeded(trial.engine(&["apply"])?.output().await?)?;
-    sleep(Duration::from_secs(2)).await;
+    trial.define(&json!({ "local": { "containers": [{ "id": "container:web", "image": BUSYBOX, "command": ["httpd", "-f"], "lifetime": { "expiring": { "time": "1h" } } }] } }))?;
+    trial.converge().await?;
+    let id = trial.running().await?.remove("web").ok_or("the expiring container never started")?;
+    let home = EngineHome::User(trial.home.path());
+    fs_err::create_dir_all(home.path(Location::Directory(Directory::Deadlines)))?;
+    fs_err::write(home.path(Location::Deadline { id: &id }), serde_json::to_vec(&Deadline { at: Timestamp::UNIX_EPOCH, accepted: 0 })?)?;
     succeeded(pruned_by(&trial, &unique("engine"), json!({ "Volumes": [] })).await?)?;
     assert_eq!(docker.project_containers(&trial.project).await?, []);
     Ok(())
@@ -124,10 +156,10 @@ async fn prune_ends_an_expired_container_of_a_checkout_while_another_engine_is_s
 #[tokio::test]
 async fn prune_passes_by_a_checkout_that_applies_and_takes_it_once_that_ends() -> Result<(), Box<dyn Error>> {
     let docker = local_docker().await?;
-    let Host::Socket(engine) = docker.host() else { return Err("the engine has no local socket".into()) };
+    let engine = docker.host().local_socket().ok_or("the engine has no local socket")?;
     let [busy, idle] = [Checkout::new(&docker, "busy")?, Checkout::new(&docker, "idle")?];
     busy.define(&sessions())?;
-    idle.define(&json!({ "local": { "containers": [{ "id": "container:web", "image": BUSYBOX, "command": ["sleep", "600"], "keep": { "stop": { "signal": "KILL" } } }] } }))?;
+    idle.define(&web())?;
     succeeded(busy.engine(&["apply"])?.output().await?)?;
     succeeded(idle.engine(&["apply"])?.env("HOME", busy.home.path()).output().await?)?;
     let original = stored(&busy).await?;

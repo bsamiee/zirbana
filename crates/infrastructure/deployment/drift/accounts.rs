@@ -116,11 +116,11 @@ impl<'scope> Account<'scope> {
     }
 
     fn matched<T>(&self, found: &Observation<T>, declared: Option<&(Address, String)>) -> Result<Option<Address>, DeploymentError> {
-        let Some((address, _)) = declared else { return Ok(None) };
-        let same = self
-            .state
-            .held(address)?
-            .is_none_or(|held| held.scope.as_ref().is_none_or(|scope| scope.contains(self.provider, &self.location)) && held.matches(self.provider, self.id.as_deref(), found));
+        let Some((address, id)) = declared else { return Ok(None) };
+        let same = self.state.held(address)?.is_none_or(|held| {
+            let superseded = held.owner.is_none() && [&held.identity.id, &held.identity.immutable].into_iter().all(|former| !is_same(self.provider, id, former));
+            superseded || held.scope.as_ref().is_none_or(|scope| scope.contains(self.provider, &self.location)) && held.matches(self.provider, self.id.as_deref(), found)
+        });
         Ok(same.then(|| address.clone()))
     }
 
@@ -136,11 +136,13 @@ impl<'scope> Account<'scope> {
             .await
     }
 
-    fn survey<T: Serialize>(&self, survey: Survey<T>, kind: Kind, declared: &[(Address, String)]) -> Vec<Result<Object, DeploymentError>> {
+    fn survey<T: Resource + Serialize>(&self, survey: Survey<T>, kind: Kind, declared: &[(Address, String)]) -> Vec<Result<Object, DeploymentError>> {
         let resources = survey.resources.into_iter().map(|resource| {
+            let native = resource.found.observed.native_account().map(|id| Account { id: Some(id.to_owned()), ..self.clone() });
+            let scope = native.as_ref().unwrap_or(self);
             let address = declared.iter().find(|(address, id)| address.kind() == kind && (resource.requested.as_ref() == Some(id) || is_same(self.provider, id, &resource.found.identity.id)));
-            let matched = self.matched(&resource.found, address)?;
-            Ok(Object::observed(self, &kind, &resource.found, matched, Some(resource.holder))?)
+            let matched = scope.matched(&resource.found, address)?;
+            Ok(Object::observed(scope, &kind, &resource.found, matched, Some(resource.holder))?)
         });
         resources.chain(survey.failures.into_iter().map(|failure| Err(failure.into()))).collect()
     }
@@ -161,7 +163,7 @@ async fn survey(run: &Run, document: &Document, environment: &Name, host: &Host)
     let intent = plan::placement(document, named, &state.native())?;
     let planner = Planner { operator, named, apps: Apps::new(), restored: None, bound: run.parallel, review: Review::Direct };
     let accounts = &planner.operator.accounts;
-    let topology = planner.operator.topology(named);
+    let topology = crate::network::Topology { ingress: named.public_ingress(&intent.routes), ..planner.operator.topology(named) };
     let instances = &intent.resources.instances;
     let databases = instances.iter().filter_map(|instance| Some((instance.address(), crate::hosted::managed(instance)?))).collect();
     let holdings = Surveying { planner: &planner, topology, state: &state, databases, all: true };
@@ -183,39 +185,41 @@ async fn survey(run: &Run, document: &Document, environment: &Name, host: &Host)
     let tunnels = each(crate::ingress::edge::tunnels(named), run.parallel, async |(address, (zone, tunnel))| {
         let client = accounts.edge(zone, tunnel).await?;
         let account = Account::open(&client, &state).await?;
-        let declared = state.held(&address)?.map(|held| held.identity.id).or_else(|| tunnel.origin.id().map(str::to_owned)).map(|id| (address, id));
+        let declared = state.acquired(&address, &tunnel.origin, Some(account.provider))?.map(|held| held.identity.id).or_else(|| tunnel.origin.id().map(str::to_owned)).map(|id| (address, id));
         Ok::<_, DeploymentError>(account.objects(&client, Kind::Tunnel, declared.as_slice()).await)
     });
-    let records = each(zones, run.parallel, async |(address, zone, _)| {
+    let records = each(zones, run.parallel, async |(address, zone, origin)| {
         let zone = accounts.zone_client(zone).await?;
         let scope = Account { provider: zone.managed()?.provider(), id: zone.account().await?, location: zone.zone().location.clone(), parent: Some(&zone.zone().identity), state: &state };
-        let zone_matches = state.held(&address)?.is_none_or(|held| held.matches(scope.provider, scope.id.as_deref(), zone.zone()));
-        let routes = intent.routes.iter().filter(|route| zone_matches && route.route.visibility == zirbana::route::Visibility::Public && Address::from(route.address.zone.id()) == address);
-        let publications = routes
+        let recorded = super::resources::zone_record(&state, &address, origin, Some(scope.provider));
+        let zone_matches = recorded.as_ref().is_ok_and(|recorded| recorded.as_ref().is_none_or(|held| held.matches(scope.provider, scope.id.as_deref(), zone.zone())));
+        let routes = intent.routes.iter().filter(|route| route.route.visibility == zirbana::route::Visibility::Public && Address::from(route.address.zone.id()) == address);
+        let (publications, unread): (BTreeMap<_, _>, Vec<_>) = routes
             .map(|route| {
                 let route_address = Address::from(Segment::Route(route.address.fqdn.clone()));
-                let published = state.output::<Published>(&route_address, PUBLISHED)?;
+                let published = state.output::<Published>(&route_address, PUBLISHED).map_err(|error| error.at(route_address.clone()))?;
                 Ok::<_, DeploymentError>((route.address.fqdn.to_string(), (route_address, published)))
             })
-            .collect::<Result<BTreeMap<_, _>, _>>()?;
-        let parent = Object::observed(&Account { parent: None, ..scope.clone() }, &Kind::Zone, zone.zone(), zone_matches.then_some(address), None)?;
-        let rows = match zone.records(None).await {
-            Ok(rows) => rows,
-            Err(error) => return Ok(vec![Ok(parent), Err(error.into())]),
+            .partition_result();
+        let parent = Object::observed(&Account { parent: None, ..scope.clone() }, &Kind::Zone, zone.zone(), zone_matches.then(|| address.clone()), None);
+        let (rows, failure) = match zone.records(None).await {
+            Ok(rows) => (rows, None),
+            Err(error) => (Vec::new(), Some(DeploymentError::from(error).at(address))),
         };
         let objects = rows.into_iter().flat_map(|found| {
             let key = &found.observed.key;
             let name = key.name.to_utf8();
             let route = publications.get(name.trim_end_matches('.'));
-            let claimed = route.is_some_and(|(_, publication)| publication.as_ref().is_some_and(|held| held.claims(&zone, scope.id.as_deref(), &found)));
+            let claimed = zone_matches && route.and_then(|(_, publication)| publication.as_ref()).is_some_and(|held| held.claims(&zone, scope.id.as_deref(), &found));
             let route_address = route.map(|(publication, _)| publication.clone());
             let (owner, related) = if claimed { (route_address, None) } else { (None, route_address) };
-            let unread = found.failure.as_ref().map(|reason| DeploymentError::Reported(format!("{key} under {}: {reason}", zone.zone().identity.id)));
+            let record_error = found.failure.as_ref().map(|reason| DeploymentError::Reported(format!("{key} under {}: {reason}", zone.zone().identity.id)));
             let observed = found.map(|record| json!({ "key": record.key, "set": record.value, "native": record.native, "supported": record.value.is_some() }));
             let object = Object::observed(&scope, "dns-record", &observed, owner, None).map(|object| Object { related, ..object }).map_err(DeploymentError::from);
-            core::iter::once(object).chain(unread.map(Err))
+            core::iter::once(object).chain(record_error.map(Err))
         });
-        Ok::<_, DeploymentError>(core::iter::once(Ok(parent)).chain(objects).collect())
+        let failures = recorded.err().into_iter().chain(unread).chain(failure);
+        Ok::<_, DeploymentError>(core::iter::once(parent.map_err(DeploymentError::from)).chain(objects).chain(failures.map(Err)).collect())
     });
     let peers = OptionFuture::from(document.network.as_ref().map(async |mesh| {
         let (provider, id) = match mesh {
@@ -249,8 +253,8 @@ async fn survey(run: &Run, document: &Document, environment: &Name, host: &Host)
         });
         Ok::<_, DeploymentError>(objects.chain(unread.into_iter().map(Err)).collect())
     }));
-    let ((holdings, errors), buckets, tunnels, records, peers) = tokio::join!(holdings.read(), buckets, tunnels, records, peers);
-    let extra = buckets.into_iter().chain(tunnels).chain(records).chain(peers).flat_map(|result| result.unwrap_or_else(|error| vec![Err(error)]));
+    let ((holdings, errors), buckets, tunnels, records, peers) = tokio::join!(holdings.read(|_| true), buckets, tunnels, records, peers);
+    let extra = buckets.into_iter().chain(tunnels).chain(records).chain(peers).flatten_ok().map(Result::flatten);
     let (mut objects, unread): (Vec<_>, Vec<_>) = holdings.into_iter().flat_map(|held| objects(held, &state)).chain(extra).chain(errors.into_iter().map(Err)).partition_result();
     objects.sort_by(|left, right| (key(left), left.address.is_none()).cmp(&(key(right), right.address.is_none())));
     objects.dedup_by(|right, left| {
@@ -287,16 +291,6 @@ fn objects(Holdings { provider, account, location, held, declarations }: Holding
         }
         Held::Networks { networks, subnets } => scope.survey(networks, Kind::Network, declared).into_iter().chain(scope.survey(subnets, Kind::Subnet, declared)).collect(),
         Held::Databases(servers) => scope.survey(servers, Kind::Runtime, declared),
-        Held::Zones(zones) => zones
-            .resources
-            .into_iter()
-            .map(|resource| {
-                let zone_account = Account { id: resource.found.observed.account.clone().or_else(|| scope.id.clone()), ..scope.clone() };
-                let declaration = declared.iter().find(|(_, id)| resource.requested.as_ref() == Some(id) || is_same(provider, id, &resource.found.identity.id));
-                let address = zone_account.matched(&resource.found, declaration)?;
-                Ok(Object::observed(&zone_account, &Kind::Zone, &resource.found, address, Some(resource.holder))?)
-            })
-            .chain(zones.failures.into_iter().map(|error| Err(error.into())))
-            .collect(),
+        Held::Zones(zones) => scope.survey(zones, Kind::Zone, declared),
     }
 }

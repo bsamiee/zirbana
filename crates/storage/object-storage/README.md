@@ -125,11 +125,28 @@ Presigned URLs and everything else come from the SDK client `ObjectStorage::s3`.
 
 `archive_bucket` writes the visible objects to a tar file. Each entry records the source version when available, the bytes and their SHA-256 digest, content headers, user metadata and supported tags. Earlier versions, delete markers and holds stay in the source bucket.
 
-Print the `BucketRestore` from `plan_bucket_restore` to review each addition, replacement and removal. Call `changes()` for counts. Pass the saved plan and the same file to `restore_bucket`. It writes missing and changed objects before deleting reviewed keys absent from the archive. In versioned buckets a deletion creates a marker. The result reports the total objects and bytes in the archive.
+Print the `BucketRestore` from `plan_bucket_restore` to review each addition, replacement and removal. Call `changes()` for counts and `conditions()` for the target store, required headers and limits of the ETag comparison. `BucketError::Unsupported(plan)` identifies the operations that block the whole restore before any write.
 
-After an interruption, retry the same plan to skip completed changes. `plan.covers(&remaining)` returns an error if the remaining work targets a different archive or bucket, adds an operation or changes a reviewed revision. Review a fresh plan after a conflict.
+Adding a missing key requires `If-None-Match: *`. Replacing or removing a visible object requires `If-Match` with its reviewed ETag. The transfer client sends the upload condition on `PutObject` or on `CompleteMultipartUpload` when it finishes a multipart upload.
 
-Keep the archive file stable during restore. Pause other writers during capture and restore, including multipart uploads and tag updates. S3 conditional writes and deletes can compare ETags or require an absent key. A concurrent update to tags or metadata can keep the same ETag. Backblaze B2 lacks the conditional requests for restore. R2 plans refuse object tags, website redirects and removals. The adapter cannot require a matching ETag on deletion there.
+| [INDEX] | [STORE]                                  | [PUT_OBJECT] | [COMPLETE_MULTIPART_UPLOAD] | [DELETE_OBJECT] |
+| :-----: | :--------------------------------------- | :----------- | :-------------------------- | :-------------- |
+|  [01]   | Amazon S3, SeaweedFS and RustFS          | Supported    | Supported                   | Supported       |
+|  [02]   | Cloudflare R2                            | Supported    | Supported                   | Refused         |
+|  [03]   | Backblaze B2                             | Refused      | Refused                     | Refused         |
+|  [04]   | DigitalOcean Spaces and other S3 servers | Requested    | Requested                   | Requested       |
+
+Use `tenants::Server::storage` to identify SeaweedFS or RustFS. Support assumes the [server versions in the placement catalog](../../infrastructure/placement/images.toml) and the service selected at construction. The client does not detect the software behind an endpoint. With `ObjectStorage::compatible` or a client supplied through `From`, the server is unknown.
+
+Requested means the client sends the header but the server might ignore it. No restore retries a rejected condition without the header. [R2](https://developers.cloudflare.com/r2/api/s3/api/) also refuses archives with object tags or website redirects.
+
+Pause other writers during capture and restore, including multipart uploads and changes to tags and holds. Before replacement or removal, the client rereads the revision, including available tags, version ID, modification time, retention and holds. A later edit can leave the ETag unchanged. This includes changes to user metadata, tags, `Content-Type`, `Content-Encoding`, `Content-Disposition`, `Content-Language`, `Cache-Control`, `Expires` and website redirects. The store still applies its lock rules. The final listing compares only keys and ETags.
+
+Pass the saved plan and the same unchanged file to `restore_bucket`. It writes missing and changed objects before removing reviewed keys absent from the archive. In versioned buckets a deletion creates a marker and can hide a held version. The result reports object and byte totals.
+
+After an interruption, retry the same plan to skip completed changes. `plan.covers(&remaining)` rejects a different store type, archive or bucket name, a new operation or a change to a remaining revision or condition. Use the same account and endpoint.
+
+Review a fresh plan after `BucketError::Changed` or `BucketError::Concurrent`. A conditional upload rejected with HTTP 409 or 412 reports a changed key even when the response body is empty. A bodyless 404 while rereading a listed object also reports a change. An explicit `NoSuchBucket` or `NoSuchUpload` during a write returns `BucketError::Transfer`. Inspect the provider error before retrying.
 
 ## [05]-[TENANTS]
 

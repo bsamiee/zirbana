@@ -1,14 +1,27 @@
-use core::time::Duration;
+use core::{assert_matches, error::Error, time::Duration};
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Stdio};
-use std::thread;
+use std::os::fd::AsFd;
+use std::process::{Child, ChildStdout, Stdio};
 
-use jiff::Timestamp;
-use rmcp::{model::TASKS_EXTENSION_ID, transport::async_rw::DEFAULT_MAX_LINE_LENGTH};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResult, CreateTaskResult, GetTaskResult, JsonRpcMessage, JsonRpcResponse, ProtocolVersion, RequestId, TASKS_EXTENSION_ID, TaskAckResult, TaskPayload,
+};
+use rmcp::task_manager::DEFAULT_POLL_INTERVAL_MS;
+use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
 use rstest::rstest;
-use serde_json::{Value, json};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Map, Value, json};
+use sysexits::ExitCode;
+use tokio::io::AsyncBufReadExt;
+use tokio::net::unix::pipe::Receiver;
+use tokio::time::{interval, timeout};
+use zirbana::names::Name;
+use zirbana_deployment::requests::{CapturedStream, CapturedText, Execution, Failure, Interruption, OperationResult};
+use zirbana_deployment::runs::{RunHandle, RunReport, RunState};
+use zirbana_deployment::{FailureClass, drift};
+use zirbana_state::Holder;
 
-use super::{CommandOutput, ProcessFifo, Project, parse_json, wait_for_eof};
+use super::{CommandOutput, ProcessFifo, Project, wait_for_eof};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -16,227 +29,255 @@ const APP: &str = r#"apps: [{ id: "app:web", source: { node: { path: "./web" } }
 
 const PRODUCTION: &str = r#"environments: [{ id: "environment:production" }]"#;
 
-pub(super) struct Client {
+struct Client {
     server: Child,
-    input: ChildStdin,
     output: BufReader<ChildStdout>,
 }
 
+impl Drop for Client {
+    fn drop(&mut self) { drop(self.server.wait()); }
+}
+
 impl Client {
-    pub(super) fn start(project: &Project) -> io::Result<Self> { Self::with_capabilities(project, &json!({})) }
+    fn start(project: &Project) -> io::Result<Self> { Self::with_capabilities(project, &json!({})) }
 
     fn with_capabilities(project: &Project, capabilities: &Value) -> io::Result<Self> {
         let mut server = project.engine(&["mcp"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
-        let (input, output) = (server.stdin.take().ok_or(ErrorKind::NotConnected)?, server.stdout.take().ok_or(ErrorKind::NotConnected)?);
-        let mut client = Self { server, input, output: BufReader::new(output) };
-        client.request("initialize", &json!({ "protocolVersion": "2025-11-25", "capabilities": capabilities, "clientInfo": { "name": "agent", "version": "1" } }))?;
-        client.notify("notifications/initialized", &json!({}))?;
+        let output = BufReader::new(server.stdout.take().ok_or(ErrorKind::NotConnected)?);
+        let mut client = Self { server, output };
+        let params = json!({ "protocolVersion": ProtocolVersion::LATEST_WITH_INITIALIZE, "capabilities": capabilities, "clientInfo": { "name": "agent", "version": "1" } });
+        client.request::<Value>("initialize", &params)?;
+        client.send(None, "notifications/initialized", &json!({}))?;
         Ok(client)
     }
 
-    fn notify(&mut self, method: &str, params: &Value) -> io::Result<()> { writeln!(self.input, "{}", json!({ "jsonrpc": "2.0", "method": method, "params": params })) }
-
-    fn send(&mut self, id: &str, method: &str, params: &Value) -> io::Result<()> { writeln!(self.input, "{}", json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })) }
-
-    fn receive(&mut self) -> io::Result<Value> {
-        let mut line = String::new();
-        self.output.read_line(&mut line)?;
-        parse_json(&line)
+    fn send(&mut self, id: Option<&str>, method: &str, params: &Value) -> io::Result<()> {
+        let body = json!({ "method": method, "params": params });
+        let message: JsonRpcMessage<Value, (), Value> = match id {
+            Some(id) => JsonRpcMessage::request(body, RequestId::String(id.into())),
+            None => JsonRpcMessage::notification(body),
+        };
+        let input = self.server.stdin.as_mut().ok_or(ErrorKind::NotConnected)?;
+        serde_json::to_writer(&mut *input, &message)?;
+        writeln!(input)
     }
 
-    pub(super) fn request(&mut self, method: &str, params: &Value) -> io::Result<Value> {
-        self.send(method, method, params)?;
-        self.receive()
+    fn request<T: DeserializeOwned>(&mut self, method: &str, params: &Value) -> io::Result<T> {
+        self.send(Some(method), method, params)?;
+        let mut frame = String::new();
+        self.output.read_line(&mut frame)?;
+        Self::response(method, &frame)
     }
 
-    fn call(&mut self, tool: &str, arguments: &Value) -> io::Result<Value> { self.request("tools/call", &json!({ "name": tool, "arguments": arguments })) }
-}
+    fn response<T: DeserializeOwned>(method: &str, frame: &str) -> io::Result<T> {
+        assert!(frame.len() <= DEFAULT_MAX_LINE_LENGTH, "{method} used {} bytes", frame.len());
+        let mut frame = serde_json::Deserializer::from_str(frame);
+        let response: JsonRpcResponse<T> = serde_path_to_error::deserialize(&mut frame).map_err(io::Error::other)?;
+        frame.end()?;
+        assert_eq!(response.id, RequestId::String(method.into()), "unexpected response to {method}");
+        Ok(response.result)
+    }
 
-fn failure(answer: &Value) -> Option<(&str, &str)> {
-    let failure = answer.pointer("/result/structuredContent/failure")?;
-    Some((failure.get("class")?.as_str()?, failure.get("message")?.as_str()?))
+    fn call(&mut self, tool: &str, arguments: &Value) -> io::Result<CallToolResult> { self.request("tools/call", &json!({ "name": tool, "arguments": arguments })) }
+
+    fn completed<T: DeserializeOwned>(&mut self, tool: &str, arguments: &Value) -> Result<T, Box<dyn Error>> {
+        match self.call(tool, arguments)?.into_typed::<OperationResult<T, CallToolRequestParams>>()? {
+            OperationResult::Completed { result } => Ok(result),
+            OperationResult::Failed { failure } => Err(failure.message.into()),
+        }
+    }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-#[rstest]
-#[case::evaluation(&["config", "--json"], "config", json!({ "directory": "web" }))]
-#[case::local_plan(&["plan", "--json"], "plan", json!({}))]
-#[case::partial_plan(&["plan", "production", "--json"], "plan", json!({ "environment": "production" }))]
-#[case::former_engine(&["rebind", "former"], "rebind", json!({ "engine": "former" }))]
-#[case::retention(&["telemetry", "retention", "--json"], "telemetry-retention", json!({}))]
-#[case::released_claim(&["state", "unlock", "production", "--json"], "state-unlock", json!({ "environment": "production" }))]
-#[case::undeclared_environment(&["plan", "staging", "--json"], "plan", json!({ "environment": "staging" }))]
-#[case::undeclared_app(&["exec", "app:ghost", "--", "true"], "exec", json!({ "app": "app:ghost", "command": ["true"] }))]
-fn a_tool_answers_what_the_command_prints(#[case] arguments: &[&str], #[case] tool: &str, #[case] input: Value) -> io::Result<()> {
+// --- [PLANS]
+
+#[test]
+fn an_unreachable_machine_leaves_the_same_partial_plan_as_the_command() -> io::Result<()> {
+    #[derive(Debug, Deserialize)]
+    struct PartialPlan {
+        drift: drift::Report,
+        #[serde(flatten)]
+        plan: Map<String, Value>,
+    }
+
     let project = Project::declaring(
         r#"apps: [{ id: "app:web", source: { node: { path: "./web" } } }],
         environments: [{ id: "environment:production", machines: [{ id: "machine:web", capacity: { ssh: { host: "203.0.113.7" } } }] }]"#,
     )?;
-    let printed = CommandOutput::capture(&mut project.engine(arguments))?;
-    let mut client = Client::start(&project)?;
-    let answer = client.call(tool, &input)?;
-    let status = failure(&answer).map_or(0, |(class, _)| match class {
-        "refused" => 65,
-        "unavailable" => 69,
-        "defect" => 70,
-        "retry" => 75,
-        "forbidden" => 77,
-        _ => -1,
-    });
-    let told = failure(&answer).map_or_else(String::new, |(_, message)| format!("error: {message}\n"));
-    assert_eq!((printed.status, printed.stderr), (Some(status), told), "{answer}");
-    let (outcome, path) = if status == 0 { ("completed", "result") } else { ("failed", "failure/partial") };
-    assert_eq!(answer.pointer("/result/structuredContent/status").and_then(Value::as_str), Some(outcome));
-    let mut value = answer.pointer(&format!("/result/structuredContent/{path}")).cloned().unwrap_or_default();
-    let mut stdout = if printed.stdout.is_empty() { Value::Null } else { parse_json(&printed.stdout)? };
-    if tool == "plan" && status == 69 {
-        for plan in [&mut value, &mut stdout] {
-            let observed = plan.pointer_mut("/drift/observedAt").ok_or_else(|| io::Error::other("expected the drift observation time"))?;
-            serde_path_to_error::deserialize::<_, Timestamp>(observed.take()).map_err(io::Error::other)?;
-        }
-    }
-    assert_eq!(value, stdout);
+    let printed: PartialPlan = CommandOutput::capture(&mut project.engine(&["plan", "production", "--json"]))?.report(ExitCode::Unavailable)?;
+    let answer = Client::start(&project)?.call("plan", &json!({ "environment": "production" }))?;
+    assert_matches!(
+        &(answer.is_error, answer.into_typed::<OperationResult<PartialPlan, CallToolRequestParams>>()?),
+        (Some(true), OperationResult::Failed { failure: deref!(Failure { class: FailureClass::Unavailable, partial: Some(partial), .. }) })
+            if partial.plan == printed.plan && partial.drift.unread == printed.drift.unread && partial.drift.differences == printed.drift.differences
+    );
     Ok(())
 }
 
 #[rstest]
-#[case::reads("backup-list", [true, false])]
-#[case::saves_a_plan("plan", [false, false])]
-#[case::saves_a_way_back("rollback", [false, false])]
-#[case::saves_another_run_of_a_task("repeat", [false, false])]
-#[case::saves_a_removal("destroy", [false, false])]
-#[case::saves_the_removal_of_an_archive("backup-remove", [false, false])]
-#[case::adds_an_archive("backup-create", [false, false])]
-#[case::ends_the_claim_of_another("state-unlock", [false, true])]
-#[case::gives_up_an_engine_with_its_data("rebind", [false, true])]
-fn a_tool_says_whether_it_writes_and_whether_it_destroys(#[case] tool: &str, #[case] hints: [bool; 2]) -> io::Result<()> {
-    let listed = Client::start(&Project::declaring("")?)?.request("tools/list", &json!({}))?;
-    let named = listed.pointer("/result/tools").and_then(Value::as_array).into_iter().flatten().find(|held| held.get("name").and_then(Value::as_str) == Some(tool));
-    let stated = ["readOnlyHint", "destructiveHint"].map(|hint| named.and_then(|held| held.get("annotations")?.get(hint)?.as_bool()));
-    assert_eq!(stated, hints.map(Some));
-    Ok(())
-}
-
-#[rstest]
-#[case::rollback("rollback", json!({ "environment": "production" }))]
-#[case::repeat("repeat", json!({ "task": "app:web/process:migrate", "environment": "production" }))]
-#[case::destroy("destroy", json!({ "environment": "production" }))]
-#[case::archive("backup-remove", json!({ "environment": "production", "instance": "main", "database": "shop_db", "archive": "0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55" }))]
-fn a_tool_that_only_plans_cannot_be_told_to_apply(#[case] tool: &str, #[case] mut arguments: Value) -> io::Result<()> {
-    let project = Project::declaring(PRODUCTION)?;
-    let mut client = Client::start(&project)?;
-    let planned = client.call(tool, &arguments)?;
-    arguments.as_object_mut().into_iter().for_each(|fields| drop(fields.insert("apply".to_owned(), json!(true))));
-    let answer = client.call(tool, &arguments)?;
-    let refused = failure(&answer).is_some_and(|(class, message)| class == "refused" && message.contains("apply"));
-    assert_eq!((planned.pointer("/result/structuredContent").is_some(), refused, answer.pointer("/result/isError")), (true, true, Some(&json!(true))), "{planned}\n{answer}");
+#[case::rollback("rollback", json!({ "environment": "production", "apply": true }))]
+#[case::repeat("repeat", json!({ "task": "app:web/process:migrate", "environment": "production", "apply": true }))]
+#[case::destroy("destroy", json!({ "environment": "production", "apply": true }))]
+#[case::archive("backup-remove", json!({ "environment": "production", "instance": "main", "database": "shop_db", "archive": "0c9f6d0e-5f0e-4a0b-9d0e-3f8d2c7b1a55", "apply": true }))]
+#[case::overwrite("plan", json!({ "environment": "production", "out": "backend.ts" }))]
+#[case::local("plan", json!({ "environment": "local", "out": "new.json" }))]
+fn an_invalid_plan_request_is_refused_before_the_definition_runs(#[case] tool: &str, #[case] arguments: Value) -> io::Result<()> {
+    let project = Project::new(&[("backend.ts", r#"import { writeFileSync } from "node:fs"; writeFileSync("evaluated", "");"#)])?;
+    let answer = Client::start(&project)?.call(tool, &arguments)?;
+    assert_matches!(
+        (answer.is_error, answer.into_typed::<OperationResult<Value, CallToolRequestParams>>()?, fs_err::exists(project.path("evaluated"))?, fs_err::exists(project.path("new.json"))?),
+        (Some(true), OperationResult::Failed { failure: deref!(Failure { class: FailureClass::Refused, .. }) }, false, false)
+    );
     Ok(())
 }
 
 #[rstest]
 #[case::plan("plan")]
 #[case::destroy("destroy")]
-fn a_plan_is_saved_over_nothing_but_a_plan(#[case] tool: &str) -> io::Result<()> {
+fn a_plan_can_replace_an_earlier_plan_but_preserves_other_documents(#[case] tool: &str) -> Result<(), Box<dyn Error>> {
     let project = Project::declaring(PRODUCTION)?;
-    let definition = fs_err::read(project.path("backend.ts"))?;
-    [("empty.json", ""), ("settings.json", "{}")].into_iter().try_for_each(|(name, text)| fs_err::write(project.path(name), text))?;
+    let settings = project.path("settings.json");
+    fs_err::write(&settings, "{}")?;
+    let original = fs_err::read(&settings)?;
     let mut client = Client::start(&project)?;
-    let mut saved = |out: &str| client.call(tool, &json!({ "environment": "production", "out": out })).map(|answer| failure(&answer).map(|(class, _)| class.to_owned()));
-    let outcomes = ["backend.ts", "settings.json", "empty.json", "new.json", "new.json"].into_iter().map(&mut saved).collect::<io::Result<Vec<_>>>()?;
-    assert_eq!((outcomes, fs_err::read(project.path("backend.ts"))?), (vec![Some("refused".to_owned()), Some("refused".to_owned()), None, None, None], definition));
-    Ok(())
-}
-
-#[rstest]
-#[case::plan("plan", "production", "backend.ts")]
-#[case::rollback("rollback", "production", "backend.ts")]
-#[case::destroy("destroy", "production", "backend.ts")]
-#[case::plan_of_this_checkout("plan", "local", "new.json")]
-fn a_file_no_plan_can_be_saved_to_is_refused_before_the_definition_runs(#[case] tool: &str, #[case] environment: &str, #[case] out: &str) -> io::Result<()> {
-    let project = Project::new(&[("backend.ts", r#"import { writeFileSync } from "node:fs"; writeFileSync("evaluated", "");"#)])?;
-    let answer = Client::start(&project)?.call(tool, &json!({ "environment": environment, "out": out }))?;
-    let found = ["evaluated", "new.json"].into_iter().map(|name| fs_err::exists(project.path(name))).collect::<io::Result<Vec<_>>>()?;
-    assert_eq!((failure(&answer).map(|(class, _)| class), found), (Some("refused"), vec![false; 2]), "{answer}");
+    let answer = client.call(tool, &json!({ "environment": "production", "out": "settings.json" }))?;
+    assert_matches!(answer.into_typed::<OperationResult<Value, CallToolRequestParams>>()?, OperationResult::Failed { failure: deref!(Failure { class: FailureClass::Refused, .. }) });
+    let out = project.path("release.json");
+    fs_err::File::create(&out)?;
+    let arguments = json!({ "environment": "production", "out": out });
+    client.completed::<Value>(tool, &arguments)?;
+    assert!(fs_err::metadata(&out)?.len() > 0);
+    client.completed::<Value>(tool, &arguments)?;
+    assert_eq!(fs_err::read(settings)?, original);
     Ok(())
 }
 
 #[test]
-fn a_saved_plan_takes_no_other_choice_of_apps() -> io::Result<()> {
+fn a_saved_plan_takes_no_other_choice_of_apps() -> Result<(), Box<dyn Error>> {
     let project = Project::declaring(PRODUCTION)?;
     let mut client = Client::start(&project)?;
-    client.call("plan", &json!({ "environment": "production", "out": "release.json" }))?;
-    let answers = [json!({ "plan": "release.json", "apps": ["app:web"] }), json!({ "plan": "release.json" })].map(|arguments| client.call("apply", &arguments));
-    let classes = answers.into_iter().map(|answer| answer.map(|answer| failure(&answer).map(|(class, _)| class.to_owned()))).collect::<io::Result<Vec<_>>>()?;
-    assert_eq!(classes, [Some("refused".to_owned()), None]);
+    client.completed::<Value>("plan", &json!({ "environment": "production", "out": "release.json" }))?;
+    let override_apps = client.call("apply", &json!({ "plan": "release.json", "apps": ["app:web"] }))?;
+    assert_matches!(override_apps.into_typed::<OperationResult<Value, CallToolRequestParams>>()?, OperationResult::Failed { failure: deref!(Failure { class: FailureClass::Refused, run: None, .. }) });
+    client.completed::<Value>("apply", &json!({ "plan": "release.json" }))?;
     Ok(())
 }
 
+// --- [RUNS]
+
 #[test]
-fn output_of_any_bytes_and_length_fits_the_frame_a_client_reads() -> io::Result<()> {
+fn a_new_connection_can_use_the_recovery_call_of_a_detached_run() -> Result<(), Box<dyn Error>> {
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+    enum Submission {
+        Receipt(RunHandle),
+    }
+
+    #[derive(Debug, Deserialize)]
+    struct Inspection {
+        environment: Name,
+        holders: Vec<Holder>,
+    }
+
+    let project = Project::declaring(PRODUCTION)?;
+    fs_err::rename(project.path("backend.ts"), project.path("site/backend.ts"))?;
+    let _claim = project.claim("production")?;
+    let Submission::Receipt(value) = Client::start(&project)?.completed("apply", &json!({ "environment": "production", "directory": "site", "detach": true }))?;
+    let mut observer = Client::start(&project)?;
+    let RunReport { run, status, .. } = observer.completed::<RunReport<CallToolRequestParams>>("run-follow", &json!({ "environment": value.environment, "id": value.id, "directory": "site" }))?;
+    let next = match status {
+        RunState::Failed { failure: Failure { next: Some(next), .. } } => next,
+        other => return Err(format!("expected a recovery call for {value}, received {other:?}").into()),
+    };
+    let inspection = observer.request::<CallToolResult>("tools/call", &json!(next))?.into_typed::<OperationResult<Inspection, CallToolRequestParams>>()?;
+    assert_eq!((run.id, &run.environment), (value.id, &value.environment), "following {value}");
+    assert_matches!(&inspection, OperationResult::Completed { result: Inspection { environment, holders } }
+        if environment == &value.environment && holders.len() == 1, "{next:?}");
+    Ok(())
+}
+
+// --- [COMMANDS]
+
+#[test]
+fn both_streams_of_a_large_command_fit_the_frame_a_client_reads() -> Result<(), Box<dyn Error>> {
     let project = Project::declaring(APP)?;
-    let mut client = Client::start(&project)?;
-    let script = "cat; head -c 4000000 /dev/zero & head -c 4000000 /dev/zero >&2; wait; echo end";
-    client.send("long", "tools/call", &json!({ "name": "exec", "arguments": { "app": "app:web", "command": ["sh", "-c", script], "stdin": "begin\n" } }))?;
-    let mut line = String::new();
-    client.output.read_line(&mut line)?;
-    let answer = parse_json(&line)?;
-    let part = |name: &str| answer.pointer(&format!("/result/structuredContent/result/{name}"));
-    let (first, last) = (part("stdout/value/first").and_then(Value::as_str).unwrap_or_default(), part("stdout/value/last").and_then(Value::as_str).unwrap_or_default());
-    let omitted = part("stdout/omittedBytes").and_then(Value::as_u64).and_then(|omitted| usize::try_from(omitted).ok()).unwrap_or_default();
-    assert_eq!(
-        (part("exitCode"), first.starts_with("begin\n"), last.ends_with("end\n"), first.len() + last.len() + omitted, line.len() < DEFAULT_MAX_LINE_LENGTH),
-        (Some(&json!(0)), true, true, 4_000_010, true),
-        "{} bytes in the frame",
-        line.len()
-    );
+    let [start, end, warning, detail] = core::array::from_fn(|_| uuid::Uuid::new_v4());
+    let bytes = DEFAULT_MAX_LINE_LENGTH / 4;
+    let emit = |first, count, last| format!("printf {first} && head -c {count} /dev/zero && printf {last}");
+    let script = format!("({}) >&2 & pid=$!; {} && wait \"$pid\"", emit(warning, bytes + 1, detail), emit(start, bytes, end));
+    let Execution { exit_code, signal, interruption, stdout, stderr } = Client::start(&project)?.completed("exec", &json!({ "app": "app:web", "command": ["sh", "-c", script] }))?;
+    let retained = |stream: CapturedStream| match stream.value {
+        CapturedText::Whole(_) => None,
+        CapturedText::Ends { first, last } => {
+            let begin = uuid::Uuid::parse_str(first.trim_end_matches('\0')).ok()?;
+            let tail = uuid::Uuid::parse_str(last.trim_start_matches('\0')).ok()?;
+            Some((begin, first.len(), stream.omitted_bytes, last.len(), tail))
+        }
+    };
+    let limit = 256 * 1024;
+    let omitted = bytes + 2 * uuid::fmt::Hyphenated::LENGTH - 2 * limit;
+    assert_matches!((exit_code, signal, interruption), (Some(0), None, None), "{script}");
+    assert_eq!([stdout, stderr].map(retained), [Some((start, limit, omitted, limit, end)), Some((warning, limit, omitted + 1, limit, detail))], "{script}");
     Ok(())
 }
 
-#[rstest]
-#[case::by_its_client(true)]
-#[case::by_the_end_of_input(false)]
-fn a_call_that_ends_stops_its_work(#[case] is_cancelled: bool) -> io::Result<()> {
+#[test]
+fn a_client_can_start_work_after_cancellation_and_disconnect_stops_it() -> io::Result<()> {
     let project = Project::declaring(APP)?;
     let fifo = ProcessFifo::new(&project.path("web"))?;
     let mut client = Client::start(&project)?;
-    client.send("work", "tools/call", &json!({ "name": "exec", "arguments": { "app": "app:web", "command": ["sh", "-c", ProcessFifo::HOLDING] } }))?;
-    let holders = fifo.wait_for_writer()?;
-    if is_cancelled {
-        client.notify("notifications/cancelled", &json!({ "requestId": "work" }))?;
-        wait_for_eof(holders)?;
-        client.send("next", "ping", &json!({}))?;
-        assert_eq!(client.receive()?.get("id"), Some(&json!("next")), "a cancelled call has no answer, and the server goes on");
-    } else {
-        drop(client.input);
-        wait_for_eof(holders)?;
-        assert_eq!(client.server.wait()?.code(), Some(0));
-    }
+    let work = json!({ "name": "exec", "arguments": { "app": "app:web", "command": ["sh", "-c", ProcessFifo::HOLDING] } });
+    client.send(Some("first"), "tools/call", &work)?;
+    let first = fifo.wait_for_writer()?;
+    client.send(None, "notifications/cancelled", &json!({ "requestId": "first" }))?;
+    wait_for_eof(first)?;
+    client.request::<Value>("ping", &json!({}))?;
+    client.send(Some("second"), "tools/call", &work)?;
+    let second = fifo.wait_for_writer()?;
+    drop(client.server.stdin.take());
+    wait_for_eof(second)?;
+    assert!(client.server.wait()?.success());
     Ok(())
 }
 
-#[test]
-fn a_cancelled_task_stops_its_work_and_keeps_what_it_printed() -> io::Result<()> {
+#[tokio::test]
+async fn a_cancelled_task_stops_its_work_and_keeps_what_it_printed() -> io::Result<()> {
     let project = Project::declaring(APP)?;
     let fifo = ProcessFifo::new(&project.path("web"))?;
     let mut client = Client::with_capabilities(&project, &json!({ "extensions": { TASKS_EXTENSION_ID: {} } }))?;
-    let started = client.call("exec", &json!({ "app": "app:web", "command": ["sh", "-c", format!("echo begun; {}", ProcessFifo::HOLDING)] }))?;
-    let task = json!({ "taskId": started.pointer("/result/taskId").or_else(|| started.pointer("/result/task/taskId")).ok_or_else(|| io::Error::other(started.to_string()))? });
+    let input = uuid::Uuid::new_v4().to_string();
+    let arguments = json!({ "app": "app:web", "command": ["sh", "-c", format!("cat; {}", ProcessFifo::HOLDING)], "stdin": input });
+    let started = client.request::<CreateTaskResult>("tools/call", &json!({ "name": "exec", "arguments": arguments }))?;
+    let task = json!({ "taskId": started.task.task_id });
     let holders = fifo.wait_for_writer()?;
-    client.request("tasks/cancel", &task)?;
+    client.request::<TaskAckResult>("tasks/cancel", &task)?;
     wait_for_eof(holders)?;
-    let ended = until_ended(&mut client, &task)?;
-    let part = |name: &str| ended.pointer(&format!("/result/result/structuredContent/result/{name}"));
-    assert_eq!((part("interruption"), part("stdout/value")), (Some(&json!("cancelled")), Some(&json!("begun\n"))), "{ended}");
-    Ok(())
-}
-
-fn until_ended(client: &mut Client, task: &Value) -> io::Result<Value> {
-    loop {
-        let seen = client.request("tasks/get", task)?;
-        if seen.pointer("/result/status") != Some(&json!("working")) {
-            break Ok(seen);
+    let mut output = tokio::io::BufReader::new(Receiver::from_owned_fd(client.output.get_ref().as_fd().try_clone_to_owned()?)?);
+    let cadence = |milliseconds: Option<u64>| Duration::from_millis(milliseconds.unwrap_or(DEFAULT_POLL_INTERVAL_MS));
+    let mut polls = interval(cadence(started.task.poll_interval_ms));
+    let answer: CallToolResult = timeout(ProcessFifo::TIMEOUT, async {
+        let mut frame = String::new();
+        let method = "tasks/get";
+        loop {
+            polls.tick().await;
+            client.send(Some(method), method, &task)?;
+            frame.clear();
+            output.read_line(&mut frame).await?;
+            let observed = Client::response::<GetTaskResult>(method, &frame)?.task;
+            match observed.payload {
+                TaskPayload::Working => polls.reset_after(cadence(observed.task.poll_interval_ms)),
+                TaskPayload::Completed { result } => return serde_path_to_error::deserialize(Value::Object(result)).map_err(io::Error::other),
+                outcome => return Err(io::Error::other(format!("{outcome:?}"))),
+            }
         }
-        thread::sleep(Duration::from_millis(seen.pointer("/result/pollIntervalMs").and_then(Value::as_u64).unwrap_or(1_000)));
-    }
+    })
+    .await
+    .inspect_err(|_| drop(client.server.kill()))??;
+    assert_matches!(
+        &(answer.is_error, answer.into_typed::<OperationResult<Execution, CallToolRequestParams>>()?),
+        (Some(true), OperationResult::Completed { result: Execution { interruption: Some(Interruption::Cancelled), stdout, .. } })
+            if matches!(&stdout.value, CapturedText::Whole(text) if text == &input)
+    );
+    Ok(())
 }

@@ -36,7 +36,10 @@ pub async fn replicas_send_missed_times_once(store: &impl Store, missed: MissedT
         }
         Ok::<_, Failed>(times)
     };
-    let mut times = join_all(replicas.iter().map(collect_times)).await.into_iter().collect::<Result<Vec<_>, _>>()?.concat();
+    let observed = join_all(replicas.iter().map(collect_times)).await;
+    let closed = join_all(replicas.map(Worker::close)).await;
+    let mut times = observed.into_iter().collect::<Result<Vec<_>, _>>()?.concat();
+    closed.into_iter().collect::<Result<(), _>>()?;
     times.sort_unstable();
     let expected = match missed {
         MissedTimes::All => vec![ago(4), ago(3), ago(2)],

@@ -1,15 +1,16 @@
-use core::{fmt::Display, str::FromStr, time};
+use core::{assert_matches, error::Error, fmt::Display, str::FromStr, time};
 
 use itertools::Itertools;
 use proptest::{collection::vec, prop_assert_eq, property_test, sample::select};
 use rstest::rstest;
-use zirbana::app::process::Http;
+use zirbana::app::process::{Http, Probe, Ready};
 use zirbana::app::source::{BinaryName, ImageDigest, ImageRepository, RegistryHost, RootCertificate};
 use zirbana::container::ImageReference;
 use zirbana::daemon::{Program, WorkingDirectory};
-use zirbana::errors::InvalidValue;
+use zirbana::errors::{InvalidValue, Site};
 use zirbana::machine::{Certificate, Cipher, Compression, HostKeyAlgorithm, KeyExchange, Mac, PublicKey};
 use zirbana::names::{ContainerVariable, Domain, Endpoint, Folder, Host, HttpsEndpoint, Key, Name, Platform, Threshold, UserName, VariableName};
+use zirbana::project::DocumentError;
 use zirbana::provider::github::{Branch, CronExpression, Repository};
 use zirbana::provider::{DatabaseUrl, ProviderName};
 use zirbana::quantities::{Days, Duration, Interval, Size};
@@ -18,7 +19,7 @@ use zirbana::resource::bucket::WebOrigin;
 use zirbana::resource::postgres::{ExtensionName, ExtensionVersion};
 use zirbana::route::{Email, RoutePath};
 use zirbana::{provider::google::BillingExport, provider::incus::SocketPath};
-use zirbana_project_tests::project;
+use zirbana_project_tests::{decode, project};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -95,8 +96,12 @@ fn invalid_part<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { 
     &["-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----"],
     &["", "/etc/ssl/authority.pem", "-----BEGIN PRIVATE KEY-----\nMIIB\n-----END PRIVATE KEY-----"]
 )]
-#[case::probe(canonical::<Http>, &["/", ":9100/ready?full=0"], &["health", "9100/a", ":+9100/a", "/a\u{a0}b", "/a#b"])]
-#[case::route(canonical::<RoutePath>, &["/", "/api/v%201"], &["", "api", "*", "/api?page=1", "/api#top", "/a pi", "/api\u{a0}"])]
+#[case::probe(
+    canonical::<Http>,
+    &["/", ":9100/ready?full=0", "/?next=//other/health"],
+    &["health", "9100/a", ":+9100/a", ":09100/a", ":65536/a", "//other/health", ":9100//other/health", "/a\u{a0}b", "/a#b"]
+)]
+#[case::route(canonical::<RoutePath>, &["/", "/api/v%201"], &["", "api", "*", "//other/api", "/api?page=1", "/api#top", "/a pi", "/api\u{a0}"])]
 #[case::email(canonical::<Email>, &["ops@example.com"], &["", "ops", "Ops <ops@example.com>", "ops@"])]
 #[case::extension(canonical::<ExtensionName>, &["pg_trgm", "uuid-ossp"], &["", "-ossp", "uuid-", "uuid--ossp", "../vector"])]
 #[case::extension_version(canonical::<ExtensionVersion>, &["0.8.1", "1.0-beta"], &["", "1.0--1.1", "1/2"])]
@@ -140,6 +145,17 @@ fn invalid_part<T: FromStr<Err = InvalidValue>>(text: &str) -> Option<String> { 
 fn parsers_preserve_valid_spellings_and_reject_invalid_input(#[case] read: fn(&str) -> Option<String>, #[case] admitted: &[&str], #[case] refused: &[&str]) {
     assert_eq!(admitted.iter().copied().map(read).collect_vec(), admitted.iter().map(|text| Some((*text).to_owned())).collect_vec());
     assert_eq!(refused.iter().copied().filter(|text| read(text).is_some()).collect_vec(), Vec::<&str>::new(), "accepted invalid input");
+}
+
+#[test]
+fn compiling_a_rust_definition_refuses_a_probe_that_changes_the_backend() -> Result<(), Box<dyn Error>> {
+    let mut document = decode(r#"{"schema":"<version>","backend":"studio","apps":[{"id":"app:shop","source":{"node":{"path":"shop"}},"processes":{"api":{"port":8080}}}]}"#)?;
+    let app = document.apps.first_mut().ok_or("missing app")?;
+    let (name, process) = app.processes.iter_mut().next().ok_or("missing process")?;
+    let at = Site::from(&app.id).keys(&["processes", name.as_ref(), "keep", "ready"]);
+    process.keep.ready = Some(Ready { probe: Probe::Http(Http { port: None, path: "//other/health".parse()? }), within: Ready::within() });
+    assert_matches!(document.compile(), Err(DocumentError::Rules { refusals, .. }) if refusals.iter().map(|fault| &fault.at).eq([&at]));
+    Ok(())
 }
 
 #[rstest]

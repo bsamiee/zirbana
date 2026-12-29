@@ -1,5 +1,5 @@
 use core::iter;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use itertools::Itertools;
@@ -7,7 +7,7 @@ use oci_spec::image::Digest;
 use serde_json::Value;
 use zirbana_registry::PinnedImage;
 
-use crate::ecosystems::{Application, BaseImages, BuildInputs, EcosystemError, IMAGES, VariableName, in_repository, install_packages, join, join_within};
+use crate::ecosystems::{Application, BaseImages, BuildInputs, EcosystemError, IMAGES, in_repository, install_packages, join, join_within};
 use crate::image::identity;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -18,8 +18,6 @@ pub(crate) const BUILD_CONTEXT: &str = "build-input";
 
 pub(crate) struct Recipe {
     pub(crate) dockerfile: String,
-    pub(crate) arguments: BTreeMap<VariableName, String> = BTreeMap::new(),
-    pub(crate) secrets: BTreeSet<VariableName> = BTreeSet::new(),
     pub(crate) cross: bool,
     pub(crate) paths: BTreeSet<PathBuf>,
     pub(crate) placeholders: BTreeSet<String> = BTreeSet::new(),
@@ -47,9 +45,10 @@ impl Recipe {
         Ok(Self { dockerfile, cross: true, paths: BTreeSet::from([PathBuf::from(folder)]), .. })
     }
 
-    pub(crate) fn application(application: &Application, inputs: BuildInputs, static_folder: Option<&Path>) -> Result<Self, EcosystemError> {
-        let BuildInputs { root, files, manifests, sources, placeholders, images: BaseImages { builder, runtime }, package_manager, steps } = inputs;
+    pub(crate) fn application<'path>(application: &Application, inputs: BuildInputs, paths: impl Iterator<Item = &'path Path>, static_folder: Option<&Path>) -> Result<Self, EcosystemError> {
         let Application { project, ecosystem, command, cache, arguments, secrets, packages, .. } = application;
+        let paths = command.is_none().then(|| inputs.source_paths(paths));
+        let BuildInputs { root, files, manifests, placeholders, images: BaseImages { builder, runtime }, package_manager, steps, .. } = inputs;
         let toolchain = (builder.digest.to_string(), package_manager.as_ref().map(ToString::to_string), &packages.builder);
         let stores = steps.stores.iter().map(|target| cache_mount(target, &identity(&(&toolchain, target)), false));
         let mounts = stores.chain(secrets.iter().map(|name| format!("--mount=type=secret,id={name},env={name},required=true"))).collect::<Vec<_>>();
@@ -85,7 +84,7 @@ impl Recipe {
             .chain(steps.prelude)
             .chain([format!("WORKDIR {}", escaped(&in_repository(&root)))])
             .chain(steps.install.map(|step| {
-                let early = files.iter().chain(manifests.iter().filter(|_| !steps.lockfile_only)).collect::<BTreeSet<_>>();
+                let early = files.iter().merge(manifests.iter().filter(|_| !steps.lockfile_only)).dedup();
                 format!("{}\n{}", gather(BUILD_CONTEXT, "", early, &in_repository("")), run(&step, &[]))
             }))
             .chain([copy(BUILD_CONTEXT, "/", &in_repository(""))])
@@ -97,11 +96,14 @@ impl Recipe {
             .chain([last]);
         let dockerfile = format!("{}\n", instructions.format("\n"));
 
-        let (paths, placeholders) = match command {
-            Some(_) => (BTreeSet::from([PathBuf::new()]), BTreeSet::new()),
-            None => ([files, manifests, sources].into_iter().flatten().map(PathBuf::from).collect(), placeholders),
+        let (paths, placeholders) = match paths {
+            Some(mut sources) => {
+                sources.extend(files.into_iter().chain(manifests).map(PathBuf::from));
+                (sources, placeholders)
+            }
+            None => (BTreeSet::from([PathBuf::new()]), BTreeSet::new()),
         };
-        Ok(Self { dockerfile, arguments: arguments.clone(), secrets: secrets.clone(), cross: steps.native, paths, placeholders })
+        Ok(Self { dockerfile, cross: steps.native, paths, placeholders })
     }
 }
 
@@ -122,7 +124,13 @@ pub(crate) fn exec_form<'word>(words: impl IntoIterator<Item = &'word str>) -> S
 
 pub(crate) fn escaped(text: &str) -> String { text.chars().flat_map(|character| r#"\$"' "#.contains(character).then_some('\\').into_iter().chain([character])).collect() }
 
-fn pattern(path: &str) -> String { escaped(&path.chars().map(|character| if r"*?\^[!".contains(character) { format!(r"[\{character}]") } else { character.to_string() }).collect::<String>()) }
+fn pattern(path: &str) -> String {
+    let quoted = path.chars().format_with("", |character, write| match character {
+        '*' | '?' | '\\' | '^' | '[' | '!' => write(&format_args!(r"[\{character}]")),
+        literal => write(&literal),
+    });
+    escaped(&quoted.to_string())
+}
 
 pub(crate) fn cache_mount(target: &str, scope: &Digest, locked: bool) -> String {
     let sharing = if locked { ",sharing=locked" } else { "" };

@@ -202,7 +202,7 @@ async fn a_generation_that_fails_for_one_app_changes_the_file_of_none() -> Resul
         fs_err::write(folder.join("sql/title.sql"), "CREATE TABLE title (name text NOT NULL);")?;
     }
     let search = |app: &str, sql: &str| fs_err::write(host.root.join(app).join("queries/search.sql"), sql);
-    let files = || APPS.map(|app| fs_err::read_to_string(host.root.join(app).join("zirbana/resources.ts")).ok());
+    let files = || APPS.into_iter().map(|app| fs_err::read_to_string(host.root.join(app).join("zirbana/resources.ts"))).collect::<std::io::Result<Vec<_>>>();
     let generated = async || {
         let run = Run::new("generate", Timestamp::now());
         let writing = defined(&run, host, async |_, definition| {
@@ -215,8 +215,7 @@ async fn a_generation_that_fails_for_one_app_changes_the_file_of_none() -> Resul
     search("catalog", EXACT)?;
     search("shop", EXACT)?;
     generated().await?;
-    let before = files();
-    assert!(before.iter().all(Option::is_some), "{before:?} after the first generation");
+    let before = files()?;
 
     search("catalog", SIMILAR)?;
     search("shop", SIMILAR)?;
@@ -229,11 +228,11 @@ async fn a_generation_that_fails_for_one_app_changes_the_file_of_none() -> Resul
     let mut engine = Command::new(&host.engine.path);
     let offline = engine.arg("generate").current_dir(&host.root).env("HOME", &host.home).env("DOCKER_HOST", "unix:///absent.sock").kill_on_drop(true).output().await?;
     assert_eq!(ExitCode::try_from(offline.status).ok(), Some(ExitCode::Unavailable), "without Docker: {}", String::from_utf8_lossy(&offline.stderr));
-    assert_eq!(files(), before, "files after a refused statement and without Docker");
+    assert_eq!(files()?, before, "files after a refused statement and without Docker");
 
     search("shop", EXACT)?;
     generated().await?;
-    let after = files();
+    let after = files()?;
     assert_eq!(after.iter().zip(&before).map(|(now, former)| now != former).collect::<Vec<_>>(), [true, false], "apps whose file changed once shop is repaired");
     drop(holder);
     Ok(timeout(Duration::from_secs(90), leases.wait()).await??.exit_ok()?)

@@ -4,10 +4,12 @@ use std::sync::Arc;
 use std::sync::nonpoison::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use http::header::{AUTHORIZATION, HOST, LOCATION, WWW_AUTHENTICATE};
-use http::{Response, StatusCode};
+use http::header::{AUTHORIZATION, HOST, LINK, LOCATION, WWW_AUTHENTICATE};
+use http::{Method, Response, StatusCode};
 use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
+use url::form_urlencoded;
+use zirbana_accounts::http::parse;
 use zirbana_accounts_tests::{Bytes, Cloud, Reply, Request, reply};
 
 use crate::repositories::{git, http_backend};
@@ -24,9 +26,61 @@ pub const LOGIN: &str = "Basic eC1hY2Nlc3MtdG9rZW46Z2hzXzE2QzdlNDJGMjkyYzY5MTJFN
 pub struct State {
     pub repositories: Vec<(&'static str, u64)>,
     pub pulls: BTreeMap<u64, VecDeque<Value>>,
+    pub comments: BTreeMap<u64, Vec<Value>>,
+    pub deployments: Vec<Value>,
+    pub deployment_statuses: BTreeMap<u64, Vec<Value>>,
+    pub commit_statuses: BTreeMap<String, Vec<Value>>,
+    pub stale_reads: usize,
+    pub listed_latest: bool,
+    pub links: Option<&'static str>,
     pub spent: Option<u64>,
     pub redirects: BTreeMap<&'static str, &'static str>,
     pub logins: BTreeSet<(String, Option<String>)>,
+}
+
+impl State {
+    fn publication(&mut self, subject: &[&str], request: &Request<Bytes>) -> Option<Reply> {
+        let history = match (request.method(), subject) {
+            (_, ["issues", pull, "comments"]) => self.comments.entry(pull.parse().ok()?).or_default(),
+            (_, ["deployments"]) => &mut self.deployments,
+            (_, ["deployments", id, "statuses"]) => self.deployment_statuses.entry(id.parse().ok()?).or_default(),
+            (&Method::GET, ["commits", sha, "statuses"]) | (&Method::POST, ["statuses", sha]) => self.commit_statuses.entry((*sha).to_owned()).or_default(),
+            _ => return None,
+        };
+        match *request.method() {
+            Method::POST => {
+                let mut post: Value = parse(request.body()).ok()?;
+                let fields = post.as_object_mut()?;
+                fields.insert("id".to_owned(), (history.len() + 1).into());
+                let sha = fields.get("ref").cloned();
+                fields.extend(sha.map(|sha| ("sha".to_owned(), sha)));
+                let response = reply(StatusCode::CREATED, post.to_string());
+                history.insert(0, post);
+                self.listed_latest = false;
+                Some(response)
+            }
+            Method::GET => {
+                let visible = match history.as_slice() {
+                    [_, earlier @ ..] if self.stale_reads > 0 => {
+                        self.stale_reads -= 1;
+                        earlier
+                    }
+                    all => all,
+                };
+                let query = request.uri().query().unwrap_or_default();
+                let mut filters = form_urlencoded::parse(query.as_bytes()).collect::<BTreeMap<_, _>>();
+                let limit = filters.remove("per_page")?.parse::<usize>().ok()?;
+                let offset = filters.remove("page")?.parse::<usize>().ok()?.checked_sub(1)?.checked_mul(limit)?;
+                let matches = |post: &&Value| filters.iter().all(|(key, value)| post.get(key.as_ref()).and_then(Value::as_str) == Some(value.as_ref()));
+                let selected = visible.iter().filter(matches).skip(offset).take(limit).collect::<Vec<_>>();
+                let response = self.links.take().map_or_else(Response::builder, |links| Response::builder().header(LINK, links));
+                let listing = response.body(serde_json::to_vec(&selected).ok()?.into()).ok()?;
+                self.listed_latest = history.first().is_some_and(|latest| selected.first() == Some(&latest));
+                Some(listing)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -44,8 +98,8 @@ impl CodeHosts {
     #[must_use]
     pub fn repository(&self, name: &str) -> PathBuf { self.folder.join(format!("github.com/{name}.git")) }
 
-    fn github(&self, path: &str) -> Option<Reply> {
-        let segments = path.split('/').skip(1).map(|part| percent_decode_str(part).decode_utf8_lossy()).collect::<Vec<_>>();
+    fn github(&self, request: &Request<Bytes>) -> Option<Reply> {
+        let segments = request.uri().path().split('/').skip(1).map(|part| percent_decode_str(part).decode_utf8_lossy()).collect::<Vec<_>>();
         let current_name = |id: u64| self.state().repositories.iter().find_map(|&(name, candidate)| (candidate == id).then_some(name));
         match segments.iter().map(AsRef::as_ref).collect::<Vec<&str>>().as_slice() {
             ["repos", owner, name] => {
@@ -88,6 +142,10 @@ impl CodeHosts {
                     }
                 }
             }
+            ["repositories", id, subject @ ..] => {
+                current_name(id.parse().ok()?)?;
+                self.state().publication(subject, request)
+            }
             _ => None,
         }
     }
@@ -112,7 +170,7 @@ impl Cloud for CodeHosts {
             .ok()
         };
         match header(HOST).unwrap_or_default() {
-            "api.github.com" => self.github(request.uri().path()).unwrap_or_else(|| reply(StatusCode::NOT_FOUND, json!({ "message": "Not Found", "status": "404" }).to_string())),
+            "api.github.com" => self.github(&request).unwrap_or_else(|| reply(StatusCode::NOT_FOUND, json!({ "message": "Not Found", "status": "404" }).to_string())),
             host if let Some(response) = git_response(host) => response,
             host => http_backend(&self.folder, host, &request).await.unwrap_or_else(|error| reply(StatusCode::INTERNAL_SERVER_ERROR, error.to_string())),
         }

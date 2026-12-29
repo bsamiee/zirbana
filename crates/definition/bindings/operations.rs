@@ -23,7 +23,7 @@ pub struct Operations<'name> {
     output: SchemaGenerator,
     requests: BTreeMap<&'name str, (Schema, Schema)>,
     result: Schema,
-    failure: Schema,
+    templates: Vec<Schema>,
     progress: Schema,
     progress_prefix: &'name str,
 }
@@ -69,12 +69,18 @@ enum Shape {
     Map(Box<Self>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Presence {
+    Required,
+    Optional,
+    ExplicitNull,
+}
+
 #[derive(PartialEq, Eq)]
 struct Field {
     name: String,
     shape: Shape,
-    required: bool,
-    explicit_null: bool,
+    presence: Presence,
 }
 
 #[derive(PartialEq, Eq)]
@@ -85,11 +91,20 @@ enum Declaration {
 }
 
 impl Declaration {
-    fn fields(&self) -> &[Field] { if let Self::Record(fields) = self { fields } else { &[] } }
+    fn fields(&self) -> Option<&[Field]> {
+        match self {
+            Self::Record(fields) => Some(fields),
+            Self::Union(_) | Self::Words(_) => None,
+        }
+    }
 
     fn shapes(&self) -> impl Iterator<Item = &Shape> {
-        let cases = if let Self::Union(cases) = self { cases.as_slice() } else { &[] };
-        self.fields().iter().map(|field| &field.shape).chain(cases).flat_map(Shape::nested)
+        match self {
+            Self::Record(fields) => itertools::Either::Left(fields.iter().map(|field| &field.shape)),
+            Self::Union(cases) => itertools::Either::Right(cases.iter()),
+            Self::Words(_) => itertools::Either::Right([].iter()),
+        }
+        .flat_map(Shape::nested)
     }
 }
 
@@ -99,14 +114,7 @@ struct SchemaModel<'schema> {
     references: BTreeMap<(Contract, &'schema str), Shape>,
     names: BTreeSet<String>,
     declarations: BTreeMap<String, Declaration>,
-    template: Option<Template<'schema>>,
-}
-
-struct Template<'schema> {
-    name: String,
-    key: &'schema str,
-    argument: &'schema str,
-    fields: &'schema Map<String, Value>,
+    templates: BTreeMap<&'schema str, &'schema str>,
 }
 
 impl<'schema> SchemaModel<'schema> {
@@ -126,21 +134,23 @@ impl<'schema> SchemaModel<'schema> {
                 let definitions = self.definitions(contract);
                 let schema = definitions.get(decoded.as_ref())?;
                 let base = decoded.trim_end_matches(|digit: char| digit.is_ascii_digit());
+                let template = match contract {
+                    Contract::Input => None,
+                    Contract::Output => family(schema).and_then(|name| self.templates.get(name).map(|&generic| (name, generic))),
+                };
                 let hint = match decoded.strip_prefix(base).and_then(|suffix| suffix.parse::<usize>().ok()) {
+                    _ if let Some((name, _)) = template => name,
                     _ if root => context,
                     Some(2..) if definitions.contains_key(base) => base,
                     _ => decoded.as_ref(),
                 };
-                let specialization = self.template.as_ref().filter(|template| contract == Contract::Output && key != template.key).and_then(|template| template.argument(schema));
-                let shape = match (specialization, declaration(schema)) {
-                    (Some((name, argument)), _) => {
-                        let argument = self.shape(contract, argument, hint);
-                        Shape::Applied(name, match argument {
-                            Shape::Nullable(part) => part,
-                            shape => Box::new(shape),
-                        })
-                    }
-                    (_, Some(declare)) => {
+                let shape = match declaration(schema) {
+                    Some(Kind::Record)
+                        if let Some((name, generic)) = template
+                            && generic != key
+                            && let Some(applied) = self.specialize(name, generic, schema) =>
+                        applied,
+                    Some(declare) => {
                         let preferred = hint.to_upper_camel_case();
                         let qualified = self.names.contains(&preferred).then(|| {
                             let scope = context.strip_suffix("Item").or_else(|| context.strip_suffix("Value")).unwrap_or(context);
@@ -153,12 +163,23 @@ impl<'schema> SchemaModel<'schema> {
                             model.body(contract, schema, name, &preferred, declare)
                         }))
                     }
-                    (_, None) => self.shape(contract, schema, hint),
+                    None => self.shape(contract, schema, hint),
                 };
                 self.references.insert((contract, key), shape.clone());
                 Some(shape)
             })
             .unwrap_or(Shape::Json)
+    }
+
+    fn specialize(&mut self, family: &str, key: &'schema str, schema: &'schema Value) -> Option<Shape> {
+        let Shape::Reference(name) = self.reference(Contract::Output, key, family, true) else { return None };
+        let (properties, _) = fields(self.output, [schema]);
+        let argument = properties.into_iter().find_map(|(property, value)| {
+            let concrete = self.shape(Contract::Output, value, &suffixed(&name, [property]));
+            let field = self.declarations.get(&name)?.fields()?.iter().find(|field| field.name == property)?;
+            field.shape.argument(concrete)
+        })?;
+        Some(Shape::Applied(name, argument))
     }
 
     fn declare(&mut self, preferred: &str, qualified: &str, build: impl FnOnce(&mut Self, &str) -> Declaration) -> String {
@@ -226,15 +247,17 @@ impl<'schema> SchemaModel<'schema> {
     }
 
     fn record(&mut self, contract: Contract, name: &str, schemas: impl IntoIterator<Item = &'schema Value>) -> Declaration {
-        let definitions = self.definitions(contract);
-        let (mut properties, mut required) = (BTreeMap::new(), BTreeSet::new());
-        schemas.into_iter().for_each(|schema| fields(definitions, schema, &mut properties, &mut required));
+        let (properties, required) = fields(self.definitions(contract), schemas);
         Declaration::Record(
             required_fields(properties, &required)
                 .map(|(field, schema, required)| {
                     let shape = self.shape(contract, schema, &suffixed(name, [field]));
-                    let explicit_null = contract == Contract::Input && !required && matches!(shape, Shape::Nullable(_)) && schema.get("default").is_some_and(|value| !value.is_null());
-                    Field { name: field.to_owned(), shape, required, explicit_null }
+                    let presence = match (required, contract, &shape) {
+                        (true, ..) => Presence::Required,
+                        (false, Contract::Input, Shape::Nullable(_)) if schema.get("default").is_some_and(|value| !value.is_null()) => Presence::ExplicitNull,
+                        (false, ..) => Presence::Optional,
+                    };
+                    Field { name: field.to_owned(), shape, presence }
                 })
                 .collect(),
         )
@@ -277,17 +300,17 @@ impl<'schema> SchemaModel<'schema> {
         }
     }
 
-    fn parameterized(&self) -> BTreeSet<String> {
+    fn parameterized(&self) -> BTreeSet<&str> {
         core::iter::successors(Some(BTreeSet::new()), |known| {
             let discovered = self.declarations.iter().filter(|(name, body)| {
-                !known.contains(*name)
+                !known.contains(name.as_str())
                     && body.shapes().any(|shape| match shape {
                         Shape::Parameter => true,
-                        Shape::Reference(target) => known.contains(target),
+                        Shape::Reference(target) => known.contains(target.as_str()),
                         _ => false,
                     })
             });
-            let next = discovered.map(|(name, _)| name.clone()).collect::<BTreeSet<_>>();
+            let next = discovered.map(|(name, _)| name.as_str()).collect::<BTreeSet<_>>();
             (!next.is_empty()).then(|| known | &next)
         })
         .last()
@@ -295,22 +318,17 @@ impl<'schema> SchemaModel<'schema> {
     }
 }
 
-impl<'schema> Template<'schema> {
-    fn new(definitions: &'schema Map<String, Value>, schema: &'schema Schema, name: String) -> Option<Self> {
-        let key = reference(schema.as_value())?;
-        let fields = definitions.get(reference_key(key).as_ref())?.get("properties")?.as_object()?;
-        let argument = fields.iter().find_map(|(property, field)| parameter(definitions, field).then_some(property.as_str()))?;
-        Some(Self { name, key, argument, fields })
-    }
-
-    fn argument(&self, schema: &'schema Value) -> Option<(String, &'schema Value)> {
-        let fields = schema.get("properties")?.as_object()?;
-        (fields.len() == self.fields.len() && self.fields.iter().filter(|(field, _)| field.as_str() != self.argument).all(|(field, definition)| fields.get(field) == Some(definition)))
-            .then_some((self.name.clone(), fields.get(self.argument)?))
-    }
-}
-
 impl Shape {
+    fn argument(&self, concrete: Self) -> Option<Box<Self>> {
+        match (self, concrete) {
+            (Self::Parameter, argument) => Some(Box::new(argument)),
+            (Self::Nullable(item), Self::Null) => item.argument(Self::Null),
+            (Self::Nullable(item), Self::Nullable(value)) | (Self::List(item), Self::List(value)) | (Self::Map(item), Self::Map(value)) => item.argument(*value),
+            (Self::Reference(family), Self::Applied(name, argument)) if *family == name => Some(argument),
+            _ => None,
+        }
+    }
+
     fn nested(&self) -> impl Iterator<Item = &Self> {
         let mut pending = vec![self];
         core::iter::from_fn(move || {
@@ -327,7 +345,7 @@ impl Shape {
 
 struct Catalog<'model> {
     declarations: &'model BTreeMap<String, Declaration>,
-    parameterized: BTreeSet<String>,
+    parameterized: BTreeSet<&'model str>,
     operations: BTreeMap<&'model str, (Shape, Shape)>,
     progress_prefix: &'model str,
 }
@@ -341,11 +359,13 @@ enum Kind {
 
 impl<'name> Operations<'name> {
     #[must_use]
-    pub fn new<Outcome: JsonSchema, Failure: JsonSchema, Progress: JsonSchema>(progress_prefix: &'name str) -> Self {
+    pub fn new<Outcome: JsonSchema, Progress: JsonSchema>(progress_prefix: &'name str) -> Self {
         let mut output = SchemaSettings::draft2020_12().for_serialize().with(|settings| settings.untagged_enum_variant_titles = true).into_generator();
-        let (result, failure, progress) = (output.subschema_for::<Outcome>(), output.subschema_for::<Failure>(), output.subschema_for::<Progress>());
-        Self { input: SchemaSettings::draft2020_12().into_generator(), output, requests: BTreeMap::new(), result, failure, progress, progress_prefix }
+        let (result, progress) = (output.subschema_for::<Outcome>(), output.subschema_for::<Progress>());
+        Self { input: SchemaSettings::draft2020_12().into_generator(), output, requests: BTreeMap::new(), result, templates: Vec::new(), progress, progress_prefix }
     }
+
+    pub fn template<Report: JsonSchema>(&mut self) { self.templates.push(self.output.subschema_for::<Report>()); }
 
     pub fn register<Input: JsonSchema, Output: JsonSchema>(&mut self, name: &'name str) { self.requests.insert(name, (self.input.subschema_for::<Input>(), self.output.subschema_for::<Output>())); }
 
@@ -392,14 +412,16 @@ impl<'name> Operations<'name> {
             .map(str::to_owned)
             .collect(),
             declarations: BTreeMap::new(),
-            template: None,
-        };
-        model.template = match model.root(Contract::Output, &self.failure, "Failure") {
-            Shape::Reference(name) => Template::new(self.output.definitions(), &self.failure, name),
-            _ => None,
+            templates: self
+                .templates
+                .iter()
+                .filter_map(|template| {
+                    let key = reference(template.as_value())?;
+                    Some((family(self.output.definitions().get(reference_key(key).as_ref())?)?, key))
+                })
+                .collect(),
         };
         model.root(Contract::Output, &self.result, "OperationResult");
-        let parameterized = model.parameterized();
         model.root(Contract::Output, &self.progress, "Progress");
         let operations = self
             .requests
@@ -409,7 +431,7 @@ impl<'name> Operations<'name> {
                 (command, (model.root(Contract::Input, input, &format!("{name}Input")), model.shape(Contract::Output, output.as_value(), &format!("{name}Output"))))
             })
             .collect();
-        let catalog = Catalog { declarations: &model.declarations, parameterized, operations, progress_prefix: self.progress_prefix };
+        let catalog = Catalog { declarations: &model.declarations, parameterized: model.parameterized(), operations, progress_prefix: self.progress_prefix };
         Sources { typescript: scripting::typescript(&catalog), python: scripting::python(&catalog), dotnet: dotnet::render(&catalog) }
     }
 }
@@ -420,11 +442,7 @@ fn reference(schema: &Value) -> Option<&str> { schema.get("$ref")?.as_str().map(
 
 fn members(schema: &Value) -> &[Value] { schema.get("oneOf").or_else(|| schema.get("anyOf")).and_then(Value::as_array).map_or(&[], Vec::as_slice) }
 
-fn parameter(definitions: &Map<String, Value>, schema: &Value) -> bool {
-    schema.get("x-operation-output").is_some()
-        || reference(schema).and_then(|name| definitions.get(reference_key(name).as_ref())).is_some_and(|schema| schema.get("x-operation-output").is_some())
-        || members(schema).iter().any(|schema| parameter(definitions, schema))
-}
+fn family(schema: &Value) -> Option<&str> { schema.get("x-result")?.as_str() }
 
 fn is_null(schema: &Value) -> bool { schema.get("type").and_then(Value::as_str) == Some("null") || schema.get("const").is_some_and(Value::is_null) }
 
@@ -442,12 +460,17 @@ fn declaration(schema: &Value) -> Option<Kind> {
     has_words.then_some(Kind::Words).or_else(|| has_cases.then_some(Kind::Union)).or_else(|| has_record.then_some(Kind::Record))
 }
 
-fn fields<'schema>(definitions: &'schema Map<String, Value>, schema: &'schema Value, properties: &mut BTreeMap<&'schema str, &'schema Value>, required: &mut BTreeSet<&'schema str>) {
-    let inherited = schema.get("allOf").and_then(Value::as_array).into_iter().flatten();
-    let held = reference(schema).and_then(|name| definitions.get(reference_key(name).as_ref()));
-    inherited.chain(held).for_each(|part| fields(definitions, part, properties, required));
-    required.extend(schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str));
-    properties.extend(schema.get("properties").and_then(Value::as_object).into_iter().flatten().map(|(name, property)| (name.as_str(), property)));
+fn fields<'schema>(definitions: &'schema Map<String, Value>, schemas: impl IntoIterator<Item = &'schema Value>) -> (BTreeMap<&'schema str, &'schema Value>, BTreeSet<&'schema str>) {
+    fn inherit<'source>(definitions: &'source Map<String, Value>, schema: &'source Value, properties: &mut BTreeMap<&'source str, &'source Value>, required: &mut BTreeSet<&'source str>) {
+        let inherited = schema.get("allOf").and_then(Value::as_array).into_iter().flatten();
+        let held = reference(schema).and_then(|name| definitions.get(reference_key(name).as_ref()));
+        inherited.chain(held).for_each(|part| inherit(definitions, part, properties, required));
+        required.extend(schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str));
+        properties.extend(schema.get("properties").and_then(Value::as_object).into_iter().flatten().map(|(name, property)| (name.as_str(), property)));
+    }
+    let (mut properties, mut required) = (BTreeMap::new(), BTreeSet::new());
+    schemas.into_iter().for_each(|schema| inherit(definitions, schema, &mut properties, &mut required));
+    (properties, required)
 }
 
 fn nullable(applies: bool, value: Shape) -> Shape {

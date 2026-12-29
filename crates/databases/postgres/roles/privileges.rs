@@ -72,7 +72,7 @@ impl Server<'_> {
     }
 
     pub(crate) async fn record_schema(&self, database: &str, roles: &RoleNames, digest: &str, (basis, catalog): (String, String)) -> Result<(), PostgresError> {
-        let recording = self.endpoints.with_session(database, async |connection| {
+        let recording = self.with_cluster(database, None, async |connection| {
             OwnershipComment::update(connection, (database, self.owner), |mark| OwnershipComment {
                 schema: Some(SchemaState::Applied(digest.to_owned())),
                 schema_basis: Some(basis),

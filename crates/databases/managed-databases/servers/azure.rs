@@ -169,14 +169,16 @@ async fn replace_firewall_rules(subscription: &Subscription, server: &str, sourc
         .collect::<Result<BTreeMap<_, _>, _>>()?;
     let opened = wanted.iter().filter(|(name, rule)| held.get(*name) != Some(*rule)).map(|(name, rule)| (name.clone(), Some(*rule)));
     let closed = held.keys().filter(|name| !wanted.contains_key(*name)).map(|name| (name.clone(), None));
-    stream::iter(opened.chain(closed))
+    stream::iter(opened.chain(closed).enumerate())
         .map(Ok)
-        .try_for_each(async |(name, rule)| {
+        .try_for_each(async |(index, (name, rule))| {
             let url = subscription.url(ResourceType { name: "flexibleServers/firewallRules", ..SERVERS }, &format!("{server}/firewallRules/{name}"))?;
             let (method, body) = rule.map_or((Method::Delete, None), |rule| (Method::Put, Some(json!({ "properties": rule }))));
-            match subscription.client.change(method, &url, None, request, body.as_ref()).await? {
-                Some(operation) => subscription.finish(&operation, "change the PostgreSQL firewall rule").await,
-                None => Ok(()),
+            match subscription.client.change(method, &url, None, request, body.as_ref()).await {
+                Ok(Some(operation)) => subscription.finish(&operation, "change the PostgreSQL firewall rule").await.map_err(ProviderError::unconfirmed),
+                Ok(None) => Ok(()),
+                Err(error) if index == 0 => Err(error),
+                Err(error) => Err(error.unconfirmed()),
             }
         })
         .await

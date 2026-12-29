@@ -134,7 +134,7 @@ async fn with_name_servers(case: &str, run: impl AsyncFnOnce(&Path) -> Outcome) 
         ("held", zone_file("held.ns.test.", 1, &format!("{AUTHORITATIVE_RECORDS}sub 3600 NS ns.example.net."))),
         ("lame", zone_file("held.ns.test.", 1, AUTHORITATIVE_RECORDS)),
         ("empty", zone_file("other.ns.test.", 1, "")),
-        ("live", zone_file("held.ns.test.", 1, "www A 203.0.113.7")),
+        ("live", zone_file("held.ns.test.", 1, "www A 203.0.113.7\nswitch A 203.0.113.9\nswitch AAAA 2001:db8::1")),
     ];
     files.iter().try_for_each(|(file, text)| fs_err::write(home.path().join(file), text))?;
     let mut entered = Command::new("unshare");
@@ -162,6 +162,37 @@ async fn the_answers_of_the_delegated_servers_alone_prove_a_set_published_or_wit
             let want = ANSWERS.map(|(.., held)| proven(held)).concat();
             assert_eq!((verdicts, zone.is_delegated().await?), (want, is_delegated), "published, withdrawn and delegated for\n{}", seen.iter().format("\n"));
         }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_direct_route_cannot_retire_the_proxy_while_one_address_family_still_uses_it() -> Outcome {
+    with_name_servers("propagation::a_direct_route_cannot_retire_the_proxy_while_one_address_family_still_uses_it", async |_| {
+        let client = ZoneClient::external("live.test").await?;
+        let switch = |name: &str, kind: &str, address: &str| {
+            let tunnel = RecordSet::parse(name, "CNAME", Ttl::Automatic, ["origin.example.net."])?.proxied()?;
+            let direct = RecordSet::parse(name, kind, Ttl::Seconds(300), [address])?;
+            Ok::<_, DnsError>(Publication::new(client.zone().clone(), Uuid::nil(), vec![tunnel]).next(vec![direct]))
+        };
+        let ipv4 = switch("switch.live.test", "A", "203.0.113.9")?;
+        let ipv6 = switch("switch.live.test", "AAAA", "2001:db8::1")?;
+        let proxied = ipv4.desired.iter().chain(&ipv6.desired).cloned().map(RecordSet::proxied).collect::<Result<_, _>>()?;
+        let dual = Publication { previous: proxied, ..ipv4.clone() };
+        let pending = async |direct: &Publication| -> Outcome<Vec<Expectation>> {
+            match client.confirm(direct, &[], WITHIN).await {
+                Err(DnsError::Unconfirmed { unproven, .. }) => Ok(unproven.into_iter().map(|seen| seen.expected).collect()),
+                outcome => Err(format!("one family is still proxied, got {outcome:?}").into()),
+            }
+        };
+        let missing = |other: &Publication| other.desired.iter().map(|set| Expectation::Absent(set.key().clone())).collect::<Vec<_>>();
+        assert_eq!(
+            [pending(&ipv4).await?, pending(&ipv6).await?, pending(&dual).await?],
+            [missing(&ipv6), missing(&ipv4), missing(&ipv6)],
+            "each stale address family should be reported once, whether the proxy held a CNAME or both address sets"
+        );
+        client.confirm(&switch("www.live.test", "A", "203.0.113.7")?, &[], WITHIN).await?;
         Ok(())
     })
     .await

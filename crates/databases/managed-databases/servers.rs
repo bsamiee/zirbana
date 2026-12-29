@@ -21,6 +21,10 @@ pub(crate) mod digitalocean;
 #[cfg(feature = "google")]
 mod google;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const VERSION_SEPARATORS: [char; 3] = ['.', '_', '-'];
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 // --- [OBSERVED]
@@ -46,8 +50,11 @@ pub struct Server {
 
 impl Server {
     #[must_use]
+    pub fn major(&self) -> Option<NonZero<u16>> { self.version.as_deref().and_then(major_version) }
+
+    #[must_use]
     pub fn runs(&self, engine: Engine, version: Option<&str>) -> bool {
-        let is_within = |actual: &str, line: &str| actual == line || actual.strip_prefix(line).is_some_and(|rest| rest.starts_with(['.', '_']));
+        let is_within = |actual: &str, line: &str| actual == line || actual.strip_prefix(line).is_some_and(|rest| rest.starts_with(VERSION_SEPARATORS));
         self.engine == Software::Known(engine) && version.is_none_or(|version| self.version.as_deref().is_some_and(|actual| is_within(actual, version)))
     }
 
@@ -184,9 +191,6 @@ pub enum Source {
 impl Source {
     pub const EVERYONE: Self = Self::Network(IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::UNSPECIFIED, 0)));
 
-    #[must_use]
-    pub fn is_everyone(&self) -> bool { matches!(self, Self::Network(network) if network.prefix_len() == 0) }
-
     #[cfg(any(feature = "digitalocean", feature = "google"))]
     fn parse_network(text: String) -> Self { text.parse::<IpNet>().or_else(|_| text.parse::<core::net::IpAddr>().map(IpNet::from)).map_or(Self::Other(text), Self::Network) }
 }
@@ -304,6 +308,8 @@ pub struct Backup {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn major_version(name: &str) -> Option<NonZero<u16>> { name.split(VERSION_SEPARATORS).next()?.parse().ok() }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
 fn access_rules<Rule, Rules>(sources: &BTreeSet<Source>, provider: Provider, requirement: &'static str, encode: impl Fn(&Source) -> Option<Rule>) -> Result<Rules, ProviderError>

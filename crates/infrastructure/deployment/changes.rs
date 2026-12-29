@@ -41,6 +41,7 @@ const EXCLUDED_FIELDS: [&str; 4] = ["id", "env", "aliases", PROTECT];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DesiredAction {
     Step(Action),
+    Prepare(Action),
     Supplied(Action),
     Workload,
     Recorded,
@@ -200,7 +201,7 @@ impl Reconciliation<'_> {
             let (interruption, data, cost) = effects(&change, held, (live(address), self.stopping.contains(*address)), priced(address));
             Change { observed: change.observed.filter(|_| change.action.is_change()), interruption, data, cost, ..change }
         });
-        let records = self.state.records.iter().filter(|(address, _)| !matches!(address.segments(), [Segment::Network(_), Segment::Ingress]));
+        let records = self.state.records.iter().filter(|(address, _)| !matches!(address.segments(), [Segment::Network(_), Segment::Ingress] | [Segment::Machine(_), Segment::Runtime]));
         Graph::new(changes.map(describe), records).map_err(|invalid| DeploymentError::Unsupported { target: target.clone(), reason: invalid.to_string() })
     }
 
@@ -211,10 +212,12 @@ impl Reconciliation<'_> {
         let protection = standing.filter(|request| request.protected != protected).map(|_| PROTECT.to_owned());
         let (action, reason) = match *intent {
             DesiredAction::Step(Action::Check) if address.kind() == Kind::Release && protection.is_some() => (Action::Update, Reason::Declared(protection.into_iter().collect())),
-            DesiredAction::Step(Action::Check) | DesiredAction::Task { is_due: false } => (Action::Check, Reason::Standing),
-            DesiredAction::Step(Action::Create) => (Action::Create, Reason::Missing),
+            DesiredAction::Step(Action::Check) | DesiredAction::Prepare(Action::Check) | DesiredAction::Task { is_due: false } => (Action::Check, Reason::Standing),
+            DesiredAction::Step(Action::Create) | DesiredAction::Prepare(Action::Create) => (Action::Create, Reason::Missing),
             DesiredAction::Withdrawn | DesiredAction::Step(Action::Remove) => (Action::Remove, Reason::Undeclared),
-            DesiredAction::Step(action) => (action, Reason::Requested),
+            DesiredAction::Prepare(Action::Update) if standing.is_some_and(|request| request.work.get("upkeep") != work.get("upkeep")) =>
+                (Action::Update, Reason::Declared(BTreeSet::from(["upkeep".to_owned()]))),
+            DesiredAction::Step(action) | DesiredAction::Prepare(action) => (action, Reason::Requested),
             DesiredAction::Task { is_due: true } => (Action::Run, Reason::Required(address.parent().as_ref().unwrap_or(address).to_string())),
             DesiredAction::Workload if let Some(login) = self.renewed(address, part_of.as_ref(), &work) => (Action::Adopt, Reason::Adopted(login)),
             DesiredAction::Supplied(_) | DesiredAction::Workload | DesiredAction::Recorded => {
@@ -225,8 +228,12 @@ impl Reconciliation<'_> {
                 };
                 let revision = if first == Action::Read { Action::Read } else { Action::Update };
                 let live = self.live.get(address).map(|live| &live.status);
-                let changed = standing.map(|request| changed_fields(&request.work, &work)).map(|changed| if live == Some(&ObservedState::Same) { BTreeSet::new() } else { changed });
-                match (changed.map(|changed| protection.into_iter().chain(changed).collect::<BTreeSet<_>>()), live) {
+                let changed = standing.map(|request| {
+                    let mut fields = changed_fields(&request.work, &work);
+                    fields.extend(protection);
+                    fields
+                });
+                match (changed, live) {
                     (None, Some(ObservedState::Same | ObservedState::Differs(_))) => (Action::Update, Reason::Unrecorded),
                     (None, _) => (first, if matches!(first, Action::Read | Action::Adopt) { Reason::Unrecorded } else { Reason::Missing }),
                     (Some(_), Some(ObservedState::Absent)) => (Action::Create, Reason::Missing),
@@ -237,7 +244,8 @@ impl Reconciliation<'_> {
                 }
             }
         };
-        let (is_step, is_recorded) = (matches!(intent, DesiredAction::Step(_)), matches!(intent, DesiredAction::Withdrawn | DesiredAction::Recorded | DesiredAction::Task { .. }));
+        let is_step = matches!(intent, DesiredAction::Step(_) | DesiredAction::Prepare(_));
+        let is_recorded = matches!(intent, DesiredAction::Prepare(_) | DesiredAction::Withdrawn | DesiredAction::Recorded | DesiredAction::Task { .. });
         let sent = open.filter(|open| is_recorded && *intent != DesiredAction::Withdrawn && open.receipt.is_some()).map(|open| open.work.clone());
         let planned = change(self.state, address.clone(), action, sent.unwrap_or(work));
         let recorded = is_recorded || !is_step && planned.action != Action::Check;
@@ -268,7 +276,7 @@ impl Reconciliation<'_> {
         let required = by.filter(|_| !stays).map(|by| Reason::Required(by.to_string()));
         match (change.action, required.or_else(|| (stands == Some(false)).then_some(Reason::Standing))) {
             (Action::Check | Action::Keep, Some(reason)) if is_reconciled => Change { action: Action::Update, reason, recorded: true, basis: record.and_then(Record::basis), ..change },
-            (Action::Update, _) if change.recorded && stays && stands == Some(true) => Change { action: Action::Keep, reason: Reason::Standing, ..change },
+            (Action::Update, _) if is_reconciled && change.recorded && stays && stands == Some(true) => Change { action: Action::Keep, reason: Reason::Standing, ..change },
             _ => change,
         }
     }

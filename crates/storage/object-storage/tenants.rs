@@ -164,6 +164,14 @@ impl Server {
     #[must_use]
     pub fn new(engine: Engine, config: &SdkConfig) -> Self {
         let storage = ObjectStorage::from(aws_sdk_s3::Client::from_conf(Builder::from(config).force_path_style(true).build()));
+        #[cfg(feature = "transfers")]
+        let storage = ObjectStorage {
+            store: match engine {
+                Engine::Seaweedfs => crate::BucketStore::Seaweedfs,
+                Engine::Rustfs => crate::BucketStore::Rustfs,
+            },
+            ..storage
+        };
         let users: Arc<dyn Users> = match engine {
             Engine::Seaweedfs => Arc::new(Seaweedfs { storage: storage.clone(), client: aws_sdk_iam::Client::new(config) }),
             Engine::Rustfs => Arc::new(Rustfs(storage.clone())),

@@ -17,7 +17,7 @@ Call `statistics::DatabaseSample::observe` through the `Sample` trait with a con
 
 ## [01]-[SERVER_ON_DOCKER]
 
-Start a server, declare a database with its tables, archive it, prove that the archive restores, and put a restored copy into service:
+This example starts a server, applies a schema, archives the database and rehearses the restore before switching to the restored copy.
 
 ```rust
 #![feature(default_field_values)]
@@ -30,7 +30,7 @@ use secrecy::SecretString;
 use zirbana_docker::projects::Namespace;
 use zirbana_docker::{Docker, Host, Project};
 use zirbana_postgres::docker::{Configuration, Container, rehearse};
-use zirbana_postgres::installation::RoleNames;
+use zirbana_postgres::installation::{POOLER_PORT, PORT, RoleNames};
 use zirbana_postgres::schema::{Declaration, read};
 use zirbana_postgres::{DatabaseSpec, Endpoints, Server, ServerSpec};
 use zirbana_registry::PinnedImage;
@@ -39,7 +39,7 @@ async fn operate(image: &str, password: &SecretString, logins: [&SecretString; 3
     let docker = Docker::connect(Host::socket(Path::new("/var/run/docker.sock")))?;
     let (project, image) = (Project::new(Namespace::new("example"), "shop"), PinnedImage::parse(image)?);
     let container = Some(Container { docker: &docker, project: &project, name: "main" });
-    let endpoints = Endpoints { server: NonZero::new(5432).unwrap(), pooler: NonZero::new(6432), password, container, .. };
+    let endpoints = Endpoints { server: PORT, pooler: Some(POOLER_PORT), password, container, .. };
     let server = Server { endpoints, owner: "platform", concurrency: NonZero::new(4).unwrap(), .. };
     server.run(&Configuration { image, memory: NonZero::new(8 << 30), .. }).await?;
 
@@ -48,7 +48,7 @@ async fn operate(image: &str, password: &SecretString, logins: [&SecretString; 3
     let (extensions, settings) = (BTreeMap::new(), BTreeMap::new());
     let schema = Declaration { files: &files, allowed_hazards: &allowed_hazards, .. };
     let orders = DatabaseSpec { name: "orders", roles: &roles, extensions: &extensions, settings: &settings, schema: Some(schema.into()), replicas: 2, .. };
-    server.reconcile(&ServerSpec { databases: &[orders], logins: &[], recorded: &[] }, &credentials).await?;
+    server.reconcile(&ServerSpec { databases: &[orders], logins: &[], recorded: &[], .. }, &credentials).await?;
 
     let snapshot = server.dump("orders", &mut tokio::fs::File::create(archive).await?).await?;
     rehearse(&docker, &project.namespace, &snapshot.image, &snapshot, tokio::fs::File::open(archive).await?).await?;
@@ -58,24 +58,30 @@ async fn operate(image: &str, password: &SecretString, logins: [&SecretString; 3
 }
 ```
 
-- `image` names an image by digest that holds PostgreSQL 19 and PgBouncer, such as `ghcr.io/bsamiee/zirbana-postgres:19`
+- `image` names an image by digest that holds PostgreSQL 19 and PgBouncer, such as `ghcr.io/bsamiee/zirbana-postgres:19@sha256:…`
 - `logins` are passwords you draw and store for each login. The app signs in as `orders`, through the pooler on port 6432
 - `replicas` counts the running copies of your app, by which connections are divided
 - `memory` sizes the caches of PostgreSQL. It does not limit the container
 
 `run` and `reconcile` can be repeated, also after an interruption, and do what is left. Ports listen on `127.0.0.1` of the Docker host without TLS.
 
-`issue_login` gives a replacement login the principal's role, connection limit and session defaults. Call `configure_login` after changing those defaults. It removes settings the principal no longer has, both across the cluster and for individual databases, and asks PgBouncer to reconnect where the login has sessions.
+`issue_login` gives a replacement login the principal's role, connection limit and session defaults. Call `configure_login` after changing those defaults. It removes other role memberships, direct database grants and obsolete settings from that login. PgBouncer reconnects sessions that used the former settings.
 
-After administrator rotation, `Container::administrator` can recover the login name and password from the primary when the pooler is absent.
+Pass each `(principal, issued_name, password)` to `Server::issued_logins` to inspect replacements separately from their principals. The result is keyed by issued name and omits missing logins. `RoleState::MembershipMismatch` means the login lacks a direct grant to inherit and assume its principal without administering it.
 
-Show changes before they happen: `reconcile` is `observe`, `plan` and `apply`, which you can call one by one. `Server::needs_restart` says whether `run` would restart the server, which ends every session.
+To preview the changes that `reconcile` would make, call `Server::observe` and `Server::plan` before `Server::apply`. `Server::needs_restart` says whether `run` would restart the server, which ends every session.
+
+`Server::pooler_capacity` returns the file descriptor budget of a configured Docker pooler without opening its console. When observing only the database endpoint, use that budget for `LiveState::open_files` before dividing connections.
 
 ## [02]-[RECOVERY]
 
 `dump` writes one database into a tar archive while clients go on writing. Store the returned `Snapshot` beside it. `rehearse` restores the archive in a server without network and compares it, so call it for each archive you count on.
 
 `archived_database` reads the required `ArchiveReader`, source database size in bytes, inventory and database comment from the archive. The directory archive needs `pg_restore` with Zstandard and statistics support. Recovery requires at least the PostgreSQL major version recorded at capture. Archives without a reader declaration cannot be opened.
+
+Set `Server::system` to the destination cluster's identifier to bind observation, reconciliation, capture, recovery, database removal and login rotation to that cluster. An explicit recovery identity must also match the destination. The archive can come from a different cluster.
+
+For other SQL work, `Server::with_cluster(database, target, run)` runs the callback on the session that matched both `Server::system` and the optional `target`. With neither identifier supplied it opens an ordinary administrator session.
 
 `recover` builds a copy beside the live database. It compares row counts and available content fingerprints before naming the copy. A noncycling sequence can be ahead of the archive in its direction of travel. The comparison excludes extension-owned sequences. Read `VerifiedRestore::changed` for differences in extensions, their supplied rows, materialized views and subscriptions. Compare `archived_database` with `Server::inventory` to review the proposed changes.
 
@@ -112,7 +118,7 @@ Files cannot write rows, or change grants or settings. Extensions and settings b
 |  [02]   | `Adopt`       | Yours with all objects. Logins get new passwords, former owners lose their rights |
 |  [03]   | `Read`        | Your logins get rights on the tables of that moment, nothing else changes         |
 
-State everything you manage in each call. Your logins lose access to databases that `databases`, `logins` and `recorded` do not name for them, and rights that somebody gave them by hand. List databases you managed before in `ServerSpec::recorded`. Those missing from `databases` keep their data and lose their logins. `Server::drop_database` deletes one with its roles, and refuses it without your mark.
+State every active database and login in each call. List previously managed databases and roles in `ServerSpec::recorded`. Databases missing from `databases` keep their data and lose their logins. List any additional former login names in `ServerSpec::recorded_logins` so reconciliation can disable them even when no current database lists them. The default list is empty. `Server::drop_database` deletes a database with its roles and refuses it without your mark.
 
 For a server of a provider, state its host, port and administrator in `Endpoints`, with `superuser: false` and without `pooler` and `container`. The default is no TLS, so pass the certificate authority as `Tls::Verified`. Archives and declared schemas are refused there.
 
@@ -137,8 +143,9 @@ async fn types_of_a_query(docker: &Docker, project: &Project, image: &PinnedImag
     let mut fixture = Fixture::lease(docker, project, &Configuration { image: image.clone(), .. }, &orders, Isolation::Shared { lock }).await?;
     let queries = BTreeMap::from([("clock".to_owned(), "SELECT now() AS at".to_owned())]);
     let described = fixture.describe(queries).await;
-    fixture.release().await?;
-    described
+    let released = fixture.release().await;
+    let descriptions = described?;
+    released.map(|()| descriptions)
 }
 ```
 
@@ -162,6 +169,6 @@ Killed processes leave their database, or their server and volume, behind. Set a
 - Archives hold one moment each. Nothing restores to a time between them, and nothing replicates or fails over
 - Extensions such as `pg_cron` load at the start of the server. Pass `parameters` of `Installation::requested` as `Configuration::settings`
 
-On Docker, call `Server::issue_administrator` with a new login to let both administrators connect through PostgreSQL and PgBouncer. Move clients, then call `Server::retire_administrator` as the successor. Retiring the built-in `postgres` administrator clears its password and keeps the role for local work. Read the current login from the running service with `Container::administrator`.
+On Docker, call `Server::issue_administrator` with a new login to let both administrators connect through PostgreSQL and PgBouncer. Move clients, then call `Server::retire_administrator` as the successor. Retiring the built-in `postgres` administrator clears its password and keeps the role for local work. After retirement, `Container::administrator` can recover the current login from the primary even when the pooler is absent.
 
 On managed servers that let you set the administrator password, call `Server::change_password` to change it without changing the login name. After a lost reply, retry with the same password.

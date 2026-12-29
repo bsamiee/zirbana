@@ -1,12 +1,12 @@
-use core::{fmt, iter, slice, time::Duration};
+use core::{fmt, iter, pin::pin, time::Duration};
 use std::collections::BTreeSet;
 
-use futures::future::join_all;
+use futures::future::{Either, join_all, select};
 use hickory_resolver::{TokioResolver, proto::rr::RecordType};
 use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 use uuid::Uuid;
 use zirbana_accounts::{Observation, Operation, PollingBackoff, Progress, ProviderError};
 
@@ -68,13 +68,27 @@ impl Publication {
     pub(crate) fn keys(&self) -> BTreeSet<RecordKey> { iter::chain(&self.previous, &self.desired).map(RecordSet::key).cloned().collect() }
 
     fn expectations(&self) -> impl Iterator<Item = Expectation> {
-        let replaces_answer = |new: &RecordSet, old: &RecordSet| {
-            let is_hidden = new.is_proxied() && !old.is_proxied() && old.key().kind != RecordType::CNAME;
-            new.key().name == old.key().name && !is_hidden && (new.key().kind == RecordType::CNAME || query_types(new).iter().any(|kind| query_types(old).contains(kind)))
-        };
-        let withdrawn = self.previous.iter().filter(move |old| !self.desired.iter().any(|new| replaces_answer(new, old)));
+        let direct = self.previous.iter().filter(|old| !old.is_proxied());
+        let withdrawn = direct.filter(|old| {
+            let RecordKey { name, kind } = old.key();
+            !self.desired.iter().filter(|new| new.key().name == *name).any(|new| match new.key().kind {
+                RecordType::A | RecordType::AAAA | RecordType::CNAME if *kind == RecordType::CNAME => true,
+                other => !new.is_proxied() && (other == RecordType::CNAME || other == *kind),
+            })
+        });
+        let proxies = self.previous.iter().filter(|old| old.is_proxied()).unique_by(|old| &old.key().name);
+        let retired = proxies.filter_map(|old| {
+            let name = &old.key().name;
+            let replacements = self.desired.iter().filter(|new| new.key().name == *name);
+            let missing = [RecordType::A, RecordType::AAAA].into_iter().filter(|family| !replacements.clone().any(|new| new.is_proxied() || [RecordType::CNAME, *family].contains(&new.key().kind)));
+            match missing.at_most_one() {
+                Ok(None) => None,
+                Ok(Some(kind)) => Some(Expectation::Absent(RecordKey { name: name.clone(), kind })),
+                Err(_) => Some(Expectation::Withdrawn(old.clone())),
+            }
+        });
         let expected = if self.is_challenge { Expectation::Included } else { Expectation::Published };
-        self.desired.iter().cloned().map(expected).chain(withdrawn.cloned().map(Expectation::Withdrawn))
+        self.desired.iter().cloned().map(expected).chain(withdrawn.cloned().map(Expectation::Withdrawn)).chain(retired)
     }
 
     fn unconfirmed(&self, after: Option<Duration>, reason: impl fmt::Display) -> DnsError {
@@ -100,22 +114,32 @@ impl ZoneClient {
     pub async fn settle(&self, plan: &RecordPlan, within: Duration) -> Result<Publication, DnsError> {
         let publication = plan.publication();
         self.zone.observed.require_public()?;
-        let (started, resolver) = (Instant::now(), resolver()?);
+        let started = Instant::now();
         let left = || within.saturating_sub(started.elapsed());
-        let mut operations = self.apply(plan).await?;
-        let mut last = publication.unconfirmed(None, format_args!("the proof did not finish within {within:?}"));
-        let proof = async {
+        let unsent = || DnsError::refused(&self.zone.observed.domain, "the deadline passed before DNS publication began");
+        (!within.is_zero()).ok_or_else(unsent)?;
+        let resolver = resolver()?;
+        let mut last = None;
+        let settling = async {
+            let mut operations = self.apply(plan).await?;
             let mut backoff = PollingBackoff::default();
             loop {
-                last = match self.confirm_once(&resolver, publication, &mut operations).await {
+                let error = match self.confirm_once(&resolver, publication, &mut operations).await {
                     Err(error) if matches!(error, DnsError::Unconfirmed { .. }) || error.retry_after().is_some() => error,
                     outcome => return outcome,
                 };
-                sleep(last.retry_after().unwrap_or_else(|| backoff.after(None).min((left() / 2).max(Duration::from_secs(1))))).await;
+                let wait = last.insert(error).retry_after().unwrap_or_else(|| backoff.after(None).min((left() / 2).max(Duration::from_secs(1))));
+                sleep(wait).await;
             }
         };
-        let outcome = timeout(left(), proof).await;
-        outcome.unwrap_or(Err(last))
+        let Some(end) = started.checked_add(within) else { return settling.await };
+        (end > Instant::now()).ok_or_else(unsent)?;
+        let outcome = match select(pin!(sleep_until(end)), pin!(settling)).await {
+            Either::Left(_) => None,
+            Either::Right((outcome, _)) => Some(outcome),
+        };
+        let expired = || publication.unconfirmed(None, format_args!("DNS publication did not finish within {within:?}. Submitted changes can still take effect"));
+        outcome.unwrap_or_else(|| Err(last.unwrap_or_else(expired)))
     }
 
     async fn confirm_once(&self, resolver: &TokioResolver, publication: &Publication, operations: &mut Vec<Operation>) -> Result<Publication, DnsError> {
@@ -132,13 +156,5 @@ impl ZoneClient {
         operations.clear();
         let unproven = propagation(resolver, &self.zone.observed, publication.expectations().collect()).await?.into_iter().filter(|seen| !seen.is_proven()).collect::<Vec<_>>();
         unproven.is_empty().then(|| publication.clone().settled(Timestamp::now())).ok_or_else(|| DnsError::Unconfirmed { zone: self.zone.observed.domain.clone(), after: None, unproven })
-    }
-}
-
-const fn query_types(set: &RecordSet) -> &[RecordType] {
-    match &set.key().kind {
-        RecordType::CNAME => &[RecordType::A, RecordType::AAAA, RecordType::CNAME],
-        _ if set.is_proxied() => &[RecordType::A, RecordType::AAAA],
-        kind => slice::from_ref(kind),
     }
 }

@@ -70,7 +70,7 @@ pub struct Adopt {
 pub struct Unlock {
     #[arg(help = "The named environment. A local environment ends the claims of stopped commands itself")]
     pub environment: Name,
-    #[arg(value_name = "ADDRESS", help = "End the claims on these addresses alone, such as `app:shop`. Defaults to every claim")]
+    #[arg(value_name = "ADDRESS", help = "End claims found on the first read that overlap these addresses, such as `app:shop`. Omit for the whole environment")]
     #[serde(default)]
     pub addresses: Vec<Address>,
 }
@@ -82,6 +82,18 @@ pub enum Destination {
     Local,
     #[serde(untagged)]
     Store(Store),
+}
+
+impl FromStr for Destination {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            LOCAL => Ok(Self::Local),
+            value =>
+                zirbana::decoding::read(value.as_bytes()).map_err(|error| format!("expected `{LOCAL}`, or a store in JSON as the definition's `state` holds it. It is refused at `{}`", error.path())),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
@@ -99,18 +111,6 @@ pub struct Share {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl FromStr for Destination {
-    type Err = String;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            LOCAL => Ok(Self::Local),
-            value =>
-                zirbana::decoding::read(value.as_bytes()).map_err(|error| format!("expected `{LOCAL}`, or a store in JSON as the definition's `state` holds it. It is refused at `{}`", error.path())),
-        }
-    }
-}
 
 pub(super) async fn inspect(Inspect { environment }: Inspect, lifetime: &Run, host: &Host) -> Result<inspection::Inspection, DeploymentError> {
     declared(lifetime, host, Some(&environment), async |run, document| inspection::inspect(run, document, host, &environment).await).await

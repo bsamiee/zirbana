@@ -2,7 +2,7 @@ use core::{str, time::Duration};
 use std::path::{Path, PathBuf};
 
 use bollard::models::{ContainerInspectResponse, ContainerState, RestartPolicyNameEnum};
-use futures::future::join;
+use futures::future::{OptionFuture, join};
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -18,13 +18,14 @@ use zirbana_compute::{disks, machines};
 use zirbana_machine::Machine;
 use zirbana_machine::commands::{Privilege, shell};
 use zirbana_machine::facts::storage::{BlockDevice, Filesystem};
-use zirbana_machine::mounts::{Directory, Format, Mount};
+use zirbana_machine::mounts::{Format, Mount};
 use zirbana_provisioning::execution::{Outputs, Step};
 use zirbana_provisioning::graph::Action;
 use zirbana_provisioning::record::{Record, Request};
 
 use crate::changes::{DesiredAction, DesiredChange, machine_address};
 use crate::drift::{Field, Reading};
+use crate::errors::both;
 use crate::state::Snapshot;
 use crate::{DeploymentError, storage::refused};
 
@@ -72,27 +73,33 @@ impl GuestDisk {
         Ok(Some(Self { disk: identity.clone(), machine: machine.identity.clone(), guest, bytes: disk.bytes }))
     }
 
+    // --- [DEVICE]
+
     async fn device(&self, machine: &Machine, address: &Address) -> Result<Option<BlockDevice>, DeploymentError> {
         const LINKS: &str = r#"for name do readlink -e -- "$name" || :; done"#;
         let (paths, devices) = join(machine.exec(shell(LINKS, &self.guest.links), &[], Privilege::User), BlockDevice::observe(machine)).await;
-        let paths = paths?;
+        let (paths, devices) = both(paths.map_err(DeploymentError::from), devices.map_err(DeploymentError::from))?;
         let paths = str::from_utf8(&paths).map_err(|source| machine.malformed("block device path", Some(source.into())))?;
         let by_link = |device: &BlockDevice| paths.lines().any(|path| Path::new(path) == device.path);
-        let found = devices?.into_iter().filter(|device| match &device.serial {
+        let found = devices.into_iter().filter(|device| match &device.serial {
             Some(serial) if !serial.is_empty() && !self.guest.serials.is_empty() => self.guest.serials.contains(serial),
             _ => by_link(device),
         });
         found.at_most_one().map_err(|_| refused(address, "the guest reported several devices with the same identity"))
     }
 
-    pub(crate) async fn mounted(&self, machine: &Machine, state: &Snapshot, disk: &Id<{ Kind::Disk }>) -> Result<Mount, DeploymentError> {
+    pub(crate) async fn mounted(&self, machine: &Machine, state: &Snapshot, disk: &Id<{ Kind::Disk }>) -> Result<(Recorded, Mount), DeploymentError> {
         let address = &Address::from(disk);
-        let mount = volume_mount(state, disk)?;
-        let device = self.device(machine, address).await?.filter(|device| device.mounts.contains(&mount.path) && Mount::filesystem(device, &mount.path, mount.format).as_ref() == Some(&mount));
+        let (held, mounted) = current(state, disk, None)?;
         let changed = || refused(address, "the mounted filesystem is not on the recorded provider disk");
+        (self.disk == mounted.disk && self.machine == mounted.machine).ok_or_else(changed)?;
+        let mount = mounted.mount;
+        let device = self.device(machine, address).await?.filter(|device| device.mounts.contains(&mount.path) && Mount::filesystem(device, &mount.path, mount.format).as_ref() == Some(&mount));
         let device = device.ok_or_else(changed)?;
-        Mount::available(machine, &device, &mount.path).await?.then_some(mount).ok_or_else(changed)
+        Mount::available(machine, &device, &mount.path).await?.then_some((held, mount)).ok_or_else(changed)
     }
+
+    // --- [FILESYSTEM]
 
     fn initialization(&self, state: &Snapshot, address: &Address, wanted: Format) -> Result<Option<Uuid>, DeploymentError> {
         let disk = Address::from(address.root().clone());
@@ -103,7 +110,7 @@ impl GuestDisk {
     pub(crate) async fn prepare(&self, machine: &Machine, project: (&Name, &Name), state: &Snapshot, step: &mut Step<'_, Address, DeploymentError>) -> Result<Outputs, DeploymentError> {
         let address = &step.change.address;
         let wanted: DiskFilesystem = serde_path_to_error::deserialize(step.request.work.get("format").unwrap_or(&serde_json::Value::Null))?;
-        let previous = mounted(state, address)?;
+        let previous: Option<Mounted> = state.output(address, MOUNT)?;
         let wanted = format(wanted);
         self.retains(address, previous.as_ref(), wanted)?;
         let path = mounted_path(project, &self.disk);
@@ -131,7 +138,7 @@ impl GuestDisk {
     pub(crate) async fn observe(&self, machine: &Machine, project: (&Name, &Name), disk: &Disk, state: &Snapshot) -> Result<(Result<bool, DeploymentError>, Vec<Field>), DeploymentError> {
         let address = &Address::from(&disk.id).child(Segment::Filesystem);
         let wanted = format(disk.filesystem.ok_or_else(|| refused(address, "no filesystem is declared"))?);
-        let previous = mounted(state, address)?;
+        let previous: Option<Mounted> = state.output(address, MOUNT)?;
         let path = mounted_path(project, &self.disk);
         let block = self.device(machine, address).await?;
         let previous = previous.as_ref();
@@ -158,30 +165,26 @@ impl GuestDisk {
             self.retains(address, previous, wanted)?;
             let Some(device) = observed else { return Ok(false) };
             Mount::available(machine, device, &path).await?.ok_or_else(|| refused(address, "the device must be a writable whole disk with no other root mounts"))?;
-            let known = Mount::filesystem(device, &path, wanted);
-            let (matched, recorded) = match (known, previous) {
-                (Some(now), Some(previous)) if now == previous.mount => (now, previous),
+            let matched = match (Mount::filesystem(device, &path, wanted), previous) {
+                (Some(now), Some(held)) if now == held.mount => held,
                 (_, Some(_)) => return Err(refused(address, "the UUID or type of the recorded filesystem changed")),
                 (Some(mount), None) if initial.is_none_or(|id| id == mount.uuid) => return Ok(false),
                 (Some(_), None) => return Err(refused(address, "the filesystem UUID differs from the disk order")),
                 (None, None) if device.filesystem.is_none() && initial.is_some() => return Ok(false),
                 (None, None) => return Err(refused(address, "the disk needs an existing filesystem of the declared type")),
             };
-            let same_device = (&self.machine, device.size_bytes) == (&recorded.machine, recorded.device_bytes);
-            match (same_device && self.bytes.is_none_or(|bytes| device.size_bytes >= bytes), is_mounted) {
-                (true, true) => {
-                    let (mount, configured) = join(Filesystem::observe(machine, &path), matched.persists(machine, device)).await;
-                    let (mount, configured) = (mount?, configured?);
-                    evidence.extend(Field::compared("persistent", [json!(true).into(), json!(true).into(), json!(configured).into()]));
-                    evidence.extend(
-                        (mount.capacity_bytes < recorded.capacity_bytes)
-                            .then(|| Field::compared("capacityBytes", [Reading::Unknown, json!(recorded.capacity_bytes).into(), json!(mount.capacity_bytes).into()]))
-                            .flatten(),
-                    );
-                    Ok(configured && mount.mount == path && !mount.read_only && mount.capacity_bytes >= recorded.capacity_bytes)
-                }
-                _ => Ok(false),
-            }
+            let same_device = (&self.machine, device.size_bytes) == (&matched.machine, matched.device_bytes);
+            let persisted =
+                (is_mounted && same_device && self.bytes.is_none_or(|bytes| device.size_bytes >= bytes)).then(|| join(Filesystem::observe(machine, &path), matched.mount.persists(machine, device)));
+            let Some((mount, configured)) = OptionFuture::from(persisted).await else { return Ok(false) };
+            let (mount, configured) = both(mount.map_err(DeploymentError::from), configured.map_err(DeploymentError::from))?;
+            evidence.extend(Field::compared("persistent", [json!(true).into(), json!(true).into(), json!(configured).into()]));
+            evidence.extend(
+                (mount.capacity_bytes < matched.capacity_bytes)
+                    .then(|| Field::compared("capacityBytes", [Reading::Unknown, json!(matched.capacity_bytes).into(), json!(mount.capacity_bytes).into()]))
+                    .flatten(),
+            );
+            Ok(configured && mount.mount == path && !mount.read_only && mount.capacity_bytes >= matched.capacity_bytes)
         }
         .await;
         Ok((standing, evidence))
@@ -195,6 +198,8 @@ impl GuestDisk {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [ORDERS]
 
 pub(super) fn record_initialization(state: &Snapshot, held: &Recorded, step: &Step<'_, Address, DeploymentError>, outputs: Outputs) -> Result<Outputs, DeploymentError> {
     let initial = initialization(state, &step.change.address, held, Some(&step.request))?;
@@ -222,27 +227,29 @@ pub(crate) fn change(disk: &Disk) -> Option<DesiredChange> {
     ]))
 }
 
-pub(super) fn boot_mount(state: &Snapshot, address: &Address, machine: &Recorded) -> Result<Option<Mount>, DeploymentError> {
+// --- [MOUNTS]
+
+fn on_machine(state: &Snapshot, address: &Address, machine: &Recorded) -> Result<Option<(Recorded, Mounted)>, DeploymentError> {
     let active = state.record(address).and_then(|record| record.standing.as_ref()).is_some_and(|order| order.work.get("filesystem").is_some_and(|format| !format.is_null()));
     let disk = state.held(address)?;
-    Ok(mounted(state, &address.child(Segment::Filesystem))?.filter(|held| active && held.machine == machine.identity && disk.is_some_and(|disk| held.disk == disk.identity)).map(|held| held.mount))
+    let filesystem: Option<Mounted> = state.output(&address.child(Segment::Filesystem), MOUNT)?;
+    Ok(disk.zip(filesystem).filter(|(disk, held)| active && held.machine == machine.identity && held.disk == disk.identity))
 }
 
-pub(crate) fn volume_path(state: &Snapshot, disk: &Id<{ Kind::Disk }>, volume: &Name) -> Result<PathBuf, DeploymentError> { Ok(volume_mount(state, disk)?.path.join(volume.as_ref())) }
+pub(super) fn boot_mount(state: &Snapshot, address: &Address, machine: &Recorded) -> Result<Option<Mount>, DeploymentError> { Ok(on_machine(state, address, machine)?.map(|(_, held)| held.mount)) }
 
-pub(crate) async fn volume_directory(state: &Snapshot, machine: &Machine, disk: &Id<{ Kind::Disk }>, volume: &Name, action: Directory) -> Result<(PathBuf, bool), DeploymentError> {
-    Ok(volume_mount(state, disk)?.directory(machine, Path::new(volume.as_ref()), action).await?)
+pub(crate) fn volume_mount(state: &Snapshot, disk: &Id<{ Kind::Disk }>, on: &Name) -> Result<(Recorded, Mount), DeploymentError> {
+    let (held, filesystem) = current(state, disk, Some(on))?;
+    Ok((held, filesystem.mount))
 }
 
-fn volume_mount(state: &Snapshot, disk: &Id<{ Kind::Disk }>) -> Result<Mount, DeploymentError> {
+fn current(state: &Snapshot, disk: &Id<{ Kind::Disk }>, on: Option<&Name>) -> Result<(Recorded, Mounted), DeploymentError> {
     let address = &Address::from(disk);
     let missing = || refused(address, "the disk has no recorded filesystem mounted on its current machine");
-    let attached = super::attached(address, state)?.ok_or_else(missing)?;
-    let machine = state.held(&(&attached.machine).into())?.filter(|held| held.identity == attached.object.identity).ok_or_else(missing)?;
-    boot_mount(state, address, &machine)?.ok_or_else(missing)
+    let attached = super::attached(address, state)?.filter(|held| on.is_none_or(|name| held.machine.name() == name)).ok_or_else(missing)?;
+    let machine = state.held(&(&attached.machine).into())?.filter(|held| held == &attached.object).ok_or_else(missing)?;
+    on_machine(state, address, &machine)?.ok_or_else(missing)
 }
-
-fn mounted(state: &Snapshot, address: &Address) -> Result<Option<Mounted>, DeploymentError> { state.output(address, MOUNT) }
 
 fn mounted_path((backend, environment): (&Name, &Name), disk: &Identity) -> PathBuf {
     let digest = Sha256::digest(format!("{backend}\0{environment}\0{}\0{}", disk.id, disk.immutable));

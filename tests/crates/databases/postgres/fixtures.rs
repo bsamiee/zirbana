@@ -10,7 +10,7 @@ pub(super) fn database_spec(roles: &RoleNames) -> DatabaseSpec<'_> {
     DatabaseSpec { name: &roles.writer, roles, extensions: const { &BTreeMap::new() }, settings: const { &BTreeMap::new() }, schema: None, replicas: 1, .. }
 }
 
-pub(super) const fn server_spec<'request>(databases: &'request [DatabaseSpec<'request>]) -> ServerSpec<'request> { ServerSpec { databases, logins: &[], recorded: &[] } }
+pub(super) const fn server_spec<'request>(databases: &'request [DatabaseSpec<'request>]) -> ServerSpec<'request> { ServerSpec { databases, logins: &[], recorded: &[], .. } }
 
 pub(super) fn observed_server(max_connections: u32) -> LiveState {
     LiveState { max_connections, reserved_connections: 3, open_files: Some(1_000), free_bytes: Some(12 * 1024_u64.pow(3) + 1), ..LiveState::default() }

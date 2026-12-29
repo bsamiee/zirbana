@@ -16,6 +16,7 @@ class Project(Declaration):
     __slots__ = ()
 
 
+
 def project(project: str, config: str, /, *, token: str | None = None) -> Project:
     """Secret values of an existing Doppler project and config.
 

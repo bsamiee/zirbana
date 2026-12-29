@@ -4,9 +4,9 @@ use std::{collections::BTreeSet, sync::Arc};
 use nonempty_collections::NEBTreeSet;
 use tokio::time::{sleep, timeout};
 use zirbana_faults::{Fault, Line};
+use zirbana_reverse_proxy::traefik::configuration::Routes;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Resolver, Startup};
-use zirbana_reverse_proxy::traefik::{Host, Proxy, Routes};
-use zirbana_reverse_proxy::{Route, RouteError};
+use zirbana_reverse_proxy::traefik::{Host, Proxy, Route, RouteError};
 
 use crate::fixtures::{ADMINISTRATION, Container, DIRECTORY, Failure, WITHIN, create_network, start_container, start_proxy};
 

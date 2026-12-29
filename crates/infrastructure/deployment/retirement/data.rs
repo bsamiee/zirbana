@@ -1,17 +1,13 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 use futures::{StreamExt, future::OptionFuture, stream};
 use zirbana::names::Name;
-use zirbana::reference::{Address, Segment};
-use zirbana_docker::{Docker, Host};
-use zirbana_machine::Machine;
-use zirbana_machine::mounts::{Directory, Mount};
+use zirbana::reference::{Address, Kind, Segment};
 use zirbana_provisioning::execution::Outputs;
 
-use super::{RemovalError, discovery::Inputs, in_use, observation::Runtime, report::Effect};
-use crate::record::{Backing, Instance, InstanceRecord};
+use super::{RemovalError, discovery::Inputs, in_use, observation::Runtime, report::Effect, storage::Stored};
+use crate::record::{Instance, InstanceRecord};
 use crate::services::ServiceTarget;
 use crate::state::{Snapshot, VOLUME};
 use crate::{DeploymentError, changes};
@@ -21,12 +17,18 @@ use crate::{DeploymentError, changes};
 pub(super) struct Server<'held> {
     pub(super) address: Address,
     name: &'held Name,
-    machine: Option<&'held Name>,
-    is_abandoned: bool,
+    site: Site<'held>,
     stored: &'held Instance,
     is_leaving: bool,
     inputs: &'held Inputs<'held>,
     state: &'held Snapshot,
+}
+
+#[derive(Clone, Copy)]
+enum Site<'held> {
+    Hosted,
+    Abandoned(&'held Name),
+    Machine(&'held Name),
 }
 
 #[derive(Default)]
@@ -55,28 +57,28 @@ fn volume_of<'state>(state: &'state Snapshot, address: &Address) -> Option<&'sta
 }
 
 impl Inputs<'_> {
-    pub(super) async fn mount<'held>(&self, state: &Snapshot, docker: &Docker, backing: &'held Backing) -> Result<(Machine, Mount, &'held Name), DeploymentError> {
-        let Host::Ssh(connection) = docker.host() else { return Err(RemovalError::refused("a mounted disk needs an SSH connection").into()) };
-        let remote = Machine::from(connection.clone());
-        let asset = crate::storage::AssetWork::open(&(&backing.disk).into(), &self.recorded, self.operator.supplier_accounts().await?, state.into()).await?;
-        let mount = asset.guest_disk().await?.mounted(&remote, state, &backing.disk).await?;
-        Ok((remote, mount, &backing.directory))
-    }
-
     pub(super) fn is_abandoned(&self, state: &Snapshot, owner: &Address) -> bool {
-        if owner.kind() == zirbana::reference::Kind::Volume {
-            return state.volumes.of(owner).any(|(point, held)| held.backing.is_none() && point.replica.machine.as_ref().is_some_and(|on| self.has_left(on)));
-        }
-        let server = state.services.stored_in(owner).or_else(|| state.stored().map(|(name, _)| name).find(|name| state.services.address(name).contains(owner)));
-        server.and_then(|name| state.home(name)).is_some_and(|on| self.has_left(on))
+        let volume = match owner.kind() {
+            Kind::Volume => state.volumes.of(owner).next(),
+            _ => {
+                let server = state.services.stored_in(owner).or_else(|| state.stored().map(|(name, _)| name).find(|name| state.services.address(name).contains(owner)));
+                server.and_then(|name| state.service_volume(name))
+            }
+        };
+        volume.is_some_and(|(point, held)| held.backing.is_none() && point.replica.machine.as_ref().is_some_and(|on| self.has_left(on)))
     }
 
     pub(super) fn server<'held>(&'held self, state: &'held Snapshot, owner: &Address) -> Option<Server<'held>> {
         let name = server_of(state, owner)?;
-        let (address, machine) = (state.services.address(name), state.home(name));
-        let is_leaving = machine.is_some() && !self.declares(&address) && self.protection(state, &address).is_none();
-        let is_abandoned = machine.is_some_and(|on| self.has_left(on));
-        Some(Server { address, name, machine, is_abandoned, stored: state.services.instances.get(name)?, is_leaving, inputs: self, state })
+        let address = state.services.address(name);
+        let storage = state.service_volume(name).and_then(|(point, held)| Some((point.replica.machine.as_ref()?, held)));
+        let site = match storage {
+            None => Site::Hosted,
+            Some((on, held)) if held.backing.is_none() && self.has_left(on) => Site::Abandoned(on),
+            Some((on, _)) => Site::Machine(on),
+        };
+        let is_leaving = matches!(site, Site::Machine(_)) && !self.declares(&address) && self.protection(state, &address).is_none();
+        Some(Server { address, name, site, stored: state.services.instances.get(name)?, is_leaving, inputs: self, state })
     }
 }
 
@@ -87,27 +89,38 @@ impl Server<'_> {
 
     fn shares(&self) -> impl Iterator<Item = (&Address, &str)> { self.stored.ownership.iter().flat_map(|held| &held.shares).map(|(name, owner)| (owner, name.as_str())) }
 
-    fn runtime<'runtime>(&self, machines: &'runtime BTreeMap<Name, Runtime>) -> Result<Option<&'runtime Runtime>, RemovalError> {
-        self.machine
-            .map(|name| {
-                machines.get(name).ok_or_else(|| RemovalError::refused(format!("machine:{name} holds it and was not reached. Run `destroy` once it is back, or drop it from `machines` if it is gone")))
-            })
-            .transpose()
+    pub(super) fn unread(&self, machines: &BTreeMap<Name, Runtime>) -> Option<&Name> {
+        let Site::Machine(name) = self.site else { return None };
+        (self.inputs.former.contains(name) && !machines.contains_key(name)).then_some(name)
     }
 
-    pub(super) fn unread(&self, machines: &BTreeMap<Name, Runtime>) -> Option<&Name> { self.machine.filter(|name| self.inputs.former.contains(*name) && !machines.contains_key(*name)) }
+    fn storage(&self, name: &str) -> Result<Stored<'_>, RemovalError> {
+        let recorded = self.state.service_volume(self.name).filter(|(_, held)| held.volume == name);
+        recorded.map(|(point, held)| Stored { point, held }).ok_or_else(|| RemovalError::refused(format!("no retained storage matches {name}")))
+    }
 
-    pub(super) fn describe(&self, owner: &Address, data: &BTreeSet<String>, machines: &BTreeMap<Name, Runtime>) -> Result<Effect, RemovalError> {
-        if let Some(machine) = self.machine.filter(|_| self.is_abandoned) {
-            return Ok(Effect::Abandoned(changes::machine_address(machine, None)));
-        }
+    pub(super) async fn describe(&self, owner: &Address, data: &BTreeSet<String>, machines: &BTreeMap<Name, Runtime>) -> Result<Effect, DeploymentError> {
         let named = self.stored.volume.as_ref();
         let (volume, is_last) = (named.cloned().unwrap_or_else(|| self.inputs.operator.project.container_name(self.name)), self.shares().all(|(share, _)| data.contains(&share.to_string())));
-        let leaving = self.runtime(machines)?.filter(|_| self.is_leaving);
-        let is_missing = leaving.is_some_and(|runtime| runtime.view.lacks_volume(&volume)) && self.state.service_volume(self.name).is_none_or(|(_, retained)| retained.backing.is_none());
-        let is_bucket = matches!(owner.segments(), [.., Segment::Bucket(_)]);
-        let held = self.shares().find(|(share, _)| *share == owner).map(|(_, name)| format!("{name} of {}{}", self.address, if is_bucket { " with every object, locked ones too" } else { "" }));
-        Ok(Effect::Object((!is_missing).then(|| match held {
+        match self.site {
+            Site::Abandoned(machine) => return Ok(Effect::Abandoned(changes::machine_address(machine, None))),
+            Site::Machine(machine) => {
+                let runtime = machines.get(machine).ok_or_else(|| RemovalError::refused(format!("machine:{machine} holds it and was not reached")))?;
+                match named {
+                    None if self.is_leaving && runtime.view.lacks_volume(&volume) => return Ok(Effect::Object(None)),
+                    Some(name) if data.contains(&owner.to_string()) => {
+                        self.storage(name)?.service(self.inputs, self.state, &runtime.docker).await?;
+                    }
+                    _ => (),
+                }
+            }
+            Site::Hosted => (),
+        }
+        let held = self.shares().find(|(share, _)| *share == owner).map(|(_, name)| match owner.kind() {
+            Kind::Bucket => format!("{name} of {} with every object, locked ones too", self.address),
+            _ => format!("{name} of {}", self.address),
+        });
+        Ok(Effect::Object(Some(match held {
             Some(held) if self.is_leaving && is_last && named.is_none() => format!("{held}, and volume {volume} once nothing else is on it"),
             Some(held) => held,
             None if named.is_some() => format!("the server of {volume}"),
@@ -115,70 +128,54 @@ impl Server<'_> {
         })))
     }
 
-    pub(super) async fn clear(&self, named: &BTreeSet<&Address>, machines: &BTreeMap<Name, Runtime>, is_blocked: bool, bound: NonZero<usize>) -> Result<Cleared, DeploymentError> {
-        if self.is_abandoned {
-            return self.given_up(named);
-        }
+    pub(super) async fn clear<'runtime>(
+        &self,
+        named: &BTreeSet<&Address>,
+        machine: impl FnOnce(&Name) -> Result<&'runtime Runtime, RemovalError>,
+        is_blocked: bool,
+        bound: NonZero<usize>,
+    ) -> Result<Cleared, DeploymentError> {
         let project = &self.inputs.operator.project;
-        let target = self.runtime(machines)?.map(|Runtime { docker, .. }| ServiceTarget { docker, project, stored: InstanceRecord { name: self.name, instance: self.stored }, bound });
-        match target {
-            None => Ok(self.disposed(named, bound, async |share| crate::hosted::dispose(&self.address, share, self.inputs.operator.supplier_accounts().await?, self.state, bound).await).await),
-            Some(target) if self.is_leaving => Box::pin(self.leave(target, named, is_blocked)).await,
-            Some(target) => Ok(self.disposed(named, bound, async |share| target.dispose(share).await).await),
+        match self.site {
+            Site::Hosted => {
+                let dispose = async |share: &str| Box::pin(crate::hosted::dispose(&self.address, share, self.inputs.operator.supplier_accounts().await?, self.state, bound)).await;
+                Ok(self.disposed(named, NonZero::<usize>::MIN, dispose).await)
+            }
+            Site::Abandoned(_) => self.given_up(named),
+            Site::Machine(on) => {
+                let docker = machine(on)?.current().await?;
+                let target = ServiceTarget { docker, project, stored: InstanceRecord { name: self.name, instance: self.stored }, bound };
+                let name = target.volume();
+                let volume = self.storage(&name)?.service(self.inputs, self.state, target.docker).await?;
+                match volume.as_ref() {
+                    volume if self.is_leaving => Box::pin(self.leave(target, volume, named, is_blocked)).await,
+                    Some(_) => Ok(self.disposed(named, bound, async |share| target.dispose(share).await).await),
+                    None => Err(RemovalError::refused(format!("the volume {name} is missing")).into()),
+                }
+            }
         }
     }
 
     fn given_up(&self, named: &BTreeSet<&Address>) -> Result<Cleared, DeploymentError> {
         let (whole, is_protected) = (self.whole(), self.inputs.protection(self.state, &self.address).is_some());
         let is_whole = !is_protected && self.shares().all(|(share, _)| named.contains(share));
-        let outputs = if is_whole { Outputs::default().with(VOLUME, self.name)? } else { Outputs::default() };
+        let outputs = is_whole.then(|| Outputs::default().with(VOLUME, self.name)).transpose()?.unwrap_or_default();
         let settled = named.iter().filter(|owner| is_whole || ***owner != whole).map(|&owner| (owner.clone(), Ok(outputs.clone())));
         Ok(Cleared { settled: settled.collect(), ..Cleared::default() })
     }
 
-    async fn leave(&self, target: ServiceTarget<'_>, named: &BTreeSet<&Address>, is_blocked: bool) -> Result<Cleared, DeploymentError> {
-        let name = target.volume();
-        let (occupants, volume) = tokio::join!(target.occupants(), target.docker.volume(&name));
-        let (occupants, volume) = (occupants?, volume?);
+    async fn leave(&self, target: ServiceTarget<'_>, volume: Option<&bollard::models::Volume>, named: &BTreeSet<&Address>, is_blocked: bool) -> Result<Cleared, DeploymentError> {
+        let occupants = target.occupants().await?;
         (!(is_blocked && occupants.is_running())).ok_or_else(in_use)?;
-        let recorded = self.state.service_volume(self.name).filter(|(_, held)| held.volume == name);
-        let backing = recorded.and_then(|(_, held)| held.backing.as_ref());
-        let directory = match backing {
-            Some(backing) => {
-                let (remote, mount, directory) = self.inputs.mount(self.state, target.docker, backing).await?;
-                Some(mount.directory(&remote, Path::new(directory.as_ref()), Directory::Read).await?.0)
-            }
-            None => None,
-        };
-        volume
-            .as_ref()
-            .is_none_or(|volume| target.project.owns_volume(volume, directory.as_deref()))
-            .ok_or_else(|| RemovalError::refused(format!("{name} no longer belongs to the recorded storage")))?;
-        let remade = recorded.zip(volume.as_ref()).and_then(|((point, held), standing)| held.refusal(point, Some(standing))).filter(|_| recorded.is_some_and(|(_, held)| held.backing.is_none()));
-        remade.map_or(Ok(()), |reason| Err(RemovalError::refused(reason)))?;
         let is_last = self.shares().all(|(share, _)| named.contains(share));
-        if self.stored.volume.is_some() {
-            volume.as_ref().ok_or_else(|| RemovalError::refused(format!("the named volume {name} is missing. Restore it or delete the volume explicitly")))?;
-            let clear = target.reached(&occupants, async |reached| {
-                let unnamed = OptionFuture::from(is_last.then(|| reached.unrecorded())).await.transpose()?.unwrap_or_default();
-                let mut cleared = self.disposed(named, target.bound, async |share| reached.dispose(share).await).await;
-                cleared.unnamed = unnamed;
-                Ok(cleared)
-            });
-            let mut cleared = Box::pin(clear).await?;
-            if is_last && cleared.unnamed.is_empty() && cleared.settled.iter().all(|(_, result)| result.is_ok()) {
-                target.erase(&occupants, None).await?;
-                cleared.settled.extend(named.get(&self.whole()).map(|&owner| (owner.clone(), Ok(Outputs::default()))));
-            }
-            return Ok(cleared);
-        }
-        let kept = match volume.as_ref().filter(|_| !(is_last && named.contains(&self.whole()))) {
+        let is_named = self.stored.volume.is_some();
+        let kept = match volume.filter(|_| is_named || !(is_last && named.contains(&self.whole()))) {
             None => None,
             Some(_) => {
                 let clearing = target.reached(&occupants, async |reached| {
                     let unnamed = OptionFuture::from(is_last.then(|| reached.unrecorded())).await.transpose()?;
                     Ok(match unnamed {
-                        Some(unnamed) if unnamed.is_empty() => None,
+                        Some(unnamed) if unnamed.is_empty() && !is_named => None,
                         unnamed => Some(Cleared { unnamed: unnamed.unwrap_or_default(), ..self.disposed(named, target.bound, async |share| reached.dispose(share).await).await }),
                     })
                 });
@@ -186,9 +183,14 @@ impl Server<'_> {
             }
         };
         match kept {
+            Some(mut cleared) if is_named && is_last && cleared.unnamed.is_empty() && cleared.settled.iter().all(|(_, result)| result.is_ok()) => {
+                target.erase(&occupants, None).await?;
+                cleared.settled.extend(named.get(&self.whole()).map(|&owner| (owner.clone(), Ok(Outputs::default()))));
+                Ok(cleared)
+            }
             Some(cleared) => Ok(cleared),
             None => {
-                target.erase(&occupants, volume.as_ref()).await?;
+                target.erase(&occupants, volume).await?;
                 let gone = Outputs::default().with(VOLUME, self.name)?;
                 Ok(Cleared { settled: named.iter().map(|&owner| (owner.clone(), Ok(gone.clone()))).collect(), ..Cleared::default() })
             }

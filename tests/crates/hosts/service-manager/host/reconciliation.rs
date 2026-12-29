@@ -56,12 +56,20 @@ fn service() -> impl Strategy<Value = Service> {
     })
 }
 
-async fn cut(container: &Container, changing: impl Future<Output = Result<(), NEVec<ServiceError>>>) -> Result<(), Box<dyn Error>> {
-    const STARTED: &str = "until pgrep -fx '/usr/bin/sleep 700'; do sleep 0.05; done";
-    let watcher = Machine::from(container.connect().await?);
+pub(super) async fn until_started(services: &ServiceManager, id: &ServiceId, changing: impl Future<Output = Result<(), NEVec<ServiceError>>>) -> Result<ProcessState, Box<dyn Error>> {
+    let process = async || services.status(id.scope, &id.name).await.map(|status| status.unwrap_or_default().process);
+    let former = process().await?;
+    let started = async {
+        loop {
+            let current = process().await?;
+            if matches!(current, ProcessState::Running { .. }) && current != former {
+                break Ok::<_, ServiceError>(current);
+            }
+        }
+    };
     tokio::select! {
         ended = changing => Err(format!("the change ended before its service was ready: {ended:?}").into()),
-        started = timeout(DEADLINE, watcher.exec(shell(STARTED, [""; 0]), &[], Privilege::User)) => Ok(started?.map(drop)?),
+        running = timeout(DEADLINE, started) => running?.map_err(Into::into),
     }
 }
 
@@ -129,7 +137,7 @@ async fn a_cut_change_stays_where_its_service_is_live_and_is_undone_where_it_nev
     services.control(&export.id, Control::Start).await?;
 
     let wanted = [Service { readiness: Some(marked()), ..named("api", "700") }, named("db", "700"), named("export", "700"), named("web", "700")];
-    cut(&container, services.reconcile(PREFIX, &wanted, NonZero::<usize>::MIN)).await?;
+    until_started(&services, &wanted[0].id, services.reconcile(PREFIX, &wanted, NonZero::<usize>::MIN)).await?;
     container.exec(&["systemctl", "restart", "example.db.service"])?;
     if is_ready {
         container.exec(&["touch", MARK])?;
@@ -152,13 +160,20 @@ async fn a_cut_change_stays_where_its_service_is_live_and_is_undone_where_it_nev
 
 #[tokio::test]
 async fn a_cut_move_to_another_scope_returns_the_service_to_its_former_one() -> Result<(), Box<dyn Error>> {
-    let (container, client) = Container::start().await?;
+    let (_container, client) = Container::start().await?;
     let services = manager(Machine::from(client)).await?;
     let former = sleeper("web", Scope::User, "600");
     services.reconcile(PREFIX, slice::from_ref(&former), PARALLEL).await.map_err(first)?;
+    let update = [sleeper("web", Scope::User, "800")];
+    let stale = services.plan(PREFIX, &update, &services.observe(PREFIX, &update).await.map_err(first)?).map_err(first)?.of(|id| *id == former.id);
     let moved = Service { readiness: Some(marked()), ..sleeper("web", Scope::System, "700") };
-    cut(&container, services.reconcile(PREFIX, slice::from_ref(&moved), PARALLEL)).await?;
-    services.recover(PREFIX, PARALLEL).await.map_err(first)?;
+    let selected = |id: &ServiceId| *id == moved.id;
+    let wanted = slice::from_ref(&moved);
+    let plan = services.plan(PREFIX, wanted, &services.observe(PREFIX, wanted).await.map_err(first)?).map_err(first)?.of(selected);
+    until_started(&services, &moved.id, services.apply(&plan, PARALLEL)).await?;
+    assert_matches!(services.status(former.id.scope, &former.id.name).await?.unwrap_or_default().process, ProcessState::NotLoaded);
+    assert_matches!(services.apply(&stale, PARALLEL).await.map_err(first), Err(ServiceError::Interrupted { service }) if service.name == moved.id.name);
+    services.recover_selected(PREFIX, PARALLEL, selected).await.map_err(first)?;
     let [user, system] = Scope::ALL.map(async |scope| services.status(scope, &former.id.name).await.map(|status| status.unwrap_or_default().process));
     assert_matches!((user.await?, system.await?), (ProcessState::Running { .. }, ProcessState::NotLoaded));
     Ok(())

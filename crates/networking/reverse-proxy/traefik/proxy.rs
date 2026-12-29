@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::time::{Instant, sleep, timeout};
 
-use super::configuration::{Endpoint, decode};
+use super::configuration::{Endpoint, Routes, decode};
 use super::runtime::{ConfigurationIssue, LoadedConfiguration, configuration_file, render_revision, revision_service};
-use super::{Administration, RouteError, Routes};
+use super::{Administration, RouteError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

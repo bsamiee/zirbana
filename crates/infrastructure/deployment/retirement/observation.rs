@@ -12,8 +12,11 @@ use zirbana_docker::projects::Observation;
 use zirbana_docker::{Docker, Label, Project};
 use zirbana_postgres::installation::POOLER;
 
+use super::RemovalError;
 use super::discovery::Inputs;
 use super::report::{Effect, Outcome, Reason, Stage, Target};
+use crate::DeploymentError;
+use crate::machines::removal::Inventory;
 use crate::ownership::{WorkloadLabel, labelled, unit_name};
 use crate::state::Snapshot;
 
@@ -23,10 +26,16 @@ pub(super) struct Runtime {
     pub(super) docker: Docker,
     pub(super) engine: String,
     pub(super) view: Observation,
+    pub(super) storage: tokio::sync::OnceCell<Inventory>,
     pub(super) upstreams: BTreeSet<SocketAddr>,
 }
 
 impl Runtime {
+    pub(super) async fn current(&self) -> Result<&Docker, DeploymentError> {
+        let observed = self.docker.api().info().await?;
+        (observed.id.as_ref() == Some(&self.engine)).then_some(&self.docker).ok_or_else(|| RemovalError::refused(format!("Docker engine {} changed during removal", self.engine)).into())
+    }
+
     pub(super) fn holds(&self, id: &str) -> bool {
         let Observation { containers, listed, networks, .. } = &self.view;
         let ids = containers.iter().map(|held| &held.id).chain(listed.iter().map(|held| &held.id)).chain(networks.iter().map(|held| &held.id));

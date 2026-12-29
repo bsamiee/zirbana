@@ -11,7 +11,7 @@ use russh::keys::{PublicKey, PublicKeyOrCertificate};
 use russh::{Channel, Disconnect, Preferred};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex, Semaphore};
-use tokio::time::{Instant, Timeout, timeout};
+use tokio::time::{Instant, Timeout, timeout, timeout_at};
 use tokio_io_timeout::TimeoutStream;
 use tokio_util::either::Either;
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
@@ -110,7 +110,11 @@ impl Client {
         let initializing = state.ended.clone().drop_guard();
         let handler = Handler { host_keys: options.host_keys.clone(), state: state.clone(), _lifetime: state.ended.clone().drop_guard() };
         let mut config = client::Config::default();
-        config.preferred = with_extensions(options.host_keys.preferred(options.preferred.clone()));
+        config.preferred = options.host_keys.preferred(options.preferred.clone());
+        let extensions = [EXTENSION_SUPPORT_AS_CLIENT, EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT];
+        for extension in extensions.into_iter().filter(|name| !options.preferred.kex.contains(name)) {
+            config.preferred.kex.to_mut().push(extension);
+        }
         let mut stream = TimeoutStream::new(stream);
         if let Some((interval, unanswered)) = options.keepalive {
             config.keepalive_interval = Some(interval);
@@ -148,6 +152,9 @@ impl Client {
 
     #[must_use]
     pub fn user(&self) -> &str { &self.0.options.user }
+
+    #[must_use]
+    pub fn auth(&self) -> &Auth { &self.0.options.auth }
 
     #[must_use]
     pub fn host_key(&self) -> &PublicKey { &self.0.key }
@@ -196,7 +203,7 @@ impl ConnectionGroup {
                 (Reverse(jump_count), Client(connection))
             })
             .collect::<Vec<_>>();
-        open.sort_by_key(|(depth, _)| *depth);
+        open.sort_unstable_by_key(|(depth, _)| *depth);
         for clients in open.chunk_by(|(left, _), (right, _)| left == right) {
             join_all(clients.iter().map(|(_, client)| client.disconnect())).await;
         }
@@ -317,9 +324,9 @@ impl<S: AsyncWrite> AsyncWrite for CancellableStream<S> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn with_extensions(preferred: Preferred) -> Preferred {
-    let extensions = [EXTENSION_SUPPORT_AS_CLIENT, EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT].into_iter().filter(|name| !preferred.kex.contains(name));
-    Preferred { kex: preferred.kex.iter().copied().chain(extensions).collect(), ..preferred }
+pub(crate) fn within<F: Future>(deadline: Option<Instant>, work: F) -> Timeout<F> {
+    match deadline {
+        Some(end) => timeout_at(end, work),
+        None => timeout(Duration::MAX, work),
+    }
 }
-
-pub(crate) fn within<F: Future>(deadline: Option<Instant>, work: F) -> Timeout<F> { timeout(deadline.map_or(Duration::MAX, |limit| limit.duration_since(Instant::now())), work) }

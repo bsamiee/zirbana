@@ -1,4 +1,4 @@
-use core::{cmp::Reverse, pin::pin, time::Duration};
+use core::{pin::pin, time::Duration};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -6,17 +6,19 @@ use std::{
 };
 
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
-use futures::{StreamExt, stream};
+use futures::{TryStreamExt, stream};
 use itertools::Itertools;
 use oci_spec::image::{Arch, Digest, Os, Platform};
 use secrecy::{ExposeSecret, SecretString};
 use tokio::time::timeout;
-use zirbana_docker::{Docker, DockerError, Namespace, containers::exec::Limits, containers::files::Upload, containers::helpers::HelperContainer};
+use zirbana_docker::{Docker, DockerError, Namespace, containers::exec::Limits, containers::files::Upload, containers::temporary};
 use zirbana_filesystem::Cache;
 use zirbana_registry::{PinnedImage, platforms, sha256};
+use zirbana_terminal::process::{CommandOutput, ExitStatus};
 
 use crate::ecosystems::{Application, EcosystemError, VariableName, in_repository, install_packages};
-use crate::{errors::BuildError, image::identity, source::WorkingTree};
+use crate::errors::{BuildError, Redaction};
+use crate::{image::identity, source::WorkingTree};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -55,26 +57,29 @@ impl Evaluator {
             .iter()
             .map(|name| held.get::<str>(name.as_ref()).map(|value| (name, value.expose_secret())).ok_or_else(|| BuildError::Secret { name: name.clone() }))
             .collect::<Result<Vec<_>, _>>()?;
-        let key = evaluation.secrets.is_empty().then(|| (evaluation.key(platform), evaluation.cache_scope(platform)));
-        let evaluate = async || self.evaluate(docker, platform, evaluation, &secrets).await;
-        match key {
-            Some((key, scope)) => self.cache.get_or_insert(key.digest(), scope.digest(), evaluate).await,
-            None => evaluate().await,
+        match secrets.as_slice() {
+            [] => {
+                let key = evaluation.key(platform);
+                let scope = evaluation.cache_scope(platform);
+                self.cache.get_or_insert(key.digest(), scope.digest(), async || self.evaluate(docker, platform, evaluation, &[]).await).await
+            }
+            values => self.evaluate(docker, platform, evaluation, values).await,
         }
     }
 
     pub async fn retain(&self, working: &WorkingTree, applications: impl IntoIterator<Item = Application>) -> io::Result<()> {
         let targets = [Arch::Amd64, Arch::ARM64].map(|architecture| platforms::new(Os::Linux, architecture, None));
-        let scopes = stream::iter(applications).filter_map(async |application| {
+        let scopes = stream::iter(applications.into_iter().map(Ok)).try_filter_map(async |application| {
+            let manifests = working.manifests().await.map_err(io::Error::other)?;
             let scope = OnceLock::new();
             let record_scope = async |evaluation: Evaluation<'_>| {
-                scope.get_or_init(|| targets.each_ref().map(|platform| evaluation.cache_scope(platform).digest().to_owned()));
+                scope.get_or_init(|| evaluation.secrets.is_empty().then(|| targets.each_ref().map(|platform| evaluation.cache_scope(platform).digest().to_owned())));
                 Ok::<_, EcosystemError>(Vec::new())
             };
-            drop(application.inputs(working.manifests().await.ok()?, record_scope).await);
-            scope.into_inner()
+            drop(application.inputs(manifests, record_scope).await);
+            Ok::<_, io::Error>(scope.into_inner().flatten())
         });
-        self.cache.retain(scopes.collect::<Vec<_>>().await.into_iter().flatten()).await
+        self.cache.retain(scopes.try_collect::<Vec<_>>().await?.into_iter().flatten()).await
     }
 
     async fn evaluate(
@@ -86,7 +91,7 @@ impl Evaluator {
     ) -> Result<Vec<u8>, BuildError> {
         const QUIET: Duration = Duration::from_secs(30);
         let invocation = shlex::try_join(command.iter().map(String::as_str)).map_err(EcosystemError::from)?;
-        let packages = install_packages(packages)?.map(|install| format!("{{ {install}; }} >&2 </dev/null"));
+        let packages = install_packages(packages)?.map(|install| format!("{{ {install}; }} >&2 </dev/null || exit $?"));
         let exporting = secrets.iter().map(|(name, value)| Ok(format!("export {name}={}", shlex::try_quote(value)?))).collect::<Result<Vec<_>, EcosystemError>>()?;
         let input = SecretString::from(packages.into_iter().chain(exporting).chain([format!("exec {invocation}\n")]).join("\n"));
         let body = ContainerCreateBody {
@@ -95,23 +100,28 @@ impl Evaluator {
             host_config: Some(HostConfig { network_mode: (!network).then(|| "none".to_owned()), ..HostConfig::default() }),
             ..ContainerCreateBody::default()
         };
-        let evaluated = HelperContainer::start(docker, &self.namespace, body, Some(platform)).await?.scoped(async |container| {
+        let evaluated = temporary::Container::start(docker, &self.namespace, body, Some(platform)).await?.scoped(async |container| {
             let uploads = files.into_iter().map(|(path, content)| Upload { path: in_repository(path), bytes: content.to_vec().into(), mode: 0o644, .. });
             docker.upload(container.id(), &uploads.collect::<Vec<_>>()).await?;
             let interpreter = ExecConfig { cmd: Some(["sh", "-se"].map(str::to_owned).into()), ..ExecConfig::default() };
-            let mut reading = pin!(docker.capture(container.id(), interpreter, Some(input.expose_secret().as_bytes()), Limits { within: self.within, bytes: usize::MAX }));
-            let read = match timeout(QUIET, &mut reading).await {
+            let limits = Limits { within: self.within, bytes: usize::MAX, complete_stderr: !secrets.is_empty() };
+            let mut reading = pin!(docker.capture(container.id(), interpreter, Some(input.expose_secret().as_bytes()), limits));
+            let output = match timeout(QUIET, &mut reading).await {
                 Ok(read) => read,
                 Err(_) => {
                     tracing::warn!(image = image.reference, within = ?self.within, "still waiting for the project's own tool to read it");
                     reading.await
                 }
+            }?;
+            let output = match (output.status, secrets) {
+                (ExitStatus::Exited(0), _) | (_, []) => output,
+                _ => {
+                    let redaction = Redaction::new(secrets.iter().map(|(name, value)| (name.as_ref(), *value)));
+                    let redact = |bytes| redaction.text(String::from_utf8_lossy_owned(bytes).into()).into_owned().into_bytes();
+                    CommandOutput { stdout: redact(output.stdout), stderr: redact(output.stderr), ..output }
+                }
             };
-            read?.success(|| invocation).map_err(|mut error| {
-                let values = secrets.iter().map(|(_, value)| *value).filter(|value| !value.is_empty()).sorted_unstable_by_key(|value| Reverse(value.len()));
-                error.diagnostic = values.fold(error.diagnostic, |text, value| text.replace(value, "[secret]"));
-                DockerError::exited(container.id())(error)
-            })
+            output.success(|| invocation).map_err(DockerError::exited(container.id()))
         });
         evaluated.await.map_err(|failure| match failure {
             DockerError::TimedOut { .. } => BuildError::Unread { image: image.reference.clone(), within: self.within },

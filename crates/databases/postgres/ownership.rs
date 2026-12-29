@@ -73,7 +73,7 @@ impl ClusterCatalog {
 
     pub(crate) fn withholds_database(&self, (name, roles): (&str, &RoleNames), owner: &str, acquisition: Acquisition) -> bool {
         self.databases.get(name).is_some_and(|held| match (held.ownership_comment(owner).0, acquisition) {
-            (Claim::Own, _) | (_, Acquisition::Read) | (Claim::Nobody, Acquisition::Adopt) => false,
+            (Claim::Own, _) | (_, Acquisition::Read | Acquisition::Retain { .. }) | (Claim::Nobody, Acquisition::Adopt) => false,
             (Claim::Another, Acquisition::Create | Acquisition::Adopt) => true,
             (Claim::Nobody, Acquisition::Create) => !(self.owns_role(&held.owner, owner) && roles.iter().any(|role| role == held.owner)),
         })
@@ -99,13 +99,19 @@ pub(crate) struct RoleEntry {
     pub(crate) needs_password: bool,
     pub(crate) is_connected: bool,
     pub(crate) connection_limit: Option<i32>,
-    pub(crate) restrictions: Vec<String>,
+    restrictions: Vec<(Option<String>, String)>,
     pub(crate) entered: Vec<String>,
     pub(crate) verifier: Option<Verifier>,
 }
 
 impl RoleEntry {
     pub(crate) fn claim(&self, owner: &str) -> Claim { OwnershipComment::decode(self.comment.as_deref(), owner).0 }
+
+    pub(crate) fn inherits(&self, principal: &str) -> bool { self.restrictions.iter().any(|(member, _)| member.as_deref() == Some(principal)) }
+
+    pub(crate) fn restrictions<'role>(&'role self, principal: Option<&'role str>) -> impl Iterator<Item = &'role str> {
+        self.restrictions.iter().filter(move |(member, _)| principal.is_none() || member.as_deref() != principal).map(|(_, statement)| statement.as_str())
+    }
 
     pub(crate) fn settings_pending(&self, owner: &str) -> bool { OwnershipComment::decode(self.comment.as_deref(), owner).1.is_some_and(|mark| mark.settings_pending) }
 }

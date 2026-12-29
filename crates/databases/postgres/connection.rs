@@ -67,6 +67,26 @@ pub struct Server<'server> {
     pub drain: Duration = Duration::from_secs(30),
 }
 
+impl Server<'_> {
+    pub(crate) async fn cluster(&self, connection: &mut PgConnection, target: Option<u64>) -> Result<u64, PostgresError> {
+        let found = sqlx::query_scalar::<_, i64>("SELECT (pg_catalog.pg_control_system()).system_identifier").fetch_one(connection).await?.cast_unsigned();
+        match self.system.into_iter().chain(target).find(|&expected| expected != found) {
+            Some(expected) => Err(PostgresError::ClusterMismatch { expected, found }),
+            None => Ok(found),
+        }
+    }
+
+    pub async fn with_cluster<T>(&self, database: &str, target: Option<u64>, run: impl AsyncFnOnce(&mut PgConnection) -> Result<T, PostgresError>) -> Result<T, PostgresError> {
+        let session = async |connection: &mut PgConnection| {
+            if self.system.is_some() || target.is_some() {
+                self.cluster(connection, target).await?;
+            }
+            run(connection).await
+        };
+        self.endpoints.with_session(database, session).await
+    }
+}
+
 impl Endpoints<'_> {
     pub fn options(self, database: &str) -> Result<PgConnectOptions, PostgresError> {
         let preloaded = self.superuser.then_some(("session_preload_libraries", ""));

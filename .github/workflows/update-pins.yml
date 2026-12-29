@@ -28,8 +28,6 @@ defaults:
 # --- [JOBS] -----------------------------------------------------------------------------
 
 jobs:
-    # --- [UPDATE]
-
     update:
         name: Update pins
         runs-on: ${{ fromJSON(vars.CI_RUNNERS)['aarch64-linux'].runner }}

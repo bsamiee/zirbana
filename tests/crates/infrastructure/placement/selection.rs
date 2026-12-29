@@ -1,4 +1,4 @@
-use core::iter;
+use core::{assert_matches, iter};
 use std::collections::{BTreeMap, BTreeSet};
 
 use nonempty_collections::nebts;
@@ -223,6 +223,17 @@ fn unreached(outcome: Result<Placement, PlanError>) -> Result<Option<String>, Fa
     }
 }
 
+fn publish_shop(machine: &str) -> Result<(Document, Evidence), Failure> {
+    let apps = [web_app("shop", "", r#"{"port":3000}"#)];
+    let place = format!(r#","place":[{{"workload":"app:shop/process:web","on":"machine:{machine}"}}]"#);
+    let entry = r#","ingress":{"machine":"machine:web","addresses":["203.0.113.7"]},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"routes":[{"target":"app:shop/process:web"}]"#;
+    let stated = |routes: &str| decode(&backend("", &["box", "web"], &apps, &format!("{place}{routes}")));
+    let closed = stated("")?;
+    let machines = observed(target(&closed)?);
+    let before = deployed(&choosing(&closed, "app:shop", machines.clone())??, machines);
+    Ok((stated(entry)?, before))
+}
+
 // --- [TESTS] ---------------------------------------------------------------------------
 
 // --- [REACHABILITY]
@@ -311,16 +322,50 @@ fn queue_move_preserves_colocation_with_unchanged_senders(#[case] next: &str, #[
 #[case::with_its_app("app:shop")]
 #[case::alone("route:example.com")]
 fn ingress_must_reach_the_running_process(#[case] chosen: &str) -> Result<(), Failure> {
-    let stated = |entry: &str| {
-        let place = r#","place":[{"workload":"app:shop/process:web","on":"machine:box"}]"#;
-        let shop = web_app("shop", "", r#"{"port":3000}"#);
-        decode(&backend("", &["box", "web"], &[shop], &format!("{place}{entry}")))
-    };
-    let entry = r#","ingress":{"machine":"machine:web","addresses":["203.0.113.7"]},"zone":{"cloudflare.zone":{"id":"zone:example.com"}},"routes":[{"target":"app:shop/process:web"}]"#;
-    let (closed, open) = (stated("")?, stated(entry)?);
-    let machines = observed(target(&closed)?);
-    let before = deployed(&choosing(&closed, "app:shop", machines.clone())??, machines);
+    let (open, before) = publish_shop("box")?;
     assert_eq!(unreached(choosing(&open, chosen, before)?)?.as_deref(), Some("machine:web"), "{chosen} with the shop on box and the ingress on web");
+    Ok(())
+}
+
+#[test]
+fn admission_keeps_a_process_with_its_shared_volume() -> Result<(), Failure> {
+    let apps = ["shop", "blog"].map(|name| web_app(name, "", r#"{"mounts":{"/uploads":"volume:files"}}"#));
+    let document = decode(&backend("", &["web", "box"], &apps, r#","volumes":[{"id":"volume:files"}]"#))?;
+    let environment = target(&document)?;
+    let volume = "volume:files".parse::<Address>()?;
+    let mut before = observed(environment);
+    before.running.insert(volume.clone(), BTreeMap::from([("web".parse()?, 1)]));
+    let placement = choosing(&document, "app:shop", before.clone())??;
+    let other = literal!(Name, "box");
+    let refusal = |evidence: &Evidence| match placement.admit(&document, environment, evidence).result {
+        Err(PlanError::Conflicts(conflicts)) => conflicts.into_iter().next(),
+        _ => None,
+    };
+    before.running.entry(volume.clone()).or_default().insert(other.clone(), 1);
+    assert_matches!(refusal(&before), Some(PlacementConflict::Unsuitable { workload, machine, .. }) if workload == volume && machine == other);
+    before.retained.insert(volume.clone(), other);
+    let process = "app:shop/process:web".parse::<Address>()?;
+    assert_eq!(refusal(&before), Some(PlacementConflict::Unreachable { workload: process, machine: literal!(Name, "web"), destination: volume.to_string() }));
+    Ok(())
+}
+
+#[rstest]
+#[case::offline_ingress(|evidence: &mut Evidence| evidence.machines.values_mut().for_each(|limits| limits.available = false), |workload| PlacementConflict::Unreachable {
+    workload, machine: literal!(Name, "web"), destination: "machine:web".to_owned(),
+})]
+#[case::stopped_backend(|evidence: &mut Evidence| evidence.running.clear(), |workload| PlacementConflict::Count { workload, copies: 1, assigned: 0 })]
+fn publishing_requires_a_running_backend_and_an_available_ingress(#[case] change: fn(&mut Evidence), #[case] refusal: fn(Address) -> PlacementConflict) -> Result<(), Failure> {
+    let (open, mut before) = publish_shop("web")?;
+    let published = choosing(&open, "route:example.com", before.clone())??;
+    change(&mut before);
+    let admitted = published.admit(&open, target(&open)?, &before).result;
+    let planned = choosing(&open, "route:example.com", before)?.map(drop);
+    let expected = refusal("app:shop/process:web".parse()?);
+    let conflicts = |outcome| match outcome {
+        Err(PlanError::Conflicts(conflicts)) => conflicts.into_iter().collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    assert_eq!([planned, admitted].map(conflicts), [vec![expected.clone()], vec![expected]]);
     Ok(())
 }
 

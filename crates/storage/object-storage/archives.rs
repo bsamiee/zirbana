@@ -6,7 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use aws_s3_transfer::io::InputStream;
+use aws_s3_transfer::{error::Error, io::InputStream};
+use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::types::{ObjectLockEventHold, ObjectLockLegalHoldStatus, ObjectLockMode};
 use aws_sdk_s3::{
     operation::head_object::HeadObjectOutput,
@@ -22,8 +23,8 @@ use zirbana_accounts::{Provider, ProviderError, Refusal};
 use zirbana_filesystem::digest;
 
 use crate::{
-    ObjectStorage,
-    objects::{Capability, write_objects},
+    ObjectStorage, RestoreConditions,
+    objects::{is_missing_object, write_objects},
     s3::{is_unsupported, with_subject},
 };
 
@@ -34,8 +35,10 @@ use crate::{
 pub enum BucketError {
     #[error("bucket object `{0}` changed since it was read")]
     Changed(String),
-    #[error("the bucket restore targets another bucket or archive")]
+    #[error("the bucket, archive or restore conditions differ from the reviewed plan")]
     Plan,
+    #[error("the store cannot enforce all required bucket conditions\n{0}")]
+    Unsupported(Box<BucketRestore>),
     #[error("bucket `{0}` changed during restore")]
     Concurrent(String),
     #[error("the bucket archive contains an invalid entry: {0}")]
@@ -65,40 +68,48 @@ pub struct BucketChanges {
     pub removed: usize,
 }
 
+impl BucketChanges {
+    fn count(operations: &BTreeMap<String, Operation>) -> Self {
+        operations.values().fold(Self::default(), |changes, operation| match operation {
+            Operation::Add { .. } => Self { added: changes.added + 1, ..changes },
+            Operation::Replace { .. } => Self { replaced: changes.replaced + 1, ..changes },
+            Operation::Remove(_) => Self { removed: changes.removed + 1, ..changes },
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BucketRestore {
     bucket: String,
     archive: [u8; 32],
+    conditions: RestoreConditions,
     operations: BTreeMap<String, Operation>,
 }
 
 impl BucketRestore {
     #[must_use]
-    pub fn changes(&self) -> BucketChanges {
-        self.operations.values().fold(BucketChanges::default(), |changes, operation| match operation {
-            Operation::Add { .. } => BucketChanges { added: changes.added + 1, ..changes },
-            Operation::Replace { .. } => BucketChanges { replaced: changes.replaced + 1, ..changes },
-            Operation::Remove(_) => BucketChanges { removed: changes.removed + 1, ..changes },
-        })
-    }
+    pub fn changes(&self) -> BucketChanges { BucketChanges::count(&self.operations) }
+
+    #[must_use]
+    pub const fn conditions(&self) -> &RestoreConditions { &self.conditions }
 
     pub fn covers(&self, remaining: &Self) -> Result<(), BucketError> {
-        (self.bucket == remaining.bucket && self.archive == remaining.archive).then_some(()).ok_or(BucketError::Plan)?;
-        remaining.operations.iter().find(|(key, operation)| self.operations.get(*key) != Some(*operation)).map_or(Ok(()), |(key, _)| Err(BucketError::Changed(key.clone())))
+        (self.bucket == remaining.bucket && self.archive == remaining.archive && self.conditions.store == remaining.conditions.store).then_some(()).ok_or(BucketError::Plan)?;
+        remaining.operations.iter().try_for_each(|(key, operation)| (self.operations.get(key) == Some(operation)).then_some(()).ok_or_else(|| BucketError::Changed(key.clone())))?;
+        self.conditions.covers(&remaining.conditions).then_some(()).ok_or(BucketError::Plan)
     }
 }
 
 impl fmt::Display for BucketRestore {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let BucketChanges { added, replaced, removed } = self.changes();
-        writeln!(out, "Restore {added} missing keys, replace {replaced} changed keys and remove {removed} keys absent from the archive")?;
-        writeln!(out, "Pause external writers through restore. B2 can overwrite concurrent uploads and metadata changes can leave an ETag unchanged.")?;
+        writeln!(out, "Bucket {} has {added} missing keys, {replaced} changed keys and {removed} keys absent from the archive", self.bucket.escape_debug())?;
+        writeln!(out, "{}", self.conditions)?;
         self.operations.iter().try_for_each(|(key, operation)| match operation {
             Operation::Add { version } => writeln!(out, "  Add {} from {}", key.escape_debug(), version.as_deref().unwrap_or("an unversioned object")),
-            Operation::Replace { version, current } =>
-                writeln!(out, "  Replace {} at {} from {}", key.escape_debug(), current.version.as_ref().unwrap_or(&current.etag), version.as_deref().unwrap_or("an unversioned object")),
-            Operation::Remove(current) => writeln!(out, "  Remove {} at {}", key.escape_debug(), current.version.as_ref().unwrap_or(&current.etag)),
+            Operation::Replace { version, current } => writeln!(out, "  Replace {} at {current} from {}", key.escape_debug(), version.as_deref().unwrap_or("an unversioned object")),
+            Operation::Remove(current) => writeln!(out, "  Remove {} at {current}", key.escape_debug()),
         })
     }
 }
@@ -118,6 +129,13 @@ struct Revision {
     version: Option<String>,
     modified: Option<(i64, u32)>,
     properties: [u8; 32],
+}
+
+impl fmt::Display for Revision {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "ETag {}", self.etag)?;
+        self.version.as_deref().map_or(Ok(()), |version| write!(out, " (version {})", version.escape_debug()))
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -215,18 +233,14 @@ impl ObjectStorage {
             };
             Ok::<_, BucketError>(operation.map(|operation| (key.clone(), operation)))
         });
-        let mut operations = observed.buffer_unordered(concurrency.get()).try_filter_map(async |entry| Ok(entry)).try_collect::<BTreeMap<_, _>>().await?;
-        operations.extend(index.objects.iter().filter(|(key, _)| !listed.contains_key(*key)).map(|(key, (object, _))| (key.clone(), Operation::Add { version: object.version.clone() })));
-        operations
-            .values()
-            .all(|operation| {
-                self.supports(match operation {
-                    Operation::Remove(_) => Capability::ConditionalDelete,
-                    Operation::Add { .. } | Operation::Replace { .. } => Capability::ConditionalWrite,
-                })
-            })
-            .ok_or_else(|| unsupported("the store cannot enforce the conditions on the planned bucket changes"))?;
-        Ok((BucketRestore { bucket: bucket.to_owned(), archive: index.fingerprint, operations }, index, listed))
+        let additions = index.objects.iter().filter(|(key, _)| !listed.contains_key(*key)).map(|(key, (object, _))| Ok((key.clone(), Operation::Add { version: object.version.clone() })));
+        let operations = observed.buffer_unordered(concurrency.get()).try_filter_map(async |entry| Ok(entry)).chain(stream::iter(additions)).try_collect().await?;
+        let conditions = self.restore_conditions(BucketChanges::count(&operations));
+        let plan = BucketRestore { bucket: bucket.to_owned(), archive: index.fingerprint, conditions, operations };
+        match plan {
+            blocked if blocked.conditions.blocked() => Err(BucketError::Unsupported(Box::new(blocked))),
+            supported => Ok((supported, index, listed)),
+        }
     }
 
     pub async fn restore_bucket(&self, bucket: &str, archive: &Path, plan: &BucketRestore, concurrency: NonZero<usize>) -> Result<BucketArchive, BucketError> {
@@ -288,13 +302,12 @@ impl ObjectStorage {
             } = head;
             let etag = e_tag.filter(|etag| !etag.is_empty() && etag != "*").ok_or_else(incomplete)?;
             let tagged = OptionFuture::from((self.provider != Provider::Cloudflare).then(|| self.s3.get_object_tagging().bucket(bucket).key(key).set_version_id(version_id.clone()).send())).await;
-            let tags = match tagged.transpose().map_err(|source| self.read_error("read the bucket object's tags")(with_subject(key, source))) {
-                Ok(Some(tagged)) if tagged.version_id.is_some() && tagged.version_id != version_id => Err(incomplete()),
+            let tags = match tagged.transpose().map_err(|source| self.object_read_error(key, "read the bucket object's tags", source)) {
+                Ok(Some(tagged)) if tagged.version_id.is_some() && tagged.version_id != version_id => Err(incomplete().into()),
                 Ok(tagged) => Ok(tagged.map(|tagged| tagged.tag_set.into_iter().map(|tag| (tag.key, tag.value)).collect::<BTreeMap<_, _>>())),
-                Err(source) if is_unsupported(&source) && tag_count.unwrap_or_default() == 0 => Ok(None),
+                Err(BucketError::Transfer(source)) if is_unsupported(&source) && tag_count.unwrap_or_default() == 0 => Ok(None),
                 Err(source) => Err(source),
-            }
-            .map_err(|source| conflict(key, source))?;
+            }?;
             tag_count
                 .is_none_or(|count| usize::try_from(count).is_ok_and(|count| count == tags.as_ref().map_or(0, BTreeMap::len)))
                 .then_some(())
@@ -346,7 +359,7 @@ impl ObjectStorage {
         let file = tokio::task::spawn_blocking(tempfile::tempfile).await??;
         let failed = self.failed("download the bucket object");
         let download = self.transfer_client().await?.download().bucket(bucket).key(&key).if_match(etag).set_version_id(revision.version.clone()).write_to_file(file.try_clone()?).map_err(&failed)?;
-        let meta = download.join().await.map_err(|source| conflict(&key, failed(source)))?.object_meta;
+        let meta = download.join().await.map_err(|source| transfer_error(&key, source, failed))?.object_meta;
         (self.same_object(&revision, meta.e_tag(), meta.version_id()) && meta.last_modified().is_none_or(|time| revision.modified == Some((time.secs(), time.subsec_nanos()))))
             .then_some(())
             .ok_or_else(|| BucketError::Changed(key.clone()))?;
@@ -364,7 +377,7 @@ impl ObjectStorage {
                 .set_version_id(revision.version.clone())
                 .send()
                 .await
-                .map_err(|source| conflict(&object.key, self.read_error("read the bucket object's contents")(with_subject(&object.key, source))))?;
+                .map_err(|source| self.object_read_error(&object.key, "read the bucket object's contents", source))?;
             self.same_object(revision, answer.e_tag(), answer.version_id()).then_some(()).ok_or_else(|| BucketError::Changed(object.key.clone()))?;
             let object_body = stream::try_unfold(answer.body, async |mut body| body.try_next().await.map(|part| part.map(|part| (part, body))));
             let hash = object_body.try_fold(Sha256::new(), async |hash, part| Ok(hash.chain_update(part))).await.map_err(ProviderError::sdk(self.provider, "read the bucket object's contents"))?;
@@ -407,16 +420,30 @@ impl ObjectStorage {
             .set_tagging(tags)
             .initiate()
             .map_err(&failed)?;
-        let uploaded = written.join().await.map_err(|source| conflict(&object.key, failed(source).mutation()))?;
+        let uploaded = written.join().await.map_err(|source| transfer_error(&object.key, source, |error| failed(error).mutation()))?;
         let changed = || BucketError::Changed(object.key.clone());
         let (stored, properties) = self.read_object(bucket, &object.key).await?.filter(|(stored, _)| self.same_object(stored, uploaded.e_tag(), uploaded.version_id())).ok_or_else(changed)?;
         self.matches_object(bucket, object, &stored, properties).await?.then(|| (object.key.clone(), stored.etag)).ok_or_else(changed)
+    }
+
+    fn object_read_error<E: ProvideErrorMetadata>(&self, key: &str, operation: &'static str, source: SdkError<E>) -> BucketError {
+        match source.code() {
+            code if code == Some("NotFound") || is_missing_object(code) => BucketError::Changed(key.to_owned()),
+            _ => conflict(key, self.read_error(operation)(with_subject(key, source))),
+        }
+    }
+}
+
+fn transfer_error(key: &str, source: Error, failed: impl FnOnce(Error) -> ProviderError) -> BucketError {
+    match source.code() {
+        code if is_missing_object(code) || (code == Some("NotFound") && matches!(source.operation_name(), Some("HeadObject" | "GetObject"))) => BucketError::Changed(key.to_owned()),
+        _ => conflict(key, failed(source)),
     }
 }
 
 fn conflict(key: &str, source: ProviderError) -> BucketError {
     match source.status() {
-        Some(StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED | StatusCode::NOT_FOUND) => BucketError::Changed(key.to_owned()),
+        Some(StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED) => BucketError::Changed(key.to_owned()),
         _ => source.into(),
     }
 }

@@ -49,7 +49,9 @@ When publishing a direct HTTPS hostname, the engine looks for a current certific
 
 Declare an existing zone and grant access to its records. Deployment finds the zone by domain or provider ID. [Adoption](definition.md#03-existing_objects) gives it responsibility for the zone itself. Direct routes publish `A` or `AAAA` records. With `externalZone`, write the answers yourself. `apply` waits for authoritative name servers to serve the expected change. Recursive resolvers can still hold older answers.
 
-Set `ingress.ttl` in seconds for managed direct records at Route 53, Cloud DNS, Azure DNS and DigitalOcean. Cloudflare accepts an automatic TTL. Plans show public addresses from the host and supplier or SSH connection. Assigned reserved addresses take precedence within each address family. Set `ingress.addresses` to override discovery, for example behind address translation. A direct public route needs at least one address.
+Set `ingress.ttl` in seconds for managed direct records at Route 53, Cloud DNS, Azure DNS and DigitalOcean. Cloudflare accepts an automatic TTL. Before the first publication, `plan` reports a missing required TTL, a value below the selected provider's minimum or a value above the DNS limit of 2,147,483,647 seconds.
+
+Plans show public addresses from the host and supplier or SSH connection. Assigned reserved addresses take precedence within each address family. Set `ingress.addresses` to override discovery, for example behind address translation. A direct public route needs at least one address.
 
 Records of other names and types stay. An old `AAAA` can still attract IPv6 visitors. Foreign records at the same name and type or a conflicting `CNAME` can block publication even when values match. If a recorded set changed outside the engine, restore its previous value or delete it to let the engine publish it again.
 
@@ -64,16 +66,22 @@ Traefik distributes requests across healthy copies with equal weights. A route h
 
 Same-machine routes follow containers across address changes on restart. They stay with the specific copy when the internal process name starts reaching a replacement. Docker keeps a remote binding for the container's lifetime. Planning requires a private path from ingress to every remote copy. Run `apply` again if a host's private address changes.
 
-Before publication, the engine sends an HTTP request from the proxy's network with the route hostname. It can reuse recorded health settings for unchanged backends. New checks have a 2-second deadline.
+Before publication, the engine sends an HTTP request from the proxy's network with the route hostname. It can reuse recorded health settings for unchanged backends. Each new request must receive a complete response within 2 seconds. A stalled or truncated body fails the request even after a successful status.
 
 | [INDEX] | [PATH]                                                              | [REQUIRED_RESPONSE]                |
 | :-----: | :------------------------------------------------------------------ | :--------------------------------- |
 |  [01]   | All copies declare the same HTTP readiness path on the serving port | 2xx or 3xx on that path            |
 |  [02]   | Otherwise, the route prefix or `/`                                  | 2xx, 3xx or 4xx except 408 and 429 |
 
-Traefik repeats these checks every five seconds without following redirects. It skips unhealthy copies until they recover. An initial 4xx on a fallback path makes that exact status the expected response for that backend. Use an explicit HTTP readiness path when success has a narrower meaning. The [liveness daemon](processes.md#021-liveness) decides separately when to restart a hung program.
+Traefik probes the backends every five seconds without following redirects. It skips unhealthy copies until they recover. An initial 4xx on a fallback path makes that exact status the expected response for that backend. Use an explicit HTTP readiness path when success has a narrower meaning or the route streams a response.
 
-Proxy publication records previous routes and new backend IDs before switching. A failed publication can return all routes of that app to the earlier version. A route alone cannot keep a standalone container serving while its replacement takes over a writable volume. [Handover](processes.md#03-handover) covers connection draining and when `keepRunning` refuses a replacement.
+For restart decisions, the [liveness daemon](processes.md#021-liveness) uses each copy's own probe settings.
+
+After [host maintenance](machines.md#031-upkeep), the engine restores the recorded routes on each affected gateway and probes their backends from the proxy's network. Maintenance waits for Traefik to serve those routes and report each backend healthy.
+
+Proxy publication records previous routes and new backend IDs before switching. A failed publication can return all routes of that app to the earlier version. When a public entrance changes, rollback can send traffic from the new entrance to the previous public backend. A private route with the same hostname and path stays private.
+
+Routing alone cannot keep a standalone container serving while its replacement takes over a writable volume. [Handover](processes.md#03-handover) covers connection draining and when `keepRunning` refuses a replacement.
 
 Unchanged proxy services retain the release ID of their last change. In [telemetry queries](observability.md#02-history), use `--route` for the exact path and `--deployment` for that release. `route.up` reports proxy configuration. Use [probes](observability.md#04-probes_and_alerts) to measure visitor access. With no other observer available, the monitor can probe from ingress itself.
 
@@ -93,7 +101,9 @@ Routes in that zone share the tunnel's credential and ownership settings. The tu
 
 `cache: true` follows the app's `Cache-Control` for that hostname and leaves responses without that header uncached. Apps can read the visitor's address from `CF-Connecting-IP`. The connector sends HTTP to Traefik, so redirecting on `X-Forwarded-Proto: http` can loop.
 
-When a route moves between a tunnel and direct ingress, both entrances serve until the prior DNS answers expire. The former record's TTL applies after a direct route, and the Cloudflare cache window is five minutes after a tunnel. A whole-environment `apply` closes the former entrance after that window. An interruption or an apply for selected apps can leave both entrances open. The next whole-environment apply continues. Changes to proxy ports can still interrupt traffic.
+When a route moves between a tunnel and direct ingress, both entrances serve until the prior DNS answers expire. The former record's TTL applies after a direct route. After a tunnel, the five-minute Cloudflare cache window starts once authoritative name servers give the new answers. For an IPv4-only destination, the old `AAAA` answers must also disappear. For IPv6 only, the old `A` answers must disappear.
+
+After that window, `apply` closes the former entrance when it runs for the whole environment. An interruption or an apply for selected apps can leave both entrances open. The next whole-environment apply continues. Changes to proxy ports can still interrupt traffic.
 
 When moving off a tunnel with ACME enabled, the engine first attempts the HTTP challenge through the tunnel. If the challenge cannot pass there, the order follows the DNS change, and visitors can see a browser warning until it succeeds.
 

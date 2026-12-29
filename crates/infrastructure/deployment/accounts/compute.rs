@@ -6,6 +6,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use zirbana::environment::Environment;
 use zirbana::machine::{BootDisk, Capacity, ServerConnection, StorageDisposition, assets};
+use zirbana::names::VariableName;
 use zirbana::provider::{ProviderName, aws, azure, digitalocean, google, hostinger, incus};
 use zirbana::reference::Origin;
 use zirbana_accounts::{Provider, ProviderError};
@@ -82,13 +83,19 @@ impl Accounts {
         Ok(Some(Offering { offer: Offer { notes: offer.notes.into_iter().chain(uncounted.iter().map(|error| unread("quotas", error))).chain(unreserved).collect(), ..offer }, quotas, reservations }))
     }
 
-    pub(crate) async fn disk_prices<'stated>(&self, environment: &'stated Environment, at: Timestamp, bound: NonZero<usize>) -> Vec<(&'stated assets::Disk, Result<Option<Price>, AccountError>)> {
+    pub(crate) async fn disk_prices<'stated>(
+        &self,
+        environment: &'stated Environment,
+        at: Timestamp,
+        bound: NonZero<usize>,
+    ) -> Vec<(&'stated assets::Disk, Option<&'stated VariableName>, Result<Option<Price>, AccountError>)> {
         each(sized_disks(environment), bound, async |(disk, bytes, capacity)| {
+            let credential = disk.credential.as_ref().or_else(|| capacity.credential_scope());
             let price = async {
-                let account = self.scope(disk.credential.as_ref().or_else(|| capacity.credential_scope())).placed(capacity, None, None, None).await?;
+                let account = self.scope(credential).placed(capacity, None, None, None).await?;
                 Ok(account.compute().disk_price(disk.kind.as_ref().map(kind).as_ref(), bytes, at).await?)
             };
-            (disk, price.await)
+            (disk, credential, price.await)
         })
         .await
     }

@@ -149,10 +149,31 @@ pub struct BuildInputs {
     pub files: BTreeSet<String>,
     pub manifests: BTreeSet<String>,
     pub sources: BTreeSet<String>,
+    omitted: BTreeSet<PathBuf> = BTreeSet::new(),
     pub placeholders: BTreeSet<String> = BTreeSet::new(),
     pub images: BaseImages,
     pub package_manager: Option<Version> = None,
     pub(crate) steps: Steps,
+}
+
+impl BuildInputs {
+    fn omitted<'member>(members: impl IntoIterator<Item = &'member str>, sources: &BTreeSet<String>) -> BTreeSet<PathBuf> {
+        let nested = |at: &&Path| at.ancestors().skip(1).filter_map(Path::to_str).any(|parent| sources.contains(parent));
+        members.into_iter().filter(|at| !sources.contains(*at)).map(Path::new).filter(nested).map(Path::to_owned).collect()
+    }
+
+    #[must_use]
+    pub fn source_paths<'path>(&self, paths: impl IntoIterator<Item = &'path Path>) -> BTreeSet<PathBuf> {
+        let shared = self.omitted.iter().flat_map(|at| at.ancestors().skip(1)).collect::<BTreeSet<_>>();
+        let whole = self.sources.iter().map(Path::new).filter(|at| !shared.contains(at)).map(Path::to_owned);
+        let owned = |path: &'path Path| {
+            let owner = path.ancestors().find(|at| self.omitted.contains(*at) || at.to_str().is_some_and(|at| self.sources.contains(at)))?;
+            (shared.contains(owner) && !self.omitted.contains(owner)).then_some(())?;
+            Some(path.ancestors().take_while(|at| !shared.contains(at)).last().unwrap_or(path).to_owned())
+        };
+        let partial = (!shared.is_empty()).then(|| paths.into_iter().filter_map(owned));
+        whole.chain(partial.into_iter().flatten()).collect()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -160,6 +181,8 @@ pub struct BuildInputs {
 pub enum EcosystemError {
     #[error("`{name}` cannot name a variable of a build. Use ASCII letters, digits and `_` with no digit first, and none of {}, which BuildKit sets", AUTOMATIC.iter().format(", "))]
     Variable { name: String },
+    #[error("the build secret `{name}` is also a public build argument")]
+    PublicSecret { name: VariableName },
     #[error(transparent)]
     Argument(#[from] shlex::QuoteError),
     #[error("the source holds no {} at or above `{}`. Write one with the package manager, and do not ignore it in version control", lockfiles.iter().format(" or "), named(folder))]
@@ -206,7 +229,6 @@ impl<'held, T> Marker<'held, T> {
 struct Workspace<'held> {
     root: String,
     folder: String,
-    member: String,
     held: &'held BTreeMap<String, Vec<u8>>,
 }
 
@@ -222,19 +244,18 @@ impl<'held> Workspace<'held> {
         held: &'held BTreeMap<String, Vec<u8>>,
     ) -> Result<(Self, Option<Marker<'held, T>>), EcosystemError> {
         let folder = join_within("", project)?;
-        let marking = |at: &str| {
-            let found = |(name, tool)| Some((name, (tool, held.get_key_value(&join(at, name))?)));
-            let markers = markers.iter().copied().filter_map(found).collect::<Vec<_>>();
-            if markers.is_empty() { fallback.and_then(found).into_iter().collect() } else { markers }
+        let marking = |at: &Path| {
+            let ancestor = at.to_str()?;
+            let found = |(name, tool)| Some((name, (tool, held.get_key_value(&join(ancestor, name))?)));
+            uncontested(at, markers.iter().copied().filter_map(found)).map(|marker| marker.or_else(|| fallback.and_then(found).map(|(_, entry)| entry))).transpose()
         };
-        let nearest = Path::new(&folder).ancestors().filter_map(Path::to_str).map(|at| (at, marking(at))).find(|(_, found)| !found.is_empty());
-        let (root, found) = nearest.unwrap_or_default();
-        let marker = uncontested(Path::new(root), found)?.map(|(tool, (path, bytes))| {
+        let nearest = Path::new(&folder).ancestors().find_map(marking).transpose()?;
+        let root = nearest.and_then(|(_, (path, _))| Path::new(path).parent()?.to_str()).unwrap_or_default();
+        let marker = nearest.map(|(tool, (path, bytes))| {
             let stated = str::from_utf8(text(bytes)).map_err(EcosystemError::malformed(path));
             stated.map(|text| Marker { tool, path, text })
         });
-        let member = folder.strip_prefix(root).unwrap_or_default().trim_start_matches('/').to_owned();
-        Ok((Self { root: root.to_owned(), folder, member, held }, marker.transpose()?))
+        Ok((Self { root: root.to_owned(), folder, held }, marker.transpose()?))
     }
 
     fn locked<T: Copy>(project: &Path, lockfiles: &[(&'static str, T)], held: &'held BTreeMap<String, Vec<u8>>) -> Result<(Self, Marker<'held, T>), EcosystemError> {
@@ -251,7 +272,9 @@ impl<'held> Workspace<'held> {
         folders.flat_map(move |folder| names.iter().filter_map(move |name| Some(held.get_key_value(&join(folder, name))?.0.as_str())))
     }
 
-    fn quoted(&self) -> Result<Cow<'_, str>, shlex::QuoteError> { shlex::try_quote(if self.member.is_empty() { "." } else { &self.member }) }
+    fn member(&self) -> Option<&str> { Path::new(&self.folder).strip_prefix(&self.root).ok()?.to_str().filter(|member| !member.is_empty()) }
+
+    fn quoted(&self) -> Result<Cow<'_, str>, shlex::QuoteError> { shlex::try_quote(self.member().unwrap_or(".")) }
 
     fn evaluation<'asked>(&'asked self, image: &'asked PinnedImage, reads: impl Fn(&str) -> bool, script: &str, arguments: impl IntoIterator<Item = String>) -> Evaluation<'asked> {
         let files = self.held.iter().filter(|(path, _)| reads(path)).map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();

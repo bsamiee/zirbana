@@ -1,4 +1,5 @@
 use core::iter;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use itertools::Itertools;
@@ -33,7 +34,7 @@ enum Claim<'instance> {
     #[display("the name `{name}` at {within}")]
     Object { within: String, name: &'instance str },
     #[display("the login `{login}` at `{server}`")]
-    Login { server: &'instance Name, login: String },
+    Login { server: &'instance Name, login: Cow<'instance, str> },
     #[display("the queue or stream name `{_0}`")]
     Message(&'instance str),
 }
@@ -48,8 +49,6 @@ fn join_address(owner: &Address, separator: &str) -> String {
 
 #[must_use]
 pub fn resource_name(owner: &Address, category: ServiceKind) -> String { join_address(owner, &interface(category).separator.to_string()) }
-
-pub(crate) fn sender_role(sender: &Address) -> String { resource_name(sender, ServiceKind::Resource(ResourceKind::Postgres)) }
 
 fn pooler_suffix(category: ServiceKind) -> Option<&'static str> { (category == ServiceKind::Resource(ResourceKind::Postgres)).then_some(POOLER) }
 
@@ -70,8 +69,8 @@ fn invalid_identifiers<P: ServicePlacement>(instance: &Instance<P>, share: &Shar
         (None, ShareKind::Database { .. }) if object == POOLER => Some(format!("pool URLs cannot name the database `{object}`, because PgBouncer opens its console under that name")),
         _ => None,
     };
-    let senders = share.kind.received().flat_map(|(_, senders)| senders.keys()).map(|sender| (sender, sender_role(sender), 1..=MAX_IDENTIFIER_LENGTH));
-    let names = iter::chain([(&share.owner, own.to_owned(), interface(instance.category).lengths)], senders);
+    let senders = share.kind.received().flat_map(|(_, senders)| senders).map(|(owner, sender)| (owner, sender.role.as_str(), 1..=MAX_IDENTIFIER_LENGTH));
+    let names = iter::chain([(&share.owner, own, interface(instance.category).lengths)], senders);
     let unfit = names
         .filter(|(_, name, lengths)| !lengths.contains(&name.len()))
         .map(|(owner, name, lengths)| (owner, format!("its name at the server, `{name}`, has {} bytes, where {} to {} fit", name.len(), lengths.start(), lengths.end())));

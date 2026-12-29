@@ -97,6 +97,10 @@ impl Source {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [STORAGE]
+
 pub(super) async fn retain(runs: &Environment, id: &str, bytes: Vec<u8>) -> Result<(), StateFailure> { store(runs, id, &bytes, runs.readers().await?.as_ref()).await }
 
 async fn store(runs: &Environment, id: &str, bytes: &[u8], readers: Option<&Readers>) -> Result<(), StateFailure> {
@@ -115,6 +119,8 @@ pub(super) async fn read(runs: &Environment, id: &str) -> Result<Vec<u8>, StateF
     let stored = runs.store.read(&key).await?.ok_or_else(|| StateFailure::conflict(&key, "has no retained source"))?;
     decode(runs, &key, &stored.bytes)
 }
+
+// --- [READERS_AND_MOVES]
 
 pub(super) async fn share(runs: &Environment, readers: &Readers) -> Result<(), StateFailure> {
     let sources = runs.root.clone().join("sources");
@@ -154,6 +160,8 @@ pub(super) async fn moved(from: &Environment) -> Result<(), StateFailure> {
     }
     Ok(())
 }
+
+// --- [ENCRYPTION]
 
 fn encode(archive: &[u8], readers: Option<&Readers>) -> Result<Vec<u8>, StateFailure> {
     match readers {

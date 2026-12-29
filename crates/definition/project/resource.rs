@@ -7,24 +7,31 @@ use crate::names::{Key, Label, Name};
 use crate::quantities::Duration;
 use crate::reference::{Address, Id, Kind, ProcessReference, ResourceOptions, Segment};
 use crate::resource::bucket::Bucket;
-use crate::resource::identity::Identity;
 use crate::resource::message::Message;
 use crate::resource::postgres::Postgres;
 use crate::resource::queue::{Queue, Receive, Received, Role};
 use crate::resource::stream::Stream;
-use crate::schema::{builder, record};
+use crate::route::RoutePath;
+use crate::schema::{Annotation, builder, record};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
 pub mod bucket;
 pub mod connection;
-pub mod identity;
 pub mod message;
 pub mod postgres;
 pub mod queue;
 pub mod stream;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[record(Default, PartialOrd, Ord)]
+#[schemars(description = "Identity provider registration for an app.")]
+pub struct Identity {
+    #[schemars(description = "Sign-in callback path. Apps with a process register a confidential client. Static file apps register a public client using PKCE.")]
+    #[schemars(transform = Annotation::Inferred)]
+    pub callback: Option<RoutePath> = None,
+}
 
 #[record(strum::EnumTryAs, strum::IntoStaticStr, derive_more::From)]
 #[schemars(description = "Resource or process endpoint an app needs. Named buckets and queues are shared across apps in the backend.")]

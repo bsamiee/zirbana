@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use bollard::models::Volume;
 use jiff::Timestamp;
 use schemars::JsonSchema;
@@ -13,12 +15,14 @@ use zirbana_placement::{
     services::{Instance, ServicePlacement, ShareKind},
 };
 
+use super::Archives;
 use crate::{
     DeploymentError,
     host::Run,
     record::{Retained, created},
     services::{ServiceTarget, object_storage},
     state::Snapshot,
+    volumes::directories::Directory,
 };
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -85,19 +89,33 @@ impl Data {
 
     pub(super) fn machine<'state>(&self, state: &'state Snapshot) -> Option<&'state Name> {
         match self {
-            Self::Volume(owner) => state.volumes.of(owner).next()?.0.replica.machine.as_ref(),
+            Self::Volume(owner) => state.volumes.named(owner).ok()?.and_then(|(point, _)| point.replica.machine.as_ref()),
             Self::Bucket { instance, .. } => state.home(instance),
         }
     }
 
-    pub(super) async fn open<'opened>(&'opened self, run: &Run, docker: &'opened Docker, project: &'opened Project, state: &'opened Snapshot) -> Result<Source<'opened>, DeploymentError> {
+    pub(super) async fn open<'opened>(&'opened self, run: &Run, docker: &'opened Docker, archives: &'opened Archives<'_>, state: &'opened Snapshot) -> Result<Source<'opened>, DeploymentError> {
+        let project = &archives.operator.project;
+        self.open_at(run, docker, project, state, async |kept| Directory::on_host(state, project, docker, self.owner(), kept).await).await
+    }
+
+    pub(super) async fn open_at<'opened>(
+        &'opened self,
+        run: &Run,
+        docker: &'opened Docker,
+        project: &'opened Project,
+        state: &'opened Snapshot,
+        directory: impl AsyncFnOnce(&Retained) -> Result<Option<PathBuf>, DeploymentError>,
+    ) -> Result<Source<'opened>, DeploymentError> {
         match self {
             Self::Volume(owner) => {
                 self.covered(state).ok_or_else(|| refused(owner, "another resource owns its data or archive history"))?;
-                let (point, kept) = state.volumes.of(owner).next().ok_or_else(|| refused(owner, "apply its volume before using its archives"))?;
+                let (point, kept) = state.volumes.named(owner)?.ok_or_else(|| refused(owner, "apply its volume before using its archives"))?;
+                let directory = directory(kept).await?;
                 let observed = docker.volume(&kept.volume).await?;
                 match (kept.refusal(point, observed.as_ref()), observed) {
                     (None, Some(observed)) => {
+                        kept.matches(point, project, &observed, directory.as_deref()).ok_or_else(|| refused(owner, "its mount or volume owner changed"))?;
                         let identity = Retained { created: created(&observed), ..kept.clone() };
                         Ok(Source::Volume { docker, project, observed: Box::new(observed), identity })
                     }
@@ -147,13 +165,13 @@ impl Source<'_> {
 
 pub(crate) fn archived_owner(state: &Snapshot, owner: &Address) -> Address { state.archive_owners.get(owner).cloned().unwrap_or_else(|| owner.clone()) }
 
-pub(super) fn current_owner(state: &Snapshot, owner: &Address) -> Address {
-    state.archive_owners.iter().find_map(|(current, original)| (original == owner).then(|| current.clone())).unwrap_or_else(|| owner.clone())
+pub(super) fn owns_archive(state: &Snapshot, owner: &Address) -> bool {
+    let archive = state.archive_owners.get(owner).unwrap_or(owner);
+    !state.volumes.archive_excluded(owner) && state.archive_owners.iter().all(|(current, original)| current == owner || original != archive)
 }
 
 pub(super) fn covered(state: &Snapshot, owner: &Address) -> bool {
-    current_owner(state, &archived_owner(state, owner)) == *owner
-        && (owner.kind() != Kind::Volume || state.services.instances.values().filter_map(|held| held.volume.as_deref()).all(|volume| state.volumes.owner(volume) != Some(owner)))
+    owns_archive(state, owner) && (owner.kind() != Kind::Volume || state.services.instances.values().filter_map(|held| held.volume.as_deref()).all(|volume| state.volumes.owner(volume) != Some(owner)))
 }
 
 pub(crate) fn subject(owner: &Address) -> Subject { Subject { service: owner.to_string(), name: owner.kind().to_string() } }
@@ -163,6 +181,7 @@ pub(super) fn refused(address: &Address, reason: impl Into<String>) -> Deploymen
 fn bucket_error(source: BucketError) -> DeploymentError {
     match source {
         BucketError::Transfer(source) => source.into(),
+        BucketError::Unsupported(_) => DeploymentError::Destination { name: "bucket transfer".to_owned(), reason: source.to_string() },
         BucketError::Changed(_) | BucketError::Concurrent(_) | BucketError::Plan =>
             DeploymentError::Destination { name: "bucket transfer".to_owned(), reason: format!("{source}. Pause writers and retry. For a restore, review the remaining changes before applying them") },
         source => std::io::Error::other(source).into(),
@@ -172,5 +191,5 @@ fn bucket_error(source: BucketError) -> DeploymentError {
 // --- [EXPORTS] -------------------------------------------------------------------------
 
 pub use restoration::{DataRestoration, DataRestored};
-pub(super) use restoration::{Execution, latest, lost_plans, reconsider, reservation, reserved, revises};
+pub(super) use restoration::{Execution, contents, latest, lost_plans, reconsider, reservation, reserved, review, revises};
 pub(crate) use restoration::{Resume, affected, ensure_idle, former_until, restore_plan};

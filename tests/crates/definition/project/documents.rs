@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 
 use itertools::Itertools;
 use rstest::rstest;
+use serde_json::error::Category;
 use serde_json::{Value, json};
+use serde_path_to_error::deserialize;
 use zirbana::diagnostics::SourceMap;
 use zirbana::errors::{Pointer, Segment};
 use zirbana::project::{Document, Version};
@@ -35,6 +37,27 @@ fn assert_refused_at(document: &Value, places: &Places, sources: &SourceMap, pat
     let overlaps = path.0.starts_with(&found.0) || found.0.starts_with(&path.0);
     assert!(overlaps && found.0.starts_with(record), "{invalid} at {path} was refused at {found}: {refusal}");
     Ok(())
+}
+
+fn data_error(text: &str, expected: &Pointer, nested: Option<&str>) -> Result<String, Box<dyn Error>> {
+    let refusal = Document::decode(text.as_bytes()).err().ok_or_else(|| format!("accepted an invalid value at {expected}"))?;
+    let segments = refusal.path().iter().map(|part| match part {
+        serde_path_to_error::Segment::Map { key } | serde_path_to_error::Segment::Enum { variant: key } => Some(Segment::Key(key.clone())),
+        serde_path_to_error::Segment::Seq { index } => Some(Segment::Index(*index)),
+        serde_path_to_error::Segment::Unknown => None,
+    });
+    let found = Pointer(segments.collect::<Option<Vec<_>>>().ok_or_else(|| format!("unknown path at {expected}"))?);
+    let child = nested.map(|key| expected.join([Segment::Key(key.to_owned())]));
+    assert!(&found == expected || child.as_ref() == Some(&found), "expected {expected}, got {refusal}");
+    assert_eq!(refusal.inner().classify(), Category::Data, "{refusal}");
+    assert!(!refusal.to_string().contains("hush"), "{refusal}");
+    Ok(refusal.into_inner().to_string())
+}
+
+fn assert_reported(reason: &str, expected: &[&str]) {
+    let terms = reason.split('`').skip(1).step_by(2).collect::<BTreeSet<_>>();
+    let required = expected.iter().copied().collect::<BTreeSet<_>>();
+    assert!(required.is_subset(&terms), "missing {:?} in {reason}", &required - &terms);
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -94,102 +117,129 @@ fn excluded_values_fail_at_the_field_that_accepts_the_example() -> Result<(), Bo
 
 // --- [DECODING]
 
-#[rstest]
-#[case::second_document(r#"{"schema":"<version>","backend":"tools"} 1"#, ".")]
-#[case::name_twice(r#"{"schema":"<version>","backend":"tools","local":{"postgres":{"jit":true,"jit":false}}}"#, "local.postgres")]
-fn decoding_rejects_trailing_values_and_duplicate_keys(#[case] text: &str, #[case] place: &str) {
-    let path = Document::decode(text.replace("<version>", Version::VERSION).as_bytes()).err().map(|error| error.path().to_string());
-    assert_eq!(path.as_deref(), Some(place), "{text}");
+#[test]
+fn a_second_document_is_a_syntax_error_at_the_root() -> Result<(), Box<dyn Error>> {
+    let text = format!(r#"{{"schema":"{}","backend":"tools"}} 1"#, Version::VERSION);
+    let refusal = Document::decode(text.as_bytes()).err().ok_or("accepted a trailing value")?;
+    assert_eq!((refusal.path().iter().count(), refusal.inner().classify()), (0, Category::Syntax), "{refusal}");
+    Ok(())
 }
 
 #[rstest]
-#[case::mount(json!({"mounts":{"/cache":"disk:cache"}}), "mounts./cache: `disk:cache` is not an identity written `volume:<name>`")]
-#[case::schedule(json!({"run":{"schedule":{"cron":"75 0 * * *"}}}), "run.schedule.cron: cron expression `75 0 * * *` is refused")]
-#[case::join(json!({"env":{"NAME":{"join":{"parts":["prefix",{"join":{"parts":["value\0"]}}]}}}}),
-    "env.NAME.join.parts[1].join.parts[0]: the text holds a NUL character")]
-fn malformed_process_values_report_the_exact_source(#[case] process: Value, #[case] reason: &str) {
+#[case::mount(json!({"mounts":{"/cache":"disk:cache"}}), json!(["mounts", "/cache"]), &["disk:cache"])]
+#[case::schedule(json!({"run":{"schedule":{"cron":"75 0 * * *"}}}), json!(["run", "schedule", "cron"]), &["75 0 * * *"])]
+#[case::join(json!({"env":{"NAME":{"join":{"parts":["prefix",{"join":{"parts":["value\0"]}}]}}}}), json!(["env", "NAME", "join", "parts", 1, "join", "parts", 0]), &[])]
+fn malformed_process_values_report_the_exact_source(#[case] process: Value, #[case] path: Value, #[case] reported: &[&str]) -> Result<(), Box<dyn Error>> {
     let document = json!({"schema":Version::VERSION, "backend":"shop", "apps":[{"id":"app:shop", "processes":{"worker":process}}]});
-    let refusal = Document::decode(document.to_string().as_bytes()).err().map(|error| error.to_string());
-    assert_eq!(refusal, Some(format!("apps[0].processes.worker.{reason}")));
+    let worker: Pointer = deserialize(json!(["apps", 0, "processes", "worker"]))?;
+    let at = worker.join(deserialize::<_, Vec<Segment>>(path)?);
+    let reason = data_error(&document.to_string(), &at, None)?;
+    assert_reported(&reason, reported);
+    Ok(())
 }
 
 #[rstest]
-#[case::number_as_text(r#""apps":[{"id":"app:web","processes":{"web":{"port":"8080"}}}]"#, "apps[0].processes.web.port: found text, expected a whole number from 1 to 65535")]
-#[case::number_out_of_range(r#""apps":[{"id":"app:web","processes":{"web":{"port":70000}}}]"#, "apps[0].processes.web.port: found integer `70000`, expected a whole number from 1 to 65535")]
+#[case::number_as_text(r#""apps":[{"id":"app:web","processes":{"web":{"port":"8080"}}}]"#, json!(["apps", 0, "processes", "web", "port"]), &[1, u16::MAX.into()])]
+#[case::number_out_of_range(r#""apps":[{"id":"app:web","processes":{"web":{"port":70000}}}]"#, json!(["apps", 0, "processes", "web", "port"]), &[70000, 1, u16::MAX.into()])]
 #[case::count_of_none(
     r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"hostinger.vps":{"plan":"kvm-1","dataCenter":0}}}]}]"#,
-    "environments[0].machines[0].capacity.hostinger.vps.dataCenter: found integer `0`, expected a whole number from 1 to 18446744073709551615"
+    json!(["environments", 0, "machines", 0, "capacity", "hostinger.vps", "dataCenter"]), &[0, 1, u64::MAX]
 )]
-#[case::empty_list(r#""apps":[{"id":"app:web","processes":{"web":{"entry":[]}}}]"#, "apps[0].processes.web.entry: the list is empty. State one item at least")]
-#[case::list_in_place_of_a_record(r#""local":[]"#, "local: found a list, expected an object")]
-#[case::fields_of_a_record_in_order(r#""apps":[{"id":"app:web","source":{"node":["./web"]}}]"#, "apps[0].source.node: found a list, expected an object")]
-#[case::kind_without_options(r#""state":"aws.s3""#, "state.aws.s3: this kind takes options. Write an object with the kind as its one key")]
-#[case::two_kinds(r#""state":{"aws.s3":{"bucket":"a"},"cloudflare.r2":{"bucket":"b"}}"#, "state: found an object, expected an object with one key, which names its kind")]
+fn invalid_numbers_report_the_received_integer_and_allowed_range(#[case] stated: &str, #[case] path: Value, #[case] numbers: &[u64]) -> Result<(), Box<dyn Error>> {
+    let reason = data_error(&format!(r#"{{"schema":"{}","backend":"tools",{stated}}}"#, Version::VERSION), &deserialize(path)?, None)?;
+    let found = reason.split(|letter: char| !letter.is_ascii_digit()).filter(|part| !part.is_empty()).map(str::parse).collect::<Result<Vec<u64>, _>>()?;
+    assert_eq!(found, numbers, "{reason}");
+    Ok(())
+}
+
+#[rstest]
+#[case::empty_list(r#""apps":[{"id":"app:web","processes":{"web":{"entry":[]}}}]"#, json!(["apps", 0, "processes", "web", "entry"]))]
+#[case::list_in_place_of_a_record(r#""local":[]"#, json!(["local"]))]
+#[case::fields_of_a_record_in_order(r#""apps":[{"id":"app:web","source":{"node":["./web"]}}]"#, json!(["apps", 0, "source", "node"]))]
+#[case::kind_without_options(r#""state":"aws.s3""#, json!(["state", "aws.s3"]))]
+#[case::two_kinds(r#""state":{"aws.s3":{"bucket":"a"},"cloudflare.r2":{"bucket":"b"}}"#, json!(["state"]))]
 #[case::message_keyword_no_type_states(
     r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"object","properties":{"id":{"type":"string","pattern":"^a"}}}}}}}]"#,
-    "apps[0].resources.sent.queue.message.properties.id.pattern: unknown field `pattern`, expected one of "
+    json!(["apps", 0, "resources", "sent", "queue", "message", "properties", "id", "pattern"]), &["pattern", "type"]
 )]
 #[case::message_of_any_value(
     r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"properties":{"id":{}}}}}}}]"#,
-    "apps[0].resources.sent.queue.message.properties.id: states no type. "
+    json!(["apps", 0, "resources", "sent", "queue", "message", "properties", "id"]), &["type", "anyOf"]
 )]
-#[case::message_of_any_fields(r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"object"}}}}}]"#, "apps[0].resources.sent.queue.message: is an object of any fields. ")]
+#[case::message_of_any_fields(
+    r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"object"}}}}}]"#,
+    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["properties"]
+)]
 #[case::message_of_two_types(
     r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"string","items":{"type":"string"}}}}}}]"#,
-    "apps[0].resources.sent.queue.message: states a `type` that its other keywords contradict"
+    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["type"]
 )]
 #[case::message_whose_type_excludes_its_values(
     r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"integer","enum":["open"]}}}}}]"#,
-    "apps[0].resources.sent.queue.message: states a `type` that its other keywords contradict"
+    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["type"]
 )]
 #[case::message_without_a_required_field(
     r#""apps":[{"id":"app:web","resources":{"sent":{"queue":{"message":{"type":"object","properties":{},"required":["id"]}}}}}]"#,
-    "apps[0].resources.sent.queue.message: lists a name under `required` that its `properties` lack"
+    json!(["apps", 0, "resources", "sent", "queue", "message"]), &["required", "properties"]
 )]
-#[case::unknown_word(r#""state":"aws.s4""#, "state: unknown word `aws.s4`, expected one of `aws.s3`, ")]
-#[case::address_in_place_of_a_store(r#""state":"postgresql://studio:hush@state.internal/studio""#, "state: unknown word, expected one of `aws.s3`, ")]
-#[case::option_twice(r#""local":{"postgres":{"jit":true,"jit":false}}"#, "local.postgres: duplicate key `jit`")]
-#[case::text_with_nul(r#""registry":"hush\u0000""#, "registry: the text holds a NUL character")]
-#[case::login_in_a_repository(r#""registry":"studio:hush@registry.internal/shop""#, "registry: the value is not an image repository, ")]
-#[case::password_that_breaks_an_address(r#""state":{"postgresStore":{"url":"postgresql://studio:hush/x@state.internal/studio"}}"#, "state.postgresStore.url: the value is not ")]
-#[case::secret_in_place_of_its_reference(r#""apps":[{"id":"app:web","source":{"node":{"path":"web"}},"settings":{"stripeKey":{"secret":"hush"}}}]"#, "apps[0].settings.stripeKey")]
+#[case::unknown_word(r#""state":"aws.s4""#, json!(["state"]), &["aws.s4", "aws.s3"])]
+#[case::address_in_place_of_a_store(r#""state":"postgresql://studio:hush@state.internal/studio""#, json!(["state"]), &["aws.s3"])]
+#[case::option_twice(r#""local":{"postgres":{"jit":true,"jit":false}}"#, json!(["local", "postgres"]), &["jit"])]
+#[case::text_with_nul(r#""registry":"hush\u0000""#, json!(["registry"]))]
+#[case::login_in_a_repository(r#""registry":"studio:hush@registry.internal/shop""#, json!(["registry"]))]
+#[case::password_that_breaks_an_address(
+    r#""state":{"postgresStore":{"url":"postgresql://studio:hush/x@state.internal/studio"}}"#,
+    json!(["state", "postgresStore", "url"])
+)]
+#[case::secret_in_place_of_its_reference(
+    r#""apps":[{"id":"app:web","source":{"node":{"path":"web"}},"settings":{"stripeKey":{"secret":"hush"}}}]"#,
+    json!(["apps", 0, "settings", "stripeKey"]), &[], Some("secret")
+)]
 #[case::variable_no_process_can_hold(
     r#""local":{"containers":[{"id":"container:cache","image":"busybox","env":{"TOKEN":"hush\u0000"}}]}"#,
-    "local.containers[0].env.TOKEN: the text holds a NUL character"
+    json!(["local", "containers", 0, "env", "TOKEN"])
 )]
 #[case::login_in_a_host(
     r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"deploy:hush@web"}}}]}]"#,
-    "environments[0].machines[0].capacity.ssh.host: the value is not a host"
+    json!(["environments", 0, "machines", 0, "capacity", "ssh", "host"])
 )]
 #[case::login_in_a_user(
     r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"web","user":"deploy:hush"}}}]}]"#,
-    "environments[0].machines[0].capacity.ssh.user: the value is not a user name"
+    json!(["environments", 0, "machines", 0, "capacity", "ssh", "user"])
 )]
-#[case::login_in_a_folder(r#""apps":[{"id":"app:web","source":{"dotnet":{"path":"https://studio:hush@git.internal/web"}}}]"#, "apps[0].source.dotnet.path: the value is not a path")]
+#[case::login_in_a_folder(
+    r#""apps":[{"id":"app:web","source":{"dotnet":{"path":"https://studio:hush@git.internal/web"}}}]"#,
+    json!(["apps", 0, "source", "dotnet", "path"])
+)]
 #[case::value_beside_the_name_of_a_build_secret(
     r#""apps":[{"id":"app:web","source":{"python":{"path":"web","secrets":["TOKEN=hush"]}}}]"#,
-    "apps[0].source.python.secrets[0]: the value is not a variable name"
+    json!(["apps", 0, "source", "python", "secrets", 0])
 )]
-#[case::credential_in_place_of_its_prefix(r#""state":{"aws.s3":{"bucket":"b","credential":"hush/7"}}"#, "state.aws.s3.credential: the value is not a variable name")]
+#[case::credential_in_place_of_its_prefix(r#""state":{"aws.s3":{"bucket":"b","credential":"hush/7"}}"#, json!(["state", "aws.s3", "credential"]))]
 #[case::value_in_the_name_of_a_variable(
     r#""local":{"containers":[{"id":"container:cache","image":"busybox","env":{"TOKEN=hush":""}}]}"#,
-    "local.containers[0].env: the value is not a container's variable name"
+    json!(["local", "containers", 0, "env"])
 )]
-#[case::value_before_a_program(r#""local":{"daemons":[{"id":"daemon:sync","command":["TOKEN=hush /srv/sync"]}]}"#, "local.daemons[0].command: the value is not a program")]
+#[case::value_before_a_program(r#""local":{"daemons":[{"id":"daemon:sync","command":["TOKEN=hush /srv/sync"]}]}"#, json!(["local", "daemons", 0, "command"]))]
 #[case::password_of_a_probe(
     r#""local":{"containers":[{"id":"container:cache","image":"valkey","keep":{"ready":{"tcp":6379,"exec":["valkey-cli","-a","hush","ping"]}}}]}"#,
-    "local.containers[0].keep.ready: the value is not one probe"
+    json!(["local", "containers", 0, "keep", "ready"])
 )]
 #[case::query_of_a_probe(
     r#""local":{"containers":[{"id":"container:cache","image":"valkey","keep":{"ready":{"http":"health?token=hush"}}}]}"#,
-    "local.containers[0].keep.ready.http: the value is not where"
+    json!(["local", "containers", 0, "keep", "ready", "http"])
 )]
 #[case::private_key_in_place_of_a_public_one(
     r#""environments":[{"id":"environment:live","machines":[{"id":"machine:web","capacity":{"ssh":{"host":"web"}},"connection":{"host":{"hostKey":"-----BEGIN OPENSSH PRIVATE KEY-----\nhush\n"}}}]}]"#,
-    "environments[0].machines[0].connection.host.hostKey: the value is not the content of an OpenSSH public key"
+    json!(["environments", 0, "machines", 0, "connection", "host", "hostKey"])
 )]
-fn decode_errors_name_the_field_and_expected_value_without_disclosing_credentials(#[case] stated: &str, #[case] want: &str) {
-    let text = format!(r#"{{"schema":"{}","backend":"tools",{stated}}}"#, Version::VERSION);
-    let refusal = Document::decode(text.as_bytes()).map_or_else(|error| error.to_string(), |_| String::new());
-    assert!(refusal.starts_with(want) && !refusal.contains("hush"), "{refusal}");
+fn decode_errors_name_the_field_and_expected_value_without_disclosing_credentials(
+    #[case] stated: &str,
+    #[case] path: Value,
+    #[case(default(&[]))] reported: &[&str],
+    #[case(default(None))] nested: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    let reason = data_error(&format!(r#"{{"schema":"{}","backend":"tools",{stated}}}"#, Version::VERSION), &deserialize(path)?, nested)?;
+    assert_reported(&reason, reported);
+    Ok(())
 }

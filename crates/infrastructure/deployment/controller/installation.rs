@@ -19,11 +19,12 @@ use zirbana_service_manager::{Control, Service, ServiceId, ServiceManager};
 use zirbana_state::records::Fingerprint;
 use zirbana_state::{Claim, Environment, StateFailure, store::write_confirmed};
 
-use super::{Artifact, Fleet, Install, Member, PUBLICATION, Status, Update, shared};
+use super::{Artifact, Enrollment, Fleet, Install, Member, PUBLICATION, Status, Update, shared};
 use crate::host::paths::{Directory, EngineHome, Location};
 use crate::host::{Host, Run};
 use crate::machines::bootstrap::{self, Release};
 use crate::machines::daemons::{manager, service_name};
+use crate::monitoring::{Membership, require_controller};
 use crate::operator::Operator;
 use crate::{Definition, DeploymentError, ownership, plan, suppliers::unsupported_by};
 
@@ -131,8 +132,8 @@ async fn destination(operator: &Operator<'_>, machine: &Name) -> Result<(Machine
 fn absolute(path: Option<PathBuf>) -> Result<Option<PathBuf>, DeploymentError> {
     path.map(|path| {
         (path.is_absolute() && path.to_str().is_some())
-            .then(|| path.clone())
-            .ok_or_else(|| DeploymentError::Destination { name: path.display().to_string(), reason: "state an absolute UTF-8 path on the controller machine".to_owned() })
+            .ok_or_else(|| DeploymentError::Destination { name: path.display().to_string(), reason: "state an absolute UTF-8 path on the controller machine".to_owned() })?;
+        Ok(path)
     })
     .transpose()
 }
@@ -150,9 +151,11 @@ impl From<&Release> for Artifact {
     fn from(release: &Release) -> Self { Self { version: release.version.clone(), sha256: release.checksum() } }
 }
 
+// --- [INSTALLATION]
+
 pub async fn install(run: &Run, definition: &Definition, host: &Host, request: Install) -> Result<Status, DeploymentError> {
     let Install { environment, machine, credentials, workspace, memory, cpus, files } = request;
-    let scope = zirbana_state::Scope::default().reading([Address::from(&machine)]);
+    let scope = zirbana_state::Scope::default().reading([Address::from(&machine), crate::state::environment()]);
     let limits = Limits { memory: memory.map(|size| size.0), cpus, files };
     let machine = machine.name();
     let (credentials, workspace) = (absolute(credentials)?, absolute(workspace)?);
@@ -172,46 +175,54 @@ pub async fn install(run: &Run, definition: &Definition, host: &Host, request: I
             let bundle = run.bounded(async || Release::bundle(node, machine, &host.engine, |file| asset == file).await).await?;
             let fleet = Fleet::new(operator.store().await?.environment(&environment)).await?;
             let location = fleet.location.ok_or_else(|| StateFailure::conflict(&fleet.main, "lost its state during controller installation"))?;
-            let installing = async {
-                let roster = fleet.read().await?;
-                let before = node.read(&paths.document(), Privilege::Root).await?;
-                let prior = before.as_deref().and_then(|prior| zirbana::decoding::read::<Configuration>(prior).ok());
-                let id = roster
-                    .machines
-                    .get(machine)
-                    .filter(|member| {
-                        prior
-                            .as_ref()
-                            .is_some_and(|prior| member.location == location && member.asset == asset && prior.machine == *machine && prior.environment == environment && prior.member == member.id)
-                    })
-                    .map_or_else(Uuid::new_v4, |member| member.id);
-                let configuration = Configuration {
-                    environment: environment.clone(),
-                    machine: machine.clone(),
-                    member: id,
-                    releases: bundle.iter().map(|(file, release)| (file.clone(), Artifact::from(release))).collect(),
-                    document: definition.value()?,
-                    workspace,
-                    credentials: credentials.clone(),
-                };
-                let restart = prior.as_ref() != Some(&configuration);
-                let placing = async |file: &str, path: &Path| {
-                    let release = bundle.get(file).ok_or_else(|| StateFailure::conflict(&paths.root.display(), format_args!("has no engine asset `{file}`")))?;
-                    release.place(node, path, Privilege::Root).await.map_err(DeploymentError::from)
-                };
-                let revision = paths.stage(node, &configuration, asset, placing).await?;
-                claim.admit().await?;
-                paths.activate(node, &revision).await?;
-                fleet
-                    .change(run, host, |enrollment| {
-                        enrollment.desired.take_if(|_| enrollment.machines.values().all(|member| member.location != location));
+            fleet
+                .change(run, host, async |held, key, mut enrollment| {
+                    let installing = async {
+                        let before = node.read(&paths.document(), Privilege::Root).await?;
+                        let prior = before.as_deref().and_then(|prior| zirbana::decoding::read::<Configuration>(prior).ok());
+                        let id = enrollment
+                            .machines
+                            .get(machine)
+                            .zip(prior.as_ref())
+                            .filter(|(member, prior)| fleet.installed(member) && member.asset == asset && prior.machine == *machine && prior.environment == environment && prior.member == member.id)
+                            .map_or_else(Uuid::new_v4, |(member, _)| member.id);
+                        let configuration = Configuration {
+                            environment: environment.clone(),
+                            machine: machine.clone(),
+                            member: id,
+                            releases: bundle.iter().map(|(file, release)| (file.clone(), Artifact::from(release))).collect(),
+                            document: definition.value()?,
+                            workspace,
+                            credentials: credentials.clone(),
+                        };
+                        let restart = prior.as_ref() != Some(&configuration);
+                        let placing = async |file: &str, path: &Path| {
+                            let release = bundle.get(file).ok_or_else(|| StateFailure::conflict(&paths.root.display(), format_args!("has no engine asset `{file}`")))?;
+                            release.place(node, path, Privilege::Root).await.map_err(DeploymentError::from)
+                        };
+                        let revision = paths.stage(node, &configuration, asset, placing).await?;
+                        claim.admit().await?;
+                        held.require_current().await?;
+                        paths.activate(node, &revision).await?;
+                        let first = fleet.session(&enrollment).is_none().then(async || {
+                            let next = *enrollment.pending.get_or_insert_with(Uuid::new_v4);
+                            enrollment.desired = None;
+                            held.set(key.clone(), Some(enrollment.clone())).await?;
+                            require_controller(&operator, &claim.state(), Membership::Set(Some(next)), fleet.main.lease, claim.require_current(), held).await?;
+                            enrollment.id = next;
+                            enrollment.pending = None;
+                            Ok::<_, DeploymentError>(())
+                        });
+                        OptionFuture::from(first).await.transpose().map_err(|error| error.during("require the first controller heartbeat"))?;
                         enrollment.machines.insert(machine.clone(), Member { id, location, asset: asset.to_owned(), workspace: has_workspace });
-                        Ok(())
-                    })
-                    .await?;
-                reconcile(run, &paths, &services, &[paths.service(credentials, limits, &fleet.main)], restart).await
-            };
-            run.bounded(async || node.while_locked(&paths.lock, Privilege::Root, installing, DeploymentError::from).await).await?;
+                        held.set(key, Some(enrollment)).await?;
+                        reconcile(run, &paths, &services, &[paths.service(credentials, limits, &fleet.main)], restart)
+                            .await
+                            .map_err(|error| error.during(format!("start the enrolled controller on {machine}. Repeat controller install to resume")))
+                    };
+                    run.bounded(async || node.while_locked(&paths.lock, Privilege::Root, installing, DeploymentError::from).await).await
+                })
+                .await?;
             fleet.status(run, &environment).await
         })
         .await
@@ -227,6 +238,8 @@ async fn reconcile(run: &Run, paths: &Installation, services: &ServiceManager, w
     OptionFuture::from(restarting).await.transpose()?;
     Ok(())
 }
+
+// --- [PUBLICATION]
 
 pub async fn status(run: &Run, document: &Document, environment: &Name, host: &Host) -> Result<Status, DeploymentError> {
     run.bounded(async || Fleet::open(run, document, environment, host).await?.status(run, environment).await).await
@@ -249,10 +262,10 @@ async fn publication(run: &Run, host: &Host, fleet: &Fleet, work: impl AsyncFnOn
 
 async fn publish(run: &Run, definition: &Definition, environment: &Name, host: &Host, fleet: &Fleet, claim: &Claim<String, ()>) -> Result<(), DeploymentError> {
     let before = fleet.read().await?;
-    let installed = |member: &Member| Some(member.location) == fleet.location;
+    let installed = |member: &Member| fleet.installed(member);
     before.machines.values().any(installed).ok_or_else(|| unsupported_by(environment, "install a controller before requesting an engine update"))?;
     let version = Version::VERSION;
-    let workspace = |roster: &super::Enrollment| {
+    let workspace = |roster: &Enrollment| {
         let missing = roster.machines.iter().find(|(_, member)| installed(member) && !member.workspace).map(|(name, _)| name);
         require_workspace(definition.document(), environment, missing)
     };
@@ -274,33 +287,62 @@ async fn publish(run: &Run, definition: &Definition, environment: &Name, host: &
     let desired = Update { version: version.to_owned(), document: definition.value()?, releases };
     claim.require_current().await?;
     fleet
-        .change(run, host, |enrollment| {
-            workspace(enrollment)?;
+        .change(run, host, async |held, key, mut enrollment| {
+            workspace(&enrollment)?;
             let is_covered = enrollment.machines.values().any(installed) && enrollment.machines.values().all(|member| !installed(member) || desired.releases.contains_key(&member.asset));
             is_covered.ok_or_else(|| unsupported_by(environment, "controller enrollment changed while preparing the engine release. Request the update again"))?;
             enrollment.desired = Some(desired);
+            held.set(key, Some(enrollment)).await?;
             Ok(())
         })
         .await
 }
 
+// --- [WITHDRAWAL]
+
 pub async fn remove(run: &Run, document: &Document, environment: &Name, machine: &Name, host: &Host) -> Result<(Status, Option<DeploymentError>), DeploymentError> {
-    let fleet = Fleet::open(run, document, environment, host).await?;
+    shared(document, environment)?;
+    let named = plan::environment(document, environment)?;
+    let operator = Operator::connecting(run, document, Some(named), host);
     let paths = Installation::new(document, environment);
-    publication(run, host, &fleet, async |_| {
-        fleet
-            .change(run, host, |enrollment| {
-                enrollment.machines.remove(machine);
-                enrollment.desired.take_if(|_| enrollment.machines.is_empty());
-                Ok(())
+    let scope = zirbana_state::Scope::default().reading([crate::state::environment()]);
+    let (fleet, failure) = operator
+        .claimed(run, scope, "remove controller", async |claim| {
+            let fleet = Fleet::new(operator.store().await?.environment(environment)).await?;
+            let withdrawal = publication(run, host, &fleet, async |_| {
+                fleet
+                    .change(run, host, async |held, key, mut enrollment| {
+                        let Some(_) = held.found().get(&key) else { return Ok(()) };
+                        enrollment.machines.remove(machine);
+                        let current = fleet.session(&enrollment);
+                        enrollment.desired = current.and(enrollment.desired);
+                        let empty = enrollment.machines.is_empty();
+                        let withdrawing = Membership::Withdraw { id: enrollment.id, pending: enrollment.pending };
+                        claim.admit().await?;
+                        held.set(key.clone(), Some(enrollment)).await?;
+                        let clear = current.is_none().then(async || {
+                            run.bounded(async || require_controller(&operator, &claim.state(), withdrawing, fleet.main.lease, claim.require_current(), held).await).await?;
+                            OptionFuture::from(empty.then(|| held.set(key, None))).await.transpose()?;
+                            Ok::<_, DeploymentError>(())
+                        });
+                        OptionFuture::from(clear).await.transpose().map(drop).map_err(|error| error.during("withdraw the last controller heartbeat"))
+                    })
+                    .await
             })
-            .await
-    })
-    .await?;
+            .await;
+            let failure = match withdrawal {
+                Ok(()) => None,
+                Err(error) => match fleet.read().await {
+                    Err(unread) => return Err(error.cleanup(unread)),
+                    Ok(roster) if roster.machines.contains_key(machine) => return Err(error),
+                    Ok(_) => Some(error),
+                },
+            };
+            Ok((fleet, failure))
+        })
+        .await?;
     let removed = run
         .bounded(async || {
-            let named = plan::environment(document, environment)?;
-            let operator = Operator::connecting(run, document, Some(named), host);
             let (node, platform) = destination(&operator, machine).await?;
             let services = manager(node, &platform.home);
             let removing = async {
@@ -312,5 +354,10 @@ pub async fn remove(run: &Run, document: &Document, environment: &Name, machine:
             services.machine.while_locked(&paths.lock, Privilege::Root, removing, DeploymentError::from).await
         })
         .await;
-    Ok((fleet.status(run, environment).await?, removed.err()))
+    let failure = DeploymentError::all(failure.into_iter().chain(removed.err())).err();
+    match (fleet.status(run, environment).await, failure) {
+        (Ok(status), failure) => Ok((status, failure)),
+        (Err(unread), Some(error)) => Err(error.cleanup(unread)),
+        (Err(unread), None) => Err(unread),
+    }
 }

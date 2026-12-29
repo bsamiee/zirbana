@@ -86,7 +86,7 @@ zirbana-filesystem = { workspace = true, features = ["cache", "downloads"] }
 zirbana-jobs = { workspace = true, features = ["postgres", "schema", "time-zones"] }
 zirbana-leases.workspace = true
 zirbana-lima.workspace = true
-zirbana-machine = { workspace = true, features = ["opentelemetry"] }
+zirbana-machine = { workspace = true, features = ["opentelemetry", "ssh"] }
 zirbana-managed-databases = { workspace = true, features = ["aws", "azure", "digitalocean", "google"] }
 zirbana-mesh-networks = { workspace = true, features = ["netbird", "tailscale"] }
 zirbana-monitoring = { workspace = true, features = ["opentelemetry", "schema", "storage"] }

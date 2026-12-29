@@ -13,17 +13,19 @@ use proptest::{option, property_test, sample::select};
 use rstest::rstest;
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
+use zirbana::hosting::ResourceKind;
+use zirbana::names::Name;
 use zirbana::project::{Document, DocumentError};
-use zirbana::quantities::{Cpus, Size};
+use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind};
 use zirbana_placement::placement::{Placement, placed};
 use zirbana_placement::scheduling::{Compute, Evidence, FailureDomain, Limits, Passed, Price, Resource, Schedule};
-use zirbana_placement::{PlanError, errors::PlacementConflict};
+use zirbana_placement::{PlanError, catalog::ServiceEngine, errors::PlacementConflict};
 use zirbana_placement::{selection::Change, services::NativeNames};
 use zirbana_placement_tests::{Backend, changed, deployed, observed, partly_read, solved};
 use zirbana_project_tests::decode;
 
-use crate::{Failure, backend, target};
+use crate::{DB, Failure, backend, production, target, web_app};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -46,9 +48,10 @@ struct Workload {
 }
 
 impl Workload {
-    fn needs(&self, is_new: bool, is_read: bool) -> [u64; 4] {
+    fn needs(&self, host: usize, is_new: bool, is_read: bool) -> [u64; 4] {
         let [cpus, gibibytes, gpus] = self.demand;
-        let memory = self.limit.filter(|_| is_read).map_or(gibibytes, |limit| limit.max(gibibytes));
+        let here = self.running.get(host).is_some_and(|copies| *copies > 0);
+        let memory = self.limit.filter(|_| is_read && here).map_or(gibibytes, |limit| limit.max(gibibytes));
         [cpus, memory, gpus, u64::from(is_new && is_read)]
     }
 
@@ -97,9 +100,12 @@ impl Fleet {
             let hosts = work.running.iter().enumerate().filter(|(_, copies)| **copies > 0).map(|(host, copies)| Ok((format!("m{host}").parse()?, *copies)));
             Ok((format!("app:a{index}/process:web").parse()?, hosts.collect::<Result<_, Failure>>()?))
         });
-        let limited = self.work.iter().enumerate().filter_map(|(index, work)| Some((index, work.demand.map(|amount| u16::try_from(amount).ok().and_then(NonZero::new)), work.limit?)));
-        let compute = limited
-            .map(|(index, [cpus, _, gpus], limit)| Ok((format!("app:a{index}/process:web").parse()?, Compute { cpus: cpus.map(Cpus::from), memory: NonZero::new(limit << 30).map(Size), gpus, .. })));
+        let limited = self.work.iter().enumerate().filter_map(|(index, work)| Some((index, work, work.limit?)));
+        let compute = limited.map(|(index, work, limit)| {
+            let limits = Compute { memory: NonZero::new(limit << 30).map(Size), .. };
+            let hosts = occupied(&work.running).map(|host| Ok((format!("m{host}").parse()?, limits)));
+            Ok((format!("app:a{index}/process:web").parse()?, hosts.collect::<Result<_, Failure>>()?))
+        });
         let (machines, running) = (machines.collect::<Result<_, Failure>>()?, running.collect::<Result<_, Failure>>()?);
         Ok(Evidence { machines, running, compute: compute.collect::<Result<_, Failure>>()?, ..Evidence::default() })
     }
@@ -148,7 +154,7 @@ impl Fleet {
     fn amounts<'fleet>(&'fleet self, placed: &'fleet BTreeMap<usize, Vec<usize>>, (host, resource): (usize, usize), is_new: bool) -> impl Iterator<Item = (usize, u64)> + 'fleet {
         let is_read = self.hosts.get(host).is_some_and(|held| capacity(held).get(resource).is_some_and(Option::is_some));
         let held = self.standing(placed).enumerate().filter(move |(_, (.., new))| *new == is_new);
-        held.filter_map(move |(index, (work, copies, _))| Some((index, work.needs(is_new, is_read).get(resource)? * u64::try_from(*copies.get(host)?).ok()?))).filter(|(_, amount)| *amount > 0)
+        held.filter_map(move |(index, (work, copies, _))| Some((index, work.needs(host, is_new, is_read).get(resource)? * u64::try_from(*copies.get(host)?).ok()?))).filter(|(_, amount)| *amount > 0)
     }
 
     fn overloaded(&self, placed: &BTreeMap<usize, Vec<usize>>) -> BTreeSet<usize> {
@@ -181,7 +187,9 @@ impl Fleet {
         let work = self.work.get(index)?;
         let copies = work.copies.map_or(work.on.len(), usize::from);
         let callers = self.work.iter().enumerate().filter(|(at, caller)| !changing.contains(at) && caller.calls.contains(&index));
-        let reachable = callers.flat_map(|(_, caller)| occupied(&caller.running)).all(|from| work.on.contains(&from) && (copies > 1 || from == host));
+        let reachable = callers
+            .flat_map(|(_, caller)| occupied(&caller.running))
+            .all(|from| self.hosts.get(from).is_some_and(|machine| machine.available) && work.on.contains(&from) && (copies > 1 || from == host));
         let allowed = work.on.contains(&host) && work.calls.iter().filter_map(|called| self.work.get(*called)).all(|called| called.on.contains(&host));
         let candidate = |count: usize| {
             let replicas = |workload| (0..self.hosts.len()).map(|at| count * usize::from(workload == index && at == host)).collect();
@@ -212,7 +220,8 @@ impl Fleet {
 fn occupied(copies: &[usize]) -> impl Iterator<Item = usize> + Clone { copies.iter().positions(|count| *count > 0) }
 
 fn capacity(held: &Limits) -> [Option<u64>; 4] {
-    [held.cpus.map(u64::from), held.memory_bytes.map(|bytes| bytes.saturating_sub(held.reserved_bytes) >> 30), held.gpus.map(u64::from), held.disk_bytes.map(|bytes| bytes / LOG_BYTES)]
+    let memory = held.memory_bytes.map(|bytes| bytes.saturating_sub(held.reserved_bytes).saturating_sub(held.unreserved_bytes) >> 30);
+    [held.cpus.map(u64::from), memory, held.gpus.map(u64::from), held.disk_bytes.map(|bytes| bytes / LOG_BYTES)]
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -327,7 +336,7 @@ fn admission_reports_overloaded_machines_and_resource_demands(#[strategy = fleet
     let Some(placement) = fleet.placement()? else { return Ok(()) };
     let (placed, document, changed) = (fleet.assignments(&placement), fleet.document()?, Fleet { hosts: later, ..fleet });
     let environment = target(&document)?;
-    let conflicts = match placement.admit(&document, environment, &changed.evidence()?).1 {
+    let conflicts = match placement.admit(&document, environment, &changed.evidence()?).result {
         Err(PlanError::Conflicts(conflicts)) => conflicts.into_iter().collect::<Vec<_>>(),
         admitted => admitted.map(|()| Vec::new())?,
     };
@@ -346,6 +355,163 @@ fn admission_reports_overloaded_machines_and_resource_demands(#[strategy = fleet
         let told = [needed, held].map(|stated| stated.iter().map(|(workload, amount)| (workload.to_string(), *amount)).collect::<BTreeMap<_, _>>());
         prop_assert_eq!(told, [amounts(true), amounts(false)], "{:?}", conflict);
     }
+}
+
+#[rstest]
+#[case::between_neighbors("app:shop")]
+#[case::between_a_neighbor_and_the_selected_app("app:blog")]
+fn admission_replaces_the_previous_limits_when_two_apps_exchange_capacity(#[case] chosen: Address) -> Result<(), Failure> {
+    let apps = ["shop", "blog", "desk"].map(|name| web_app(name, "", r#"{"memory":"1GiB"}"#));
+    let document = decode(&production(&apps, ""))?;
+    let environment = target(&document)?;
+    let web = "web".parse::<Name>()?;
+    let mut evidence = observed(environment);
+    evidence.machines.get_mut(&web).ok_or(Failure::Missing("machine"))?.memory_bytes = Some(4 << 30);
+    let blog = "app:blog/process:web".parse::<Address>()?;
+    let desk = "app:desk/process:web".parse::<Address>()?;
+    evidence.running = ["app:shop/process:web".parse()?, blog.clone(), desk.clone()].map(|workload| (workload, BTreeMap::from([(web.clone(), 1)]))).into();
+    let small = BTreeMap::from([(web.clone(), Compute { memory: Some("1GiB".parse()?), .. })]);
+    let large = BTreeMap::from([(web, Compute { memory: Some("2GiB".parse()?), .. })]);
+    evidence.compute = BTreeMap::from([(blog.clone(), large.clone()), (desk.clone(), small.clone())]);
+    let placement = changed(&document, environment, Change { chosen: Some(nebts![chosen]), .. }, evidence.clone())?;
+    evidence.compute = BTreeMap::from([(blog, small), (desk, large)]);
+    Ok(placement.admit(&document, environment, &evidence).result?)
+}
+
+#[test]
+fn each_machine_reserves_its_own_copy_limit_or_the_declared_minimum() -> Result<(), Failure> {
+    let apps = [web_app("shop", "", r#"{"memory":"1GiB"}"#)];
+    let place = r#","place":[{"workload":"app:shop/process:web","on":["machine:web","machine:box"],"replicas":"each"}]"#;
+    let document = decode(&backend("", &["web", "box"], &apps, place))?;
+    let environment = target(&document)?;
+    let mut evidence = observed(environment);
+    let (web, other) = ("web".parse::<Name>()?, "box".parse::<Name>()?);
+    let owner = "app:shop/process:web".parse::<Address>()?;
+    evidence.running.insert(owner.clone(), BTreeMap::from([(web.clone(), 1), (other.clone(), 1)]));
+    let small = Compute { memory: Some("512MiB".parse()?), .. };
+    let large = Compute { memory: Some("2GiB".parse()?), .. };
+    evidence.compute.insert(owner, BTreeMap::from([(web.clone(), small), (other.clone(), large)]));
+    evidence.machines.get_mut(&web).ok_or(Failure::Missing("machine"))?.memory_bytes = Some(1 << 30);
+    let placement = solved(&document, environment, evidence)?;
+    let reservations = placement.allocations().map(|held| (held.machine.name(), held.compute.memory)).collect::<BTreeMap<_, _>>();
+    assert_eq!(reservations, BTreeMap::from([(&web, Some("1GiB".parse()?)), (&other, large.memory)]));
+    Ok(())
+}
+
+#[rstest]
+#[case::raised_limit(true, 1, Some("768MiB"))]
+#[case::new_limit(false, 1, Some("768MiB"))]
+#[case::new_copies(false, 3, None)]
+fn admission_counts_a_higher_limit_on_an_unselected_app(#[case] running: bool, #[case] copies: usize, #[case] memory: Option<&str>) -> Result<(), Failure> {
+    let apps = [web_app("shop", "", r#"{"memory":"512MiB"}"#), web_app("blog", "", r#"{"memory":"256MiB"}"#)];
+    let document = decode(&production(&apps, ""))?;
+    let environment = target(&document)?;
+    let mut evidence = observed(environment);
+    evidence.machines.values_mut().for_each(|limits| limits.memory_bytes = Some(1 << 30));
+    let blog = "app:blog/process:web".parse::<Address>()?;
+    let web = "web".parse::<Name>()?;
+    evidence.running.extend(running.then(|| (blog.clone(), BTreeMap::from([(web.clone(), 1)]))));
+    let placement = changed(&document, environment, Change { chosen: Some(nebts!["app:shop".parse()?]), .. }, evidence.clone())?;
+    evidence.running.insert(blog.clone(), BTreeMap::from([(web.clone(), copies)]));
+    evidence.compute.insert(blog.clone(), BTreeMap::from([(web.clone(), Compute { memory: memory.map(str::parse).transpose()?, .. })]));
+    let Err(PlanError::Conflicts(conflicts)) = placement.admit(&document, environment, &evidence).result else { return Err(Failure::Missing("refusal")) };
+    let expected = PlacementConflict::Capacity {
+        machine: web,
+        resource: Resource::Memory,
+        needed: BTreeMap::from([("app:shop/process:web".parse()?, 512 << 20)]),
+        held: BTreeMap::from([(blog, 768 << 20)]),
+        observed: Some(1 << 30),
+        others: None,
+    };
+    assert_eq!(conflicts.into_iter().collect::<Vec<_>>(), [expected]);
+    Ok(())
+}
+
+#[test]
+fn admission_sizes_postgres_after_fresh_invocations_and_outside_usage() -> Result<(), Failure> {
+    let apps = [web_app("shop", DB, r#"{"memory":"1GiB"}"#), web_app("export", "", r#"{"run":"manual","memory":"1GiB"}"#)];
+    let document = decode(&production(&apps, ""))?;
+    let environment = target(&document)?;
+    let web = "web".parse::<Name>()?;
+    let mut evidence = observed(environment);
+    evidence.machines.get_mut(&web).ok_or(Failure::Missing("machine"))?.memory_bytes = Some(12 << 30);
+    let placement = changed(&document, environment, Change { chosen: Some(nebts!["app:shop".parse()?]), .. }, evidence.clone())?;
+    let database = placement.resources.instances.first().ok_or(Failure::Missing("database"))?.address();
+    let retained = "instance:archive".parse::<Address>()?;
+    let export = "app:export/process:web".parse::<Address>()?;
+    evidence.machines.get_mut(&web).ok_or(Failure::Missing("machine"))?.reserved_bytes = 1 << 30;
+    evidence.retained.insert(retained.clone(), web.clone());
+    evidence.servers.insert(retained.clone(), (ResourceKind::Postgres.into(), ServiceEngine::Postgres));
+    evidence.running.insert(retained.clone(), BTreeMap::from([(web.clone(), 1)]));
+    evidence.compute.insert(retained, BTreeMap::from([(web.clone(), Compute { memory: Some("4GiB".parse()?), .. })]));
+    evidence.running.insert(database.clone(), BTreeMap::from([(web.clone(), 1)]));
+    evidence.compute.insert(database.clone(), BTreeMap::from([(web.clone(), Compute { memory: Some("7GiB".parse()?), .. })]));
+    evidence.running.insert(export.clone(), BTreeMap::from([(web.clone(), 2)]));
+    evidence.compute.insert(export, BTreeMap::from([(web.clone(), Compute { memory: Some("2GiB".parse()?), .. })]));
+    let mut admit = |used| {
+        evidence.machines.get_mut(&web).ok_or(Failure::Missing("machine"))?.unreserved_bytes = used;
+        Ok::<_, Failure>(placement.admit(&document, environment, &evidence))
+    };
+    let quiet = admit(0)?;
+    quiet.result?;
+    let busy = admit(1 << 30)?;
+    busy.result?;
+    assert_eq!(quiet.memory.get(&database), Some(&"2GiB".parse()?));
+    assert_eq!(busy.memory, quiet.memory);
+    let Err(PlanError::Conflicts(conflicts)) = admit(3 << 30)?.result else { return Err(Failure::Missing("refusal")) };
+    let occupied = |reason: &PlacementConflict| matches!(reason, PlacementConflict::Capacity { resource: Resource::Memory, others: Some(bytes), .. } if *bytes == 4 << 30);
+    assert!(conflicts.iter().any(occupied), "{conflicts:?}");
+    Ok(())
+}
+
+#[rstest]
+#[case::app("app:shop/process:web", production(&[web_app("shop", "", r#"{"run":"manual","memory":"1GiB"}"#)], ""))]
+#[case::container("container:batch", production(&[], r#","containers":[{"id":"container:batch","image":"busybox:1.37.0","run":"manual","memory":"1GiB"}]"#))]
+fn an_active_invocation_uses_the_registration_once(#[case] owner: Address, #[case] stated: String) -> Result<(), Failure> {
+    let document = decode(&stated)?;
+    let environment = target(&document)?;
+    let web = "web".parse::<Name>()?;
+    let mut evidence = observed(environment);
+    evidence.machines.get_mut(&web).ok_or(Failure::Missing("machine"))?.memory_bytes = Some(1 << 30);
+    evidence.running.insert(owner.clone(), BTreeMap::from([(web.clone(), 1)]));
+    let placement = solved(&document, environment, evidence.clone())?;
+    evidence.running.insert(owner.clone(), BTreeMap::from([(web, 2)]));
+    let admitted = placement.admit(&document, environment, &evidence).result;
+    for outcome in [admitted, solved(&document, environment, evidence).map(drop)] {
+        let Err(PlanError::Conflicts(conflicts)) = outcome else { return Err(Failure::Missing("refusal")) };
+        let short = conflicts.iter().find_map(|reason| match reason {
+            PlacementConflict::Capacity { resource: Resource::Memory, held, needed, .. } => Some([held, needed]),
+            _ => None,
+        });
+        let bytes = short.into_iter().flatten().filter_map(|claims| claims.get(&owner)).sum::<u128>();
+        assert_eq!(bytes, 2 << 30, "{conflicts:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn admission_reserves_default_memory_when_a_retained_server_restarts() -> Result<(), Failure> {
+    let document = decode(&production(&[web_app("shop", "", r#"{"memory":"512MiB"}"#)], ""))?;
+    let environment = target(&document)?;
+    let web = "web".parse::<Name>()?;
+    let server = "instance:store".parse::<Address>()?;
+    let mut evidence = observed(environment);
+    evidence.machines.get_mut(&web).ok_or(Failure::Missing("machine"))?.memory_bytes = Some(1 << 30);
+    evidence.servers.insert(server.clone(), (ResourceKind::Kv.into(), ServiceEngine::Valkey));
+    evidence.retained.insert(server.clone(), web.clone());
+    let placement = solved(&document, environment, evidence.clone())?;
+    evidence.running.insert(server.clone(), BTreeMap::from([(web.clone(), 1)]));
+    let Err(PlanError::Conflicts(conflicts)) = placement.admit(&document, environment, &evidence).result else { return Err(Failure::Missing("refusal")) };
+    let expected = PlacementConflict::Capacity {
+        machine: web,
+        resource: Resource::Memory,
+        needed: BTreeMap::from([("app:shop/process:web".parse()?, 512 << 20)]),
+        held: BTreeMap::from([(server, 1 << 30)]),
+        observed: Some(1 << 30),
+        others: None,
+    };
+    assert_eq!(conflicts.into_iter().collect::<Vec<_>>(), [expected]);
+    Ok(())
 }
 
 #[property_test]

@@ -27,6 +27,7 @@ pub const NAMESPACE: Namespace = Namespace::new("zirbana");
 #[strum(serialize_all = "kebab-case")]
 pub enum WorkloadLabel {
     Application,
+    Workload,
     Ingress,
     Liveness,
     ServiceEngine,
@@ -35,6 +36,8 @@ pub enum WorkloadLabel {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [PROJECTS]
 
 #[must_use]
 pub fn project(backend: &Name, environment: &Name) -> Project { Project::new(NAMESPACE, format!("{backend}.{environment}")) }
@@ -51,7 +54,7 @@ pub(crate) fn ingress_project(project: &Project) -> Cow<'_, Project> {
     }
 }
 
-pub(crate) fn owner(project: &Project) -> Uuid { Uuid::new_v5(&Uuid::NAMESPACE_OID, project.to_string().as_bytes()) }
+pub(crate) fn owner(project: &Project) -> Uuid { Uuid::new_v5(&Uuid::NAMESPACE_OID, project.name.as_bytes()) }
 
 #[must_use]
 #[expect(clippy::expect_used, reason = "`local` and a digest form a name for every folder")]
@@ -63,11 +66,15 @@ pub fn checkout(backend: &Name, root: &Path) -> Project {
     Project { folder: Some(root.display().to_string()), ..project(backend, &environment.expect("a checkout's name")) }
 }
 
+// --- [WORKLOADS]
+
 pub fn unit(project: &Project, instance: &Name, unit: Option<&str>) -> Result<String, InvalidValue> { unit_name(instance, unit).map(|name| project.container_name(name)) }
 
 pub(crate) fn units(project: &Project, instance: &Name) -> impl Iterator<Item = String> { [None, Some(POOLER)].into_iter().filter_map(|part| unit(project, instance, part).ok()) }
 
 pub fn unit_name(instance: &Name, unit: Option<&str>) -> Result<Name, InvalidValue> { unit.map_or_else(|| Ok(instance.clone()), |suffix| Name::try_new(format!("{instance}-{suffix}"))) }
+
+// --- [LABELS]
 
 pub fn labelled<S>(labels: Option<&HashMap<String, String, S>>, label: impl Into<&'static str>) -> Option<&str>
 where S: BuildHasher {

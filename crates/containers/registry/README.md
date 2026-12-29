@@ -10,7 +10,7 @@ oci-spec = "0.10"
 zirbana-registry = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
 ```
 
-This function copies a tested image into the repository of releases, after a check that it runs on ARM servers. It needs the nightly Rust of [`rust-toolchain.toml`](../../../rust-toolchain.toml).
+`promote` copies an image to the release repository when the image includes a variant compatible with `linux/arm64`. Use the Rust nightly in [`rust-toolchain.toml`](../../../rust-toolchain.toml).
 
 ```rust
 use core::cmp::Ordering;
@@ -25,7 +25,7 @@ async fn promote(home: &Path) -> Result<String, Box<dyn Error>> {
     let client = Client::new(AuthConfig::user(home));
     let (tested, offered) = client.resolve(&"ghcr.io/acme/staging:1.4.0".parse::<Reference>()?).await?;
     let server = platforms::new(Os::Linux, Arch::ARM64, None);
-    offered.iter().any(|image| platforms::compare(&server, image).is_some_and(Ordering::is_ge)).ok_or("no image for ARM servers")?;
+    offered.iter().find(|image| platforms::compare(&server, image).is_some_and(Ordering::is_ge)).ok_or("no image for ARM servers")?;
     let released = client.copy(&tested, &"ghcr.io/acme/shop:1.4.0".parse::<Reference>()?).await?;
     Ok(released.reference)
 }
@@ -51,7 +51,11 @@ Some registries have no referrers API. Writers that `attach` to one image there 
 
 ## [03]-[SIGN_IN]
 
-`AuthConfig::user` uses the sign-in of `docker login`, or the content of a `config.json` in the variable `DOCKER_AUTH_CONFIG`. A login stored for the registry itself counts before the general credential helper, also after it expired. To state credentials yourself, fill `AuthConfig::hosts`. Reading needs the right to pull, writing to push and pull.
+`AuthConfig::user` looks for the registry in `DOCKER_AUTH_CONFIG` before it opens the file that `docker login` writes. Both use Docker's `config.json` format. Entries in `AuthConfig::hosts` take precedence over both documents.
+
+Within each document, the client prefers a registry's `credHelpers` entry over a login in `auths` and uses the general `credsStore` if neither applies. For Docker Hub, the client searches each section for `https://index.docker.io/v1/`, `docker.io`, `index.docker.io` and `registry-1.docker.io` in that order. When the document or its helper reports no login, lookup continues in the next document. Unreadable logins and other helper errors stop the lookup.
+
+Reads start anonymously unless the image already carries a credential. The client looks up a login after a refusal or rate limit and before writing. If your application supplies credentials on demand, `RegistryError::can_retry_with_credentials` identifies these responses (401, 403 and 429). Reading needs the right to pull, writing to push and pull.
 
 `RegistryError::Unauthorized` means that no credential was found. A refused one gives an error with the `status` 401 or 403. `RegistryError::is_missing_manifest` recognizes a 404 for an unknown manifest or repository. A 404 during sign-in remains an error. Registries can hide a repository behind a manifest 404, so `None` from `find` does not prove that a private image is absent.
 
@@ -97,6 +101,7 @@ async fn publish(client: &Client, reference: &Reference, program: PathBuf) -> Re
 ## [05]-[LIMITS]
 
 - Failed requests are repeated up to 3 times within some seconds. Uploads have no time limit, so set a deadline
+- Docker credential lookup times out after 2 minutes. Blocking helpers can keep running after timeout or cancellation
 - Layouts and unpacked layers are files in the folder `TMPDIR` names, or in `/tmp`, which is memory on some Linux distributions
 - Each layer is sent in one request, whose whole size a proxy in front of the registry has to accept
 - Registries reached over HTTP have to issue their tokens at their own address. Token services elsewhere are refused

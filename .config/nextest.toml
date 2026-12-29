@@ -20,13 +20,16 @@ default-filter = "binary(host)"
 test-threads   = 14
 
 [[profile.host.overrides]]
-filter       = "test(/^(app|database|image|nat_gateways|remote|replacement)::/)"
+filter       = "test(/^(app|database|image|nat_gateways|remote|replacement|runtime::interruption)::/)"
 slow-timeout = { period = "120s", terminate-after = 5 }
 
 [[profile.host.overrides]]
-filter           = "test(/^(runtime|remote)::interruption::|^remote::disposal::a_removal_killed/)"
-slow-timeout     = { period = "120s", terminate-after = 5 }
+filter           = "test(/^((runtime|remote)::interruption::|remote::disposal::a_removal_killed|replacement::|helpers::interrupted_readiness_probes)/)"
 threads-required = 4
+
+[[profile.host.overrides]]
+filter           = "test(/^remote::/)"
+threads-required = 2
 
 [[profile.host.overrides]]
 filter     = "test(/^remote::entrances::|killed_delivery_was_publishing$|who_reaches_a_route/)"

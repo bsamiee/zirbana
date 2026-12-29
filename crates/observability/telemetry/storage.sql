@@ -23,7 +23,10 @@ CREATE TABLE IF NOT EXISTS telemetry_batch (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
     signal TEXT NOT NULL,
     identity TEXT,
+    origin INTEGER,
     received INTEGER NOT NULL,
+    refreshed INTEGER,
+    retention_start INTEGER GENERATED ALWAYS AS (coalesce(refreshed, received)),
     first INTEGER NOT NULL,
     last INTEGER NOT NULL,
     payload BLOB NOT NULL,
@@ -31,7 +34,7 @@ CREATE TABLE IF NOT EXISTS telemetry_batch (
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS telemetry_batch_received
-    ON telemetry_batch (signal, received);
+    ON telemetry_batch (signal, retention_start);
 
 CREATE INDEX IF NOT EXISTS telemetry_batch_period
     ON telemetry_batch (last, first, signal, received);
@@ -53,10 +56,13 @@ CREATE TABLE IF NOT EXISTS telemetry_delivery (
     signal TEXT NOT NULL,
     destination TEXT NOT NULL,
     bytes INTEGER NOT NULL,
+    replica INTEGER,
     history INTEGER NOT NULL DEFAULT FALSE,
     outcome TEXT,
-    UNIQUE (batch, destination)
+    UNIQUE (batch, destination, replica)
 ) STRICT;
+
+UPDATE telemetry_delivery SET replica = history OR destination IN (SELECT destination FROM telemetry_replica) WHERE replica IS NULL;
 
 CREATE INDEX IF NOT EXISTS telemetry_delivery_pending
     ON telemetry_delivery (destination, signal, sequence) WHERE outcome IS NULL;
@@ -83,6 +89,12 @@ SELECT destination, signal, count(*) FILTER (WHERE outcome IS NULL), coalesce(su
        count(*) FILTER (WHERE outcome = 'dropped'), count(*) FILTER (WHERE outcome = 'refused')
 FROM (SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM telemetry_queue)) CROSS JOIN telemetry_delivery
 GROUP BY destination, signal;
+
+CREATE TRIGGER IF NOT EXISTS telemetry_superseded BEFORE INSERT ON telemetry_delivery WHEN NEW.replica AND NOT NEW.history
+BEGIN
+    UPDATE telemetry_delivery SET outcome = 'abandoned' WHERE batch = NEW.batch AND destination = NEW.destination AND history AND outcome IS NULL;
+    DELETE FROM telemetry_delivery WHERE batch = NEW.batch AND destination = NEW.destination AND history;
+END;
 
 CREATE TRIGGER IF NOT EXISTS telemetry_enqueued AFTER INSERT ON telemetry_delivery
 BEGIN

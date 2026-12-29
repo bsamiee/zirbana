@@ -4,35 +4,22 @@
 
 import { build, declaration, type Keyed, type Undeclared, type Declaration, type Fields, type Plain, type Scoped } from "#values";
 
-type ConnectionFields = {
-    readonly bucket: "accessKeyId" | "bucket" | "endpoint" | "forcePathStyle" | "region" | "requestChecksumCalculation" | "secretAccessKey" | "tls";
-    readonly cache: "host" | "password" | "port" | "prefix" | "tls" | "url" | "user";
-    readonly identity: "audience" | "discoveryUrl" | "issuer" | "jwksUrl" | "tls";
-    readonly identityConfidentialClient: "audience" | "callback" | "clientId" | "clientSecret" | "discoveryUrl" | "issuer" | "jwksUrl" | "scopes" | "tls";
-    readonly identityPublicClient: "audience" | "callback" | "clientId" | "discoveryUrl" | "issuer" | "jwksUrl" | "tls";
-    readonly kv: "host" | "password" | "port" | "prefix" | "tls" | "url" | "user";
-    readonly postgres: "database" | "host" | "password" | "poolUrl" | "port" | "readUrl" | "tls" | "url" | "user";
-    readonly process: "host" | "port" | "url";
-    readonly queue: "name" | "poolUrl" | "store" | "tls" | "url";
-    readonly receive: "name" | "poolUrl" | "store" | "tls" | "url";
-    readonly stream: "app" | "name" | "poolUrl" | "store" | "tls" | "url";
+type Private<Input, Field> = Extract<Input, { readonly files: unknown }> extends never ? Field : never;
+type ConnectionFields<Input> = {
+    readonly bucket: Record<"accessKeyId" | "bucket" | "endpoint" | "forcePathStyle" | "region" | "requestChecksumCalculation" | Private<Input, "secretAccessKey"> | "tls", unknown>;
+    readonly cache: Record<"host" | Private<Input, "password"> | "port" | "prefix" | "tls" | Private<Input, "url"> | "user", unknown>;
+    readonly identity: Record<"audience" | "discoveryUrl" | "issuer" | "jwksUrl" | "tls", unknown>;
+    readonly identityConfidentialClient: Record<"audience" | "callback" | "clientId" | Private<Input, "clientSecret"> | "discoveryUrl" | "issuer" | "jwksUrl" | "scopes" | "tls", unknown>;
+    readonly identityPublicClient: Record<"audience" | "callback" | "clientId" | "discoveryUrl" | "issuer" | "jwksUrl" | "tls", unknown>;
+    readonly kv: Record<"host" | Private<Input, "password"> | "port" | "prefix" | "tls" | Private<Input, "url"> | "user", unknown>;
+    readonly postgres: Record<"database" | "host" | Private<Input, "password"> | Private<Input, "poolUrl"> | "port" | Private<Input, "readUrl"> | "tls" | Private<Input, "url"> | "user", unknown>;
+    readonly process: Record<"host" | "port" | "url", unknown>;
+    readonly queue: Record<"name" | Private<Input, "poolUrl"> | "store" | "tls" | Private<Input, "url">, unknown>;
+    readonly receive: Record<"name" | Private<Input, "poolUrl"> | "store" | "tls" | Private<Input, "url">, unknown>;
+    readonly stream: Record<"app" | "name" | Private<Input, "poolUrl"> | "store" | "tls" | Private<Input, "url">, unknown>;
 };
-type SecretField =
-    | "clientSecret"
-    | "password"
-    | "poolUrl"
-    | "readUrl"
-    | "secretAccessKey"
-    | "url"
-;
-type Available<Input> = Input extends { readonly files: unknown } ? {
-    readonly [Kind in keyof ConnectionFields]: Kind extends "process" ? ConnectionFields[Kind] : Exclude<ConnectionFields[Kind], SecretField>
-} : ConnectionFields;
-type ProgramInput<Resources, Settings, Input> =
-    | Exclude<Scoped<ProgramValue, App, ConnectionFields, Record<never, never>, Settings, Input>, { readonly join: unknown }>
-    | { readonly connectionField: { [Key in keyof Resources]: { readonly app?: never; readonly key: Key; readonly field: Fields<Available<Input>, Resources[Key], Input> } }[keyof Resources] }
-    | { readonly join: { readonly parts: ReadonlyArray<ProgramInput<Resources, Settings, Input>> } };
-type ProgramEnvironment<Resources = Record<never, never>, Settings = Record<never, never>, Input = never> = Readonly<Record<string, ProgramInput<NoInfer<Resources>, NoInfer<Settings>, NoInfer<Input>>>>;
+type ProgramEnvironment<Resources = Record<never, never>, Settings = Record<never, never>, Input = never> =
+    Readonly<Record<string, Scoped<ProgramValue, ConnectionFields<NoInfer<Input>>, NoInfer<Resources>, NoInfer<Settings>, NoInfer<Input>>>>;
 
 /** What one of these builders returned. */
 declare class Declared<Builder extends string> {
@@ -141,10 +128,11 @@ declare class App extends Declared<"app"> {
 export type { App };
 
 /** Deployable application with a source, processes, resource requests, and settings. */
-declare class AppWith<Processes extends string, Resources extends { readonly [key: string]: Request | App | ProcessHandle }, Settings extends { readonly [key: string]: Setting }> extends App {
+declare class AppWith<Processes extends string, Resources extends { readonly [key: string]: Request | App | ProcessHandle }, Settings extends { readonly [key: string]: Setting }, Input extends Source = Source> extends App {
     readonly processes: { readonly [Key in Processes]: ProcessHandle };
     readonly resources: Resources;
     readonly settings: Settings;
+    readonly source: Input;
 }
 export type { AppWith };
 
@@ -1926,7 +1914,7 @@ export function app<Input extends Source, Processes extends string = never, Reso
     readonly resources?: Resources;
     /** Application settings keyed by name. Plain values can be overridden per environment. */
     readonly settings?: Settings;
-}): AppWith<Processes, Resources, Settings> & { readonly source: Input };
+}): AppWith<Processes, Resources, Settings, Input>;
 export function app(...stated: unknown[]): unknown {
     return build({"arguments":["id","source"],"builder":"app","converted":{"processes":{"children":{"builder":"app","field":"processes","implied":"web","kind":"process","row":"Process"}},"resources":{"linked":{"child":{"builder":"app","field":"processes","implied":"web","kind":"process","row":"Process"},"shape":"Request","tag":"process"}}},"identity":["id","app"],"kind":"app"}, stated);
 }
@@ -2449,7 +2437,7 @@ export function place(...stated: unknown[]): unknown {
 export function connectionField<Key extends string, Field extends Property>(key: Key, field: Field): {
     readonly connectionField: { readonly key: Key; readonly field: Field; };
 };
-export function connectionField<Given extends App, Key extends keyof NonNullable<NoInfer<Given>["resources"]> & string, Field extends Fields<Available<NoInfer<Given>["source"]>, NonNullable<NoInfer<Given>["resources"]>[NoInfer<Key>], NoInfer<Given>["source"]>>(key: Key, field: Field, options: { readonly app: Given }): {
+export function connectionField<Given extends App, Key extends keyof NonNullable<NoInfer<Given>["resources"]> & string, Field extends Fields<ConnectionFields<NoInfer<Given>["source"]>, NonNullable<NoInfer<Given>["resources"]>[NoInfer<Key>], NoInfer<Given>["source"]>>(key: Key, field: Field, options: { readonly app: Given }): {
     readonly [declaration]: Declaration;
     readonly connectionField: { readonly app: Given; readonly key: Key; readonly field: Field; };
 };

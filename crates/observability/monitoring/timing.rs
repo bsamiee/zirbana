@@ -1,29 +1,29 @@
 use core::{fmt, time::Duration};
 
-#[cfg(feature = "probes")]
-use jiff::Timestamp;
-use jiff::{Span, SpanRelativeTo, fmt::StdFmtWrite, fmt::friendly::SpanPrinter};
-#[cfg(feature = "probes")]
+use jiff::{Span, SpanRelativeTo, Timestamp, fmt::StdFmtWrite, fmt::friendly::SpanPrinter};
 use serde::Serialize;
 
-#[cfg(feature = "probes")]
 use crate::InvalidSetting;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[cfg(feature = "probes")]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub(crate) struct Interval(Duration);
 
-#[cfg(feature = "probes")]
 impl Interval {
     pub(crate) fn new(length: Duration) -> Result<Self, InvalidSetting> { (!length.is_zero()).then_some(Self(length)).ok_or_else(|| InvalidSetting::new("interval", "is zero")) }
 
-    pub(crate) fn start(self, time: Timestamp) -> Timestamp {
+    pub(crate) fn start_from(self, anchor: Timestamp, time: Timestamp) -> Timestamp {
         let length = self.0.as_nanos().cast_signed();
-        Timestamp::from_nanosecond(time.as_nanosecond().div_euclid(length) * length).unwrap_or(Timestamp::MIN)
+        let elapsed = time.duration_since(anchor).as_nanos().rem_euclid(length);
+        Timestamp::from_nanosecond(time.as_nanosecond() - elapsed).unwrap_or(Timestamp::MIN)
     }
+}
+
+#[cfg(feature = "probes")]
+impl Interval {
+    pub(crate) fn start(self, time: Timestamp) -> Timestamp { self.start_from(Timestamp::UNIX_EPOCH, time) }
 
     pub(crate) fn remaining(self, start: Timestamp, now: Timestamp) -> Option<Duration> { (self.start(now) == start).then(|| self.0.saturating_sub(now.duration_since(start).unsigned_abs())) }
 

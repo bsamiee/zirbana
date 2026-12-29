@@ -42,8 +42,6 @@ pub(crate) struct Operator<'project> {
     group: ConnectionGroup,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl<'project> Operator<'project> {
     pub(crate) fn connecting(run: &Run, document: &'project Document, environment: Option<&'project Environment>, host: &'project Host) -> Self {
         let project = match environment {
@@ -65,7 +63,17 @@ impl<'project> Operator<'project> {
         }
     }
 
-    pub(crate) fn supplied(&mut self, held: Secrets, accounts: Accounts) { (self.held, self.accounts, self.deferred_accounts) = (held, accounts, None); }
+    pub(crate) fn name(&self) -> Name { self.environment.map_or_else(|| literal!(Name, LOCAL), |named| named.id.name().clone()) }
+
+    // --- [CREDENTIALS]
+
+    pub(crate) fn supplied(&mut self, held: Secrets, accounts: Option<Accounts>) {
+        self.held = held;
+        if let Some(accounts) = accounts {
+            self.accounts = accounts;
+            self.deferred_accounts = None;
+        }
+    }
 
     pub(crate) async fn supplier_accounts(&self) -> Result<&Accounts, DeploymentError> {
         match &self.deferred_accounts {
@@ -74,14 +82,14 @@ impl<'project> Operator<'project> {
         }
     }
 
-    pub(crate) fn name(&self) -> Name { self.environment.map_or_else(|| literal!(Name, LOCAL), |named| named.id.name().clone()) }
-
     pub(crate) async fn access(self, run: &Run) -> Result<Self, DeploymentError> {
-        let accounts = run.bounded(async || Ok::<_, DeploymentError>(Secrets::suppliers(self.document, self.environment, self.host).await?.accounts())).await?;
+        let accounts = run.bounded(async || self.supplier_accounts().await).await?.clone();
         Ok(Self { accounts, deferred_accounts: None, ..self })
     }
 
     pub(crate) fn registry(&self) -> Result<Client, InvalidHost> { self.accounts.credentials.registry(self.document, self.host) }
+
+    // --- [STATE]
 
     pub(crate) async fn store(&self) -> Result<&ClaimStore, DeploymentError> {
         let opened = self.store.get_or_try_init(async || match self.environment {
@@ -117,6 +125,8 @@ impl<'project> Operator<'project> {
         run.bounded(async || self.store().await).await?.reviewed(run, &self.name(), scope, &self.host.claimant(command), work).await
     }
 
+    // --- [MACHINES]
+
     pub(crate) fn connections<'opened>(&'opened self, named: &'opened Environment) -> Connections<'opened> { Connections::new(self, named, self.group.clone()) }
 
     pub(crate) const fn suppliers<'opened>(&'opened self, connections: &'opened Connections<'opened>, claim: &'opened Claim, state: &'opened Snapshot) -> Suppliers<'opened> {
@@ -142,6 +152,8 @@ impl<'project> Operator<'project> {
         self.environment.map(|_| state.home(instance).ok_or_else(|| PlanError::unrecorded(instance).into())).transpose()
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl Connections<'_> {
     pub(crate) async fn client(&self, machine: &Machine, state: &Snapshot) -> Result<zirbana_ssh::Client, DeploymentError> {

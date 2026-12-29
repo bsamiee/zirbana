@@ -11,7 +11,7 @@ use zirbana::provider::{aws, digitalocean};
 use zirbana::reference::{Address, Kind, Segment};
 use zirbana::{app::App, environment::Environment};
 use zirbana::{resource::Request, resource::queue::Role};
-use zirbana_placement::services::{DeliveryMode, Hosting, Instance};
+use zirbana_placement::services::{Hosting, Instance};
 use zirbana_placement::{PlanError, catalog::ServiceEngine, errors::PlacementConflict};
 use zirbana_placement_tests::{Backend, backends, deployed, observed, solved};
 use zirbana_project_tests::{assert_refused, decode};
@@ -41,9 +41,9 @@ fn copies(environment: &Environment, app: &App) -> usize {
 fn deliveries(Backend { document, environment }: &Backend) -> BTreeSet<(Address, Address, Option<BTreeMap<Address, usize>>)> {
     let senders = document.apps.iter().filter(|app| sending_database(app).is_none()).flat_map(|app| {
         let queues = app.resources.iter().filter(|(_, request)| request.queue_role() == Some(Role::Sender));
-        queues.map(move |(key, _)| (Address::from(&app.id).child(Segment::Queue(key.into())), copies(environment, app)))
+        queues.map(move |(key, request)| (request.address(&app.id, key), (Address::from(&app.id).child(Segment::Queue(key.into())), copies(environment, app))))
     });
-    let senders = senders.collect::<BTreeMap<_, _>>();
+    let senders = senders.into_grouping_map().collect::<BTreeMap<_, _>>();
     let delivered = document.apps.iter().flat_map(|app| app.resources.iter().map(move |(key, request)| (app, key, request))).flat_map(|(app, key, request)| {
         let (message, database) = (request.address(&app.id, key), sending_database(app));
         let forwarded = database.clone().map(|database| (database, message.clone(), None));
@@ -52,7 +52,7 @@ fn deliveries(Backend { document, environment }: &Backend) -> BTreeSet<(Address,
             Request::Stream(_) => [stored(message.clone(), BTreeMap::new()), forwarded],
             Request::Queue(queue) if queue.name.is_some() => [None, forwarded],
             Request::Queue(_) => [stored(database.unwrap_or_else(|| message.clone()), BTreeMap::new()), None],
-            Request::Receive(_) => [stored(database.unwrap_or_else(|| Address::from(&app.id).child(Segment::Queue(key.into()))), senders.clone()), None],
+            Request::Receive(_) => [stored(database.unwrap_or_else(|| Address::from(&app.id).child(Segment::Queue(key.into()))), senders.get(&message).cloned().unwrap_or_default()), None],
             _ => [None, None],
         }
     });
@@ -90,10 +90,7 @@ fn receivers_store_messages_and_sender_databases_forward_them(#[strategy = backe
     let instances = solved(&backend.document, &backend.environment, observed(&backend.environment))?.resources.instances;
     let messages = instances.iter().flat_map(|instance| &instance.shares).flat_map(|share| share.kind.messages().map(move |message| (&share.owner, message)));
     let got = messages.map(|(database, message)| {
-        let senders = match &message.delivery {
-            DeliveryMode::Stored { senders, .. } => Some(senders.clone()),
-            DeliveryMode::Forwarded(_) => None,
-        };
+        let senders = message.delivery.senders().map(|senders| senders.iter().map(|(owner, sender)| (owner.clone(), sender.replicas)).collect::<BTreeMap<_, _>>());
         (database.clone(), message.name.clone(), senders)
     });
     prop_assert_eq!(got.collect::<BTreeSet<_>>(), deliveries(&backend), "messages at each database, with their senders where they are stored");

@@ -1,5 +1,6 @@
-use core::{fmt, num::NonZero};
+use core::num::NonZero;
 
+use itertools::Itertools;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -12,12 +13,15 @@ use crate::host::{Host, Run};
 use crate::operator::Operator;
 use crate::plan::Target;
 use crate::workloads;
-pub use crate::workloads::{Skip, Status, WorkloadRun};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [REQUESTS]
 
 #[derive(Debug, Deserialize, JsonSchema, clap::Args)]
 #[serde(deny_unknown_fields)]
 pub struct StartWorkload {
-    #[arg(help = "An on-demand workload address")]
+    #[arg(help = "The address of a manual container, manual app process or scheduled app process")]
     pub workload: Address,
     #[arg(default_value = LOCAL, help = "The environment")]
     #[serde(default)]
@@ -39,34 +43,31 @@ pub struct WorkloadRuns {
     pub limit: NonZero<usize>,
 }
 
-#[derive(Debug, Serialize, JsonSchema, derive_more::Display)]
+// --- [RECEIPTS]
+
+#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
 #[display("{run}")]
 pub struct WorkloadReceipt {
     pub environment: Name,
     pub run: WorkloadRun,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize, JsonSchema, derive_more::Display)]
+#[display("Runs of {workload} in {environment}\n{}", runs.iter().format(""))]
 pub struct WorkloadHistory {
     pub environment: Name,
     pub workload: Address,
     pub runs: Vec<WorkloadRun>,
 }
 
-impl fmt::Display for WorkloadHistory {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(out, "Runs of {} in {}", self.workload, self.environment)?;
-        self.runs.iter().try_for_each(|run| write!(out, "{run}"))
-    }
-}
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn start(request: StartWorkload, lifetime: &Run, host: &Host) -> Result<WorkloadReceipt, DeploymentError> {
     declared(lifetime, host, request.environment.name(), async |run, document| {
         let named = request.environment.environment(document)?;
         let operator = Operator::connecting(run, document, named, host);
-        let environment = operator.name();
         let started = Box::pin(workloads::start(run, &operator, &request.workload, request.id.unwrap_or_else(Uuid::now_v7))).await?;
-        Ok(WorkloadReceipt { environment, run: started })
+        Ok(WorkloadReceipt { environment: operator.name(), run: started })
     })
     .await
 }
@@ -75,11 +76,14 @@ pub(super) async fn history(request: WorkloadRuns, lifetime: &Run, host: &Host) 
     declared(lifetime, host, request.environment.name(), async |run, document| {
         let named = request.environment.environment(document)?;
         let operator = Operator::connecting(run, document, named, host);
-        let environment = operator.name();
-        let runs = workloads::history(operator.store().await?, &environment, &request.workload, request.limit).await?;
-        Ok(WorkloadHistory { environment, workload: request.workload, runs })
+        let runs = workloads::history(run, &operator, &request.workload, request.limit).await?;
+        Ok(WorkloadHistory { environment: operator.name(), workload: request.workload, runs })
     })
     .await
 }
 
 const fn history_limit() -> NonZero<usize> { const { NonZero::new(10).unwrap() } }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use crate::workloads::{Skip, Status, WorkloadRun};

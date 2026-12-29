@@ -76,7 +76,7 @@ impl Terminal {
         };
         cfg!(panic = "abort").then(|| INSTALLED.call_once(install));
         let refused = || io::Error::new(ErrorKind::PermissionDenied, "the terminal belongs to a different foreground process group");
-        self.is_foreground().ok_or_else(refused).map_err(during("set terminal mode"))?;
+        self.foreground().ok_or_else(refused).map_err(during("set terminal mode"))?;
         let terminal = Arc::new(Self::snapshot(self.fd.clone())?);
         let mut table = RAW_TERMINALS.lock();
         table.retain(|earlier| earlier.strong_count() > 0);
@@ -92,9 +92,9 @@ impl Terminal {
     pub(crate) fn reset(&self) -> Result<(), TerminalError> {
         let restored = self.restore();
         let patience = Timespec { tv_sec: 1, tv_nsec: 0 };
-        if self.is_foreground() && retry_on_intr(|| poll(&mut [PollFd::new(&self.fd, PollFlags::OUT)], Some(&patience))).is_ok_and(|ready| ready > 0) {
-            drop(self.fd.as_ref().write_all(RESET_SEQUENCES.as_bytes()));
-        }
+        let Some(mut fd) = self.foreground() else { return restored };
+        let Ok(1) = retry_on_intr(|| poll(&mut [PollFd::new(fd, PollFlags::OUT)], Some(&patience))) else { return restored };
+        drop(fd.write_all(RESET_SEQUENCES.as_bytes()));
         restored
     }
 
@@ -105,11 +105,14 @@ impl Terminal {
     }
 
     fn set(&self, settings: &Termios) -> Result<(), TerminalError> {
-        let set = || if self.is_foreground() { tcsetattr(&self.fd, OptionalActions::Now, settings) } else { Ok(()) };
+        let set = || self.foreground().map_or(Ok(()), |fd| tcsetattr(fd, OptionalActions::Now, settings));
         retry_on_intr(set).map_err(during("set terminal mode"))
     }
 
-    fn is_foreground(&self) -> bool { tcgetpgrp(&self.fd).map_or_else(|error| matches!(error, Errno::NOTTY | Errno::OPNOTSUPP), |group| group == getpgrp()) }
+    fn foreground(&self) -> Option<&File> {
+        let active = tcgetpgrp(&self.fd).map_or_else(|error| matches!(error, Errno::NOTTY | Errno::OPNOTSUPP), |group| group == getpgrp());
+        active.then_some(&self.fd)
+    }
 }
 
 #[derive(Debug)]

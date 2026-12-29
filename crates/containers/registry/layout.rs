@@ -116,7 +116,7 @@ impl Layout {
 
     pub fn variant(&self, platform: &Platform) -> Result<&Variant, RegistryError> {
         let running = self.variants.iter().filter(|held| platforms::compare(platform, &held.platform).is_some_and(Ordering::is_ge));
-        let best = running.reduce(|held, next| if platforms::compare(&next.platform, &held.platform) == Some(Ordering::Greater) { next } else { held });
+        let best = running.min_by(|one, other| platforms::compare(&other.platform, &one.platform).unwrap_or(Ordering::Equal));
         best.ok_or_else(|| RegistryError::Platform { required: Box::new(platform.clone()), available: self.variants.clone() })
     }
 }

@@ -11,8 +11,8 @@ use zirbana_monitoring::InvalidSetting;
 use zirbana_monitoring::storage::{DeliveryError, Destination, Receiver};
 
 use super::Settings;
-use crate::DeploymentError;
 use crate::accounts::Secrets;
+use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -54,7 +54,7 @@ impl ReceiverSettings {
     }
 
     pub(crate) fn destination(&self) -> Result<Destination<'_>, DeploymentError> {
-        let receiver = self.receiver().map_err(|error| DeploymentError::Destination { name: self.name.to_string(), reason: error.to_string() })?;
+        let receiver = self.receiver().map_err(|source| DeploymentError::foreign(FailureClass::Refused, source).during(format!("configure alert receiver {}", self.name)))?;
         Ok(Destination { name: self.name.as_ref(), receiver, minimum: self.minimum, .. })
     }
 

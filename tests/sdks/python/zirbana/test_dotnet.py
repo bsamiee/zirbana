@@ -8,7 +8,9 @@ import subprocess
 import sys
 from textwrap import dedent
 from typing import Any, Final
+from uuid import uuid4
 import pytest
+from zirbana.jobs import PROTOCOL
 
 # --- [VALUES] ---------------------------------------------------------------------------
 
@@ -24,6 +26,7 @@ PROJECT = f"""\
 """
 
 CLIENT = """\
+using System.Collections.Concurrent;
 using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
 using Zirbana;
@@ -32,11 +35,38 @@ Engine engine = new() { Executable = args[0] };
 List<string> seen = [];
 try
 {
-    if (args[1] == "fixture")
+    if (args[1] == "follow")
+    {
+        Zirbana.Operations.RunFollowInput request = new() { Id = Guid.NewGuid(), After = ulong.MaxValue - 3 };
+        try
+        {
+            await engine.InvokeAsync(Zirbana.Operations.Requests.RunFollow, request, new Changes(seen));
+        }
+        catch (OperationException error) when (error.Follow is { } follow)
+        {
+            seen.Add(JsonSerializer.Serialize(follow, JsonSerializerOptions.Web));
+        }
+    }
+    else if (args[1] == "detach")
+    {
+        using CancellationTokenSource stop = new();
+        try
+        {
+            var submitted = await engine.InvokeAsync(Zirbana.Operations.Requests.Apply, new() { Detach = true }, new Interrupt(stop), stop.Token);
+            if (submitted is Zirbana.Operations.OperationResultCompleted<Zirbana.Operations.ApplyReport>
+                { Result: Zirbana.Operations.ApplyReportReceipt { Value: var run } } && stop.IsCancellationRequested)
+                seen.Add(run.Id.ToString());
+        }
+        catch (OperationCanceledException error) when (error.InnerException is OperationException { Follow: { } recovery })
+        {
+            seen.Add(JsonSerializer.Serialize(recovery, JsonSerializerOptions.Web));
+        }
+    }
+    else if (args[1] == "fixture")
     {
         Resource<RelationalDatabaseConnection> database = new("shop", "ZIRBANA_DB", RelationalDatabaseConnection.Read, "{\\"postgres\\":{\\"extensions\\":[\\"pg_trgm\\"]}}");
         await using Fixture fixture = await engine.FixtureAsync(database, dedicated: true);
-        seen.Add(fixture.Connection.Database);
+        seen.Add(JsonSerializer.Serialize(new { fixture.Connection.Database, fixture.Connection.Port }));
     }
     else if (args[1] == "contract")
     {
@@ -46,6 +76,10 @@ try
         (JsonElement source, JsonElement worker) = (opening.GetProperty("source"), opening.GetProperty("worker"));
         JsonElement retry = worker.GetProperty("retry");
         QueueReceiverConnection queue = new("postgres", source.GetProperty("url").GetString()!, source.GetProperty("pool_url").GetString()!, source.GetProperty("name").GetString()!, false);
+        ConcurrentQueue<string> effects = new();
+        ConcurrentQueue<object> results = new();
+        ConcurrentQueue<object> failures = new();
+        int cancellations = 0;
         using CancellationTokenSource stop = new();
         WorkOptions options = new()
         {
@@ -53,18 +87,22 @@ try
             Timeout = Span(worker.GetProperty("timeout")),
             Retry = new(retry.GetProperty("attempts").GetInt32(), Span(retry.GetProperty("initial")), Span(retry.GetProperty("cap"))),
             Version = worker.GetProperty("version").GetString(),
-            Failed = (job, error) => { lock (seen) seen.Add($"{job.Id} {error.Message}"); },
+            Failed = (job, error) =>
+            {
+                string outcome = error switch { IOException => "failed", EngineException => "refused", _ => throw error };
+                failures.Enqueue(new { id = job.Id, outcome, reason = error.Message });
+            },
         };
-        await new Engine { Directory = args[0], Executable = "node" }.WorkAsync(queue, async (job, cancelled) =>
+        Task working = new Engine { Directory = args[0], Executable = "node" }.WorkAsync(queue, async (job, cancelled) =>
         {
             if (job.Payload.ValueKind is JsonValueKind.Null)
             {
                 JsonElement payment = await job.StepExternalAsync<JsonElement>("charge", (key, receipt) =>
                 {
-                    lock (seen) seen.Add($"effect {key} {receipt}");
+                    effects.Enqueue($"{key} {receipt}");
                     return Task.FromResult<EffectOutcome<JsonElement>>(new EffectOutcome<JsonElement>.Applied(JsonSerializer.SerializeToElement(new { amount = 7 }), receipt));
                 }, key => throw new InvalidOperationException($"Repeated charge {key}"));
-                lock (seen) seen.Add($"result {payment}");
+                results.Enqueue(payment);
                 return Outcome.Completed;
             }
 
@@ -76,14 +114,27 @@ try
             return Outcome.Completed;
         }, options, stop.Token);
 
+        try
+        {
+            await working;
+            Report(false);
+        }
+        catch (EngineException error) when (error.InnerException is null or JsonException)
+        {
+            Report(true);
+        }
+        return;
+
+        void Report(bool failed) => Console.WriteLine(JsonSerializer.Serialize(new { failed, failures, cancellations, effects, results }));
+
         async Task<Outcome?> FollowAsync(JsonElement word, Job<JsonElement> job, CancellationToken cancelled)
         {
             if (word.ValueKind is JsonValueKind.Object && word.TryGetProperty("step", out JsonElement step))
             {
-                JsonElement result = await job.StepAsync(step.GetString()!, async () =>
+                string label = step.GetString()!;
+                JsonElement result = await job.StepAsync(label, async () =>
                 {
-                    lock (seen) seen.Add($"effect {step}");
-                    await Task.Yield();
+                    effects.Enqueue(label);
                     foreach (JsonElement asked in word.TryGetProperty("asks", out JsonElement asks) ? asks.EnumerateArray() : default)
                     {
                         await FollowAsync(asked, job, cancelled);
@@ -91,7 +142,7 @@ try
 
                     return word.TryGetProperty("returns", out JsonElement returned) ? returned : throw new IOException(failure);
                 });
-                lock (seen) seen.Add($"result {JsonSerializer.Serialize(result)}");
+                results.Enqueue(result);
                 return null;
             }
 
@@ -103,17 +154,17 @@ try
 
             if (word.ValueKind is JsonValueKind.Object && word.TryGetProperty("wait", out JsonElement name))
             {
-                string answer;
+                object answer;
                 try
                 {
-                    answer = JsonSerializer.Serialize(new { signal = await job.WaitAsync<JsonElement>(name.GetString()!, Span(word.GetProperty("timeout"))) });
+                    answer = new { signal = await job.WaitAsync<JsonElement>(name.GetString()!, Span(word.GetProperty("timeout"))) };
                 }
                 catch (TimeoutException)
                 {
-                    answer = "\\"timeout\\"";
+                    answer = "timeout";
                 }
 
-                lock (seen) seen.Add($"result {answer}");
+                results.Enqueue(answer);
                 return null;
             }
 
@@ -136,7 +187,7 @@ try
                     }
                     catch (OperationCanceledException)
                     {
-                        lock (seen) seen.Add("cancelled");
+                        Interlocked.Increment(ref cancellations);
                         if (held == "hold") throw;
                     }
 
@@ -158,7 +209,11 @@ try
             return Task.CompletedTask;
         }
 
-        Action<Job<JsonElement>, Exception> failed = (job, error) => { lock (seen) seen.Add($"{job.Id} {error.GetType().Name}"); };
+        Action<Job<JsonElement>, Exception> failed = (job, error) =>
+        {
+            if (error is not JsonException) throw error;
+            lock (seen) seen.Add(job.Id);
+        };
         await (args[1] is "subscribe"
             ? engine.SubscribeAsync(
                 new MessageConnection<StreamConnection, Order>(new("postgres", "postgresql://direct", "postgresql://pool", "shop_events", "shop", false)), "thumbnails", handle, new() { From = InitialPosition.At(12), Json = JsonSerializerOptions.Web }, stop.Token)
@@ -167,6 +222,51 @@ try
                 handle,
                 new() { Json = JsonSerializerOptions.Web, Failed = failed, Schedules = args[1] is "schedule" ? [new("0 4 * * * [Europe/Vienna]", "digest", MissedTimes.Skip), new("@hourly")] : [] },
                 stop.Token));
+    }
+    else if (args[1] is "replay" or "signal" or "sleep")
+    {
+        await engine.WorkAsync(Receipts(), async (job, cancelled) =>
+        {
+            try
+            {
+                Task pending = args[1] switch
+                {
+                    "signal" => job.WaitAsync<int>("reserved", TimeSpan.FromMinutes(1)),
+                    "sleep" => job.SleepAsync(TimeSpan.FromMinutes(1)),
+                    _ => job.StepAsync<int>("reserve", () => throw new InvalidOperationException()),
+                };
+                await pending;
+            }
+            catch (JsonException)
+            {
+                lock (seen) seen.Add(job.Id);
+            }
+        });
+    }
+    else if (args[1] is "charge")
+    {
+        using CancellationTokenSource stop = new();
+        await engine.WorkAsync(Receipts(), async (job, cancelled) =>
+        {
+            Guid result = await job.StepExternalAsync<Guid>("charge", (key, receipt) =>
+            {
+                stop.Cancel();
+                if (job.Payload.ValueKind is JsonValueKind.Object)
+                    throw new EffectUnknownException(job.Payload.GetProperty("other").GetString()!);
+                return Task.FromResult<EffectOutcome<Guid>>(receipt is null
+                    ? new EffectOutcome<Guid>.Absent()
+                    : new EffectOutcome<Guid>.Applied(job.Payload.GetGuid()));
+            }, key =>
+            {
+                lock (seen) seen.Add(key);
+                return Task.FromResult<EffectOutcome<Guid>>(new EffectOutcome<Guid>.Unknown(job.Payload.GetString()));
+            });
+            lock (seen) seen.Add(result.ToString());
+        }, new() { Failed = (job, error) =>
+        {
+            if (error is EffectUnknownException { Key: var key, Receipt: { } receipt })
+                lock (seen) seen.AddRange([key, receipt]);
+        } }, stop.Token);
     }
     else if (args[1] is "together")
     {
@@ -199,38 +299,74 @@ try
             await job.SleepAsync(TimeSpan.FromHours(1));
         });
     }
+    else if (args[1] == "unreported")
+    {
+        InvalidDataException application = new();
+        ObjectDisposedException logger = new(nameof(WorkOptions.Failed));
+        string? reported = null;
+        try
+        {
+            await engine.WorkAsync(Receipts(), (_, _) => Task.FromException(application), new()
+            {
+                Failed = (job, error) =>
+                {
+                    reported = job.Id;
+                    throw error == application ? logger : error;
+                },
+            });
+        }
+        catch (AggregateException error) when (error.InnerExceptions is [var first, var second] && first == application && second == logger && reported is { } id)
+        {
+            seen.Add(id);
+        }
+    }
     else
     {
         using CancellationTokenSource stop = new();
         TaskCompletionSource stopped = new();
         SafeWaitHandle? kept = null;
+        string? interrupted = null;
         WorkOptions options = new()
         {
             Slots = (ushort)(args[1] == "work" ? 4 : 1),
             Timeout = TimeSpan.FromMinutes(2),
-            Failed = (job, error) =>
-            {
-                lock (seen) seen.Add($"{job.Id} {error.GetType().Name}");
-                if (args[1] == "unreported") throw new ObjectDisposedException("logger");
-            },
+            Failed = (_, error) => throw error,
         };
-        await engine.WorkAsync(Receipts(), async (job, cancelled) =>
+        Task working = engine.WorkAsync(Receipts(), async (job, cancelled) =>
         {
             switch (job.Payload.ValueKind is JsonValueKind.Array ? "stop" : job.Payload.GetString())
             {
                 case "stop": stop.Cancel(); stopped.SetResult(); return Outcome.Completed;
                 case "ignore": await stopped.Task; return Outcome.Completed;
-                case "throw": throw new InvalidDataException("no such order");
                 case "keep": kept = cancelled.WaitHandle.SafeWaitHandle; return Outcome.Completed;
-                default: await Task.Delay(Timeout.Infinite, cancelled); return Outcome.Completed;
+                default:
+                    try { await stopped.Task.WaitAsync(cancelled); }
+                    catch (OperationCanceledException) when (cancelled.IsCancellationRequested)
+                    {
+                        interrupted = job.Id;
+                        throw;
+                    }
+                    return Outcome.Completed;
             }
         }, options, stop.Token);
+        try
+        {
+            await working;
+        }
+        catch (EngineException error) when (args[1] == "unreadable" && error.InnerException is JsonException && interrupted is { } id)
+        {
+            seen.Add(id);
+        }
         if (kept is { IsClosed: false }) seen.Add("an open wait handle");
     }
 }
-catch (Exception error)
+catch (ResourceException error) when (args[1] == "fixture")
 {
-    seen.Add($"{error.GetType().Name} {error.Message}");
+    seen.Add(JsonSerializer.Serialize(new { error.App, Faults = error.Faults.Select(fault => new { fault.Variable, fault.Value }) }));
+}
+catch (FixtureException error) when (args[1] == "fixture")
+{
+    seen.Add(JsonSerializer.Serialize(new { error.Code, error.Detail }));
 }
 
 Console.WriteLine(JsonSerializer.Serialize(seen));
@@ -238,6 +374,26 @@ Console.WriteLine(JsonSerializer.Serialize(seen));
 static QueueReceiverConnection Receipts() => new("postgres", "postgresql://direct", "postgresql://pool", "receipts", false);
 
 internal sealed record Order(string Card);
+
+internal sealed class Changes(List<string> seen) : IProgress<Zirbana.Operations.Progress>
+{
+    public void Report(Zirbana.Operations.Progress change)
+    {
+        if (change is Zirbana.Operations.ProgressRunEvent entry) seen.Add(entry.Sequence.ToString());
+    }
+}
+
+internal sealed class Interrupt(CancellationTokenSource stop) : IProgress<Zirbana.Operations.Progress>
+{
+    public void Report(Zirbana.Operations.Progress change)
+    {
+        if (change is Zirbana.Operations.ProgressRun)
+        {
+            stop.Cancel();
+            stop.Token.ThrowIfCancellationRequested();
+        }
+    }
+}
 """
 
 VALUES = {"HOST": "127.0.0.1", "PORT": "5432", "USER": "app", "PASSWORD": "hush", "DATABASE": "leased", "URL": "a", "POOL_URL": "b", "READ_URL": "c", "TLS": "false"}
@@ -290,27 +446,61 @@ def exchange(client: Path, tmp_path: Path) -> Callable[[str, str], tuple[list[st
 LEASE = """\
 emit({{"jsonrpc": "2.0", "id": 0, "result": "session"}})
 read()
-emit({{"jsonrpc": "2.0", "id": 1, {answer}}})
+emit({{"jsonrpc": "2.0", "id": 1, **{answer!r}}})
 read()
 """
 
 # --- [TESTS] ----------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("replied", [True, False])
+def test_cancellation_preserves_an_accepted_run_receipt(exchange: Callable[[str, str], tuple[list[str], list[Any]]], *, replied: bool) -> None:
+    """Interrupt the client when the run starts and collect the receipt the engine already issued."""
+    run_id = str(uuid4())
+    seen, _ = exchange(
+        "detach",
+        f"""\
+        signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM])
+        read()
+        run = {{"id": {run_id!r}, "environment": "local"}}
+        if {replied}:
+            emit({{"status": "completed", "result": {{"kind": "receipt", "value": run}}}})
+        print("\\x1e" + json.dumps({{"kind": "run", **run}}), file=sys.stderr, flush=True)
+        signal.sigwait([signal.SIGTERM])
+        """,
+    )
+
+    if replied:
+        assert seen == [run_id]
+    else:
+        (recovery,) = seen
+        assert json.loads(recovery) == {"id": run_id, "environment": "local", "after": None}
+
+
 @pytest.mark.parametrize(
     ("answer", "seen"),
     [
-        pytest.param(f'"result": {{"handle": 1, "values": {VALUES}}}', "leased", id="read"),
-        pytest.param(f'"result": {{"handle": 1, "values": {VALUES | {"PORT": "0"}}}}', "ZIRBANA_DB_PORT", id="malformed"),
-        pytest.param('"error": {"code": -32603, "message": "no image for postgres"}', "no image for postgres", id="refused"),
+        pytest.param({"result": {"handle": 1, "values": VALUES}}, {"Database": VALUES["DATABASE"], "Port": int(VALUES["PORT"])}, id="read"),
+        pytest.param(
+            {"result": {"handle": 1, "values": VALUES | {"PORT": "0"}}},
+            {"App": "shop", "Faults": [{"Variable": "ZIRBANA_DB_PORT", "Value": "0"}]},
+            id="malformed",
+        ),
+        pytest.param({"error": {"code": -32603, "message": "no image for postgres"}}, {"Code": -32603, "Detail": None}, id="refused"),
+        pytest.param(
+            {"error": {"code": -32602, "message": "invalid parameters", "data": "request.postgres.extensions"}},
+            {"Code": -32602, "Detail": "request.postgres.extensions"},
+            id="invalid-request",
+        ),
     ],
 )
-def test_a_leased_database_is_given_back_however_its_scope_ends(exchange: Callable[[str, str], tuple[list[str], list[Any]]], answer: str, seen: str) -> None:
+def test_a_leased_database_is_given_back_however_its_scope_ends(
+    exchange: Callable[[str, str], tuple[list[str], list[Any]]], answer: dict[str, Any], seen: dict[str, Any]
+) -> None:
     """Ask for what the resource declares, and close the session after a read, a malformed value and a refusal."""
     (message,), received = exchange("fixture", LEASE.format(answer=answer))
 
-    assert seen in message
-    assert "zirbana exec" not in message
+    assert json.loads(message) == seen
     request = {"request": {"postgres": {"extensions": ["pg_trgm"]}}, "instance": "own"}
     assert received == [{"jsonrpc": "2.0", "id": 1, "method": "fixture", "params": request}, "closed"]
 
@@ -332,25 +522,126 @@ def test_the_worker_keeps_the_contract(client: Path, tmp_path: Path, row: Mappin
             case _:
                 return answer
 
-    def told(turn: list[Any]) -> list[str]:
-        return sorted(json.dumps(stated(answer), sort_keys=True) for answer in turn)
+    def delivery(answer: Any) -> str:
+        if answer == "shutdown":
+            return ""
+        match tuple(answer.values()):
+            case ({"delivery": str(token)},):
+                return token
+            case _:
+                pytest.fail(f"Unaddressed worker reply {answer!r}")
 
-    printed = subprocess.run(("dotnet", client, tmp_path, "contract", ROOT / "tests/sdks/jobs.json"), stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=40).stdout
-    seen = json.loads(printed)
-    answers = [json.loads(line) for line in (tmp_path / "answers").read_text(encoding="utf-8").splitlines()]
+    run = subprocess.run(("dotnet", client, tmp_path, "contract", ROOT / "tests/sdks/jobs.json"), stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=40)
+    opening, *answers = [json.loads(line) for line in (tmp_path / "answers").read_text(encoding="utf-8").splitlines()]
+    turns = [turn["worker"] for turn in row["turns"] if turn["worker"]]
+    assert json.loads(run.stdout) == {
+        "failed": row.get("fails", False),
+        "failures": [
+            {"id": answer["id"], "outcome": answer["outcome"], "reason": CONTRACT["failure"]}
+            for turn in turns
+            for answer in turn
+            if "outcome" in answer and answer["outcome"] in raised
+        ],
+        "cancellations": len(row.get("reasons", [])),
+        "effects": row.get("effects", []),
+        "results": row.get("results", []),
+    }
+    assert opening == [{"protocol": PROTOCOL, **CONTRACT["opening"]}]
+    assert [sorted(turn, key=delivery) for turn in answers] == [sorted(map(stated, turn), key=delivery) for turn in turns]
 
-    failures = [answer["id"] for turn in row["turns"] for answer in turn["worker"] if "outcome" in answer and answer["outcome"] in raised]
-    failure = seen.pop() if "fails" in row else "EngineException"
-    assert failure.startswith("EngineException")
-    assert str(row.get("status") or "") in failure
-    assert sorted(seen) == sorted((
-        *(f"{job} {CONTRACT['failure']}" for job in failures),
-        *("cancelled" for _ in row.get("reasons", [])),
-        *(f"effect {name}" for name in row.get("effects", [])),
-        *(f"result {json.dumps(result, separators=(',', ':'))}" for result in row.get("results", [])),
-    ))
-    assert f'"{answers[0][0].pop("protocol")}"' in (ROOT / "sdks/dotnet/Zirbana.Engine/Protocol.g.cs").read_text(encoding="utf-8")
-    assert [told(turn) for turn in answers] == [told(turn) for turn in ([CONTRACT["opening"]], *(turn["worker"] for turn in row["turns"])) if turn]
+
+@pytest.mark.parametrize(
+    ("opening", "fault"),
+    [
+        pytest.param({}, {"sequence": 2**64 - 1}, id="gap"),
+        pytest.param({}, {"id": str(uuid4())}, id="run"),
+        pytest.param({}, {"environment": str(uuid4())}, id="environment"),
+        pytest.param({}, {"phase": None}, id="missing-phase"),
+        pytest.param({}, {"attempt": 0}, id="unstarted-attempt"),
+        pytest.param({"environment": str(uuid4())}, {}, id="redirect-before-first-event"),
+    ],
+)
+def test_lost_follow_keeps_the_contiguous_prefix(
+    exchange: Callable[[str, str], tuple[list[str], list[Any]]], opening: dict[str, str], fault: dict[str, Any]
+) -> None:
+    """A discontinuity ends delivery even if another event from the original run follows."""
+    seen, (request,) = exchange(
+        "follow",
+        f"""\
+        request = json.loads(read())
+        run = {{"id": request["id"], "environment": "local"}}
+        first = {{"kind": "runEvent", **run, "address": "app:shop", "attempt": 1, "at": "2026-12-26T12:00:00Z",
+                 "sequence": request["after"] + 1, "phase": {{"status": "waiting", "needs": [], "retryIn": None}}}}
+        following = {{**first, "sequence": first["sequence"] + 1}}
+        for event in ({{"kind": "run", **run, **{opening!r}}}, first, following | {fault!r}, following):
+            print("\\x1e" + json.dumps(event), file=sys.stderr)
+        """,
+    )
+    sequence = request["after"] + 1
+    expected = [{**request, "environment": None}] if opening else [sequence, {**request, "environment": "local", "after": sequence}]
+    assert [json.loads(value) for value in seen] == expected
+
+
+@pytest.mark.parametrize(
+    ("subject", "reply"),
+    [
+        pytest.param("replay", {"result": {"reserved": 7}}, id="stale-step"),
+        pytest.param("signal", {"result": {"signal": {"reserved": 7}}}, id="stale-signal"),
+        pytest.param("sleep", {"result": False}, id="unfinished-sleep"),
+        pytest.param("replay", {}, id="missing-step"),
+        pytest.param("replay", {"step": str(uuid4()), "result": 7}, id="ambiguous-step"),
+    ],
+)
+def test_caught_result_decode_failure_blocks_completion(exchange: Callable[[str, str], tuple[list[str], list[Any]]], subject: str, reply: dict[str, Any]) -> None:
+    """Report a stale result to the engine even when the handler catches its decode error."""
+    seen, received = exchange(
+        subject,
+        f"""\
+        read()
+        deliver("sale")
+        ask = json.loads(read())["ask"]
+        emit({{"recorded": {{"delivery": ask["delivery"], "request": ask["request"], **{reply!r}}}}})
+        while "complete" not in json.loads(read()):
+            pass
+        emit("shutdown")
+        """,
+    )
+
+    _, opening, failure, completion = received
+    assert seen == [completion["complete"]["id"]]
+    assert failure["failed"].items() >= {name: opening["ask"][name] for name in ("delivery", "request")}.items()
+
+
+@pytest.mark.parametrize("outcome", ["confirmed", "lost", "draining", "recovered", "lookup-failed"])
+def test_a_charge_interrupted_during_lookup_or_recording(exchange: Callable[[str, str], tuple[list[str], list[Any]]], outcome: str) -> None:
+    """After dispatch collect the recorded result or the pending receipt. Draining during lookup prevents dispatch."""
+    key, receipt, charge = (str(uuid4()) for _ in range(3))
+    reservation = {"key": key, "unknown": outcome in {"draining", "recovered", "lookup-failed"}}
+    if outcome in {"recovered", "lookup-failed"}:
+        reservation["receipt"] = receipt
+    payload = {"recovered": charge, "lookup-failed": {"other": charge}}.get(outcome, receipt)
+    seen, received = exchange(
+        "charge",
+        f"""\
+        read()
+        deliver("sale", {payload!r})
+        ask = json.loads(read())["ask"]
+        address = {{name: ask[name] for name in ("delivery", "request")}}
+        emit({{"recorded": {{**address, "step": {key!r}, "effect": {reservation!r}}}}})
+        while "complete" not in (message := json.loads(read())):
+            if "ask" in message:
+                emit({{"recorded": {{**address, "result": {charge!r}}}}} if {outcome in {"confirmed", "recovered"}} else {{"cancel": {{"delivery": address["delivery"], "reason": "lost"}}}})
+        emit("shutdown")
+        """,
+    )
+
+    assert seen == {"confirmed": [key, charge], "lost": [key, key, receipt], "draining": [], "recovered": [charge], "lookup-failed": [key, receipt]}[outcome]
+    sent = {**received[1]["ask"], "receipt": receipt}
+    writes = [message["ask"] for message in received[2:] if "ask" in message]
+    assert writes == {"confirmed": [sent], "lost": [sent], "recovered": [{**sent, "result": charge}]}.get(outcome, [])
+    decoded = [message["decoded"] for message in received[2:] if "decoded" in message]
+    address = {name: sent[name] for name in ("delivery", "request")}
+    assert decoded == ([address] if outcome in {"confirmed", "recovered"} else [])
 
 
 def test_a_settled_job_leaves_no_wait_handle_open(exchange: Callable[[str, str], tuple[list[str], list[Any]]]) -> None:
@@ -362,11 +653,10 @@ def test_a_settled_job_leaves_no_wait_handle_open(exchange: Callable[[str, str],
 
 def test_an_error_nobody_can_report_ends_the_worker(exchange: Callable[[str, str], tuple[list[str], list[Any]]]) -> None:
     """Throw from a handler and from the report of it, and leave the delivery to the engine."""
-    seen, received = exchange("unreported", 'read()\ndeliver("throw")\nread()\n')
+    delivery = str(uuid4())
+    seen, received = exchange("unreported", f"read()\ndeliver({delivery!r})\nread()\n")
 
-    assert seen[0] == "throw InvalidDataException"
-    assert seen[1].startswith("AggregateException")
-    assert "logger" in seen[1]
+    assert seen == [delivery]
     assert received[1:] == ["closed"]
 
 
@@ -420,29 +710,28 @@ def test_a_payload_reaches_its_handler_however_deep_it_nests(exchange: Callable[
         pytest.param("{}", id="empty"),
     ],
 )
-def test_a_line_the_worker_cannot_read_ends_it_and_is_shown(exchange: Callable[[str, str], tuple[list[str], list[Any]]], line: str) -> None:
+def test_an_unreadable_line_ends_the_worker_and_cancels_the_delivery(exchange: Callable[[str, str], tuple[list[str], list[Any]]], line: str) -> None:
     """Write a line of another protocol version while a handler runs, and end that handler with the worker."""
+    delivery = str(uuid4())
     seen, _ = exchange(
-        "work",
+        "unreadable",
         f"""\
         read()
-        deliver("wait")
+        deliver({delivery!r})
         print({line!r}, flush=True)
         while read():
             pass
         """,
     )
 
-    (failure,) = seen
-    assert failure.startswith("EngineException")
-    assert line in failure
+    assert seen == [delivery]
 
 
 @pytest.mark.parametrize(
     ("subject", "payload", "seen", "opened"),
     [
         pytest.param("decode", {"card": "4242"}, ["7 4242"], {}, id="typed"),
-        pytest.param("decode", ["4242"], ["wait JsonException"], {}, id="another-type"),
+        pytest.param("decode", ["4242"], ["wait"], {}, id="another-type"),
         pytest.param(
             "schedule",
             {"card": "4242"},
@@ -457,7 +746,7 @@ def test_a_typed_connection_opens_its_worker_and_hands_over_its_type(
     exchange: Callable[[str, str], tuple[list[str], list[Any]]], subject: str, payload: object, seen: list[str], opened: Mapping[str, Any]
 ) -> None:
     """Deliver the declared type and another one to a queue, one with schedules and a stream."""
-    work = {"id": "wait", "delivery": "wait", "attempt": 1, "enqueued": "2026-12-23T08:00:00Z", "position": 7, "headers": {}, "payload": payload}
+    work = {"id": "wait", "delivery": str(uuid4()), "attempt": 1, "enqueued": "2026-12-23T08:00:00Z", "position": 7, "headers": {}, "payload": payload}
     found, received = exchange(
         subject,
         f"""\
@@ -472,7 +761,17 @@ def test_a_typed_connection_opens_its_worker_and_hands_over_its_type(
     opening = received[0]
     assert found == seen
     assert {name: stated[name] for stated in (opening["source"], opening["worker"]) for name in ("schedules", "group") if name in stated} == opened
-    assert (received[1]["complete"]["outcome"] == "completed") == (seen == ["7 4242"])
+    completion = received[1]["complete"]
+    outcome = completion["outcome"]
+    match outcome:
+        case {"retry": {"reason": str(reason), **retry}, **other} if reason:
+            outcome = {**other, "retry": {**retry, "reason": {"failure": True}}}
+        case str():
+            pass
+        case _:
+            pytest.fail(f"Unexpected settlement {outcome!r}")
+    expected = CONTRACT["outcomes"]["failed" if isinstance(payload, list) else "completed"]
+    assert (completion["id"], completion["delivery"], outcome) == (work["id"], work["delivery"], expected)
 
 
 def test_calls_run_side_by_side_and_name_the_step_around_them(exchange: Callable[[str, str], tuple[list[str], list[Any]]]) -> None:
@@ -487,7 +786,8 @@ def test_calls_run_side_by_side_and_name_the_step_around_them(exchange: Callable
             if call is None:
                 continue
             if call["operation"]["kind"] == "step":
-                emit({"recorded": {name: call[name] for name in ("delivery", "request", "result") if name in call}})
+                answer = {"result": call["result"]} if "result" in call else {"step": str(call["request"])}
+                emit({"recorded": {"delivery": call["delivery"], "request": call["request"], **answer}})
             elif "within" in call:
                 emit({"refused": {"delivery": "a", "request": call["request"], "reason": "no sleep in an effect"}})
             else:

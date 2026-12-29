@@ -8,15 +8,65 @@ use docker_credential::{CredentialRetrievalError, DockerCredential};
 use oci_client::secrets::RegistryAuth;
 use oci_spec::distribution::Reference;
 use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
 use tokio::{task, time::timeout};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Serialize)]
+struct Login {
+    auth: Option<String>,
+    identitytoken: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+}
+
+impl Login {
+    fn stated(self) -> Option<Self> {
+        let auth = self.auth.filter(|value| !value.is_empty());
+        let identitytoken = self.identitytoken.filter(|value| !value.is_empty());
+        (auth.is_some() || identitytoken.is_some() || (self.username.is_some() && self.password.is_some())).then_some(Self { auth, identitytoken, ..self })
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginAddresses {
+    cred_helpers: Option<BTreeMap<String, String>>,
+    auths: Option<BTreeMap<String, Login>>,
+    creds_store: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, derive_more::Display)]
 pub struct Host(Cow<'static, str>);
 
 impl Host {
-    pub const DOCKER_HUB: Self = Self(Cow::Borrowed("docker.io"));
+    const HUB: &str = "docker.io";
+    const INDEX: &str = "https://index.docker.io/v1/";
+    const HUB_NAMES: [&str; 3] = [Self::HUB, "index.docker.io", "registry-1.docker.io"];
+    pub const DOCKER_HUB: Self = Self(Cow::Borrowed(Self::HUB));
+
+    fn login(&self, document: &[u8]) -> Result<DockerCredential, CredentialRetrievalError> {
+        let Self::HUB = self.0.as_ref() else {
+            return docker_credential::get_credential_from_reader(document, &self.0);
+        };
+        let LoginAddresses { cred_helpers, auths, creds_store } = crate::decode(document).map_err(|_| CredentialRetrievalError::ConfigReadError)?;
+        let (server, selected) = Self::hub_entry(cred_helpers, |helper| (!helper.is_empty()).then_some(helper))
+            .map(|(server, helpers)| (server, LoginAddresses { cred_helpers: Some(helpers), ..LoginAddresses::default() }))
+            .or_else(|| Self::hub_entry(auths, Login::stated).map(|(server, logins)| (server, LoginAddresses { auths: Some(logins), ..LoginAddresses::default() })))
+            .or_else(|| creds_store.map(|store| (Self::INDEX, LoginAddresses { creds_store: Some(store), ..LoginAddresses::default() })))
+            .ok_or(CredentialRetrievalError::NoCredentialConfigured)?;
+        let config = serde_json::to_vec(&selected).map_err(|_| CredentialRetrievalError::ConfigReadError)?;
+        docker_credential::get_credential_from_reader(config.as_slice(), server)
+    }
+
+    fn hub_entry<T>(section: Option<BTreeMap<String, T>>, select: impl Fn(T) -> Option<T>) -> Option<(&'static str, BTreeMap<String, T>)> {
+        let mut entries = section?;
+        core::iter::once(Self::INDEX).chain(Self::HUB_NAMES).find_map(|address| {
+            let (key, value) = entries.remove_entry(address)?;
+            Some((address, BTreeMap::from([(key, select(value)?)])))
+        })
+    }
 
     pub(crate) fn is_loopback(&self) -> bool {
         let name = self.0.split(':').next().unwrap_or_default();
@@ -26,9 +76,9 @@ impl Host {
 
 impl From<&Reference> for Host {
     fn from(reference: &Reference) -> Self {
-        match reference.registry().to_ascii_lowercase() {
-            hub if matches!(hub.as_str(), "docker.io" | "index.docker.io" | "registry-1.docker.io") => Self::DOCKER_HUB,
-            host => Self(host.into()),
+        match reference.registry() {
+            host if Self::HUB_NAMES.iter().any(|name| name.eq_ignore_ascii_case(host)) => Self::DOCKER_HUB,
+            host => Self(host.to_ascii_lowercase().into()),
         }
     }
 }
@@ -105,9 +155,9 @@ impl AuthConfig {
             Some(held) => Ok(Some(held.clone())),
             None if self.document.is_none() && self.file.is_none() => Ok(None),
             None => {
-                let server = if *host == Host::DOCKER_HUB { "https://index.docker.io/v1/".to_owned() } else { host.to_string() };
+                let registry = host.clone();
                 let config = Self { document: self.document.clone(), file: self.file.clone(), ..Self::default() };
-                match timeout(PATIENCE, task::spawn_blocking(move || config.read_docker_config(&server))).await {
+                match timeout(PATIENCE, task::spawn_blocking(move || config.read_docker_config(&registry))).await {
                     Ok(read) => read.map_err(io::Error::from).flatten(),
                     Err(_) => Err(ErrorKind::TimedOut.into()),
                 }
@@ -116,15 +166,16 @@ impl AuthConfig {
         }
     }
 
-    fn read_docker_config(&self, server: &str) -> io::Result<Option<Credential>> {
+    fn read_docker_config(&self, host: &Host) -> io::Result<Option<Credential>> {
         let stated = self.document.iter().map(|document| Ok(Cow::Borrowed(document.expose_secret().as_bytes())));
         let saved = self.file.iter().map(|file| fs_err::read(file).map(Cow::Owned)).filter(|saved| !matches!(saved, Err(absent) if absent.kind() == ErrorKind::NotFound));
-        let read = |document: Cow<'_, [u8]>| match docker_credential::get_credential_from_reader(document.as_ref(), server) {
+        let read = |document: Cow<'_, [u8]>| match host.login(&document) {
             Ok(DockerCredential::UsernamePassword(user, password)) => Ok(Some(Credential::Password(user, password.into()))),
             Ok(DockerCredential::IdentityToken(token)) => Ok(Some(Credential::Identity(token.into()))),
             Err(CredentialRetrievalError::NoCredentialConfigured) => Ok(None),
             Err(CredentialRetrievalError::ConfigReadError) if document.is_empty() => Ok(None),
-            Err(CredentialRetrievalError::HelperFailure { stdout, .. }) if stdout.starts_with("credentials not found") => Ok(None),
+            Err(CredentialRetrievalError::HelperFailure { stdout, .. }) if matches!(stdout.trim(), "credentials not found" | "credentials not found in native keychain") => Ok(None),
+            Err(CredentialRetrievalError::HelperFailure { helper, .. }) => Err(io::Error::other(format!("credential helper `{helper}` exited with a nonzero status"))),
             Err(unread) => Err(io::Error::other(unread)),
         };
         stated.chain(saved).find_map(|document| document.and_then(read).transpose()).transpose()

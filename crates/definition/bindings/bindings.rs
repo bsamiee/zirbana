@@ -60,6 +60,12 @@ pub(crate) struct Parameter<'description> {
     pub(crate) node: SchemaNode<'description>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ProgramInput<'description> {
+    Owner(&'description str),
+    Parts(&'description str),
+}
+
 #[derive(Debug)]
 pub(crate) struct Builder<'description> {
     pub(crate) module: Option<&'description str>,
@@ -68,6 +74,7 @@ pub(crate) struct Builder<'description> {
     pub(crate) tag: Option<&'description str>,
     pub(crate) node: SchemaNode<'description>,
     pub(crate) record: String,
+    pub(crate) program_input: Option<ProgramInput<'description>>,
     pub(crate) fields: Vec<&'description str>,
     pub(crate) arguments: Vec<Parameter<'description>>,
     pub(crate) options: Vec<Parameter<'description>>,
@@ -170,6 +177,17 @@ impl<'description> Bindings<'description> {
 
     pub(crate) fn resolve_definition(&self, name: &str) -> Option<SchemaNode<'description>> { self.definitions.get(name).map(|node| self.bind_type(node, name)) }
 
+    pub(crate) fn program(&self, name: &str) -> Option<&'description str> {
+        self.definitions.get_key_value(name).filter(|(_, node)| matches!(node.annotation, Some(Annotation::Program(_)))).map(|(&name, _)| name)
+    }
+
+    pub(crate) fn environment(&self, node: &SchemaNode<'description>) -> Option<&'description str> {
+        match &node.schema_type {
+            SchemaType::Map(row) => self.program(row.schema_type.reference()?),
+            _ => None,
+        }
+    }
+
     pub(crate) fn return_type(&self, built: &Builder<'description>) -> SchemaNode<'description> {
         built.node.name.as_ref().map_or_else(|| SchemaNode::new(SchemaType::Reference(built.definition)), |name| self.bind_type(&built.node, name))
     }
@@ -249,8 +267,15 @@ impl<'description> Bindings<'description> {
             _ => Either::Right(parameter(key, field)),
         });
         let (constants, options) = stated.into_iter().partition(|option| option.node.annotation == Some(Annotation::Version));
+        let program_input = self.program(definition).and_then(|program| {
+            fields.iter().find_map(|(&key, field)| match (&field.schema_type, &field.annotation) {
+                (SchemaType::List { item, .. }, _) if item.schema_type.reference() == Some(program) => Some(ProgramInput::Parts(key)),
+                (_, Some(Annotation::Reference(_))) if !field.required => Some(ProgramInput::Owner(key)),
+                _ => None,
+            })
+        });
         let (fields, node) = (fields.keys().copied().collect(), SchemaNode { description: node.description.or(payload.description), ..node });
-        Ok(Builder { module: split_qualified(source).0, name: function_name(source), definition, tag, node, record, fields, arguments, options, constants, declarations })
+        Ok(Builder { module: split_qualified(source).0, name: function_name(source), definition, tag, node, record, program_input, fields, arguments, options, constants, declarations })
     }
 
     fn unresolved(&self, node: &SchemaNode<'description>) -> Vec<&'description str> {

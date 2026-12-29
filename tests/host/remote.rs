@@ -1,22 +1,25 @@
+// --- [MODULES] -------------------------------------------------------------------------
+
 mod backups;
 mod builds;
 mod connections;
+mod controllers;
 mod daemons;
 mod disposal;
-#[cfg(target_os = "linux")]
 mod entrances;
 mod interruption;
 mod journey;
 mod managed;
+mod monitoring;
 mod neighbors;
 mod previews;
-#[cfg(target_os = "linux")]
 mod reach;
+mod recovery;
 mod release;
 mod renames;
 mod repair;
 mod rollback;
+mod rotation;
 mod saved;
-#[cfg(target_os = "linux")]
 mod takeover;
 mod tasks;

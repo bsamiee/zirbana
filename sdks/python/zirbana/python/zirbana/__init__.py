@@ -5,6 +5,7 @@ where the schema declares it, and the form of this file in the generator's `pyth
 """
 
 from collections.abc import Mapping
+from typing import overload
 from zirbana._values import Children, Declaration, build, copied, linked, sole
 import zirbana._values
 
@@ -419,7 +420,7 @@ type ProcessReference = App | ProcessHandle
 """Address of an app's process, such as `app:shop/process:web`."""
 
 
-type ProgramValue = ConnectionField | AppSetting | NamedSecret | PublicUrl | MachineAddress | Join | str
+type ProgramValue[Owner: App | None = App | None] = ConnectionField[Owner] | AppSetting[Owner] | NamedSecret | PublicUrl | MachineAddress | Join[Owner] | str
 """Environment value supplied to a program as text, a reference, or a join of values."""
 
 
@@ -536,6 +537,7 @@ class Acme(Declaration):
     __slots__ = ()
 
 
+
 def acme(email: str, /, *, directory: str | None = None) -> Acme:
     """ACME account that orders the TLS certificates of public routes.
 
@@ -550,6 +552,7 @@ class Alert(Declaration):
     """Limit on a stored metric of this environment, which `telemetry alert` judges for each series of the metric."""
 
     __slots__ = ()
+
 
 
 def alert(
@@ -579,6 +582,7 @@ class AlertReceiver(Declaration):
     __slots__ = ()
 
 
+
 def alert_receiver(
     name: str,
     transport: AlertTransport,
@@ -602,6 +606,7 @@ class AlertWebhook(Declaration):
     __slots__ = ()
 
 
+
 def alert_webhook(endpoint: str, /, *, headers: Mapping[str, str] | None = None) -> AlertWebhook:
     """POST a JSON notification to an HTTP or HTTPS receiver.
 
@@ -615,6 +620,7 @@ class AlertSlack(Declaration):
     """Post firing and recovery messages through a Slack incoming webhook."""
 
     __slots__ = ()
+
 
 
 def alert_slack(url: str, /) -> AlertSlack:
@@ -632,6 +638,7 @@ class AlertPagerDuty(Declaration):
     __slots__ = ()
 
 
+
 def alert_pager_duty(routing_key: str, /, *, endpoint: str | None = None) -> AlertPagerDuty:
     """Trigger and resolve through the PagerDuty Events API v2 integration.
 
@@ -646,6 +653,7 @@ class AlertMail(Declaration):
     """Send a message through an SMTP relay for each firing alert and its recovery."""
 
     __slots__ = ()
+
 
 
 def alert_mail(relay: str, from_: str, to: str, /) -> AlertMail:
@@ -667,6 +675,7 @@ class App(Declaration):
     def processes(self) -> Mapping[str, ProcessHandle]:
         """The processes by name. Without any stated, the only one is `web`."""
         return self._children
+
 
 
 def app(
@@ -713,6 +722,7 @@ class Backend(Declaration):
     """Backend definition containing apps, environments, and defaults shared across deployments."""
 
     __slots__ = ()
+
 
 
 def backend(
@@ -767,6 +777,7 @@ class Backups(Declaration):
     __slots__ = ()
 
 
+
 def backups(
     store: Store,
     /,
@@ -790,6 +801,7 @@ class Node(Declaration):
     """A package folder of a Node project locked by pnpm, npm, Yarn or Bun. A process without an `entry` runs `npm start`."""
 
     __slots__ = ()
+
 
 
 def node(
@@ -838,6 +850,7 @@ class Python(Declaration):
     __slots__ = ()
 
 
+
 def python(
     path: str,
     /,
@@ -881,6 +894,7 @@ class Dotnet(Declaration):
     __slots__ = ()
 
 
+
 def dotnet(
     path: str,
     /,
@@ -922,6 +936,7 @@ class Rust(Declaration):
     """A crate folder of a Cargo workspace. A process without an `entry` runs `bin`, unless `build` replaces the build."""
 
     __slots__ = ()
+
 
 
 def rust(
@@ -970,6 +985,7 @@ class BinaryFile(Declaration):
     __slots__ = ()
 
 
+
 def binary(file: str, /) -> BinaryFile:
     """Upload an executable from a path relative to the project. It gets the name the daemon's command starts with."""
     return build(BinaryFile, {"file": file})
@@ -979,6 +995,7 @@ class Ssh(Declaration):
     """Existing machine reached over SSH."""
 
     __slots__ = ()
+
 
 
 def ssh(*, host: str, port: int | None = None, user: str | None = None) -> Ssh:
@@ -996,6 +1013,7 @@ class Collection(Declaration):
     """Continuous collection on the machines of an environment."""
 
     __slots__ = ()
+
 
 
 def collection(
@@ -1018,6 +1036,7 @@ class Container(Declaration):
     __slots__ = ()
 
 
+
 def container(
     name: str,
     /,
@@ -1027,7 +1046,7 @@ def container(
     aliases: ListOf[Address] | None = None,
     command: ListOf[str] | None = None,
     cpus: Cpus | None = None,
-    env: Mapping[str, ProgramValue] | None = None,
+    env: Mapping[str, ProgramValue[App]] | None = None,
     existing: str | None = None,
     keep: Lifecycle | None = None,
     keep_running: bool | None = None,
@@ -1096,6 +1115,7 @@ class Daemon(Declaration):
     __slots__ = ()
 
 
+
 def daemon(
     name: str,
     /,
@@ -1106,7 +1126,7 @@ def daemon(
     aliases: ListOf[Address] | None = None,
     binary: Binary | None = None,
     cwd: str | None = None,
-    env: Mapping[str, ProgramValue] | None = None,
+    env: Mapping[str, ProgramValue[App]] | None = None,
     existing: str | None = None,
     keep: Supervision | None = None,
     limits: Limits | None = None,
@@ -1169,6 +1189,7 @@ class Disk(Declaration):
     """Block storage that outlives its machine."""
 
     __slots__ = ()
+
 
 
 def disk(
@@ -1234,6 +1255,7 @@ class DiskKind(Declaration):
     __slots__ = ()
 
 
+
 def disk_kind(name: str, /, *, iops: int | None = None, throughput: int | None = None) -> DiskKind:
     """Type and speed of a disk at AWS, Azure or Google Cloud.
 
@@ -1249,6 +1271,7 @@ class DiskSnapshot(Declaration):
     """Point-in-time copy of a disk."""
 
     __slots__ = ()
+
 
 
 def disk_snapshot(
@@ -1293,6 +1316,7 @@ class Environment(Declaration):
     """Deployment environment with its own machines, services, application settings, and routes."""
 
     __slots__ = ()
+
 
 
 def environment(
@@ -1380,6 +1404,7 @@ class Ingress(Declaration):
     __slots__ = ()
 
 
+
 def ingress(
     machine: Machine,
     /,
@@ -1406,6 +1431,7 @@ class Instance(Declaration):
     """Named service instance. Assign resources to it with `serves` and select its machine with a placement rule."""
 
     __slots__ = ()
+
 
 
 def instance(
@@ -1471,6 +1497,7 @@ class Expiring(Declaration):
     __slots__ = ()
 
 
+
 def expiring(time: Duration, /, *, renew: bool | None = None) -> Expiring:
     """Remove once the time has passed.
 
@@ -1485,6 +1512,7 @@ class Local(Declaration):
     """Development configuration for the computer running the engine."""
 
     __slots__ = ()
+
 
 
 def local(
@@ -1514,6 +1542,7 @@ class Machine(Declaration):
     """Machine available for deployment in an environment."""
 
     __slots__ = ()
+
 
 
 def machine(
@@ -1566,6 +1595,7 @@ class MachineImage(Declaration):
     __slots__ = ()
 
 
+
 def machine_image(
     name: str,
     machine: Machine,
@@ -1608,6 +1638,7 @@ class Monitoring(Declaration):
     __slots__ = ()
 
 
+
 def monitoring(
     *,
     disabled: ListOf[DefaultAlert] | None = None,
@@ -1644,6 +1675,7 @@ class Nat(Declaration):
     """Gateway through which machines without a public address reach the internet."""
 
     __slots__ = ()
+
 
 
 def nat(
@@ -1690,6 +1722,7 @@ class Objective(Declaration):
     __slots__ = ()
 
 
+
 def objective(
     name: str,
     endpoint: str,
@@ -1731,6 +1764,7 @@ class ObservationStore(Declaration):
     __slots__ = ()
 
 
+
 def observation_store(on: Machine, listen: str, endpoint: str, /) -> ObservationStore:
     """An OTLP receiver and observation history that the team can query.
 
@@ -1748,6 +1782,7 @@ class Otlp(Declaration):
     __slots__ = ()
 
 
+
 def otlp(endpoint: str, /, *, protocol: OtlpProtocol | None = None) -> Otlp:
     """OTLP endpoint that receives one signal in place of the collector.
 
@@ -1762,6 +1797,7 @@ class Override(Declaration):
     """Values of one app that differ in an environment."""
 
     __slots__ = ()
+
 
 
 def override(
@@ -1785,6 +1821,7 @@ class Place(Declaration):
     """Placement rule for a workload or service instance, including its eligible machines, replica count and process size."""
 
     __slots__ = ()
+
 
 
 def place(
@@ -1813,23 +1850,31 @@ def place(
     )
 
 
-class ConnectionField(Declaration):
+class ConnectionField[Owner: App | None = App | None](Declaration):
     """Declaration that `connection_field()` makes."""
 
     __slots__ = ()
 
 
+@overload
+def connection_field(key: str,field: Property, /, *, app: App) -> ConnectionField[App]: ...
+@overload
+def connection_field(key: str, field: Property, /, *, app: App | None = None) -> ConnectionField: ...
 def connection_field(key: str, field: Property, /, *, app: App | None = None) -> ConnectionField:
     """Declaration that `connection_field()` makes."""
     return build(ConnectionField, {"key": key, "field": field, "app": app}, tag="connectionField")
 
 
-class AppSetting(Declaration):
+class AppSetting[Owner: App | None = App | None](Declaration):
     """Declaration that `app_setting()` makes."""
 
     __slots__ = ()
 
 
+@overload
+def app_setting(key: str, /, *, app: App) -> AppSetting[App]: ...
+@overload
+def app_setting(key: str, /, *, app: App | None = None) -> AppSetting: ...
 def app_setting(key: str, /, *, app: App | None = None) -> AppSetting:
     """Declaration that `app_setting()` makes."""
     return build(AppSetting, {"key": key, "app": app}, tag="appSetting")
@@ -1839,6 +1884,7 @@ class NamedSecret(Declaration):
     """Declaration that `named_secret()` makes."""
 
     __slots__ = ()
+
 
 
 def named_secret(name: str, /) -> NamedSecret:
@@ -1852,6 +1898,7 @@ class PublicUrl(Declaration):
     __slots__ = ()
 
 
+
 def public_url(domain: str, /, *, local: str | None = None) -> PublicUrl:
     """Declaration that `public_url()` makes."""
     return build(PublicUrl, {"domain": domain, "local": local}, tag="publicUrl")
@@ -1863,17 +1910,22 @@ class MachineAddress(Declaration):
     __slots__ = ()
 
 
+
 def machine_address(machine: Machine, /, *, local: str | None = None) -> MachineAddress:
     """Declaration that `machine_address()` makes."""
     return build(MachineAddress, {"machine": machine, "local": local}, tag="machineAddress")
 
 
-class Join(Declaration):
+class Join[Owner: App | None = App | None](Declaration):
     """Declaration that `join()` makes."""
 
     __slots__ = ()
 
 
+@overload
+def join(parts: ListOf[ProgramValue[App]], /) -> Join[App]: ...
+@overload
+def join(parts: ListOf[ProgramValue], /) -> Join: ...
 def join(parts: ListOf[ProgramValue], /) -> Join:
     """Declaration that `join()` makes."""
     return build(Join, {"parts": parts}, tag="join")
@@ -1883,6 +1935,7 @@ class Postgres(Declaration):
     """A PostgreSQL database."""
 
     __slots__ = ()
+
 
 
 def postgres(
@@ -1925,6 +1978,7 @@ class Bucket(Declaration):
     """Object storage bucket. A name lets apps in the backend request the same bucket. An unnamed bucket belongs to its app."""
 
     __slots__ = ()
+
 
 
 def bucket(
@@ -1970,6 +2024,7 @@ class Cache(Declaration):
     __slots__ = ()
 
 
+
 def cache(*, aliases: ListOf[Address] | None = None, protect: bool | None = None) -> Cache:
     """Cache with isolated keys and pub/sub channels. The server can evict cached keys.
 
@@ -1986,6 +2041,7 @@ class Kv(Declaration):
     __slots__ = ()
 
 
+
 def kv(*, aliases: ListOf[Address] | None = None, protect: bool | None = None) -> Kv:
     """Durable key-value storage for data such as sessions and locks. Keys remain until deleted or expired.
 
@@ -2000,6 +2056,7 @@ class Stream(Declaration):
     """Append-only event stream with configurable retention."""
 
     __slots__ = ()
+
 
 
 def stream(
@@ -2044,6 +2101,7 @@ class Queue(Declaration):
     __slots__ = ()
 
 
+
 def queue(
     name: str | None = None,
     /,
@@ -2085,6 +2143,7 @@ class Receive(Declaration):
     __slots__ = ()
 
 
+
 def receive(queue: Queue, /, *, database: str | Postgres | None = None) -> Receive:
     """Receive and process jobs from a named queue. Exactly one app can receive from each named queue.
 
@@ -2101,6 +2160,7 @@ class Identity(Declaration):
     __slots__ = ()
 
 
+
 def identity(*, callback: str | None = None) -> Identity:
     """Request sign-in for an app. Identity provider deployment is unavailable.
 
@@ -2114,6 +2174,7 @@ class ReservedAddress(Declaration):
     """Public address that outlives its machine."""
 
     __slots__ = ()
+
 
 
 def reserved_address(
@@ -2173,6 +2234,7 @@ class RetireMachine(Declaration):
     __slots__ = ()
 
 
+
 def retire_machine(
     machine: Machine,
     capacity: Capacity,
@@ -2198,6 +2260,7 @@ class Route(Declaration):
     """Map a hostname and path to an app process, container, or identity endpoint."""
 
     __slots__ = ()
+
 
 
 def route(
@@ -2248,6 +2311,7 @@ class Scrape(Declaration):
     __slots__ = ()
 
 
+
 def scrape(
     endpoint: str,
     service: str,
@@ -2278,6 +2342,7 @@ class EnvironmentSecrets(Declaration):
     __slots__ = ()
 
 
+
 def environment_secrets() -> EnvironmentSecrets:
     """Read from the engine's process environment. Supplier and state clients can also use the machine's cloud identity."""
     return build(EnvironmentSecrets, {}, tag="environmentSecrets")
@@ -2289,6 +2354,7 @@ class SealedFile(Declaration):
     __slots__ = ()
 
 
+
 def sealed_file(file: str, identity: SealedFileIdentity, /) -> SealedFile:
     """An age file relative to the project folder, holding a JSON object of string values."""
     return build(SealedFile, {"file": file, "identity": identity}, tag="sealedFile")
@@ -2298,6 +2364,7 @@ class OpenBao(Declaration):
     """An OpenBao KV v2 entry holding string values."""
 
     __slots__ = ()
+
 
 
 def open_bao(
@@ -2337,6 +2404,7 @@ class Secret(Declaration):
     __slots__ = ()
 
 
+
 def secret(name: str | None = None, /) -> Secret:
     """Value resolved from the environment's secret store, under its stated name or the scoped app variable."""
     return build(Secret, {"name": name}, tag="secret")
@@ -2348,6 +2416,7 @@ class LocalSetting(Declaration):
     __slots__ = ()
 
 
+
 def local_setting(value: SettingValue, local: SettingValue, /) -> LocalSetting:
     """Plain value with a different value of the same type on the development computer."""
     return build(LocalSetting, {"value": value, "local": local}, tag="localSetting")
@@ -2357,6 +2426,7 @@ class Files(Declaration):
     """Static files served directly or produced by an app build."""
 
     __slots__ = ()
+
 
 
 def files(folder: str, from_: Base | None = None, /) -> Files:
@@ -2373,6 +2443,7 @@ class Dockerfile(Declaration):
     """Build an existing Dockerfile. A process without an `entry` runs the image command."""
 
     __slots__ = ()
+
 
 
 def dockerfile(
@@ -2406,6 +2477,7 @@ class Image(Declaration):
     __slots__ = ()
 
 
+
 def image(reference: str, /) -> Image:
     """Existing container image pinned by digest.
 
@@ -2419,6 +2491,7 @@ class SshAgent(Declaration):
     """Authenticate through a local SSH agent."""
 
     __slots__ = ()
+
 
 
 def ssh_agent(*, key: str | None = None, socket: str | None = None) -> SshAgent:
@@ -2437,6 +2510,7 @@ class SshCertificate(Declaration):
     __slots__ = ()
 
 
+
 def ssh_certificate(certificate: str, /) -> SshCertificate:
     """OpenSSH user certificate for the private key stored under the machine name.
 
@@ -2452,6 +2526,7 @@ class StaticRoute(Declaration):
     __slots__ = ()
 
 
+
 def static_route(to: IpNet, via: Machine, /) -> StaticRoute:
     """Range of addresses that a subnet reaches through a machine of its network.
 
@@ -2465,6 +2540,7 @@ class S3Compatible(Declaration):
     """Existing S3-compatible bucket. Remote state requires conditional `PutObject` with `If-Match` and `If-None-Match`."""
 
     __slots__ = ()
+
 
 
 def s3_compatible(bucket: str, /, *, endpoint: str, region: str, credential: str | None = None) -> S3Compatible:
@@ -2488,6 +2564,7 @@ class PostgresStore(Declaration):
     __slots__ = ()
 
 
+
 def postgres_store(url: DatabaseUrl, /, *, credential: str | None = None) -> PostgresStore:
     """Existing PostgreSQL database for remote state. The engine keeps it in the table `state_records`.
 
@@ -2501,6 +2578,7 @@ class Subnet(Declaration):
     """Address range of a network, with the machines and routes in it."""
 
     __slots__ = ()
+
 
 
 def subnet(
@@ -2554,6 +2632,7 @@ class Telemetry(Declaration):
     __slots__ = ()
 
 
+
 def telemetry(
     endpoint: str,
     /,
@@ -2599,6 +2678,7 @@ class Volume(Declaration):
     __slots__ = ()
 
 
+
 def volume(
     name: str,
     /,
@@ -2639,6 +2719,7 @@ class Vpc(Declaration):
     """Private address space with its subnets and routes."""
 
     __slots__ = ()
+
 
 
 def vpc(
@@ -2695,6 +2776,7 @@ class ExternalZone(Declaration):
     """Domain managed outside the engine. DNS records are observed through DNS queries."""
 
     __slots__ = ()
+
 
 
 def external_zone(domain: str, /) -> ExternalZone:

@@ -5,9 +5,15 @@ use std::path::PathBuf;
 use std::sync::nonpoison::Mutex;
 
 use futures::{StreamExt, TryStreamExt, stream};
+use jiff::Timestamp;
 use rstest::rstest;
 use secrecy::SecretString;
+use serde_json::json;
 use sqlx::{AssertSqlSafe, ConnectOptions, PgPool};
+use zirbana_deployment::DeploymentError;
+use zirbana_deployment::host::Run;
+use zirbana_deployment::plan::{self, Target};
+use zirbana_deployment::report::Scope;
 use zirbana_docker::DockerError;
 use zirbana_postgres::databases::{Acquisition, DatabaseRefusal, DeclaredSchema, Effect, Refusal, ServerPlan};
 use zirbana_postgres::hazards::HazardKind;
@@ -18,6 +24,7 @@ use zirbana_postgres::{DatabaseChange, DatabaseSpec, PostgresError, Server, Serv
 use zirbana_terminal::process::CommandError;
 
 use super::server::{cut_at_each_statement, described, until};
+use crate::support::services::{LocalServices, decoded};
 use crate::support::shared::{self, Shared};
 use crate::support::unique;
 
@@ -44,11 +51,11 @@ impl<'held> Declared<'held> {
     pub(super) fn spec(&self) -> DatabaseSpec<'_> { DatabaseSpec { name: &self.name, roles: &self.roles, extensions: &self.extensions, settings: &self.settings, schema: None, replicas: 1, .. } }
 
     pub(super) async fn reconcile(&self, spec: DatabaseSpec<'_>) -> Result<(), PostgresError> {
-        self.server.reconcile(&ServerSpec { databases: &[spec], logins: &[], recorded: &[] }, &self.credentials).await.map(drop)
+        self.server.reconcile(&ServerSpec { databases: &[spec], logins: &[], recorded: &[], .. }, &self.credentials).await.map(drop)
     }
 
     pub(super) async fn plan(&self, spec: DatabaseSpec<'_>) -> Result<ServerPlan, PostgresError> {
-        let spec = ServerSpec { databases: &[spec], logins: &[], recorded: &[] };
+        let spec = ServerSpec { databases: &[spec], logins: &[], recorded: &[], .. };
         let (observed, unread) = self.server.observe(&spec, &self.credentials).await?;
         let (plan, failures) = self.server.plan(&spec, &observed, unread).await;
         let is_limited = observed.databases.get(&self.name).is_some_and(|held| !held.temp_file_limits.is_empty() && held.temp_file_limits.iter().all(Option::is_some));
@@ -135,10 +142,10 @@ const WAITING: &str = "EXISTS (SELECT FROM pg_locks JOIN pg_stat_activity USING 
 
 async fn numbers(pool: &PgPool, statement: &'static str) -> Result<Vec<i64>, sqlx::Error> { sqlx::query_scalar(statement).fetch_all(pool).await }
 
-fn named<T>(answer: Result<T, PostgresError>) -> Result<BTreeSet<(String, String)>, PostgresError> {
+fn named<T>(answer: Result<T, PostgresError>) -> Result<BTreeSet<(HazardKind, String)>, PostgresError> {
     match answer {
         Ok(_) => Ok(BTreeSet::new()),
-        Err(PostgresError::Hazards { hazards, .. }) => Ok(hazards.iter().map(|hazard| (hazard.kind.to_string(), hazard.path.clone())).collect()),
+        Err(PostgresError::Hazards { hazards, .. }) => Ok(hazards.into_iter().map(|hazard| (hazard.kind, hazard.path)).collect()),
         Err(other) => Err(other),
     }
 }
@@ -157,7 +164,7 @@ async fn settled(change: Change, settings: BTreeMap<String, String>) -> Result<(
     let before = described(&shared, &declared.name, SCHEMAS).await?;
     let withheld = BTreeSet::from([kinds.clone(), kinds.first().copied().into_iter().collect()]);
     for denied in withheld.into_iter().filter(|denied| !denied.is_empty()) {
-        let expected = change.losses.iter().filter(|(kind, _)| denied.contains(kind)).map(|(kind, path)| (kind.to_string(), (*path).to_owned())).collect::<BTreeSet<_>>();
+        let expected = change.losses.iter().filter(|(kind, _)| denied.contains(kind)).map(|(kind, path)| (*kind, (*path).to_owned())).collect::<BTreeSet<_>>();
         let refused = declared.reconcile(folder(&declared, change.edits, &kinds - &denied).spec(&declared)).await;
         assert_eq!(named(refused)?, expected, "losses named while {denied:?} is not allowed");
         assert_eq!(described(&shared, &declared.name, SCHEMAS).await?, before, "the schema after the refusal");
@@ -183,7 +190,7 @@ async fn settled(change: Change, settings: BTreeMap<String, String>) -> Result<(
     assert_eq!(declared.plan(second.spec(&declared)).await?, ServerPlan::default(), "a second plan");
     alone.reconcile(folder(&alone, change.edits, BTreeSet::new()).spec(&alone)).await?;
     let (held, wanted) = (described(&shared, &declared.name, SCHEMAS).await?, described(&shared, &alone.name, SCHEMAS).await?);
-    assert_eq!(held.symmetric_difference(&wanted).collect::<Vec<_>>(), [""; 0], "what pg_dump reads after the change or of the second folder alone");
+    assert_eq!(held, wanted, "what pg_dump reads after the change or of the second folder alone");
     declared.dropped().await?;
     Ok(alone.dropped().await?)
 }
@@ -220,6 +227,27 @@ CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; E
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+#[rstest]
+#[case::nested("nested/orders.sql")]
+#[case::suffix("orders.SQL")]
+#[tokio::test]
+async fn a_new_server_reports_misplaced_sql_before_installation(#[case] file: &str) -> Result<(), Box<dyn Error>> {
+    let services = LocalServices::new("misplaced").await?;
+    let folder = services.host.root.join("shop/sql");
+    fs_err::create_dir_all(folder.join("nested"))?;
+    fs_err::write(folder.join(file), ORDERS)?;
+    let document = decoded(&services.document(&json!({"shop": {"db": {"postgres": {"structure": "./sql"}}}}), &json!({})))?;
+    let run = Run::new("plan", Timestamp::now());
+    let plan = Box::pin(plan::inspect(&run, &document, &Target::Local, &BTreeSet::new(), &services.host, false)).await?;
+    let Scope::Local { failures, .. } = plan.scope else { return Err("expected a checkout plan".into()) };
+    let paths = failures.iter().filter_map(|failure| match failure {
+        DeploymentError::At { source: deref!(DeploymentError::Postgres(PostgresError::Database(DatabaseRefusal { reason: Refusal::SchemaFile { path }, .. }))), .. } => Some(path),
+        _ => None,
+    });
+    assert_eq!(paths.cloned().collect::<Vec<_>>(), [PathBuf::from(file)]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_comparison_states_its_statements_and_what_waits_for_their_locks() -> Result<(), Box<dyn Error>> {
     let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
@@ -248,8 +276,8 @@ async fn a_comparison_states_its_statements_and_what_waits_for_their_locks() -> 
         assert_eq!(found.locks, Ok(expected), "{edit} as {}", found.changes);
     }
     let widened = compared(&ORDERS.replace("total int", "total bigint")).await?.ok_or("the edit changes the schema")?;
-    let hazards = widened.changes.hazards.iter().map(ToString::to_string).collect::<Vec<_>>();
-    assert_eq!((hazards, widened.locks), (vec!["alter-column-type at public.orders.total".to_owned()], Ok(orders(true, Work::Rewrite))));
+    let hazards = widened.changes.hazards.iter().map(|hazard| (hazard.kind, hazard.path.as_str())).collect::<Vec<_>>();
+    assert_eq!((hazards, widened.locks), (vec![(HazardKind::AlterColumnType, "public.orders.total")], Ok(orders(true, Work::Rewrite))));
     Ok(held.dropped().await?)
 }
 
@@ -361,7 +389,7 @@ async fn tables_an_extension_manages_outlive_every_change_and_their_namesakes_le
     let before = managed().await?;
     assert!(before.contains("template_public_Trips"), "no template beside its namesake: {before}");
 
-    let dropped = ["public.q_upload receipts", "public.template_public_trips", "public.trips_p10"].map(|path| ("drop-table".to_owned(), path.to_owned()));
+    let dropped = ["public.q_upload receipts", "public.template_public_trips", "public.trips_p10"].map(|path| (HazardKind::DropTable, path.to_owned()));
     assert_eq!(named(declared.reconcile(unapproved.spec(&declared)).await)?, dropped.into(), "tables that need approval");
     assert_eq!(numbers(&pool, "SELECT n FROM trips ORDER BY n").await?, [13, 700], "rows of the app before the approval");
     declared.reconcile(approved.spec(&declared)).await?;
@@ -411,7 +439,7 @@ async fn an_unchanged_folder_compares_nothing_until_somebody_changes_the_databas
     let differences = compared.ok_or("the reworded folder was not compared")??.changes;
     assert!(differences.is_empty(), "{differences}");
     sqlx::raw_sql("ALTER TABLE event ADD COLUMN note text").execute(&pool).await?;
-    assert_eq!(named(declared.plan(first.spec(&declared)).await)?, [("drop-column".to_owned(), "public.event.note".to_owned())].into(), "a column added by hand");
+    assert_eq!(named(declared.plan(first.spec(&declared)).await)?, [(HazardKind::DropColumn, "public.event.note".to_owned())].into(), "a column added by hand");
     Ok(declared.dropped().await?)
 }
 
@@ -450,7 +478,7 @@ async fn two_apps_read_one_database_with_a_login_each_and_one_leaves_the_other_a
     let credentials = logins().map(|role| (role.to_owned(), &password)).collect::<BTreeMap<_, _>>();
     let reading = apps.each_ref().map(|roles| DatabaseSpec { acquisition: Acquisition::Read, roles, ..declared.spec() });
     let (both, (first, _)) = (reading.as_slice(), reading.split_at(1));
-    let spec = |databases| ServerSpec { databases, logins: &[], recorded: &[] };
+    let spec = |databases| ServerSpec { databases, logins: &[], recorded: &[], .. };
     let changes = async || {
         let (observed, unread) = declared.server.observe(&spec(both), &credentials).await?;
         Ok::<_, PostgresError>(declared.server.plan(&spec(both), &observed, unread).await.0)
@@ -530,22 +558,22 @@ async fn a_change_that_may_show_hidden_rows_names_what_it_opens_and_one_that_hid
         "CREATE FUNCTION opening() RETURNS int RETURN 8; CREATE TABLE note (body text, hour int); ALTER TABLE note ENABLE ROW LEVEL SECURITY; ALTER TABLE note FORCE ROW LEVEL SECURITY;
         CREATE POLICY hours ON note AS RESTRICTIVE USING (hour > opening()); CREATE POLICY own ON note USING (body = current_user);
         CREATE VIEW page WITH (security_invoker) AS SELECT body FROM note; CREATE TABLE board (body text);";
-    const EDITS: [(&str, &str, &[(&str, &str)]); 15] = [
-        ("ALTER TABLE note ENABLE ROW LEVEL SECURITY;", "", &[("expose-rows", "public.note")]),
-        ("ALTER TABLE note FORCE ROW LEVEL SECURITY;", "", &[("expose-rows", "public.note")]),
-        ("CREATE POLICY hours ON note AS RESTRICTIVE USING (hour > opening());", "", &[("expose-rows", "public.note.hours")]),
-        ("hour > opening()", "hour > 6", &[("expose-rows", "public.note.hours")]),
-        ("RETURN 8", "RETURN 6", &[("expose-rows", "public.note.hours")]),
-        ("AS RESTRICTIVE ", "", &[("expose-rows", "public.note.hours")]),
-        ("body = current_user", "true", &[("expose-rows", "public.note.own")]),
-        ("CREATE VIEW", "CREATE POLICY shared ON note USING (body = 'shared'); CREATE VIEW", &[("expose-rows", "public.note.shared")]),
+    const EDITS: [(&str, &str, &[(HazardKind, &str)]); 15] = [
+        ("ALTER TABLE note ENABLE ROW LEVEL SECURITY;", "", &[(HazardKind::ExposeRows, "public.note")]),
+        ("ALTER TABLE note FORCE ROW LEVEL SECURITY;", "", &[(HazardKind::ExposeRows, "public.note")]),
+        ("CREATE POLICY hours ON note AS RESTRICTIVE USING (hour > opening());", "", &[(HazardKind::ExposeRows, "public.note.hours")]),
+        ("hour > opening()", "hour > 6", &[(HazardKind::ExposeRows, "public.note.hours")]),
+        ("RETURN 8", "RETURN 6", &[(HazardKind::ExposeRows, "public.note.hours")]),
+        ("AS RESTRICTIVE ", "", &[(HazardKind::ExposeRows, "public.note.hours")]),
+        ("body = current_user", "true", &[(HazardKind::ExposeRows, "public.note.own")]),
+        ("CREATE VIEW", "CREATE POLICY shared ON note USING (body = 'shared'); CREATE VIEW", &[(HazardKind::ExposeRows, "public.note.shared")]),
         ("CREATE VIEW", "CREATE POLICY adding ON note FOR INSERT WITH CHECK (true); CREATE VIEW", &[]),
-        ("WITH (security_invoker) ", "", &[("expose-rows", "public.page")]),
+        ("WITH (security_invoker) ", "", &[(HazardKind::ExposeRows, "public.page")]),
         ("CREATE POLICY own ON note USING (body = current_user);", "", &[]),
         ("own ON note USING", "own ON note AS RESTRICTIVE USING", &[]),
         ("board (body text);", "board (body text); ALTER TABLE board ENABLE ROW LEVEL SECURITY; CREATE POLICY own ON board USING (true);", &[]),
-        ("hour int", "hour bigint", &[("alter-column-type", "public.note.hour")]),
-        (WHOLE, "", &[("drop-table", "public.board"), ("drop-table", "public.note")]),
+        ("hour int", "hour bigint", &[(HazardKind::AlterColumnType, "public.note.hour")]),
+        (WHOLE, "", &[(HazardKind::DropTable, "public.board"), (HazardKind::DropTable, "public.note")]),
     ];
     let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
     let declared = Declared::new(&shared, "tests", &password);
@@ -553,7 +581,7 @@ async fn a_change_that_may_show_hidden_rows_names_what_it_opens_and_one_that_hid
     let changes = EDITS.map(|(former, next, _)| Folder::new(&WHOLE.replace(former, next), BTreeSet::new()));
     let answers = stream::iter(&changes).map(async |folder| named(declared.plan(folder.spec(&declared)).await)).buffered(4).try_collect::<Vec<_>>().await?;
     for ((former, next, hazards), found) in EDITS.into_iter().zip(answers) {
-        let expected = hazards.iter().map(|(kind, path)| ((*kind).to_owned(), (*path).to_owned())).collect::<BTreeSet<_>>();
+        let expected = hazards.iter().map(|(kind, path)| (*kind, (*path).to_owned())).collect::<BTreeSet<_>>();
         assert_eq!(found, expected, "hazards of {next:?} in place of {former:?}");
     }
     Ok(declared.dropped().await?)

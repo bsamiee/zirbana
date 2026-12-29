@@ -3,26 +3,24 @@
 pub(super) mod file_sync;
 mod session;
 
-use core::cmp::{Ordering, Reverse};
+use core::cmp::Ordering;
 use core::future::{pending, ready};
 use core::pin::pin;
 use core::time::Duration;
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::sync::Arc;
 
 use bollard_buildkit_proto::moby::buildkit::v1::control_client::ControlClient;
-use bollard_buildkit_proto::moby::buildkit::v1::{CacheOptions, CacheOptionsEntry, Exporter, ListWorkersRequest, SolveRequest, SolveResponse, StatusRequest, StatusResponse, Vertex, VertexLog};
+use bollard_buildkit_proto::moby::buildkit::v1::{CacheOptions, CacheOptionsEntry, Exporter, ListWorkersRequest, SolveRequest, SolveResponse, StatusRequest, StatusResponse, VertexLog};
 use bollard_buildkit_proto::pb::file_action::Action;
 use bollard_buildkit_proto::pb::{Definition, FileAction, FileActionMkFile, FileOp, Input, Op, OpMetadata, SourceOp, op};
 use futures::{TryFutureExt, TryStreamExt, future};
-use gix::bstr::ByteSlice;
 use hyper_util::rt::TokioIo;
 use itertools::Itertools;
 use oci_spec::image::{Arch, Digest, Os, Platform};
 use prost::Message;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::timeout;
 use tonic::transport::{Channel, Endpoint, Uri};
@@ -35,7 +33,7 @@ use zirbana_registry::{platforms, sha256, tagged};
 use self::file_sync::FileTree;
 use self::session::Session;
 use crate::capture::{Build, Destination};
-use crate::errors::BuildError;
+use crate::errors::{BuildError, Redaction};
 use crate::image::dockerfile::BUILD_CONTEXT;
 use crate::image::{ImageDefinition, tag_with_suffix};
 
@@ -53,84 +51,101 @@ pub struct Builder {
     client: ControlClient<Channel>,
 }
 
+struct FailedStep {
+    digest: String,
+    name: String,
+    error: SecretString,
+}
+
 struct Progress<'build> {
     name: &'build str,
     observer: Option<&'build Observer>,
-    secrets: Vec<&'build str> = Vec::new(),
-    pending: BTreeMap<(String, i64), VertexLog> = BTreeMap::new(),
-    failed: Vec<Vertex> = Vec::new(),
+    redaction: &'build Redaction<'build>,
+    pending: BTreeMap<i64, BTreeMap<String, VertexLog>> = BTreeMap::new(),
+    failed: Vec<FailedStep> = Vec::new(),
     output: BTreeMap<String, VecDeque<u8>> = BTreeMap::new(),
 }
 
 impl Progress<'_> {
+    // --- [REPORTS]
+
     fn record(&mut self, mut report: StatusResponse) {
-        if !self.secrets.is_empty() {
-            let hide = |text: &mut String| *text = redacted(&self.secrets, core::mem::take(text).into()).into_owned();
-            report.vertexes.iter_mut().flat_map(|step| [&mut step.name, &mut step.error]).for_each(hide);
+        let hide = |text: &mut String| *text = self.redaction.text(core::mem::take(text).into()).into_owned();
+        if !self.redaction.is_empty() {
+            report.vertexes.iter_mut().map(|step| &mut step.name).for_each(hide);
             report.statuses.iter_mut().flat_map(|status| [&mut status.name, &mut status.id]).for_each(hide);
-            for warning in &mut report.warnings {
+            let warnings = report.warnings.iter_mut().flat_map(|warning| {
                 hide(&mut warning.url);
-                for bytes in core::iter::once(&mut warning.short).chain(&mut warning.detail) {
-                    *bytes = redacted(&self.secrets, String::from_utf8_lossy(bytes)).into_owned().into_bytes();
-                }
-            }
-            let starts = self.secrets.iter().filter_map(|value| value.bytes().next()).collect::<Vec<_>>();
-            for log in &mut report.logs {
-                let key = (log.vertex.clone(), log.stream);
-                if let Some(mut previous) = self.pending.remove(&key) {
+                core::iter::once(&mut warning.short).chain(&mut warning.detail)
+            });
+            warnings.for_each(|bytes| self.redaction.bytes(bytes));
+            report.logs.retain_mut(|log| {
+                let pending = self.pending.entry(log.stream).or_default();
+                if let Some(mut previous) = pending.remove(&log.vertex) {
                     previous.msg.append(&mut log.msg);
                     log.msg = previous.msg;
                 }
-                let trailing = redact_log(&self.secrets, &starts, &mut log.msg);
+                let trailing = self.redaction.chunk(&mut log.msg);
                 if !trailing.is_empty() {
-                    self.pending.insert(key, VertexLog { msg: trailing, vertex: log.vertex.clone(), stream: log.stream, timestamp: log.timestamp });
+                    pending.insert(log.vertex.clone(), VertexLog { msg: trailing, vertex: log.vertex.clone(), stream: log.stream, timestamp: log.timestamp });
                 }
-            }
-            report.logs.retain(|log| !log.msg.is_empty());
+                !log.msg.is_empty()
+            });
         }
+        self.failed.extend(report.vertexes.iter_mut().filter(|step| !step.error.is_empty()).map(|step| {
+            let error = core::mem::take(&mut step.error);
+            step.error = self.redaction.text(error.as_str().into()).into_owned();
+            FailedStep { digest: step.digest.clone(), name: step.name.clone(), error: error.into() }
+        }));
         self.emit(report);
     }
 
     fn emit(&mut self, report: StatusResponse) {
         const SHOWN: usize = 64 * 1024;
         self.observer.iter().for_each(|observer| observer(self.name, &report));
-        self.failed.extend(report.vertexes.into_iter().filter(|step| !step.error.is_empty()));
         for VertexLog { vertex, stream, msg, .. } in report.logs {
             tracing::info!(build = self.name, stream, "{}", String::from_utf8_lossy(&msg).trim_end());
             let output = self.output.entry(vertex).or_default();
-            let kept = msg.rchunks(SHOWN).next().unwrap_or_default();
-            output.drain(..(output.len() + kept.len()).saturating_sub(SHOWN));
-            output.extend(kept);
+            let (_, tail) = msg.split_at(msg.len().saturating_sub(SHOWN));
+            output.retain_back(SHOWN - tail.len());
+            output.extend(tail);
         }
     }
 
+    // --- [COMPLETION]
+
     fn finish(mut self, answer: Result<Response<SolveResponse>, Status>) -> Result<SolveResponse, BuildError> {
-        if !self.pending.is_empty() {
-            let logs = core::mem::take(&mut self.pending)
-                .into_values()
-                .map(|mut log| {
-                    for value in &self.secrets {
-                        log.msg = log.msg.replace(value.as_bytes(), b"[secret]");
-                    }
-                    log
-                })
-                .collect();
+        let logs = core::mem::take(&mut self.pending)
+            .into_values()
+            .flat_map(BTreeMap::into_values)
+            .map(|mut log| {
+                self.redaction.bytes(&mut log.msg);
+                log
+            })
+            .collect::<Vec<_>>();
+        if !logs.is_empty() {
             self.emit(StatusResponse { logs, ..StatusResponse::default() });
         }
         match answer {
             Ok(answer) => {
-                self.failed.iter().for_each(|step| tracing::warn!(build = self.name, step = %step.name, error = %step.error, "BuildKit finished the build without this step"));
+                for step in self.failed {
+                    let error = self.redaction.text(step.error.expose_secret().into());
+                    tracing::warn!(build = self.name, step = %step.name, %error, "BuildKit finished the build without this step");
+                }
                 Ok(answer.into_inner())
             }
             Err(status) => {
-                let status = if self.secrets.is_empty() { status } else { Status::new(status.code(), redacted(&self.secrets, status.message().into()).into_owned()) };
-                let failed = self.failed.into_iter().rev().find(|step| status.message().contains(&step.error));
+                let failed = self.failed.into_iter().filter(|step| status.message().contains(step.error.expose_secret())).max_by_key(|step| {
+                    let error = step.error.expose_secret();
+                    (status.message().ends_with(error), error.len())
+                });
                 let mut printed = failed.as_ref().and_then(|step| self.output.remove(&step.digest)).unwrap_or_default();
-                let text = redacted(&self.secrets, String::from_utf8_lossy(printed.make_contiguous()));
+                let text = self.redaction.text(String::from_utf8_lossy(printed.make_contiguous()));
                 let (name, output) = (self.name.to_owned(), text.trim().into());
-                Err(match failed {
-                    Some(step) if let Some(code) = step.error.rsplit_once("exit code: ").and_then(|(_, code)| code.trim().parse().ok()) => BuildError::Command { name, step: step.name, code, output },
-                    failed => BuildError::Solve { name, step: failed.map(|step| step.name), output, status: Box::new(status) },
+                let code = failed.as_ref().and_then(|step| step.error.expose_secret().rsplit_once("exit code: ")?.1.trim().parse().ok());
+                Err(match (failed.map(|step| step.name), code) {
+                    (Some(step), Some(code)) => BuildError::Command { name, step, code, output },
+                    (step, _) => BuildError::Solve { name, step, output, status: Box::new(self.redaction.status(status)) },
                 })
             }
         }
@@ -166,20 +181,21 @@ impl Builder {
     }
 
     pub async fn solve(&self, name: &str, request: SolveRequest, observer: Option<&Observer>) -> Result<SolveResponse, BuildError> {
-        self.solve_request(request, Progress { name, observer, .. }, pending()).await
+        self.solve_request(request, Progress { name, observer, redaction: &Redaction::default(), .. }, pending()).await
     }
 
     async fn solve_request(&self, request: SolveRequest, mut progress: Progress<'_>, session: impl Future<Output = Status>) -> Result<SolveResponse, BuildError> {
         let request = if request.r#ref.is_empty() { SolveRequest { r#ref: request_id(), ..request } } else { request };
         let status = StatusRequest { r#ref: request.r#ref.clone() };
         let (mut watching, mut client) = (self.client.clone(), self.client.clone());
+        let redaction = progress.redaction;
         let mut reports = pin!(watching.status(status).map_ok(Response::into_inner).try_flatten_stream());
         let mut solve = pin!(async {
             let mut solving = pin!(client.solve(request));
             tokio::select! {
                 biased;
                 answer = &mut solving => Ok(answer),
-                ended = session => timeout(STATUS_INACTIVITY, solving).await.map_err(|_| BuildError::Connection(Box::new(ended))),
+                ended = session => timeout(STATUS_INACTIVITY, solving).await.map_err(|_| BuildError::Connection(Box::new(redaction.status(ended)))),
             }
         });
         let answer = loop {
@@ -246,8 +262,8 @@ impl Builder {
             ..SolveRequest::default()
         };
         let serving = Session { credentials: build.registry.credentials().clone(), secrets: Arc::clone(&secrets) }.serve(&session, files, self.client.clone()).await?;
-        let values = secrets.values().map(ExposeSecret::expose_secret).filter(|value| !value.is_empty()).sorted_unstable_by_key(|value| Reverse(value.len())).collect();
-        let progress = Progress { name, observer: build.observer.as_ref(), secrets: values, .. };
+        let redaction = Redaction::new(secrets.iter().map(|(secret, value)| (secret.as_str(), value.expose_secret())));
+        let progress = Progress { name, observer: build.observer.as_ref(), redaction: &redaction, .. };
         let answer = Box::pin(self.solve_request(request, progress, serving)).await?;
         let digest = answer.exporter_response.get("containerimage.digest").and_then(|digest| digest.parse().ok());
         digest.ok_or_else(|| BuildError::Solve { name: name.to_owned(), step: None, output: "".into(), status: Box::new(Status::internal("BuildKit reported no image digest")) })
@@ -257,38 +273,6 @@ impl Builder {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn request_id() -> String { Uuid::new_v4().simple().to_string() }
-
-fn redacted<'text>(secrets: &[&str], text: Cow<'text, str>) -> Cow<'text, str> {
-    secrets.iter().copied().fold(text, |text, value| if text.contains(value) { Cow::Owned(text.replace(value, "[secret]")) } else { text })
-}
-
-fn redact_log(secrets: &[&str], starts: &[u8], message: &mut Vec<u8>) -> Vec<u8> {
-    let mut rest = message.as_slice();
-    let mut unflushed = rest;
-    let mut output = Vec::new();
-    let tail: &[u8] = loop {
-        let Some(offset) = rest.find_byteset(starts) else { break &[] };
-        rest = rest.split_at(offset).1;
-        match secrets.iter().map(|value| value.as_bytes()).find(|value| rest.starts_with(value) || value.starts_with(rest)) {
-            Some(value) if value.len() > rest.len() => break rest,
-            Some(value) => {
-                output.extend_from_slice(unflushed.split_at(unflushed.len() - rest.len()).0);
-                output.extend_from_slice(b"[secret]");
-                rest = rest.split_at(value.len()).1;
-                unflushed = rest;
-            }
-            None => rest = rest.split_at(1).1,
-        }
-    };
-    if output.is_empty() {
-        message.split_off(message.len() - tail.len())
-    } else {
-        output.extend_from_slice(unflushed.split_at(unflushed.len() - tail.len()).0);
-        let trailing = tail.to_vec();
-        *message = output;
-        trailing
-    }
-}
 
 fn owned_attributes<'value, C: FromIterator<(String, String)>>(attributes: impl IntoIterator<Item = (&'static str, &'value str)>) -> C {
     attributes.into_iter().map(|(key, value)| (key.to_owned(), value.to_owned())).collect()

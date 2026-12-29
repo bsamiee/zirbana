@@ -30,7 +30,9 @@ use crate::ingress::{Publication, ROUTES, dns};
 use crate::release::{Contents, RELEASE, Running};
 use crate::storage::{ATTACHMENT, Attached, Departure};
 
-// --- [SNAPSHOTS] -----------------------------------------------------------------------
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [SNAPSHOTS]
 
 pub(crate) fn remap<K: Ord + Display, V>(map: BTreeMap<K, V>, entry: impl Fn(K, V) -> Result<(K, V), StateFailure>) -> Result<BTreeMap<K, V>, StateFailure> {
     map.into_iter().try_fold(BTreeMap::new(), |mut moved, (key, value)| {
@@ -42,8 +44,13 @@ pub(crate) fn remap<K: Ord + Display, V>(map: BTreeMap<K, V>, entry: impl Fn(K, 
 
 pub(crate) fn rekey<K: Ord + Display, V>(map: BTreeMap<K, V>, key: impl Fn(K) -> K) -> Result<BTreeMap<K, V>, StateFailure> { remap(map, |held, value| Ok((key(held), value))) }
 
-pub(crate) fn archive_owners<'owner>(sources: impl Iterator<Item = &'owner Address>, recorded: BTreeMap<Address, Address>, renames: &Renames) -> Result<BTreeMap<Address, Address>, StateFailure> {
-    let data = sources.filter(|owner| matches!(owner.kind(), Kind::Bucket | Kind::Volume));
+pub(crate) fn archive_owners<'owner>(
+    sources: impl Iterator<Item = &'owner Address>,
+    recorded: BTreeMap<Address, Address>,
+    renames: &Renames,
+    reserved: impl Fn(&Address) -> bool,
+) -> Result<BTreeMap<Address, Address>, StateFailure> {
+    let data = sources.filter(|owner| matches!(owner.kind(), Kind::Bucket | Kind::Volume) && !reserved(owner));
     let originals = data.map(|owner| (owner.clone(), owner.clone())).chain(recorded).collect::<BTreeMap<_, _>>();
     let mut moved = rekey(originals, |address| address.renamed(renames))?;
     moved.retain(|current, original| current != original);
@@ -76,7 +83,10 @@ impl Snapshot {
         let machine = |name| renames.name::<{ Kind::Machine }>(name);
         let volumes = self.volumes.0.keys().map(|point| &point.replica.owner);
         let retained = self.services.owners().filter(|owner| stored.get(owner).is_none());
-        let archive_owners = archive_owners(self.records.keys().chain(volumes).chain(retained), self.archive_owners, renames)?;
+        let sources = self.records.keys().chain(volumes).chain(retained);
+        let archive_owners = archive_owners(sources, self.archive_owners, renames, |owner| {
+            stored.get(owner).is_some_and(|part| part.volumes.archive_excluded(owner)) || stored.iter().any(|(_, part)| part.archive_owners.values().any(|original| original == owner))
+        })?;
         let records = remap(self.records, |address, held| Ok((renames.current(&address), held.try_map(|order| request(&address, order, renames))?)))?;
         let releases = remap(self.releases, |address, history| {
             let moved = history.iter().map(|commit| commit.renamed(renames)).collect::<Result<_, _>>()?;
@@ -101,7 +111,7 @@ impl Snapshot {
     }
 }
 
-// --- [REQUESTS] ------------------------------------------------------------------------
+// --- [REQUESTS]
 
 fn request(address: &Address, mut request: Request<Address>, renames: &Renames) -> Result<Request<Address>, StateFailure> {
     let objects = request

@@ -30,6 +30,15 @@ mod latency;
 mod records;
 mod series;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
+const MATCHED: &str = "
+    ifnull(namespace = ?1 ->> 'namespace', ?1 ->> 'namespace' IS NULL) AND ifnull(environment = ?1 ->> 'environment', ?1 ->> 'environment' IS NULL)
+    AND ifnull(service = ?1 ->> 'service', ?1 ->> 'service' IS NULL) AND ifnull(host = ?1 ->> 'host', ?1 ->> 'host' IS NULL)
+    AND (?1 ->> 'instance' IS NULL OR attributes ->> 'service.instance.id' = ?1 ->> 'instance')
+    AND (?1 ->> 'deployment' IS NULL OR deployment IN (?1 ->> 'deployment', ?1 ->> 'baseline')) AND ifnull(severity >= ?1 ->> 'severity', ?1 ->> 'severity' IS NULL)
+";
+
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -46,6 +55,7 @@ pub(crate) enum Receipt<'source> {
     #[cfg(feature = "receive")]
     Forwarded {
         identity: Option<Uuid>,
+        origin: Option<Timestamp>,
         history: Option<Timestamp>,
     },
 }
@@ -198,11 +208,11 @@ impl TelemetryStore {
     }
 
     pub(crate) async fn record_encoded(&self, batch: &Batch, message: Bytes, now: Timestamp, receipt: Receipt<'_>, destinations: &[&str]) -> Result<Option<i64>, StoreError> {
-        let (identity, received, refresh) = match receipt {
-            Receipt::Record(identity) => (identity, now, true),
-            Receipt::Journal { .. } => (None, now, false),
+        let (identity, received, origin, refresh) = match receipt {
+            Receipt::Record(identity) => (identity, now, now, true),
+            Receipt::Journal { .. } => (None, now, now, false),
             #[cfg(feature = "receive")]
-            Receipt::Forwarded { identity, history } => (identity, history.unwrap_or(now).min(now), false),
+            Receipt::Forwarded { identity, origin, history } => (identity, history.unwrap_or(now).min(now), origin.or(history).unwrap_or(now), false),
         };
         if batch.is_empty() {
             if let Receipt::Journal { source, position } = receipt {
@@ -226,20 +236,26 @@ impl TelemetryStore {
         limit.filter(|limit| bytes > *limit).map_or(Ok(()), |limit| Err(StoreError::Oversized { signal: batch.signal(), limit }))?;
         let stored = sqlx::query_as::<_, (i64, bool)>(
             "
-            DELETE FROM telemetry_batch WHERE (signal, identity) = (?1, ?2) AND payload <> ?3 AND (?5 OR received <= ?4);
-            INSERT INTO telemetry_batch (signal, identity, payload, received, first, last) VALUES (?1, ?2, ?3, ?4, ?6, ?7)
-            ON CONFLICT (signal, identity) DO UPDATE SET received = iif(?5, max(received, excluded.received), received)
+            DELETE FROM telemetry_batch WHERE (signal, identity) = (?1, ?2) AND payload <> ?3 AND (?5 OR coalesce(origin, received) <= ?8);
+            INSERT INTO telemetry_batch (signal, identity, payload, received, first, last, origin) VALUES (?1, ?2, ?3, ?4, ?6, ?7, ?8)
+            ON CONFLICT (signal, identity) DO UPDATE SET refreshed = iif(?5, max(retention_start, excluded.received), refreshed),
+                origin = max(coalesce(origin, received), excluded.origin)
             WHERE payload = excluded.payload
             RETURNING sequence, NOT EXISTS (SELECT 1 FROM telemetry_source WHERE batch = sequence);
             ",
         );
         let stored = stored.bind(signal).bind(Text(identity.unwrap_or_else(Uuid::now_v7))).bind(payload).bind(UnixNanos::from(received));
         let stored = stored.bind(refresh).bind(rows.iter().map(|row| row.first).min()).bind(rows.iter().map(|row| row.last).max());
-        let Some((sequence, is_new)) = stored.fetch_optional(&mut *transaction).await? else { return Ok(None) };
+        let Some((sequence, is_new)) = stored.bind(UnixNanos::from(origin)).fetch_optional(&mut *transaction).await? else { return Ok(None) };
         if is_new {
             index_batch(&mut transaction, sequence, &rows).await?;
         }
-        let owed = sqlx::query("INSERT INTO telemetry_delivery (batch, signal, destination, bytes) SELECT ?, ?, value, ? FROM json_each(?) WHERE TRUE ON CONFLICT DO NOTHING");
+        let owed = sqlx::query(
+            "INSERT INTO telemetry_delivery (batch, signal, destination, bytes, replica)
+             SELECT ?1, ?2, value, ?3, value IN (SELECT destination FROM telemetry_replica) FROM json_each(?4)
+             WHERE NOT EXISTS (SELECT 1 FROM telemetry_delivery WHERE batch = ?1 AND destination = value AND NOT history)
+             ON CONFLICT DO NOTHING",
+        );
         owed.bind(sequence).bind(signal).bind(bytes.cast_signed()).bind(Json(destinations)).execute(&mut *transaction).await?;
         expire_and_commit(transaction, now).await?;
         Ok(is_new.then_some(sequence))
@@ -309,39 +325,31 @@ impl TelemetryStore {
     pub async fn replicate(&self, destination: &str, target: Option<&str>, now: Timestamp) -> Result<(), StoreError> {
         let mut transaction = self.indexed_writer().await?;
         expire_history(&mut transaction, now).await?;
-        match target {
-            Some(target) => {
-                let change = sqlx::query("INSERT INTO telemetry_replica VALUES (?, ?) ON CONFLICT (destination) DO UPDATE SET target = excluded.target WHERE target <> excluded.target");
-                if change.bind(destination).bind(target).execute(&mut *transaction).await?.rows_affected() > 0 {
-                    let copy = sqlx::query(
-                        "
-                        UPDATE telemetry_queue SET owner = NULL, available = NULL, failure = NULL WHERE destination = ?1;
-                        DELETE FROM telemetry_delivery WHERE destination = ?1 AND outcome IS NOT NULL;
-                        WITH history AS MATERIALIZED (
-                            SELECT batch.sequence, batch.signal, received, length(payload) AS bytes, capacity - coalesce(queue.bytes, 0) AS budget,
-                                   sum(length(payload)) OVER (PARTITION BY batch.signal ORDER BY received DESC, batch.sequence DESC) AS total
-                            FROM telemetry_batch AS batch JOIN telemetry_limit USING (signal)
-                            LEFT JOIN telemetry_queue AS queue ON queue.destination = ?1 AND queue.signal = batch.signal
-                            WHERE NOT EXISTS (SELECT 1 FROM telemetry_delivery AS owed WHERE owed.destination = ?1 AND owed.batch = batch.sequence)
-                        )
-                        INSERT INTO telemetry_delivery (batch, signal, destination, bytes, history, outcome)
-                        SELECT sequence, signal, ?1, bytes, TRUE, iif(total > budget, 'dropped', NULL) FROM history ORDER BY received, sequence;
-                        ",
-                    );
-                    copy.bind(destination).execute(&mut *transaction).await?;
-                }
-            }
-            None => {
-                let stop = sqlx::query(
-                    "
-                    UPDATE telemetry_queue SET owner = NULL, available = NULL, failure = NULL
-                    WHERE destination = ?1 AND EXISTS (SELECT 1 FROM telemetry_replica WHERE destination = ?1);
-                    DELETE FROM telemetry_replica WHERE destination = ?1;
-                    UPDATE telemetry_delivery SET outcome = 'abandoned' WHERE destination = ?1 AND history AND outcome IS NULL;
-                    ",
-                );
-                stop.bind(destination).execute(&mut *transaction).await?;
-            }
+        let change = match target {
+            Some(target) => sqlx::query("INSERT INTO telemetry_replica VALUES (?, ?) ON CONFLICT (destination) DO UPDATE SET target = excluded.target WHERE target <> excluded.target")
+                .bind(destination)
+                .bind(target),
+            None => sqlx::query("DELETE FROM telemetry_replica WHERE destination = ?").bind(destination),
+        };
+        if change.execute(&mut *transaction).await?.rows_affected() > 0 {
+            let redirect = sqlx::query(
+                "
+                UPDATE telemetry_queue SET owner = NULL, available = NULL, failure = NULL WHERE destination = ?1;
+                UPDATE telemetry_delivery SET outcome = 'abandoned' WHERE destination = ?1 AND history AND outcome IS NULL AND NOT ?2;
+                DELETE FROM telemetry_delivery WHERE destination = ?1 AND replica AND outcome IS NOT NULL;
+                UPDATE telemetry_delivery SET replica = ?2 WHERE destination = ?1 AND outcome IS NULL;
+                WITH history AS MATERIALIZED (
+                    SELECT batch.sequence, batch.signal, received, length(payload) AS bytes, capacity - coalesce(queue.bytes, 0) AS budget,
+                           sum(length(payload)) OVER (PARTITION BY batch.signal ORDER BY received DESC, batch.sequence DESC) AS total
+                    FROM telemetry_batch AS batch JOIN telemetry_limit USING (signal)
+                    LEFT JOIN telemetry_queue AS queue ON queue.destination = ?1 AND queue.signal = batch.signal
+                    WHERE ?2 AND NOT EXISTS (SELECT 1 FROM telemetry_delivery AS owed WHERE owed.destination = ?1 AND owed.batch = batch.sequence AND owed.replica)
+                )
+                INSERT INTO telemetry_delivery (batch, signal, destination, bytes, replica, history, outcome)
+                SELECT sequence, signal, ?1, bytes, TRUE, TRUE, iif(total > budget, 'dropped', NULL) FROM history ORDER BY received, sequence;
+                ",
+            );
+            redirect.bind(destination).bind(target.is_some()).execute(&mut *transaction).await?;
         }
         Ok(transaction.commit().await?)
     }
@@ -531,24 +539,18 @@ impl Query {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const MATCHED: &str = "
-    ifnull(namespace = ?1 ->> 'namespace', ?1 ->> 'namespace' IS NULL) AND ifnull(environment = ?1 ->> 'environment', ?1 ->> 'environment' IS NULL)
-    AND ifnull(service = ?1 ->> 'service', ?1 ->> 'service' IS NULL) AND ifnull(host = ?1 ->> 'host', ?1 ->> 'host' IS NULL)
-    AND (?1 ->> 'instance' IS NULL OR attributes ->> 'service.instance.id' = ?1 ->> 'instance')
-    AND (?1 ->> 'deployment' IS NULL OR deployment IN (?1 ->> 'deployment', ?1 ->> 'baseline')) AND ifnull(severity >= ?1 ->> 'severity', ?1 ->> 'severity' IS NULL)
-";
 async fn expire_history(transaction: &mut Transaction<'_, Sqlite>, now: Timestamp) -> sqlx::Result<()> {
     let expired = sqlx::query(
         "
         DELETE FROM telemetry_batch WHERE sequence IN (
-            SELECT sequence FROM retention CROSS JOIN telemetry_batch AS batch ON signal = subject AND received < ? - age
+            SELECT sequence FROM retention CROSS JOIN telemetry_batch AS batch ON signal = subject AND retention_start < ? - age
         );
         ",
     );
     expired.bind(UnixNanos::from(now)).execute(&mut **transaction).await?;
     let oldest = "
         DELETE FROM telemetry_batch WHERE sequence IN (
-            SELECT (SELECT sequence FROM telemetry_batch WHERE signal = usage.signal ORDER BY received, sequence LIMIT 1)
+            SELECT (SELECT sequence FROM telemetry_batch WHERE signal = usage.signal ORDER BY retention_start, sequence LIMIT 1)
             FROM telemetry_usage AS usage JOIN telemetry_limit USING (signal) WHERE usage.bytes > telemetry_limit.bytes
         );
     ";

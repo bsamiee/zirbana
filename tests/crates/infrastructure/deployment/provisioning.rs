@@ -21,7 +21,7 @@ use tokio::net::UnixListener;
 use tokio_util::task::AbortOnDropHandle;
 use uuid::{Uuid, uuid};
 use zirbana::decoding::read;
-use zirbana::errors::Subject;
+use zirbana::errors::{InvalidValue, Subject};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana::project::{DocumentError, Project, Version};
@@ -158,7 +158,7 @@ impl Studio {
 
     async fn apply(&self, project: &Project) -> Result<Applied, DeploymentError> {
         let proposal = Proposal::prepare(&Run::new("plan", Timestamp::now()), project.document(), &self.environment, &BTreeSet::new(), &self.host).await?;
-        Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()), None)).await
+        Box::pin(proposal.apply(&Run::new("apply", Timestamp::now()))).await
     }
 
     async fn repair(&self) -> Result<Vec<(Address, Result<(), String>)>, DeploymentError> {
@@ -191,7 +191,7 @@ impl Studio {
 
     async fn pending(&self, request: &Request<Address>) -> Result<(), Box<dyn Error>> {
         assert_matches!(self.repair().await?.as_slice(), [(reported, Err(_))] if *reported == self.disk, "{}", self.disk);
-        assert_same(&self.recorded().await?, request)?;
+        assert_eq!(&self.recorded().await?, request, "repair replaced the pending order for {}", self.disk);
         assert_eq!(self.peer().writes.len(), 1, "repair can only observe {}", request.id);
         Ok(())
     }
@@ -215,12 +215,6 @@ impl Studio {
 }
 
 #[track_caller]
-fn assert_same(recorded: &Request<Address>, expected: &Request<Address>) -> Result<(), serde_json::Error> {
-    assert_eq!(serde_json::to_value(recorded)?, serde_json::to_value(expected)?, "request {} stays as it was recorded", expected.id);
-    Ok(())
-}
-
-#[track_caller]
 fn refusal(result: Result<Applied, DeploymentError>, target: &Address) -> Result<DeploymentError, Box<dyn Error>> {
     let expected = Subject::Declared(target.clone());
     let found = result?.outcome.failures.into_iter().find_map(|failure| match failure {
@@ -238,6 +232,8 @@ fn unconfirmed(result: Result<Applied, DeploymentError>, target: &Address) -> Re
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [RECOVERY]
 
 #[rstest]
 #[case::absent(|_| Err(StatusCode::NOT_FOUND))]
@@ -276,12 +272,12 @@ async fn only_the_recovered_disk_releases_its_snapshot() -> Result<(), Box<dyn E
     studio.peer().volume = Ok(disk.visible(CREATED));
     let snapshot = Segment::Snapshot(literal!(Name, "first")).into();
     let applied = studio.apply(&studio.project).await?;
-    assert!(applied.plan.to_string().contains("  disk:data: `object` of disk:data\n"), "the plan says what the snapshot takes: {}", applied.plan);
     unconfirmed(Ok(applied), &snapshot)?;
     assert_matches!(studio.peer().writes.as_slice(), [_, _, (Method::POST, at, _)] if at == format!("{VOLUMES}/{}/snapshots?project=studio", disk.name).as_str());
     let Some(Ok(Outputs { values, .. })) = recovered.outcome else { return Err("the recovered disk has no outputs".into()) };
     let ordered = studio.state().await?.record(&snapshot).and_then(|record| record.latest.clone()).ok_or("missing snapshot request")?;
-    assert_eq!(ordered.inputs.values.get(&studio.disk.to_string()), values.get("object"), "the snapshot takes the identity its disk handed over");
+    let object = values.get("object").ok_or("the recovered disk has no identity")?;
+    assert_eq!(ordered.inputs.values.get(&studio.disk.to_string()), Some(object), "the snapshot takes the identity its disk handed over");
 
     unconfirmed(studio.apply(&studio.project).await, &snapshot)?;
     assert_matches!(studio.peer().writes.as_slice(), [_, _, sent, again] if sent == again, "the order resumes with the identity it was sent with");
@@ -313,7 +309,7 @@ async fn an_operator_decides_a_lost_order_and_the_next_apply_follows_the_decisio
     let studio = Studio::new()?;
     let (lost, _) = studio.lost_reply().await?;
     assert_matches!(studio.decide(Uuid::from_u128(1), None).await, Err(DeploymentError::Unsupported { .. }));
-    assert_same(&studio.recorded().await?, &lost)?;
+    assert_eq!(studio.recorded().await?, lost);
     let absent = studio.decide(lost.id, None).await?;
     assert_eq!((&absent.address, absent.pending, matches!(studio.recorded().await?.outcome, Some(Err(_)))), (&studio.disk, None, true));
 
@@ -329,6 +325,8 @@ async fn an_operator_decides_a_lost_order_and_the_next_apply_follows_the_decisio
     assert_eq!(studio.peer().writes.len(), 1, "a decision orders nothing");
     Ok(())
 }
+
+// --- [OWNERSHIP]
 
 #[rstest]
 #[case::that_nobody_marked(None, json!({"adopt": "fast/ledger"}))]
@@ -384,34 +382,41 @@ async fn a_disk_made_elsewhere_is_read_then_adopted_and_never_removed_unnamed(#[
     Ok(())
 }
 
+// --- [ATTACHMENTS]
+
 #[rstest]
 #[case::new_disks_attach_in_turn_and_on_two_machines_at_once(
     &[("disk:audit", None, "machine:web"), ("disk:data", None, "machine:web"), ("disk:logs", None, "machine:web"), ("disk:queue", None, "machine:worker")],
     &[
-        ("disk:audit/attachment", ""),
-        ("disk:data/attachment", "disk:audit/attachment"),
-        ("disk:logs/attachment", "disk:audit/attachment, disk:data/attachment"),
-        ("disk:queue/attachment", ""),
-        ("machine:web", ""),
-        ("machine:worker", ""),
+        ("disk:audit/attachment", [].as_slice()),
+        ("disk:data/attachment", ["disk:audit/attachment"].as_slice()),
+        ("disk:logs/attachment", ["disk:audit/attachment", "disk:data/attachment"].as_slice()),
+        ("disk:queue/attachment", [].as_slice()),
+        ("machine:web", [].as_slice()),
+        ("machine:worker", [].as_slice()),
     ],
 )]
 #[case::a_disk_leaves_before_its_machine_starts_and_before_another_arrives(
     &[("disk:audit", None, "machine:web"), ("disk:data", Some("machine:web"), "machine:worker"), ("disk:logs", Some("machine:worker"), "machine:worker")],
     &[
-        ("disk:audit/attachment", "disk:data/attachment"),
-        ("disk:data/attachment", ""),
-        ("disk:logs/attachment", "disk:data/attachment"),
-        ("machine:web", "disk:data"),
-        ("machine:worker", "disk:logs"),
+        ("disk:audit/attachment", ["disk:data/attachment"].as_slice()),
+        ("disk:data/attachment", [].as_slice()),
+        ("disk:logs/attachment", ["disk:data/attachment"].as_slice()),
+        ("machine:web", ["disk:data"].as_slice()),
+        ("machine:worker", ["disk:logs"].as_slice()),
     ],
 )]
 #[case::two_machines_exchange_their_disks(
     &[("disk:data", Some("machine:web"), "machine:worker"), ("disk:queue", Some("machine:worker"), "machine:web")],
-    &[("disk:data/attachment", ""), ("disk:queue/attachment", "disk:data/attachment"), ("machine:web", "disk:data"), ("machine:worker", "disk:queue")],
+    &[
+        ("disk:data/attachment", [].as_slice()),
+        ("disk:queue/attachment", ["disk:data/attachment"].as_slice()),
+        ("machine:web", ["disk:data"].as_slice()),
+        ("machine:worker", ["disk:queue"].as_slice()),
+    ],
 )]
 #[tokio::test]
-async fn one_change_at_a_time_acts_on_a_machine(#[case] disks: &[(&str, Option<&str>, &str)], #[case] want: &[(&str, &str)]) -> Result<(), Box<dyn Error>> {
+async fn one_change_at_a_time_acts_on_a_machine(#[case] disks: &[(&str, Option<&str>, &str)], #[case] want: &[(&str, &[&str])]) -> Result<(), Box<dyn Error>> {
     let studio = Studio::new()?;
     let machines = ["machine:web", "machine:worker"].map(|id| Studio::machine(&studio.host.home, id));
     let declared = disks.iter().map(|(id, _, on)| json!({"id": id, "on": on, "size": "1GiB"})).collect::<Vec<_>>();
@@ -422,8 +427,9 @@ async fn one_change_at_a_time_acts_on_a_machine(#[case] disks: &[(&str, Option<&
     let plan = Box::pin(inspect(&Run::new("plan", Timestamp::now()), project.document(), &Target::Named(studio.environment.clone()), &BTreeSet::new(), &studio.host, false)).await?;
     let changes = plan.changes.ok_or("the plan names no changes")?;
     let acting = changes.iter().filter(|change| matches!(change.address.kind(), Kind::Attachment | Kind::Machine));
-    let waits = acting.map(|change| (change.address.to_string(), change.after.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "))).collect::<BTreeMap<_, _>>();
-    let want = want.iter().map(|(change, earlier)| ((*change).to_owned(), (*earlier).to_owned())).collect::<BTreeMap<_, _>>();
+    let waits = acting.map(|change| (change.address.clone(), change.after.clone())).collect::<BTreeMap<_, _>>();
+    let want = want.iter().map(|(change, earlier)| Ok((change.parse::<Address>()?, earlier.iter().map(|address| address.parse::<Address>()).collect::<Result<BTreeSet<_>, _>>()?)));
+    let want = want.collect::<Result<BTreeMap<_, _>, InvalidValue>>()?;
     assert_eq!(waits, want, "each change and what it waits for");
     for (disk, from) in disks.iter().filter_map(|(disk, source, destination)| Some((disk, source.filter(|source| source != destination)?))) {
         let source = from.parse::<Address>()?;

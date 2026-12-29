@@ -1,4 +1,5 @@
-use core::{assert_matches, cell::RefCell, num::NonZero, ops::Range, time::Duration};
+use core::cell::{Cell, RefCell};
+use core::{assert_matches, num::NonZero, ops::Range, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::nonpoison::Mutex;
 
@@ -11,11 +12,12 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 use zirbana_faults::paused;
-use zirbana_provisioning::execution::{ChangeError, Event, Execution, Fault, Outputs, Run};
+use zirbana_provisioning::execution::{ChangeError, Event, Execution, Fault, Outputs, Pending, Run};
 use zirbana_provisioning::graph::{Action, Change, Graph, Input, Output, Reason};
 use zirbana_provisioning::record::Record;
-use zirbana_state::Scope;
+use zirbana_state::{Scope, StateFailure};
 use zirbana_state_tests::{Memory, holder, over};
 
 use crate::{TestError, Work, account, change, changes};
@@ -83,6 +85,61 @@ fn scheduling_respects_dependencies_scope_limits_and_cancellation(
         |(address, attempt): (&usize, &Attempt)| attempts.iter().filter(|(other, run)| account(**other) == account(*address) && !run.is_idle && run.elapsed.contains(&attempt.elapsed.start)).count();
     let peak = attempts.iter().map(concurrent).max();
     prop_assert!(peak <= Some(limit), "{:?} concurrent changes in one scope", peak);
+}
+
+#[tokio::test]
+async fn cancellation_on_start_prevents_dispatch_without_a_ledger() -> Result<(), TestError> {
+    let address = "install".to_owned();
+    let graph = Graph::new([change(address.clone(), Action::Run, ())], [])?;
+    let stop = CancellationToken::new();
+    let cancel = |_: &String, event: Event<'_, String, TestError>| {
+        if matches!(event, Event::Started { .. }) {
+            stop.cancel();
+        }
+    };
+    let run = Run { limit: NonZero::<usize>::MIN, stop: stop.clone(), events: Some(&cancel), .. };
+    let dispatched = Cell::new(false);
+    let result = graph
+        .execute(&run, async |_, ()| {
+            dispatched.set(true);
+            Ok(Outputs::default())
+        })
+        .await;
+    assert_matches!((dispatched.get(), result.failed.get(&address)), (false, Some(TestError::Change(ChangeError { fault: Fault::Unfinished(Pending::Stopped), .. }))), "{result:?}");
+    Ok(())
+}
+
+#[rstest]
+#[case::before_dispatch(false)]
+#[case::while_idle(true)]
+#[tokio::test]
+async fn takeover_prevents_dispatch_even_for_unrecorded_work(#[case] while_idle: bool) -> Result<(), TestError> {
+    let environment = over(Memory::default());
+    let claim = environment.claim::<String, Record<String>>(Scope::everything(), &holder("ann")).await?;
+    let (install, publish) = ("install".to_owned(), "publish".to_owned());
+    let graph =
+        Graph::new([Change { recorded: false, ..change(install.clone(), Action::Run, ()) }, Change { dependencies: [install.clone()].into(), ..change(publish.clone(), Action::Run, ()) }], [])?;
+    let dispatched = Cell::new(false);
+    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), .. };
+    if !while_idle {
+        environment.take_over(&Scope::everything()).await?;
+    }
+    let result = graph
+        .execute(&run, async |step, ()| {
+            if while_idle {
+                step.idle(environment.take_over(&Scope::everything())).await??;
+            }
+            dispatched.set(true);
+            Ok::<_, TestError>(Outputs::default())
+        })
+        .await;
+    assert_matches!(
+        (dispatched.get(), result.failed.get(&install)),
+        (false, Some(TestError::Change(ChangeError { fault: Fault::Unrecorded(source), .. }))) if matches!(source.downcast_ref(), Some(StateFailure::Ended { .. })),
+        "{result:?}"
+    );
+    assert_eq!(result.withheld, BTreeMap::from([(publish, BTreeSet::from([install]))]));
+    Ok(())
 }
 
 #[tokio::test]
@@ -158,21 +215,24 @@ async fn a_prerequisite_can_intend_a_downstream_run_during_the_release() -> Resu
         [],
     )?;
     let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), release, .. };
+    let intended = Cell::new(None);
     let result = graph
         .execute(&run, async |step, ()| {
             if step.change.address == database {
                 let mut record = Record::default();
-                record.intend(&seed, Action::Run, Value::Null, Value::from(database.as_str()), release)?;
+                let request = record.intend(&seed, Action::Run, Value::Null, serde_json::to_value(step.request.id)?, release)?;
+                intended.set(Some(request));
                 claim.set(seed.clone(), Some(record)).await?;
-            } else {
-                assert_eq!(step.receipt::<String>()?.as_deref(), Some(database.as_str()));
             }
             Ok::<_, TestError>(Outputs::default())
         })
         .await;
     assert!(result.completed.contains_key(&seed), "{result:?}");
     let state = claim.state();
-    assert!(state.get(&seed).and_then(|record| record.standing.as_ref()).is_some_and(|request| request.dependencies.contains(&database)));
+    let issued = state.get(&database).and_then(Record::basis).ok_or(TestError::Fixture)?;
+    let applied = state.get(&seed).and_then(|record| record.standing.as_ref()).ok_or(TestError::Fixture)?;
+    let receipt = applied.receipt::<Uuid>().map_err(|fault| ChangeError { address: seed, request: Some(applied.id), fault })?;
+    assert_eq!((Some(applied.id), receipt, &applied.dependencies), (intended.get(), Some(issued), &BTreeSet::from([database])));
     Ok(claim.release().await?)
 }
 

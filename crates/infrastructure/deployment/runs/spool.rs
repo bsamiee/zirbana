@@ -6,9 +6,9 @@ use std::sync::nonpoison::Mutex;
 use jiff::Timestamp;
 use tokio::sync::Notify;
 use zirbana::reference::Address;
-use zirbana_state::{Environment, Holder, Scope};
+use zirbana_state::{Claim, Holder, Scope};
 
-use super::{EVENT_PAGE, RunEvent};
+use super::{EVENT_PAGE, Entry, Journal, RunEvent, Slot};
 use crate::DeploymentError;
 use crate::requests::Phase;
 
@@ -80,17 +80,18 @@ impl Spool {
         Ok(RunEvent { attempt: self.attempt, sequence, at, address, phase })
     }
 
-    pub(super) async fn persist(&self, events: &Environment, holder: &Holder, mut cursor: u64) -> Result<u64, DeploymentError> {
+    pub(super) async fn persist(&self, run: &Journal, owner: &Claim<Slot, Entry>, holder: &Holder, mut cursor: u64) -> Result<u64, DeploymentError> {
         let mut offset = 0;
         while self.available(offset).await?.is_some() {
             let number = cursor / EVENT_PAGE;
-            let page = events.partition(&number.to_string()).claim::<u64, RunEvent>(Scope::everything(), holder).await?;
+            let page = run.page(cursor).claim::<u64, RunEvent>(Scope::everything(), holder).await?;
             let flushed = async {
                 cursor = page.found().iter().next_back().map_or(cursor, |(last, _)| *last);
                 let limit = (number + 1) * EVENT_PAGE;
                 while cursor < limit
                     && let Some(end) = self.available(offset).await?
                 {
+                    owner.require_current().await?;
                     page.update(|draft| {
                         while offset < end && cursor < limit {
                             cursor += 1;

@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Connection, PgConnection, PgPool};
 use tokio::process::Command;
+use zirbana::errors::Subject;
 use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::record::Instance;
@@ -23,6 +24,8 @@ use zirbana_postgres::{Endpoints, PostgresError};
 use super::server::{login, options, sqlstate, until};
 use crate::support::ENGINE;
 use crate::support::endpoint::docker_host;
+#[cfg(target_os = "linux")]
+use crate::support::machine::{Machine, app, unrouted};
 use crate::support::services::{LocalServices, credential, deployment_failure, endpoints, shared};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
@@ -263,7 +266,8 @@ async fn an_app_whose_queue_is_withdrawn_keeps_its_access_until_the_last_job_is_
     let running = work(&publisher).await?;
 
     let refused = case.apply(apps(Some(json!({"db": {"postgres": {"structure": "./absent"}}}))), shared(ResourceKind::Postgres, &[])).await;
-    assert!(refused.is_err(), "a withdrawal beside a database whose folder is missing");
+    let absent = Subject::Declared("app:draft/database:db".parse()?);
+    assert_matches!(deployment_failure(refused), Some(DeploymentError::At { subject, .. }) if subject == absent);
     for deployment in ["the withdrawal", "a second deployment"] {
         assert_eq!(relays().await?, limits, "relays that may log in, and their sessions, before {deployment}");
         withdraw().await?;
@@ -292,6 +296,28 @@ async fn an_app_whose_queue_is_withdrawn_keeps_its_access_until_the_last_job_is_
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_withdrawn_sender_loses_its_relay_login_after_the_last_route_drains() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("outbox-withdrawal").await?;
+    let api = app("api", &json!({"db": postgres(), "uploads": {"queue": uploads()}}), &json!({"serve": unrouted("api")}));
+    let media = app("media", &json!({"db": postgres(), "inbox": {"receive": {"queue": uploads(), "database": "db"}}}), &json!({"serve": unrouted("media")}));
+    let environment = |apps: &[&str]| json!({"instances": [{"id": "instance:rows", "service": "postgres", "serves": apps}]});
+    machine.define(&json!([api, media]), &environment(&["app:api", "app:media"]))?;
+    machine.converge().await?;
+    let enabled = async || {
+        let mover = engine_role("api_db", EngineRole::Mover);
+        let mut server = machine.postgres("postgres").await?;
+        Ok::<_, Box<dyn Error>>(sqlx::query_scalar::<_, bool>("SELECT rolcanlogin FROM pg_roles WHERE rolname = $1").bind(mover).fetch_one(&mut server).await?)
+    };
+    let publishing = enabled().await?;
+    machine.define(&json!([media]), &environment(&["app:media"]))?;
+    machine.converge().await?;
+    machine.converge().await?;
+    assert_eq!([publishing, enabled().await?], [true, false]);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_recorded_database_that_was_dropped_by_hand_is_named_by_the_next_command_that_relays() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("host-dropped").await?;
@@ -310,7 +336,8 @@ async fn a_recorded_database_that_was_dropped_by_hand_is_named_by_the_next_comma
         command.args(["exec", "app:media", "--", "true"]).current_dir(&case.host.root).env("HOME", &case.host.home).env("DOCKER_HOST", docker_host()?).env("ZIRBANA_LOG", "warn");
         let Output { status, stderr, .. } = command.output().await?;
         let told = String::from_utf8(stderr)?;
-        Ok(status.success().then_some(told.clone()).ok_or(told)?)
+        status.exit_ok().map_err(|error| format!("{error}\n{told}"))?;
+        Ok(told)
     };
     let before = relayed().await?;
     let held = case.stored(ServiceKind::Resource(ResourceKind::Postgres)).await?;

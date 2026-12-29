@@ -1,4 +1,5 @@
 use core::fmt;
+use core::future::ready;
 use std::collections::BTreeMap;
 
 use futures::{StreamExt, stream};
@@ -73,24 +74,33 @@ pub(crate) async fn rebuild(run: &Run, document: &Document, target: &Target, hos
         None => owned(&local_resources(document, &state.native())?.instances, selected),
         Some(named) => owned(&placement(document, named, &state.native())?.resources.instances, selected),
     };
-    let unmet = selected.filter(|_| databases.is_empty());
-    unmet.map_or(Ok(()), |database| Err(DeploymentError::Destination { name: database.to_string(), reason: "no machine runs a PostgreSQL database of this name for the definition".to_owned() }))?;
+    if let Some(database) = selected.filter(|_| databases.is_empty()) {
+        return Err(DeploymentError::Destination { name: database.to_string(), reason: "no machine runs a managed PostgreSQL database of this name for the definition".to_owned() });
+    }
     let servers = databases.keys().map(|database| claimed(&state.services.address(&database.instance)));
     let scope = zirbana_state::Scope::write(databases.values()).reading(servers);
-    let rebuilding = operator.claimed(run, scope, format!("reindex {}", operator.name()), async |claim| {
-        let held = claim.state();
+    let basis = state.parts(&scope)?;
+    let name = operator.name();
+    let rebuilding = operator.reviewed(run, scope.clone(), format!("reindex {name}"), async |review| {
+        let held = review.state();
+        held.require_basis(&name, &scope, None, &basis, &state.moving)?;
+        let claim = review.accept().await?;
         let rebuild_one = async |database: &Database| {
             let docker = operator.docker(operator.machine_of(&database.instance, &held)?, &held).await?;
             let service = ServiceTarget { docker: &docker, project: &operator.project, stored: held.services.stored(&database.instance)?, bound: run.parallel };
             let server = service.postgres()?;
-            let outdated = OutdatedIndexes::read(&server, &database.name, &[]).await?;
-            let names = outdated.iter().flat_map(|outdated| &outdated.indexes).map(|index| index.name.clone()).collect::<Vec<_>>();
+            let Some(outdated) = OutdatedIndexes::read(&server, &database.name, &[]).await? else { return Ok(None) };
+            let names = outdated.indexes.iter().map(|index| index.name.clone()).collect::<Vec<_>>();
+            claim.require_current().await?;
             server.rebuild_indexes(&database.name, &names).await?;
-            Ok::<_, DeploymentError>(outdated.map(|outdated| (database.to_string(), outdated)))
+            Ok::<_, DeploymentError>(Some((database.to_string(), outdated)))
         };
-        let rebuilt = stream::iter(&databases).then(async |(database, owner)| rebuild_one(database).await.map_err(|error| error.at(owner.clone())));
-        let (rebuilt, failures): (Vec<_>, Vec<_>) = run.bounded(async || Ok::<_, DeploymentError>(rebuilt.collect::<Vec<_>>().await)).await?.into_iter().partition_result();
-        Ok(Rebuilt { databases: rebuilt.into_iter().flatten().collect(), failures })
+        let work = stream::iter(&databases).then(async |(database, owner)| rebuild_one(database).await.map_err(|error| error.at(owner.clone())).transpose());
+        let mut rebuilding = Box::pin(work.filter_map(ready)).take_until(Box::pin(run.interrupted()));
+        let outcomes = rebuilding.by_ref().collect::<Vec<_>>().await;
+        let interrupted = rebuilding.take_result().map(|cancel| Err(run.ended(cancel)));
+        let (rebuilt, failures) = outcomes.into_iter().chain(interrupted).partition_result();
+        Ok(Rebuilt { databases: rebuilt, failures })
     });
     rebuilding.await
 }

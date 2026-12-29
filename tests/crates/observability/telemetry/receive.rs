@@ -1,11 +1,16 @@
-use core::{future::pending, net::Ipv4Addr, num::NonZero, time::Duration};
+use core::{
+    future::{pending, ready},
+    net::Ipv4Addr,
+    num::NonZero,
+    time::Duration,
+};
 use std::{collections::BTreeMap, io};
 
 use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE};
-use axum::middleware::map_request_with_state;
+use axum::middleware::{Next, from_fn, map_request_with_state};
 use futures::{FutureExt, StreamExt, future::join_all, stream};
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
@@ -26,12 +31,14 @@ use strum::VariantArray;
 use tempfile::TempDir;
 use tokio::time::{sleep, timeout};
 use tokio::{net::TcpListener, sync::oneshot, task::JoinSet};
+use uuid::Uuid;
 use zirbana_faults::{ran, wire::served};
-use zirbana_telemetry::export::{Delivery, Disposition};
+use zirbana_telemetry::export::{Delivery, Destinations, Disposition};
 use zirbana_telemetry::metrics::{Instrument, Series, number};
-use zirbana_telemetry::{Batch, OtlpReceiver, Protocol, Signal, TelemetryStore, prometheus::scrape, receive::Limits, signals::text, storage::Query};
+use zirbana_telemetry::storage::{Query, QueryKind, QueryResult};
+use zirbana_telemetry::{Batch, OtlpExporter, OtlpReceiver, Protocol, Signal, TelemetryStore, prometheus::scrape, receive::Limits, signals::text};
 
-use crate::fixtures::{Failure, PROTOBUF, at, attributes, empty_store, exporter, gauge, line, logs, metrics, request, temporary_store, traces};
+use crate::fixtures::{Failure, PROTOBUF, at, attributes, destinations, empty_store, exporter, gauge, line, logs, metrics, request, temporary_store, traces};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -205,17 +212,32 @@ async fn a_batch_that_arrived_is_stored_though_its_sender_left_and_the_receiver_
     store.expire(at(1)).await?;
     let mut writer = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("history.sqlite"))).await?;
     sqlx::raw_sql("BEGIN IMMEDIATE").execute(&mut writer).await?;
+    let disconnect = async |request: Request, next: Next| {
+        let (read, finished) = oneshot::channel();
+        let observed = request.map(|body| {
+            let end = stream::once(async move {
+                _ = read.send(());
+                None
+            });
+            axum::body::Body::from_stream(body.into_data_stream().chain(end.filter_map(ready)))
+        });
+        tokio::select! {
+            response = next.run(observed) => response.status(),
+            Ok(()) = finished => StatusCode::ACCEPTED,
+        }
+    };
+    let receiver = OtlpReceiver::new(store.clone(), limits(), []);
+    let (endpoint, _serving) = served(receiver.clone().router().layer(from_fn(disconnect))).await?;
+    let record = line(1, "declined");
+    let body = logs(&[], vec![record.clone()]).encode(Protocol::HttpProtobuf)?;
+    let response = Client::new().post(format!("{endpoint}/v1/logs")).header(CONTENT_TYPE, PROTOBUF).body(body).send().await?;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let endpoint = format!("http://{}/v1/logs", listener.local_addr()?);
-    let (stop, stopped) = oneshot::channel::<()>();
-    let mut serving = JoinSet::from_iter([OtlpReceiver::new(store.clone(), limits(), []).serve(listener, stopped.map(drop))]);
-    let sent = logs(&[], vec![line(1, "declined")]);
-    let request = Client::new().post(endpoint).timeout(Duration::from_secs(1)).header(CONTENT_TYPE, PROTOBUF).body(sent.encode(Protocol::HttpProtobuf)?);
-    assert!(request.send().await.is_err_and(|left| left.is_timeout()), "another writer holds the history");
-    stop.send(()).map_err(|()| "the receiver stopped by itself")?;
-    sqlx::raw_sql("COMMIT").execute(&mut writer).await?;
-    serving.join_next().await.ok_or("the receiver was never started")???;
-    assert_eq!(stored_batches(&store).await?, [format!("{sent:?}")]);
+    let (stopped, committed) = tokio::join!(receiver.serve(listener, ready(())), sqlx::raw_sql("COMMIT").execute(&mut writer));
+    committed?;
+    stopped?;
+    let page = store.batches(&Query { since: Some(at(0)), ..Query::default() }, jiff::Timestamp::now()).await?;
+    assert_eq!(page.records.iter().flat_map(|stored| stored.batch.log_records().map(|(_, log)| log)).collect::<Vec<_>>(), [&record]);
     Ok(())
 }
 
@@ -246,6 +268,110 @@ async fn a_receiver_passes_on_what_it_stores_and_what_an_earlier_run_left() -> R
     arrived??;
     stop.send(()).map_err(|()| "the receiver stopped by itself")?;
     serving.join_next().await.ok_or("the receiver was never started")???;
+    Ok(())
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_slow_receiver_ages_batches_locally_but_orders_revisions_by_source(#[values(Protocol::Grpc, Protocol::HttpProtobuf, Protocol::HttpJson)] protocol: Protocol) -> Result<(), Failure> {
+    let (_folder, store, endpoint, _serving) = start_receiver(limits()).await?;
+    let exporter = OtlpExporter::new(&Destinations { identify_batches: true, ..destinations(&endpoint, protocol)? }, [])?;
+    let identity = Some(Uuid::now_v7());
+    let current = line(1, "corrected");
+    let epoch = jiff::Timestamp::now() - Duration::from_secs(100);
+    for (second, record) in [(110, current.clone()), (105, line(1, "superseded"))] {
+        let (_source, sender) = temporary_store()?;
+        let origin = epoch + Duration::from_secs(second);
+        sender.record(&logs(&[], vec![record]), origin, identity, &["receiver"]).await?;
+        let delivery = sender.deliver(&exporter, "receiver", origin).await?;
+        assert_eq!(delivery.accepted, 1, "{delivery:?}");
+    }
+    let page = store.batches(&Query { since: Some(at(0)), ..Query::default() }, jiff::Timestamp::now()).await?;
+    assert_eq!(page.records.iter().flat_map(|stored| stored.batch.log_records().map(|(_, log)| log)).collect::<Vec<_>>(), [&current]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stopping_forwarding_settles_the_active_batch_and_leaves_the_next_one_queued() -> Result<(), Failure> {
+    let (_folder, store) = temporary_store()?;
+    let destination = "archive";
+    let now = jiff::Timestamp::now();
+    let [first, second] = [0, 1].map(|offset| now + Duration::from_secs(offset));
+    for (at, record) in [(first, "sending"), (second, "waiting")] {
+        store.record(&logs(&[], vec![line(1, record)]), at, None, &[destination]).await?;
+    }
+    let (arrived, mut started) = tokio::sync::watch::channel(());
+    let reply = async |State(sender): State<tokio::sync::watch::Sender<()>>| {
+        sender.send_replace(());
+        sender.closed().await;
+        StatusCode::OK
+    };
+    let (endpoint, _serving) = served(axum::Router::new().route("/v1/logs", axum::routing::post(reply)).with_state(arrived)).await?;
+    let receiver = OtlpReceiver::new(store.clone(), limits(), [(destination.to_owned(), exporter(&endpoint, Protocol::HttpProtobuf, &[])?)]);
+    let shutdown = async move {
+        _ = started.changed().await;
+    };
+    timeout(limits().timeout, receiver.forward(shutdown)).await?;
+    let queue = store.exports(&Query::default(), second).await?;
+    let [remaining] = queue.records.as_slice() else { return Err(format!("{queue:?}").into()) };
+    assert_eq!((remaining.pending, remaining.oldest, remaining.available), (1, Some(second), None));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_promoted_collector_inherits_the_unfinished_export_of_its_own_logs() -> Result<(), Failure> {
+    let (_archive, archive, endpoint, _serving) = start_receiver(limits()).await?;
+    let onward = exporter(&endpoint, Protocol::HttpProtobuf, &[])?;
+    let (former_folder, former) = temporary_store()?;
+    let (next_folder, next) = temporary_store()?;
+    let destination = "production";
+    let receiver = async |store: &TelemetryStore| served(OtlpReceiver::new(store.clone(), limits(), [(destination.to_owned(), onward.clone())]).router()).await;
+    let replica = |url| OtlpExporter::new(&Destinations { identify_batches: true, ..destinations(url, Protocol::HttpProtobuf)? }, []).map_err(Failure::from);
+    let (old_url, old_service) = receiver(&former).await?;
+    let now = jiff::Timestamp::now;
+    let retained = line(1, "replaced");
+    let pending = line(2, "running");
+    let accepted = line(3, "exported before the move");
+    let delivered = logs(&[], vec![accepted.clone()]);
+    let confirmed = Some(Uuid::now_v7());
+    let repeated = line(4, "requested after backfill");
+    let replay = logs(&[], vec![repeated.clone()]);
+    let replay_id = Some(Uuid::now_v7());
+    next.record(&delivered, now(), confirmed, &[destination]).await?;
+    next.deliver(&onward, destination, now()).await?;
+    next.record(&replay, now(), replay_id, &[]).await?;
+    former.record(&logs(&[("deployment.id", "previous")], vec![retained.clone()]), now(), None, &[]).await?;
+    next.replicate(destination, Some("former"), now()).await?;
+    next.record_checkpoint(&logs(&[("deployment.id", "current")], vec![pending.clone()]), now(), &[destination], "containers", "cursor").await?;
+    next.deliver(&replica(&old_url)?, destination, now()).await?;
+    next.record(&replay, now(), replay_id, &[destination]).await?;
+    next.deliver(&replica(&old_url)?, destination, now()).await?;
+    let identity = Some(Uuid::now_v7());
+    let corrected = line(3, "corrected");
+    let live = logs(&[], vec![corrected.clone()]);
+    let earlier = now() - Duration::from_secs(1);
+    former.record(&logs(&[], vec![line(3, "superseded")]), earlier, identity, &[destination]).await?;
+    next.record(&live, earlier - Duration::from_secs(1), identity, &[destination]).await?;
+    next.record(&live, now(), identity, &[destination]).await?;
+    drop((old_service, former, next));
+    let collector = TelemetryStore::new(&former_folder.path().join("history.sqlite"));
+    let promoted = TelemetryStore::new(&next_folder.path().join("history.sqlite"));
+    promoted.replicate(destination, None, now()).await?;
+    collector.replicate(destination, Some("next"), now()).await?;
+    let (new_url, _new_service) = receiver(&promoted).await?;
+    let upstream = replica(&new_url)?;
+    collector.deliver(&upstream, destination, now()).await?;
+    let query = Query { since: Some(at(0)), deployment: Some("previous".to_owned()), signal: Some(Signal::Logs), ..Query::default() };
+    let QueryResult::Batches(history) = QueryKind::Batches.fetch(&Client::new(), &new_url.parse()?, &query, limits()).await? else { return Err("expected log batches".into()) };
+    assert_eq!(history.records.iter().flat_map(|stored| stored.batch.log_records().map(|(_, log)| log)).collect::<Vec<_>>(), [&retained]);
+    promoted.deliver(&onward, destination, now()).await?;
+    promoted.replicate(destination, None, now()).await?;
+    collector.record(&live, now(), identity, &[destination]).await?;
+    promoted.record(&delivered, now(), confirmed, &[destination]).await?;
+    collector.deliver(&upstream, destination, now()).await?;
+    promoted.deliver(&onward, destination, now()).await?;
+    let sent = archive.batches(&Query { since: Some(at(0)), ..Query::default() }, now()).await?;
+    assert_eq!(sent.records.iter().flat_map(|stored| stored.batch.log_records().map(|(_, log)| log)).collect::<Vec<_>>(), [&repeated, &pending, &corrected, &accepted]);
     Ok(())
 }
 

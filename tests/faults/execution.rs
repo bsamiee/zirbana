@@ -3,8 +3,7 @@ use core::task::Poll;
 use core::{error::Error, future::poll_fn, iter::repeat_n};
 use std::io;
 
-use futures::FutureExt;
-use futures::future::{LocalBoxFuture, join_all, maybe_done};
+use futures::future::{FusedFuture, LocalBoxFuture, join_all, maybe_done, poll_immediate};
 use proptest::collection::vec;
 use proptest::prelude::{Strategy, any, prop_oneof};
 use proptest::{sample::Index, test_runner::TestCaseError};
@@ -40,7 +39,9 @@ pub fn order() -> impl Strategy<Value = Vec<Index>> {
 pub async fn interleaved<T>(order: &[Index], actors: impl IntoIterator<Item = LocalBoxFuture<'_, T>>) -> Vec<T> {
     let mut actors = actors.into_iter().map(maybe_done).collect::<Vec<_>>();
     for next in order {
-        poll_fn(|context| Poll::Ready(next.get_mut(&mut actors).poll_unpin(context).is_ready())).await;
+        if poll_immediate(next.get_mut(&mut actors)).await.is_some() && actors.iter().all(FusedFuture::is_terminated) {
+            break;
+        }
     }
     join_all(&mut actors).await;
     actors.iter_mut().filter_map(|actor| Pin::new(actor).take_output()).collect()

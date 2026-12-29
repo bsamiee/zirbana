@@ -44,6 +44,7 @@ impl Client {
     }
 
     pub async fn secret(&self, mount: &str, path: &str, version: Option<NonZero<u64>>, namespace: Option<&str>) -> Result<Option<crate::SecretVersion<BTreeMap<String, SecretString>>>, ProviderError> {
+        let mount = mount.strip_suffix('/').unwrap_or(mount);
         let route = iter::once("v1").chain(mount.split('/')).chain(["data"]).chain(path.split('/'));
         let request = self.0.request(Method::GET, route)?;
         let request = namespace.into_iter().fold(request, |request, namespace| request.header("X-Vault-Namespace", namespace));
@@ -53,20 +54,21 @@ impl Client {
             StatusCode::NOT_FOUND => response,
             _ => response.accepted()?,
         };
-        let entry = http::parse::<Entry>(&response.body).map_err(|source| ProviderError::Undecoded { call: response.call.clone(), source })?;
-        match (response.status, entry.data) {
-            (StatusCode::NOT_FOUND, None) if entry.errors.is_some_and(|errors| !errors.is_empty()) => Err(response.refused()),
-            (StatusCode::NOT_FOUND, None) => Ok(None),
-            (status, Some(Revision { data: Some(value), metadata })) if status.is_success() => Ok(Some(crate::SecretVersion { value, version: metadata.map(|metadata| metadata.version.to_string()) })),
-            (_, Some(Revision { metadata: Some(metadata), .. })) => {
-                let defect = match &metadata {
-                    Metadata { destroyed: true, .. } => "a destroyed version",
-                    Metadata { deletion_time: Some(time), .. } if !time.is_empty() => "a deleted version",
-                    _ => "no secret value",
-                };
-                Err(ProviderError::Unusable { provider: Provider::OpenBao, defect, resource: format!("{mount}/{path} version {}", metadata.version) })
-            }
-            _ => Err(ProviderError::Unusable { provider: Provider::OpenBao, defect: "no secret value", resource: format!("{mount}/{path}") }),
-        }
+        let entry = response.secret_payload::<Entry>(format_args!("{mount}/{path}"))?;
+        let returned = entry.data.as_ref().and_then(|revision| revision.metadata.as_ref()).map(|metadata| metadata.version);
+        let defect = match (response.status, entry.data) {
+            (StatusCode::NOT_FOUND, None) if entry.errors.is_some_and(|errors| !errors.is_empty()) => return Err(response.refused()),
+            (StatusCode::NOT_FOUND, None) => return Ok(None),
+            _ if version.is_some() && version != returned => "a response that does not identify the requested version",
+            (_, Some(Revision { metadata: Some(Metadata { destroyed: true, .. }), .. })) => "a destroyed version",
+            (_, Some(Revision { metadata: Some(Metadata { deletion_time: Some(time), .. }), data: None })) if !time.is_empty() => "a deleted version",
+            (status, Some(Revision { data: Some(value), .. })) if status.is_success() => return Ok(Some(crate::SecretVersion { value, version: returned.map(|number| number.to_string()) })),
+            _ => "no secret value",
+        };
+        let resource = match version.or(returned) {
+            Some(number) => format!("{mount}/{path} version {number}"),
+            None => format!("{mount}/{path}"),
+        };
+        Err(ProviderError::Unusable { provider: Provider::OpenBao, defect, resource })
     }
 }

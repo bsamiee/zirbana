@@ -58,6 +58,9 @@ impl RegistryError {
     pub fn is_unauthorized(&self) -> bool { matches!(self.status(), Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)) }
 
     #[must_use]
+    pub fn can_retry_with_credentials(&self) -> bool { self.is_unauthorized() || self.is_rate_limited() }
+
+    #[must_use]
     pub fn is_missing_manifest(&self) -> bool {
         matches!(self, Self::Request { source, .. } if match source.as_ref() {
             OciDistributionError::RegistryError { code: 404, envelope, .. } => !envelope.errors.is_empty() && envelope.errors.iter().all(|error| {

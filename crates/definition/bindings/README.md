@@ -75,16 +75,19 @@ Names with a digit first get an underscore before them, as in `_2fa`. A variant 
 
 ## [04]-[OPERATIONS]
 
-`operations::Operations` takes the Rust types of an operation result, failure and progress event. Use `ResultParameter` where a result or failure holds the output of one call. Register each operation with its name and Rust input and output types. The generator reads inputs using their deserialization schema and results using their serialization schema.
+`operations::Operations` takes the Rust types of an operation result and progress event. Register each operation with its name and Rust input and output types. The generator reads inputs using their deserialization schema and results using their serialization schema.
+
+To share a report across result types, mark its Rust record with `#[schemars(extend("x-result" = stringify!(Report)))]` using the record's name. Register it with `template` and put `ResultParameter` in place of its type argument. Each SDK then exposes one generic record. For nested reports, register each generic record, as [the SDK generator](../../../xtask/sdks.rs) does for `QueueReport` and `DatabaseReport`.
 
 ```rust
 use zirbana_bindings::operations::{Operations, ResultParameter, Sources};
 use zirbana_deployment::requests::{Failure, OperationResult, PROGRESS_PREFIX, Progress, releases::Apply};
 use zirbana_deployment::requests::releases::ApplyReport;
 
-let mut operations = Operations::new::<OperationResult<ResultParameter>, Failure<ResultParameter>, Progress>(PROGRESS_PREFIX);
+let mut operations = Operations::new::<OperationResult<ResultParameter>, Progress>(PROGRESS_PREFIX);
+operations.template::<Failure<ResultParameter>>();
 operations.register::<Apply, ApplyReport<'static>>("apply");
 let Sources { typescript, python, dotnet } = operations.render();
 ```
 
-Each source string defines the models and operations for an SDK's engine client. `cargo xtask generate` registers every operation and writes the files. [SDK generator](../../../xtask/sdks.rs)
+Each source string defines the models and operations for an SDK's engine client. `cargo xtask generate` registers every operation and writes the files.

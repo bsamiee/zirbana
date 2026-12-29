@@ -14,39 +14,56 @@ namespace Zirbana;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [OUTCOMES]
+
 public sealed record Outcome
 {
-    private readonly (string Kind, string? Delay, string? Reason) _result;
+    private enum Settlement { Completed, Diverged, Failed, Retry }
 
-    private Outcome(string kind, TimeSpan? delay = null, string? reason = null) => _result = (kind, WorkerJson.Microseconds(delay), reason);
+    private readonly (Settlement State, TimeSpan? Delay, string? Reason) _result;
 
-    public static Outcome Completed { get; } = new("completed");
+    private Outcome(Settlement state, TimeSpan? delay = null, string? reason = null) => _result = (state, delay, reason);
 
-    internal static Outcome Diverged { get; } = new("diverged");
+    public static Outcome Completed { get; } = new(Settlement.Completed);
 
-    public static Outcome Retry(TimeSpan? delay = null, string? reason = null) => new("retry", delay, reason);
+    internal static Outcome Diverged { get; } = new(Settlement.Diverged);
 
-    public static Outcome Failed(string? reason = null) => new("failed", reason: reason);
+    public static Outcome Retry(TimeSpan? delay = null, string? reason = null) => new(Settlement.Retry, delay, reason);
 
-    internal JsonNode ToJson()
+    public static Outcome Failed(string? reason = null) => new(Settlement.Failed, reason: reason);
+
+    internal JsonNode Settle(Outcome? transaction, bool interrupted)
     {
-        if (this == Completed || this == Diverged) return _result.Kind;
-        JsonObject details = _result.Kind is "retry" ? new() { ["delay"] = _result.Delay } : [];
-        if (_result.Reason is { } reason) details["reason"] = reason;
-        return new JsonObject { [_result.Kind] = details };
+        Outcome settled = transaction switch
+        {
+            { _result.State: Settlement.Completed or Settlement.Diverged } committed => committed,
+            _ when _result.State is Settlement.Completed && (interrupted || transaction is not null) => Retry(),
+            _ => this,
+        };
+        (Settlement state, TimeSpan? delay, string? reason) = settled._result;
+        switch (state)
+        {
+            case Settlement.Completed: return "completed";
+            case Settlement.Diverged: return "diverged";
+            case Settlement.Failed: return new JsonObject { ["failed"] = WorkerJson.Fields(("reason", reason)) };
+            default:
+                JsonObject details = WorkerJson.Fields(("reason", reason));
+                details["delay"] = WorkerJson.Microseconds(delay);
+                return new JsonObject { ["retry"] = details };
+        }
     }
 }
 
-public abstract record EffectOutcome<TResult>
+public closed record EffectOutcome<TResult>
 {
-    private EffectOutcome() { }
-
     public sealed record Applied(TResult Result, string? Receipt = null) : EffectOutcome<TResult>;
 
     public sealed record Absent : EffectOutcome<TResult>;
 
     public sealed record Unknown(string? Receipt = null) : EffectOutcome<TResult>;
 }
+
+// --- [RECOVERY]
 
 public sealed class EffectUnknownException(string key, string? receipt = null, Exception? cause = null)
     : Exception($"The outcome of effect {key} is unknown{(receipt is null ? "" : $", receipt {receipt}")}", cause)
@@ -64,6 +81,8 @@ public sealed class CommitUnknownException(string job, string delivery, Exceptio
     public string Delivery { get; } = delivery;
 }
 
+// --- [DELIVERY]
+
 public sealed record Job<TMessage>(string Id, int Attempt, DateTimeOffset Enqueued, IReadOnlyDictionary<string, string> Headers, TMessage Payload, long? Position = null)
 {
     [JsonInclude, JsonRequired]
@@ -77,42 +96,50 @@ public sealed record Job<TMessage>(string Id, int Attempt, DateTimeOffset Enqueu
 
     public string IdempotencyKey(string name) => new Guid(MD5.HashData(Encoding.UTF8.GetBytes($"{Id}/key:{name}")), bigEndian: true).ToString();
 
-    public async Task<TResult> StepAsync<TResult>(string name, Func<Task<TResult>> effect) => Workflow.Read<TResult>(
-        await Workflow.RecordAsync(name, async () => Workflow.Serialize(await effect().ConfigureAwait(false))).ConfigureAwait(false));
+    public Task<TResult> StepAsync<TResult>(string name, Func<Task<TResult>> effect) =>
+        Workflow.RecordAsync<TResult>(name, async () => Workflow.Serialize(await effect().ConfigureAwait(false)));
 
-    public async Task StepAsync(string name, Func<Task> effect) => await Workflow.RecordAsync(name, async () =>
+    public Task StepAsync(string name, Func<Task> effect) => Workflow.RecordAsync<JsonElement>(name, async () =>
     {
         await effect().ConfigureAwait(false);
         return null;
-    }).ConfigureAwait(false);
+    });
 
-    public async Task<TResult> StepExternalAsync<TResult>(string name, Func<string, string?, Task<EffectOutcome<TResult>>> lookup, Func<string, Task<EffectOutcome<TResult>>> effect) =>
-        Workflow.Read<TResult>(await Workflow.ResolveAsync(name, lookup, effect).ConfigureAwait(false));
+    public Task<TResult> StepExternalAsync<TResult>(string name, Func<string, string?, Task<EffectOutcome<TResult>>> lookup, Func<string, Task<EffectOutcome<TResult>>> effect) =>
+        Workflow.ResolveAsync(name, lookup, effect);
 
-    public async Task<TResult> StepInTransactionAsync<TResult>(string name, DbConnection connection, Func<DbTransaction, Task<TResult>> effect) =>
-        Workflow.Read<TResult>(await Workflow.StepInTransactionAsync(name, connection, async tx => Workflow.Serialize(await effect(tx).ConfigureAwait(false))).ConfigureAwait(false));
+    public Task<TResult> StepInTransactionAsync<TResult>(string name, DbConnection connection, Func<DbTransaction, Task<TResult>> effect) =>
+        Workflow.StepInTransactionAsync<TResult>(name, connection, async tx => Workflow.Serialize(await effect(tx).ConfigureAwait(false)));
 
-    public async Task StepInTransactionAsync(string name, DbConnection connection, Func<DbTransaction, Task> effect) =>
-        await Workflow.StepInTransactionAsync(name, connection, async transaction =>
+    public Task StepInTransactionAsync(string name, DbConnection connection, Func<DbTransaction, Task> effect) =>
+        Workflow.StepInTransactionAsync<JsonElement>(name, connection, async transaction =>
         {
             await effect(transaction).ConfigureAwait(false);
             return null;
-        }).ConfigureAwait(false);
+        });
 
     public Task CompleteInTransactionAsync(DbConnection connection, Func<DbTransaction, Task> effect) => Workflow.CompleteInTransactionAsync(connection, effect);
 
-    public async Task SleepAsync(TimeSpan duration) => await Workflow.CallAsync("sleep", "sleep", delay: duration).ConfigureAwait(false);
+    public Task SleepAsync(TimeSpan duration) => Workflow.CallAsync("sleep", "sleep",
+        static value => value.ValueKind is JsonValueKind.True ? value : throw new JsonException(), delay: duration);
 
     public async Task<TSignal> WaitAsync<TSignal>(string name, TimeSpan timeout)
     {
-        JsonElement answer = await Workflow.CallAsync("wait", name, delay: timeout).ConfigureAwait(false);
-        return answer.ValueKind is JsonValueKind.Object ? Workflow.Read<TSignal>(answer.GetProperty("signal")) : throw new TimeoutException($"No signal {name} arrived within {timeout}");
+        (bool received, TSignal? signal) = await Workflow.CallAsync<(bool, TSignal?)>("wait", name,
+            answer => answer.ValueKind switch
+            {
+                JsonValueKind.Object when answer.TryGetProperty("signal", out JsonElement payload) => (true, Workflow.Read<TSignal>(payload)),
+                JsonValueKind.String when answer.ValueEquals("timeout") => default,
+                _ => throw new JsonException(),
+            },
+            delay: timeout).ConfigureAwait(false);
+        return received ? signal! : throw new TimeoutException($"No signal {name} arrived within {timeout}");
     }
 
     public override string ToString() => $"{Id} attempt {Attempt}";
 }
 
-internal sealed class JobAttempt(Job<JsonElement> delivered, WorkerOptions options, ChannelWriter<JsonNode> requests)
+internal sealed class JobAttempt(Job<JsonElement> delivered, WorkerOptions options, ChannelWriter<JsonNode> requests, CancellationToken stopping)
 {
     private static readonly ActivitySource s_activities = new("Zirbana");
     private readonly ConcurrentDictionary<int, TaskCompletionSource<Answer>> _pending = new();
@@ -121,7 +148,7 @@ internal sealed class JobAttempt(Job<JsonElement> delivered, WorkerOptions optio
     private readonly CancellationTokenSource _cancellation = new();
     private readonly AsyncLocal<int?> _enclosingStep = new();
     private Task _cancelling = Task.CompletedTask;
-    private volatile string? _endReason;
+    private CancellationReason? _cancelled;
     private volatile Outcome? _transaction;
     private int _running = 1;
     private int _requestCount;
@@ -137,7 +164,7 @@ internal sealed class JobAttempt(Job<JsonElement> delivered, WorkerOptions optio
             Job<TMessage> job = new(delivered.Id, delivered.Attempt, delivered.Enqueued, delivered.Headers, Read<TMessage>(delivered.Payload), delivered.Position) { Delivery = delivered.Delivery, Workflow = this };
             outcome = await handler(job, _cancellation.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (_endReason is not null)
+        catch (OperationCanceledException cancellation) when (_cancellation.IsCancellationRequested || stopping.IsCancellationRequested && cancellation.CancellationToken == stopping)
         {
             outcome = Outcome.Retry();
         }
@@ -157,60 +184,64 @@ internal sealed class JobAttempt(Job<JsonElement> delivered, WorkerOptions optio
 
         Release();
         await _drained.Task.ConfigureAwait(false);
-        string? reason = End();
-        if (_transaction is { } committed && (committed == Outcome.Completed || committed == Outcome.Diverged)) outcome = committed;
-        else if (outcome == Outcome.Completed && (reason is not null || _transaction is not null)) outcome = Outcome.Retry();
-        if (reason is not "suspended") Send("complete", WorkerJson.Fields(("id", delivered.Id), ("delivery", delivered.Delivery), ("outcome", outcome.ToJson())));
+        if (_cancelled is not CancellationReason.Suspended)
+            Send("complete", WorkerJson.Fields(("id", delivered.Id), ("delivery", delivered.Delivery), ("outcome", outcome.Settle(_transaction, _cancelled.HasValue))));
         await _cancelling.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         _cancellation.Dispose();
     }
 
-    internal Task<JsonElement> RecordAsync(string name, Func<Task<JsonNode?>> effect) => CallAsync("step", name, async (_, follow) =>
+    internal Task<TResult> RecordAsync<TResult>(string name, Func<Task<JsonNode?>> effect) => CallAsync("step", name, Read<TResult>, async (_, follow) =>
         (await follow(new JsonObject { ["result"] = await effect().ConfigureAwait(false) }).ConfigureAwait(false)).Result);
 
-    internal Task<JsonElement> ResolveAsync<TResult>(string name, Func<string, string?, Task<EffectOutcome<TResult>>> lookup, Func<string, Task<EffectOutcome<TResult>>> effect) =>
-        CallAsync("step", name, async (opened, follow) =>
+    internal Task<TResult> ResolveAsync<TResult>(string name, Func<string, string?, Task<EffectOutcome<TResult>>> lookup, Func<string, Task<EffectOutcome<TResult>>> effect) =>
+        CallAsync("step", name, Read<TResult>, async (opened, follow) =>
         {
             EffectReservation reserved = opened.Effect ?? throw new EngineException($"No reservation for step {name}");
             string? receipt = reserved.Receipt;
-            EffectOutcome<TResult> outcome;
+            Exception? encoding = null;
             try
             {
-                EffectOutcome<TResult> found = reserved.Unknown ? await lookup(reserved.Key, reserved.Receipt).ConfigureAwait(false) : new EffectOutcome<TResult>.Absent();
-                _cancellation.Token.ThrowIfCancellationRequested();
-                outcome = found is EffectOutcome<TResult>.Absent ? await effect(reserved.Key).ConfigureAwait(false) : found;
-                switch (outcome)
+                EffectOutcome<TResult> found = reserved.Unknown ? await lookup(reserved.Key, receipt).ConfigureAwait(false) : new EffectOutcome<TResult>.Absent();
+                if (found is EffectOutcome<TResult>.Absent)
                 {
-                    case EffectOutcome<TResult>.Applied(var value, var received):
-                        receipt = received ?? receipt;
-                        JsonObject applied = WorkerJson.Fields(("receipt", received));
+                    _cancellation.Token.ThrowIfCancellationRequested();
+                    stopping.ThrowIfCancellationRequested();
+                    found = await effect(reserved.Key).ConfigureAwait(false);
+                }
+                JsonObject? report = null;
+                switch (found)
+                {
+                    case EffectOutcome<TResult>.Applied(var value, var confirmed):
+                        receipt = confirmed ?? receipt;
+                        report = WorkerJson.Fields(("receipt", receipt));
                         try
                         {
-                            applied["result"] = Serialize(value);
+                            report["result"] = Serialize(value);
                         }
-                        catch when (received is not null && received != reserved.Receipt)
+                        catch (Exception cause) when (receipt != reserved.Receipt)
                         {
-                            await follow(applied).ConfigureAwait(false);
-                            throw;
+                            encoding = cause;
                         }
-                        return (await follow(applied).ConfigureAwait(false)).Result;
-                    case EffectOutcome<TResult>.Unknown({ } received) when received != reserved.Receipt:
-                        receipt = received;
-                        await follow(new JsonObject { ["receipt"] = received }).ConfigureAwait(false);
                         break;
+                    case EffectOutcome<TResult>.Unknown({ } pending) when pending != receipt:
+                        receipt = pending;
+                        report = new() { ["receipt"] = receipt };
+                        break;
+                    case EffectOutcome<TResult>.Absent:
+                        throw new InvalidOperationException($"The supplier did not apply effect {reserved.Key}");
                 }
+                if (report is not null && (await follow(report).ConfigureAwait(false)).Result is { ValueKind: not JsonValueKind.Undefined } result)
+                    return result;
             }
-            catch (Exception cause) when (cause is not OperationCanceledException || _endReason is null)
+            catch (Exception cause)
             {
-                throw new EffectUnknownException(reserved.Key, receipt, cause);
+                throw new EffectUnknownException(reserved.Key, receipt, encoding is null ? cause : new AggregateException(encoding, cause));
             }
-
-            if (outcome is EffectOutcome<TResult>.Absent) throw new InvalidOperationException($"The supplier did not apply effect {reserved.Key}");
-            throw new EffectUnknownException(reserved.Key, receipt);
+            throw new EffectUnknownException(reserved.Key, receipt, encoding);
         }, external: true);
 
-    internal Task<JsonElement> StepInTransactionAsync(string name, DbConnection connection, Func<DbTransaction, Task<JsonNode?>> effect) =>
-        CallAsync("step", name, (opened, follow) => TransactAsync(connection, effect, (opened.Step ?? throw new EngineException($"No transaction identity for step {name}"), opened.Request, follow)));
+    internal Task<TResult> StepInTransactionAsync<TResult>(string name, DbConnection connection, Func<DbTransaction, Task<JsonNode?>> effect) =>
+        CallAsync("step", name, Read<TResult>, (opened, follow) => TransactAsync(connection, effect, (opened.Step ?? throw new EngineException($"No transaction identity for step {name}"), opened.Request, follow)));
 
     internal Task CompleteInTransactionAsync(DbConnection connection, Func<DbTransaction, Task> effect) => TrackAsync(() => TransactAsync(connection, async transaction =>
     {
@@ -218,46 +249,61 @@ internal sealed class JobAttempt(Job<JsonElement> delivered, WorkerOptions optio
         return null;
     }), completing: true);
 
-    internal Task<JsonElement> CallAsync(string kind, string name, Func<Answer, Func<JsonObject?, Task<Answer>>, Task<JsonElement>>? effect = null, TimeSpan? delay = null, bool? external = null) =>
+    internal Task<TResult> CallAsync<TResult>(
+        string kind, string name, Func<JsonElement, TResult> read,
+        Func<Answer, Func<JsonObject?, Task<Answer>>, Task<JsonElement>>? effect = null, TimeSpan? delay = null, bool? external = null) =>
         TrackAsync(async () =>
         {
             int request = NextRequest();
             int? within = _enclosingStep.Value;
-            Task<Answer> Follow(JsonObject? changes)
+            async Task<Answer> Follow(JsonObject? changes)
             {
                 JsonObject call = changes ?? [];
                 call["operation"] = WorkerJson.Fields(("kind", kind), ("name", name));
                 if (within.HasValue) call["within"] = within.Value;
                 if (delay.HasValue) call["delay"] = WorkerJson.Microseconds(delay);
                 if (external.HasValue) call["external"] = external.Value;
-                return AskAsync("ask", request, call);
+                Answer answer = await AskAsync("ask", request, call).ConfigureAwait(false);
+                return answer switch
+                {
+                    { Step: null, Effect: null, Result.ValueKind: not JsonValueKind.Undefined } => answer,
+                    { Step: not null, Result.ValueKind: JsonValueKind.Undefined } when effect is not null => answer,
+                    _ => throw new JsonException($"Invalid reply for {kind} {name}"),
+                };
             }
 
+            JsonElement result = default;
             try
             {
                 Answer answer = await Follow(null).ConfigureAwait(false);
-                if (effect is null || answer.Result.ValueKind is not JsonValueKind.Undefined) return answer.Result;
-                _cancellation.Token.ThrowIfCancellationRequested();
-                _enclosingStep.Value = request;
-                return await effect(answer, Follow).ConfigureAwait(false);
+                result = answer.Result;
+                if (answer.Step is not null && effect is not null)
+                {
+                    _cancellation.Token.ThrowIfCancellationRequested();
+                    _enclosingStep.Value = request;
+                    result = await effect(answer, Follow).ConfigureAwait(false);
+                    if (result.ValueKind is JsonValueKind.Undefined) throw new EngineException($"No recorded result for {kind} {name}");
+                }
+                TResult decoded = read(result);
+                Send("decoded", WorkerJson.Fields(("delivery", delivered.Delivery), ("request", request)));
+                return decoded;
             }
-            catch (Exception error)
+            catch (Exception error) when (result.ValueKind is not JsonValueKind.Undefined || !_cancellation.IsCancellationRequested)
             {
-                if (_endReason is null) Send("failed", WorkerJson.Fields(("delivery", delivered.Delivery), ("request", request), ("reason", Describe(error))));
+                Send("failed", WorkerJson.Fields(("delivery", delivered.Delivery), ("request", request), ("reason", Describe(error))));
                 throw;
             }
         });
 
-    internal void Receive(Answer answer) => _pending.GetValueOrDefault(answer.Request)?.TrySetResult(answer);
+    internal TaskCompletionSource<Answer>? Pending(int request) => _pending.GetValueOrDefault(request);
 
-    internal string? End(string? reason = null)
+    internal void Cancel(CancellationReason reason)
     {
         lock (_completion)
         {
-            if (_endReason is { } previous) return previous;
-            _endReason = reason ?? "its handler has returned";
-            if (reason is not null) _cancelling = _cancellation.CancelAsync();
-            return null;
+            if (_running == 0 || _cancelled.HasValue) return;
+            _cancelled = reason;
+            _cancelling = _cancellation.CancelAsync();
         }
     }
 
@@ -281,7 +327,7 @@ internal sealed class JobAttempt(Job<JsonElement> delivered, WorkerOptions optio
             if (--_running == 0) _drained.SetResult();
     }
 
-    private async Task<JsonElement> TrackAsync(Func<Task<JsonElement>> start, bool completing = false)
+    private async Task<TResult> TrackAsync<TResult>(Func<Task<TResult>> start, bool completing = false)
     {
         lock (_completion)
         {
@@ -292,7 +338,7 @@ internal sealed class JobAttempt(Job<JsonElement> delivered, WorkerOptions optio
         }
         try
         {
-            JsonElement result = await start().ConfigureAwait(false);
+            TResult result = await start().ConfigureAwait(false);
             if (completing) _transaction = Outcome.Completed;
             return result;
         }
@@ -344,7 +390,7 @@ internal sealed class JobAttempt(Job<JsonElement> delivered, WorkerOptions optio
             ready = true;
             await transaction.CommitAsync(token).ConfigureAwait(false);
         }
-        catch (Exception cause) when (ready && (cause is not OperationCanceledException || _endReason is null))
+        catch (Exception cause) when (ready)
         {
             failure = cause;
         }
@@ -355,7 +401,7 @@ internal sealed class JobAttempt(Job<JsonElement> delivered, WorkerOptions optio
             Answer answer = await (step is { } recorded ? recorded.Follow(null) : AskAsync("completed", NextRequest(), [])).ConfigureAwait(false);
             if (step is null ? answer.Result.ValueKind is JsonValueKind.True : answer.Result.ValueKind is not JsonValueKind.Undefined) return answer.Result;
         }
-        catch (Exception cause) when (failure is not null && (cause is not OperationCanceledException || _endReason is null))
+        catch (Exception cause) when (failure is not null)
         {
             throw new CommitUnknownException(delivered.Id, delivered.Delivery, new AggregateException(failure, cause));
         }
@@ -366,16 +412,16 @@ internal sealed class JobAttempt(Job<JsonElement> delivered, WorkerOptions optio
 
     private async Task<Answer> AskAsync(string kind, int request, JsonObject call)
     {
-        if (_endReason is { } reason) throw new OperationCanceledException($"The attempt is over: {reason}");
+        CancellationToken token = _cancellation.Token;
+        token.ThrowIfCancellationRequested();
         TaskCompletionSource<Answer> received = _pending[request] = new(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
             call["delivery"] = delivered.Delivery;
             call["request"] = request;
             Send(kind, call);
-            Answer answer = await received.Task.WaitAsync(_cancellation.Token).ConfigureAwait(false);
-            _cancellation.Token.ThrowIfCancellationRequested();
-            return answer.Reason is { } refusal ? throw new EngineException(refusal) : answer;
+            await using CancellationTokenRegistration cancellation = token.Register(() => received.TrySetCanceled(token));
+            return await received.Task.ConfigureAwait(false);
         }
         finally
         {

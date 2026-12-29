@@ -16,7 +16,9 @@ const size = digitalocean.droplet({ region: 'fra1', size: 's-1vcpu-1gb', credent
 export const web = machine('web', size, { existing: '481516234', connection: { user: 'deploy' } });
 ```
 
-`CLIENT_A` prefixes each variable in the supplier's rows below. The first complete row wins, so this login takes `CLIENT_A_DIGITALOCEAN_TOKEN` or `CLIENT_A_DIGITALOCEAN_ACCESS_TOKEN`. Replace supplier credentials at their source under the same prefix. Changing the prefix of an ordered machine changes its declared scope and requires a replacement. [SSH key rotation](machines.md#012-shared_hosts) changes the machine login separately.
+`CLIENT_A` prefixes every required and optional variable in the supplier's rows below. The first complete row wins, so this login takes `CLIENT_A_DIGITALOCEAN_TOKEN` or `CLIENT_A_DIGITALOCEAN_ACCESS_TOKEN`. If both are missing, the plan names the missing login. An unprefixed token or a login on the computer cannot fill a gap in a named account.
+
+Replace supplier credentials at their source under the same prefix. Changing the prefix of an ordered machine changes its declared scope and requires a replacement. [SSH key rotation](machines.md#012-shared_hosts) changes the machine login separately.
 
 Attached disks and addresses share the machine's account. A [detached asset](machines.md#052-attachments) can select another login. A snapshot of a declared disk inherits that disk's account.
 
@@ -45,20 +47,24 @@ Attached disks and addresses share the machine's account. A [detached asset](mac
 |  [19]   | Tailscale     | `TAILSCALE_API_KEY`                                                |                        |
 |  [20]   | Tailscale     | `TAILSCALE_OAUTH_CLIENT_ID`, `TAILSCALE_OAUTH_CLIENT_SECRET`       |                        |
 |  [21]   | NetBird       | `NETBIRD_TOKEN`                                                    |                        |
+|  [22]   | PostgreSQL    | `PGPASSWORD`                                                       |                        |
 
 - `GOOGLE_*_JSON` and both Incus variables hold the text itself. `INCUS_CLIENT_IDENTITY` is a certificate with its key, in PEM
 - Incus over a Unix socket uses access to that socket
 - `R2_ENDPOINT` is `https://<account>.r2.cloudflarestorage.com`
-- `hosted` with R2 also needs `CLOUDFLARE_API_TOKEN` to read bucket access through Cloudflare's API
+- `hosted` with R2 uses the unprefixed R2 variables and `CLOUDFLARE_API_TOKEN` to read bucket access through Cloudflare's API
+- For PostgreSQL state, `credential: 'OPS'` selects `OPS_PGPASSWORD`. The state identity stays `ZIRBANA_ROOT_KEY`
 - `AZURE_GITHUB_*` uses GitHub Actions OIDC with audience `api://AzureADTokenExchange` unless `AZURE_OIDC_AUDIENCE` overrides it
-- `AZURE_CLIENT_ID` alone selects a user-assigned identity of the Azure host that runs `zirbana`
-- `AZURE_AUTHORITY_HOST` selects the Azure cloud of the US government or of China
+- `AZURE_CLIENT_ID` selects a user-assigned identity only when no other required Azure variable is set
+- Set `AZURE_AUTHORITY_HOST` for Azure Government or Azure China. Each login defaults to Azure Public within its own source and prefix
 
 With the environment as source, an unprefixed supplier can use the computer's login when none of its required variables is set.
 
 - AWS uses the default chain of its SDK, such as a profile or an instance role
-- Azure uses managed identity with `IDENTITY_ENDPOINT` or `AZURE_TOKEN_CREDENTIALS=prod`, otherwise the developer tools' login
+- Azure uses the developer tools' login by default. With `IDENTITY_ENDPOINT` it tries managed identity
 - Google Cloud uses Application Default Credentials
+
+Set `AZURE_TOKEN_CREDENTIALS` to `prod` or `ManagedIdentityCredential` to select managed identity even without `IDENTITY_ENDPOINT`.
 
 [Compute](../../crates/cloud/compute/README.md#02-providers) lists the rights needed for orders and quota reads.
 
@@ -145,7 +151,7 @@ When `destroy` lists a separate failed order, pass its full address to [`--delet
 
 ## [05]-[COSTS]
 
-`zirbana cost production` reads prices and charges with the same credentials. [Cost](observability.md#05-cost) describes each supplier's figures and the [costs package](../../crates/cloud/costs/README.md) explains their breakdown.
+`zirbana cost production` reads prices with each resource's login. A disk uses its own `credential` when set and otherwise inherits the machine's login. With `--billed-from` and `--billed-until`, the engine requests statements by machine account and credential prefix. [Cost](observability.md#05-cost) describes each supplier's figures and the [costs package](../../crates/cloud/costs/README.md) explains their breakdown.
 
 ## [06]-[NOT_BUILT]
 

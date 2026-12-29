@@ -40,19 +40,49 @@ Apps can list, read and write objects in their buckets. Changing bucket settings
 
 Server administrators can bypass governance retention. Root can remove the volume.
 
-## [02]-[REMOVAL]
+## [02]-[BUCKET_DATA]
+
+### [02.1]-[ARCHIVES]
+
+Bucket archives copy visible objects, their content headers, user metadata and supported tags. Each entry records a SHA-256 digest of the bytes and the source version ID when available. Earlier versions, delete markers, holds and unfinished multipart uploads stay outside the archive.
+
+[Select an archive](backup-and-movement.md#03-failure_and_retention) and [rehearse recovery](backup-and-movement.md#04-test) with `zirbana backup test production --resource bucket:media --archive "$ARCHIVE"`.
+
+### [02.2]-[RESTORE_CONDITIONS]
+
+Pause independent writers during capture and recovery. Include clients that complete multipart uploads or edit tags, retention or holds. A listing can mix writes from different times. No transaction spans the bucket.
+
+Preview [recovery](backup-and-movement.md#053-volumes_and_buckets) with `zirbana backup restore production --resource bucket:media --archive "$ARCHIVE"`. Review the keys and conditions for the destination server before applying. Plans report the required headers as `supported` for the [catalog versions](../../crates/infrastructure/placement/images.toml) of SeaweedFS and RustFS. Recovery derives support from the selected software without probing the endpoint.
+
+| [INDEX] | [CHANGE]                          | [REQUEST]                                | [CONDITION]                       |
+| :-----: | :-------------------------------- | :--------------------------------------- | :-------------------------------- |
+|  [01]   | Add a missing key                 | `PutObject` or `CompleteMultipartUpload` | `If-None-Match: *`                |
+|  [02]   | Replace a changed object          | `PutObject` or `CompleteMultipartUpload` | `If-Match` with the reviewed ETag |
+|  [03]   | Remove a key absent from the copy | `DeleteObject`                           | `If-Match` with the reviewed ETag |
+
+In the CLI's `--json` preview and completed result, read `bucket.operations` for the reviewed changes by key and `bucket.conditions` for the destination `store` and its requirements. The archive location has no effect on these conditions. In a combined restore, each bucket appears under `resources[].bucket`.
+
+For `add` and `replace`, read `header` and `enforcement` under both `putObject` and `completeMultipartUpload`. Multipart uploads send the condition at completion. For a `remove` operation, read those fields under `deleteObject`. Unused conditions are `null`.
+
+Header `ifNoneMatchAny` requires an absent key. Header `ifMatchEtag` compares the visible object's ETag with `replace.current.etag` or `remove.etag` in the operation for that key.
+
+Before replacement or removal, recovery rereads the visible revision, including properties and any holds the server reports. For these operations, `etagOmissions` lists properties outside the ETag comparison for the selected server. The list is empty for additions alone. On SeaweedFS and RustFS it can include the following properties.
+
+- Version ID, modification time, user metadata and object tags
+- Retention and legal holds
+- `Content-Type`, `Content-Encoding`, `Content-Disposition`, `Content-Language`, `Cache-Control`, `Expires` and website redirects
+
+Recovery can overwrite or hide a change made after that read if the ETag still matches. In a versioned bucket, a delete marker can hide even a held version. Recovery compares each upload with the archived bytes and properties. When the archive lacks tag information, replacement reuses the tags it could read from the destination. The final listing compares only keys and ETags.
+
+Use the [object storage library](../../crates/storage/object-storage/README.md#041-bucket_archives) for other stores. An `unsupported` condition blocks the restore before any write. For `requested`, the client sends the header but the server might ignore it. Only Amazon S3 and generic S3-compatible plans include event holds in `etagOmissions`.
+
+### [02.3]-[REMOVAL]
 
 [Local sessions](development.md#02-what_stays) leave buckets and credentials with the checkout. If deployment state is lost, [recover access](backup-and-movement.md#051-databases) from the surviving server.
 
 In a named environment, a complete `apply` stops an unused server and keeps its volume. On a shared server it removes an undeclared bucket's access key and managed rules for public reads, expiry and origins. Objects and holds stay. When one app leaves a named bucket, [rotate the shared key](security.md#041-rotation) to end access through the former key.
 
 After removing the request, preview deletion with `zirbana destroy production --delete app:shop/bucket:documents`. Select a named bucket by its own address, here `bucket:media`. Add `--apply` to delete the bucket, including held versions and unfinished uploads. Deleting the last bucket on a retired server can remove its implicit volume. Delete a declared volume separately.
-
-Bucket archives copy visible objects, their content headers, metadata and supported tags. They record a digest of each object's bytes and its source version ID when available. Older versions, delete markers and holds stay outside the archive.
-
-[Select an archive](backup-and-movement.md#03-failure_and_retention) and run `zirbana backup test production --resource bucket:media --archive "$ARCHIVE"`. [Rehearsal](backup-and-movement.md#04-test) needs space for a temporary bucket on the same server. Omit `--archive` for the latest copy. This skips copies of former contents saved during recovery.
-
-Pause writers during capture and recovery, including multipart uploads and tag updates. A tag or metadata change can leave the ETag unchanged. Preview recovery with [`backup restore --resource`](backup-and-movement.md#053-volumes_and_buckets). Recovery adds missing keys, replaces changed objects and removes keys absent from the archive. An interrupted restore can resume while the remaining operations and object revisions still match the plan.
 
 Changing the engine or machine requires a [data move](backup-and-movement.md#06-moves). Export objects encrypted with SeaweedFS's former `WEED_S3_SSE_KEK` through the earlier server before replacing it. The new `WEED_S3_SSE_KEY` cannot decrypt them.
 

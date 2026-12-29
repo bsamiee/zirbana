@@ -252,14 +252,54 @@ async fn failed_replacements_remain_recorded_until_cleanup(
 }
 
 #[rstest]
-#[case::changed(9, Outcome::Stale, 0)]
-#[case::unchanged(1, Outcome::Completed, 2)]
+#[case::after_rejection(true)]
+#[case::unrecorded(false)]
+#[tokio::test]
+async fn takeover_prevents_the_former_worker_from_restarting_the_server(#[case] recorded: bool) -> Result<(), TestError> {
+    let servers = Servers::new(Replay::Name).with_update(|server, update| match update {
+        Update::Resize(_) => Err(Refusal::State("no capacity")),
+        _ => Ok(server.updated(update)),
+    });
+    let held = owned_server(&servers);
+    let environment = over(Memory::default());
+    let claim = environment.claim::<String, Record<String>>(Scope::everything(), &holder("ann")).await?;
+    let run = Run { limit: NonZero::<usize>::MIN, stop: CancellationToken::new(), records: Some(&claim), .. };
+    let resize = Change { recorded, ..plan(Order::Resize) };
+    let address = resize.address.clone();
+    let result = Graph::new([resize], [])?
+        .execute(&run, async |step, _| {
+            step.change(&servers, &held, Update::Stop, None).await?;
+            if recorded {
+                let resized = step.change(&servers, &held, Update::Resize(2), None).await;
+                assert_matches!(resized, Err(Failure::Effect(error)) if error.is_rejected());
+            }
+            environment.take_over(&Scope::everything()).await?;
+            step.change(&servers, &held, Update::Start, None).await?;
+            Ok::<_, TestError>(Outputs::default())
+        })
+        .await;
+    assert_matches!(
+        result.failed.get(&address),
+        Some(TestError::Supplier(Failure::Change(execution::ChangeError { fault: execution::Fault::Unrecorded(source), .. })))
+            if matches!(source.downcast_ref(), Some(StateFailure::Ended { .. })),
+        "{result:?}"
+    );
+    assert_eq!(servers.objects().into_iter().map(|found| found.observed).collect::<Vec<_>>(), [Server::new(1).updated(Update::Stop)]);
+    Ok(())
+}
+
+#[rstest]
+#[case::changed(Server::new(9), Outcome::Stale, 0)]
+#[case::already_stopped(Server::new(9).updated(Update::Stop), Outcome::Stale, 0)]
+#[case::already_resized(Server::new(2).updated(Update::Stop), Outcome::Completed, 0)]
+#[case::unchanged(Server::new(1), Outcome::Completed, 2)]
 #[tokio::test(start_paused = true)]
-async fn only_the_reviewed_server_can_be_resized(#[case] size: u32, #[case] expected: Outcome, #[case] sent: usize) -> Result<(), TestError> {
+async fn only_the_reviewed_server_can_be_resized(#[case] live: Server, #[case] expected: Outcome, #[case] sent: usize) -> Result<(), TestError> {
     let (claim, servers) = (claim_state().await?, Servers::new(Replay::Name));
     let held = owned_server(&servers);
-    let change = Change { observed: Some(json!({"size": size, "running": true})), ..plan(Order::Resize) };
-    assert_eq!((execute(&claim, &servers, change, Some(&held), false).await?, servers.sent().len()), (expected, sent), "reviewed size {size}");
+    servers.alter(&held.identity.id, |found| found.observed = live);
+    let change = Change { observed: Some(json!(Server::new(1))), ..plan(Order::Resize) };
+    assert_eq!((execute(&claim, &servers, change, Some(&held), false).await?, servers.sent().len()), (expected, sent), "found {live:?}");
     Ok(())
 }
 

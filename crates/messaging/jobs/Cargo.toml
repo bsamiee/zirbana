@@ -21,6 +21,7 @@ postgres = ["runtime", "dep:backon", "dep:jiff-sqlx", "dep:sqlx", "dep:sqlx-core
 resources = ["postgres", "dep:zirbana-resources"]
 runtime = [
     "dep:futures",
+    "dep:itertools",
     "dep:md-5",
     "dep:opentelemetry",
     "dep:serde_json",
@@ -41,6 +42,7 @@ backon = { workspace = true, optional = true }
 croner.workspace = true
 derive_more = { workspace = true, features = ["display", "from", "from_str"] }
 futures = { workspace = true, features = ["std"], optional = true }
+itertools = { workspace = true, features = ["use_std"], optional = true }
 jiff = { workspace = true, features = ["serde", "std", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 jiff-sqlx = { workspace = true, optional = true }
 md-5 = { workspace = true, optional = true }

@@ -19,7 +19,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, rustls::ServerConfig, rustls::crypto::aws_lc_rs, rustls::pki_types::PrivateKeyDer, server::TlsStream};
 use tokio_util::task::AbortOnDropHandle;
 use zirbana_registry::layout::{Kind, Layer};
-use zirbana_registry::{AuthConfig, Client, Connection, Layout, PinnedImage, RegistryError, platforms, sha256};
+use zirbana_registry::{AuthConfig, Client, Connection, Credential, Host, Layout, PinnedImage, RegistryError, platforms, sha256};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -152,16 +152,28 @@ async fn pull_retries_interruptions_and_authenticates_after_anonymous_refusal(#[
 }
 
 #[tokio::test]
+async fn rate_limited_pull_reports_an_unreadable_login() -> Outcome<()> {
+    let (peer, _serving) = serving(Entries::new(), |_, _| Some(StatusCode::TOO_MANY_REQUESTS)).await?;
+    let client = Client::new(AuthConfig { document: Some(login(&peer.host, "!").into()), ..AuthConfig::default() });
+    let host = peer.host.parse::<Host>()?;
+    assert_matches!(pulled(&client, &peer.image(&sha256(b""))?).await, Err(RegistryError::Credential(error)) if error.host == host);
+    Ok(())
+}
+
+#[tokio::test]
 async fn pull_reloads_a_changed_password_after_refusal() -> Outcome<()> {
     let ((digest, held), folder) = (image(&["linux/arm64"]).await?, TempDir::new()?);
     let (peer, _serving) = serving(held, |reader, _| (reader != ANN).then_some(StatusCode::UNAUTHORIZED)).await?;
     let file = folder.path().join("config.json");
     let client = Client::new(AuthConfig { file: Some(file.clone()), ..AuthConfig::default() });
+    let image = peer.image(&digest)?;
+    assert_matches!(pulled(&client, &image).await, Err(RegistryError::Unauthorized { .. }));
     fs_err::write(&file, login(&peer.host, ANN))?;
-    pulled(&client, &peer.image(&digest)?).await?;
+    let older = PinnedImage { credential: Some(Credential::Password("ann".into(), "two".into())), ..image.clone() };
+    pulled(&client, &older).await?;
     *peer.refusal.lock() = |reader, _| (reader != ANN_LATER).then_some(StatusCode::UNAUTHORIZED);
     fs_err::write(&file, login(&peer.host, ANN_LATER))?;
-    pulled(&client, &peer.image(&digest)?).await?;
+    pulled(&client, &image).await?;
     Ok(())
 }
 

@@ -1,5 +1,5 @@
 use core::{assert_matches, net::Ipv4Addr, pin::pin, slice::from_ref, time::Duration};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use bollard::models::{ContainerInspectResponse, Mount, MountType};
 use futures::{Stream, TryStreamExt};
@@ -9,12 +9,13 @@ use rstest::rstest;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::{io::AsyncReadExt, net::TcpStream, time::timeout};
+use zirbana_docker::client::hosts::SYSTEM_SOCKET;
 use zirbana_docker::containers::{id_of, is_running, name_of};
 use zirbana_docker::projects::replacement::{Handover, Retention};
-use zirbana_docker::{ConflictOwner, ContainerSpec, Docker, DockerError, Project};
+use zirbana_docker::{ConflictOwner, ContainerSpec, Docker, DockerError, Host, NotReady, Project};
 use zirbana_docker::{containers::exec::Limits, containers::files::Upload, containers::health::Probe};
 use zirbana_docker::{projects::Observation, projects::plan::Plan};
-use zirbana_faults::{Fault, Line};
+use zirbana_faults::{Fault, Line, wire};
 
 use crate::{BOUND, ENDING, ORDERS, Outcome, PORT, STORED, at_each_write, changes, check, cut, echoed, echoing, engine, orders, port, project, refusal, shell, shown, until_killed, with_settings};
 
@@ -260,6 +261,28 @@ async fn a_successor_starts_once_even_when_its_address_changes() -> Outcome<()> 
 }
 
 // --- [HANDOVER]
+
+#[tokio::test]
+async fn a_successor_that_exits_before_automatic_restart_keeps_its_predecessor_serving() -> Outcome<()> {
+    let trial = Deployment::new(WEB)?;
+    trial.converge(&trial.engine, "first").await?;
+    let line = Arc::new(Line::new(Fault::Held, 0));
+    let socket = trial.home.path().join("engine");
+    let _wire = wire::http(&socket, Path::new(SYSTEM_SOCKET), &line, |_, uri| uri.path().ends_with("/update"))?;
+    let docker = Docker::connect(Host::socket(&socket))?;
+    let next = trial.spec("web", "second")?;
+    let mut replacing = pin!(docker.converge(&next));
+    assert_matches!(timeout(ENDING, line.until_killed(&mut replacing)).await?, None);
+    let containers = trial.containers().await?;
+    let successor = containers.iter().find(|held| revision(held) == "second").ok_or("missing successor")?;
+    let id = id_of(successor)?;
+    trial.engine.kill(id).await?;
+    let exit = timeout(ENDING, trial.engine.wait_exit(id, None)).await??;
+    line.release();
+    assert_matches!(refusal(replacing.await)?, DockerError::NotReady { reason: NotReady::Failed { status, .. }, .. } if status == exit.status);
+    assert_eq!(trial.held().await?, trial.serving("first", &[]));
+    Ok(())
+}
 
 #[tokio::test]
 async fn a_new_deployment_waits_for_a_cancelled_replacement() -> Outcome<()> {

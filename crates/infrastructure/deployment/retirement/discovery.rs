@@ -14,6 +14,7 @@ use super::hosts::Departure;
 use super::observation::{InUse, Observing, Runtime};
 use super::report::{Effect, Outcome, Reason, Target};
 use super::resources::is_retired;
+use super::storage::Hosts;
 use super::{RemovalError, Selection, orders};
 use crate::DeploymentError;
 use crate::accounts::AccountError;
@@ -64,7 +65,7 @@ impl<'definition> Inputs<'definition> {
     }
 
     fn departed(&self, data: &BTreeSet<String>) -> Result<(BTreeSet<Name>, BTreeSet<Name>), DeploymentError> {
-        let (state, holding) = (&self.state, self.holding(&self.state, &BTreeSet::new())?);
+        let (state, holding) = (&self.state, Self::holding(&self.state, &BTreeMap::new())?);
         let is_needed = |held: &Address| self.declares(held) || held.kind() != Kind::Instance && self.protection(state, held).is_some();
         let forgotten = self
             .recorded
@@ -89,7 +90,12 @@ impl<'definition> Inputs<'definition> {
 
     // --- [DEFINITION]
 
-    pub(super) fn declares(&self, address: &Address) -> bool { self.placed.as_ref().is_some_and(|placed| crate::ingress::declares(placed, address)) }
+    pub(super) fn declares(&self, address: &Address) -> bool {
+        match address.segments() {
+            [Segment::Volume(name)] => self.named.volumes.iter().any(|volume| volume.id.name() == name),
+            _ => self.placed.as_ref().is_some_and(|placed| crate::ingress::declares(placed, address)),
+        }
+    }
 
     pub(super) fn protection<'held>(&'held self, state: &'held Snapshot, address: &Address) -> Option<&'held Address> {
         let release = match address.segments() {
@@ -132,6 +138,9 @@ impl<'definition> Inputs<'definition> {
             }
         };
         let ((machines, unread, services, settled), retired, ordered) = tokio::join!(reached, self.retired(state, bound), ordered);
+        let is_unread = unread.iter().any(Outcome::blocks_retirement);
+        let (workloads, kept): (Vec<_>, Vec<_>) = self.workloads(state, selection, &machines, is_unread)?.into_iter().unzip();
+        let workloads = workloads.into_iter().flatten().collect::<Vec<_>>();
         let objects = async {
             let Selection::Obsolete { data } = selection else { return Ok(Default::default()) };
             let forgotten = self.forgotten.iter().map(|name| changes::machine_address(name, None).to_string()).collect::<BTreeSet<_>>();
@@ -151,7 +160,8 @@ impl<'definition> Inputs<'definition> {
                     _ => None,
                 })
                 .collect();
-            Box::pin(self.objects(state, (&machines, &absent), &resources, orders, bound)).await
+            let hosts = Hosts { machines: &machines, absent: &absent, leaving: &workloads };
+            Box::pin(self.objects(state, hosts, &resources, orders, bound)).await
         };
         let (withdrawn, objects) = tokio::join!(self.withdrawn(state, selection, (&machines, &unread), bound), objects);
         let (objects, retained) = objects?;
@@ -168,11 +178,12 @@ impl<'definition> Inputs<'definition> {
             Target::Resource(address) if routed.contains(address) => Either::Right(Outcome::kept(target, Reason::Unnamed("a route still awaits DNS withdrawal".to_owned()))),
             _ => Either::Left((target, effect)),
         });
-        let is_unread = unread.iter().any(Outcome::blocks_retirement);
-        let (workloads, kept): (Vec<_>, Vec<_>) = self.workloads(state, selection, &machines, is_unread)?.into_iter().unzip();
-        let emptied = self.emptied(state, &objects);
-        let kept = kept.into_iter().flatten().filter(|outcome| !matches!(&outcome.target, Target::Volume { name, .. } if emptied.contains(name)));
-        let workloads = workloads.into_iter().flatten().chain(objects).collect::<Vec<_>>();
+        let workloads = workloads.into_iter().chain(objects).collect::<Vec<_>>();
+        let emptied = self.emptied(state, &workloads);
+        let kept = kept.into_iter().flatten().filter(|outcome| match &outcome.target {
+            Target::Volume { machine, name } => emptied.get(machine.name()).is_none_or(|removed| !removed.contains(name.as_str())),
+            _ => true,
+        });
         let outcomes = unread.into_iter().chain(failed).chain(kept).chain(retained).chain(pending).collect::<Vec<_>>();
         let units = match selection {
             Selection::Obsolete { .. } => Vec::new(),
@@ -202,22 +213,28 @@ impl<'definition> Inputs<'definition> {
         Ok(read.collect())
     }
 
-    fn emptied(&self, state: &Snapshot, objects: &[(Target, Effect)]) -> BTreeSet<String> {
-        let leaving = objects.iter().filter_map(|(target, _)| if let Target::Resource(address) = target { Some(address) } else { None }).collect::<BTreeSet<_>>();
+    fn emptied<'held>(&self, state: &'held Snapshot, actions: &'held [(Target, Effect)]) -> BTreeMap<&'held Name, BTreeSet<&'held str>> {
+        let leaving = actions
+            .iter()
+            .filter_map(|(target, _)| match target {
+                Target::Resource(address) => Some(address),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>();
         let servers = state.services.instances.iter().filter(|(name, held)| {
             let address = held.address(name);
-            let mut owners = held.ownership.iter().flat_map(|held| held.shares.values());
             let is_kept = self.declares(&address) && state.home(name).is_none_or(|on| !self.has_left(on));
-            !is_kept && (leaving.contains(&address.child(Segment::Runtime)) || held.is_shared() && owners.all(|owner| leaving.contains(owner)))
+            held.volume.is_none() && !is_kept && (leaving.contains(&address.child(Segment::Runtime)) || held.is_shared() && held.owners().all(|owner| leaving.contains(owner)))
         });
-        let selected = objects.iter().flat_map(|(_, effect)| match effect {
+        let implicit = servers.filter_map(|(name, _)| state.service_volume(name));
+        let selected = actions.iter().flat_map(|(_, effect)| match effect {
             Effect::Storage { volumes, .. } => volumes.as_slice(),
             _ => &[],
         });
-        servers.map(|(name, _)| self.operator.project.container_name(name)).chain(selected.map(|(_, held)| held.volume.clone())).collect()
+        grouped(implicit.chain(selected.map(|(point, held)| (point, held))).filter_map(|(point, held)| Some((point.replica.machine.as_ref()?, [held.volume.as_str()]))))
     }
 
-    fn holding(&self, state: &Snapshot, emptied: &BTreeSet<String>) -> Result<BTreeMap<Address, BTreeSet<Address>>, DeploymentError> {
+    fn holding(state: &Snapshot, emptied: &BTreeMap<&Name, BTreeSet<&str>>) -> Result<BTreeMap<Address, BTreeSet<Address>>, DeploymentError> {
         let live = state.records.iter().flat_map(|(address, record)| record.live().map(move |request| (address, request)));
         let assigned = live.map(|(address, request)| {
             Ok::<_, DeploymentError>(match address.segments() {
@@ -230,15 +247,16 @@ impl<'definition> Inputs<'definition> {
             })
         });
         let assigned = assigned.collect::<Result<Vec<_>, _>>()?;
-        let stored = state
-            .stored()
-            .filter(|(instance, _)| !emptied.contains(&self.operator.project.container_name(instance)))
-            .map(|(instance, on)| (changes::machine_address(on, None), [state.services.address(instance)]));
+        let stored = state.services.instances.iter().filter_map(|(name, instance)| {
+            let (point, held) = state.service_volume(name)?;
+            let on = point.replica.machine.as_ref()?;
+            emptied.get(on).is_none_or(|removed| !removed.contains(held.volume.as_str())).then(|| (changes::machine_address(on, None), [instance.address(name)]))
+        });
         Ok(grouped(assigned.into_iter().flatten().chain(stored)))
     }
 
-    fn allocations(&self, state: &Snapshot, reached: &BTreeMap<Name, Runtime>, emptied: &BTreeSet<String>) -> Result<Vec<Outcome>, DeploymentError> {
-        let holding = self.holding(state, emptied)?;
+    fn allocations(&self, state: &Snapshot, reached: &BTreeMap<Name, Runtime>, emptied: &BTreeMap<&Name, BTreeSet<&str>>) -> Result<Vec<Outcome>, DeploymentError> {
+        let holding = Self::holding(state, emptied)?;
         let allocated = state.records.iter().filter(|(address, record)| !record.is_vacant() && matches!(address.segments(), [Segment::Machine(_)]));
         let allocated = allocated.map(|(address, _)| address.clone()).collect::<BTreeSet<_>>();
         let enrolled = state.hosts.keys().map(|name| changes::machine_address(name, None)).collect::<BTreeSet<_>>();
@@ -297,7 +315,7 @@ impl<'definition> Inputs<'definition> {
         let engine = identity.map_err(DeploymentError::from).and_then(|info| info.id.filter(|id| !id.is_empty()).ok_or_else(unnamed));
         let runtime = Validated::from(engine).map3(Validated::from(view.map_err(DeploymentError::from)), Validated::from(live), |engine, view, live| {
             let upstreams = live.into_iter().map(|address| (address.ip().to_canonical(), address.port()).into()).collect();
-            Runtime { docker, engine, view, upstreams }
+            Runtime { docker, engine, view, storage: tokio::sync::OnceCell::new(), upstreams }
         });
         runtime.ok().map_err(DeploymentError::from)
     }

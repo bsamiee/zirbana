@@ -52,6 +52,7 @@ pub(super) struct AppRelease<'run> {
     pub app: Option<&'run App>,
     pub address: Address,
     pub launched: Mutex<Vec<(Name, Launch)>>,
+    pub(super) machines: BTreeSet<Name>,
     begun: &'run Snapshot,
     name: Name,
     action: Action,
@@ -62,7 +63,6 @@ pub(super) struct AppRelease<'run> {
     standing: Running,
     running: Mutex<Running>,
     runnable: OnceCell<BTreeMap<Name, (Runnable, Digest)>>,
-    machines: BTreeSet<Name>,
 }
 
 impl<'run> AppRelease<'run> {
@@ -93,6 +93,7 @@ impl<'run> AppRelease<'run> {
             app,
             address,
             launched: Mutex::default(),
+            machines: on,
             begun,
             name: name.clone(),
             action,
@@ -103,7 +104,6 @@ impl<'run> AppRelease<'run> {
             standing,
             running,
             runnable: OnceCell::new(),
-            machines: on,
         })
     }
 
@@ -441,7 +441,7 @@ impl<'run> Deploying<'run> {
             let record = state.record(&owner.child(Segment::Ingress)).and_then(|record| record.latest.as_ref());
             let receipt = record.filter(|request| request.outcome.is_none() || request.release == Some(self.release.revision.id)).and_then(|request| request.receipt.as_ref());
             let published = receipt.map(serde_path_to_error::deserialize::<_, Publication>).transpose()?;
-            let restore = published.map(async |publication| {
+            let restore = published.as_ref().map(async |publication| {
                 let gateway = self.host(publication.gateway.name())?.ready()?.docker(within);
                 publication.restore(&gateway, project).await
             });
@@ -454,7 +454,8 @@ impl<'run> Deploying<'run> {
             });
             let rolled_back = OptionFuture::from(rollback).await.transpose().map(drop);
             let standing = self.state.output::<Publication>(&owner.child(Segment::Ingress), ROUTES)?;
-            let resume = standing.filter(|held| !held.is_empty()).map(async |held| {
+            let restored = |held: &Publication| published.as_ref().is_some_and(|prior| prior.gateway == held.gateway && prior.change.file == held.change.file);
+            let resume = standing.filter(|held| !held.is_empty() && !restored(held)).map(async |held| {
                 let gateway = self.host(held.gateway.name())?.ready()?.docker(within);
                 held.resume(&gateway, project).await
             });

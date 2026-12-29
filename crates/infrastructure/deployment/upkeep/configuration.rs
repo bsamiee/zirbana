@@ -1,4 +1,4 @@
-use core::{num::NonZero, time::Duration};
+use core::{iter, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -6,7 +6,8 @@ use futures::future::OptionFuture;
 use ipnet::IpNet;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
+use serde_with::{base64::Base64, serde_as};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zirbana::environment::Environment;
@@ -14,16 +15,20 @@ use zirbana::machine::{
     Machine,
     upkeep::{FilePath, KernelSetting, KernelValue, Maintenance, Package, Upkeep},
 };
+use zirbana::names::Name;
+use zirbana::reference::Segment;
 use zirbana::route::{Addressed, Ingress, Visibility};
 use zirbana_docker::Project;
 use zirbana_machine::commands::Privilege;
 use zirbana_machine::{MachineError, firewall, sysctl};
+use zirbana_provisioning::record::Record;
 use zirbana_ssh::Client;
 
 use crate::DeploymentError;
-use crate::drift::{Field, Reading};
-use crate::inventory::{Inventory, ssh};
-use crate::{ingress, ownership};
+use crate::drift::{Field, Reading, private_readings};
+use crate::inventory::{Inventory, demand, ssh};
+use crate::state::Snapshot;
+use crate::{changes, ingress, ownership};
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -31,163 +36,189 @@ pub(crate) const FIREWALL: &str = "firewall";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Recorded {
-    packages: BTreeSet<Package>,
-    files: BTreeMap<FilePath, Fingerprint>,
-    sysctls: BTreeMap<KernelSetting, KernelValue>,
-    firewall: bool,
-    maintenance: Option<Maintenance>,
+pub(crate) struct Managed {
+    pub(crate) firewall: bool,
+    pub(crate) profile: bool,
+    pub(crate) applied: Option<BTreeSet<firewall::Firewall>>,
+}
+
+impl Managed {
+    pub(crate) const fn tracks_firewall(&self) -> bool { self.firewall || self.applied.is_some() }
 }
 
 #[derive(Serialize, Deserialize)]
-struct Fingerprint {
-    mode: u32,
-    sha256: String,
+pub(crate) struct Recorded<File = Fingerprint> {
+    packages: BTreeSet<Package>,
+    files: BTreeMap<FilePath, File>,
+    sysctls: BTreeMap<KernelSetting, KernelValue>,
+    pub(super) firewall: bool,
+    maintenance: Option<Maintenance>,
 }
 
 impl Recorded {
     pub(crate) fn new(upkeep: &Upkeep, maintenance: Option<Maintenance>) -> Self {
-        let files = upkeep.files.iter().map(|(path, file)| (path.clone(), Fingerprint { mode: u32::from(file.mode), sha256: hex::encode(Sha256::digest(file.content.as_bytes())) })).collect();
+        let files = upkeep.files.iter().map(|(path, file)| (path.clone(), Fingerprint { mode: u32::from(file.mode), sha256: Sha256::digest(file.content.as_bytes()).0 })).collect();
         Self { packages: upkeep.packages.clone(), files, sysctls: upkeep.sysctls.clone(), firewall: upkeep.firewall, maintenance }
     }
+}
 
-    const fn owns_profile(&self) -> bool { !self.sysctls.is_empty() }
+#[serde_as]
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Fingerprint {
+    mode: u32,
+    #[serde_as(as = "Base64")]
+    sha256: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Permissions {
+    mode: u32,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [RECONCILIATION]
+
+pub(crate) fn managed(state: &Snapshot, name: &Name) -> Result<Managed, DeploymentError> {
+    let runtime = changes::machine_address(name, Some(Segment::Runtime));
+    let declared = state.declared.iter().flat_map(|named| &named.machines).find(|machine| machine.id.name() == name).map(|machine| &machine.upkeep);
+    let applied = state.output::<BTreeSet<firewall::Firewall>>(&runtime, FIREWALL)?;
+    let prior = Managed {
+        firewall: declared.is_some_and(|held| held.firewall) || applied.as_ref().is_some_and(|policies| !policies.is_empty()),
+        profile: declared.is_some_and(|held| !held.sysctls.is_empty()),
+        applied,
+    };
+    let requests = state.record(&runtime).into_iter().flat_map(Record::requests);
+    requests.filter_map(|request| request.work.get("upkeep")).try_fold(prior, |held, work| {
+        let firewall: bool = serde_path_to_error::deserialize(work.get(FIREWALL).unwrap_or(&Value::Null))?;
+        Ok(Managed { firewall: held.firewall || firewall, profile: true, ..held })
+    })
+}
+
 fn settings(values: &BTreeMap<KernelSetting, KernelValue>) -> BTreeMap<&str, String> { values.iter().map(|(key, value)| (key.as_ref(), value.to_string())).collect() }
 
-pub(crate) async fn place(connection: &Client, wanted: &Upkeep, prior: Option<&Upkeep>, project: &Project, within: Duration) -> Result<(), DeploymentError> {
+pub(crate) async fn place(connection: &Client, wanted: &Upkeep, project: &Project, within: Duration) -> Result<(), DeploymentError> {
     let machine = zirbana_machine::Machine::from(connection.clone());
-    let packages = wanted.packages.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+    let packages = wanted.packages.iter().map(AsRef::as_ref).collect_vec();
     machine.ensure_packages(&packages, within).await?;
-    if !wanted.files.is_empty() {
-        let files = wanted.files.iter().map(|(path, file)| (Path::new(path.as_ref()), file.content.as_bytes(), u32::from(file.mode))).collect::<Vec<_>>();
-        machine.reconcile_files(&files, Privilege::Root).await?;
-    }
-    let settings = settings(&wanted.sysctls);
+    let files = wanted.files.iter().map(|(path, file)| (Path::new(path.as_ref()), file.content.as_bytes(), u32::from(file.mode))).collect_vec();
+    OptionFuture::from((!files.is_empty()).then(|| machine.reconcile_files(&files, Privilege::Root))).await.transpose()?;
     let owner = ownership::owner(project).simple().to_string();
-    OptionFuture::from((!wanted.sysctls.is_empty() || prior.is_some_and(|prior| !prior.sysctls.is_empty())).then(|| sysctl::reconcile(&machine, &owner, &settings))).await.transpose()?;
+    sysctl::reconcile(&machine, &owner, &settings(&wanted.sysctls)).await?;
     Ok(())
 }
+
+// --- [DRIFT]
 
 pub(crate) async fn observe(
     machine: &zirbana_machine::Machine,
     owner: Uuid,
     wanted: &Recorded,
     recorded: Option<&Recorded>,
-    previous: Option<&Upkeep>,
-    policies: [Option<firewall::Firewall>; 2],
+    managed: Managed,
+    desired_policy: Option<firewall::Firewall>,
 ) -> (Vec<Field>, Vec<MachineError>) {
-    let packages = wanted.packages.iter().map(AsRef::as_ref).collect::<Vec<_>>();
-    let files = OptionFuture::from((!wanted.files.is_empty()).then(|| machine.file_fingerprints(wanted.files.keys().map(|path| Path::new(path.as_ref())), Privilege::Root)));
+    let names = wanted.packages.iter().merge(recorded.into_iter().flat_map(|prior| &prior.packages)).dedup().map(AsRef::as_ref).collect_vec();
+    let paths = || wanted.files.keys().merge(recorded.into_iter().flat_map(|prior| prior.files.keys())).dedup();
+    let keys = || wanted.sysctls.keys().merge(recorded.into_iter().flat_map(|prior| prior.sysctls.keys())).dedup();
+    let manages_files = !wanted.files.is_empty() || recorded.is_some_and(|prior| !prior.files.is_empty());
+    let files = OptionFuture::from(manages_files.then(|| machine.file_fingerprints(paths().map(|path| Path::new(path.as_ref())), Privilege::Root)));
     let owner_name = owner.simple().to_string();
-    let manages_profile = wanted.owns_profile() || recorded.is_some_and(Recorded::owns_profile) || previous.is_some_and(|prior| !prior.sysctls.is_empty());
-    let sysctls = OptionFuture::from(manages_profile.then(|| sysctl::observe(machine, &owner_name, wanted.sysctls.keys().map(AsRef::as_ref))));
-    let manages_firewall = wanted.firewall || recorded.is_some_and(|held| held.firewall) || previous.is_some_and(|held| held.firewall);
+    let manages_profile = !wanted.sysctls.is_empty() || managed.profile;
+    let sysctls = OptionFuture::from(manages_profile.then(|| sysctl::observe(machine, &owner_name, keys().map(AsRef::as_ref))));
+    let recorded_firewall = recorded.is_some_and(|prior| prior.firewall);
+    let manages_firewall = wanted.firewall || managed.tracks_firewall();
     let firewalls = OptionFuture::from(manages_firewall.then(|| firewall::observe(machine, owner)));
-    let (packages, files, sysctls, firewalls) = tokio::join!(machine.installed_packages(&packages), files, sysctls, firewalls);
-    let value = |present| Reading::from(json!(present));
-    let known = |present: Option<bool>| present.map_or(Reading::Unknown, value);
-    let packages = packages.map(|actual| {
-        wanted
-            .packages
-            .iter()
-            .filter_map(|package| {
-                let recorded = recorded.and_then(|prior| prior.packages.contains(package).then_some(true));
-                Field::compared(format!("upkeep.packages.{package}"), [value(true), known(recorded), value(actual.contains::<str>(package.as_ref()))])
-            })
-            .collect::<Vec<_>>()
+    let (installed, files, sysctls, firewalls) = tokio::join!(machine.installed_packages(&names), files, sysctls, firewalls);
+    let files = files.transpose().map(Option::unwrap_or_default);
+    let sysctls = sysctls.transpose();
+    let known = |present: Option<bool>| present.map_or(Reading::Unknown, |value| Value::Bool(value).into());
+    let packages = names.into_iter().filter_map(|package| {
+        let declared = wanted.packages.contains(package).then_some(Value::Bool(true)).into();
+        let held = recorded.is_some_and(|prior| prior.packages.contains(package)).then_some(true);
+        let present = installed.as_ref().ok().map(|actual| actual.contains(package));
+        Field::compared(format!("upkeep.packages.{package}"), [declared, known(held), known(present)])
     });
-    let files = files.transpose().map(|actual| {
-        actual
-            .into_iter()
-            .flat_map(|actual| {
-                wanted.files.iter().flat_map(move |(path, wanted)| {
-                    let held = recorded.and_then(|prior| prior.files.get(path));
-                    let now = actual.get(Path::new(path.as_ref()));
-                    let modes = [json!(wanted.mode).into(), held.map_or(Reading::Unknown, |held| json!(held.mode).into()), now.map(|state| json!(state.0)).into()];
-                    let fingerprint = now.map(|state| hex::encode(state.1));
-                    [
-                        Field::compared(format!("upkeep.files.{path}.mode"), modes),
-                        Field::compared(format!("upkeep.files.{path}.content"), private_readings(Some(&wanted.sha256), held.map(|held| &held.sha256), Reading::Unknown, fingerprint.as_ref())),
-                    ]
-                    .into_iter()
-                    .flatten()
-                })
-            })
-            .collect::<Vec<_>>()
+    let missing_file = files.as_ref().map_or(Reading::Unknown, |_| Reading::Absent);
+    let fingerprints = paths().flat_map(|path| {
+        let stated = wanted.files.get(path);
+        let held = recorded.and_then(|prior| prior.files.get(path));
+        let now = files.as_ref().ok().and_then(|actual| actual.get(Path::new(path.as_ref())));
+        let mode = now.map_or_else(|| missing_file.clone(), |(mode, _)| Value::from(*mode).into());
+        let modes = [stated.map(|file| Value::from(file.mode)).into(), held.map_or(Reading::Unknown, |file| Value::from(file.mode).into()), mode];
+        let fingerprint = now.map(|(_, digest)| digest);
+        let contents = private_readings(stated.map(|file| &file.sha256), held.map(|file| &file.sha256), Reading::Unknown, fingerprint, missing_file.clone());
+        [Field::compared(format!("upkeep.files.{path}.mode"), modes), Field::compared(format!("upkeep.files.{path}.content"), contents)].into_iter().flatten()
     });
-    let sysctls = sysctls.transpose().map(|actual| {
-        actual
-            .into_iter()
-            .flat_map(|actual| {
-                let text = |setting: &KernelValue| json!(setting.as_ref().split_ascii_whitespace().join(" ")).into();
-                let live = wanted.sysctls.iter().filter_map(|(key, wanted)| {
-                    let before = recorded.and_then(|prior| prior.sysctls.get(key)).map_or(Reading::Unknown, text);
-                    let now = actual.live.get::<str>(key.as_ref()).map(|setting| json!(setting)).into();
-                    Field::compared(format!("upkeep.sysctls.{key}"), [text(wanted), before, now])
-                });
-                let desired = sysctl::profile(&settings(&wanted.sysctls));
-                let before = recorded.and_then(|prior| sysctl::profile(&settings(&prior.sysctls)));
-                let absent = recorded.map_or(Reading::Unknown, |_| Reading::Absent);
-                let profile = Field::compared("upkeep.sysctlProfile", private_readings(desired.as_ref(), before.as_ref(), absent, actual.profile.as_ref()));
-                live.chain(profile).collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>()
+    let kernel_settings = sysctls.as_ref().ok().and_then(Option::as_ref);
+    let kernel = keys().filter_map(|key| {
+        let text = |setting: &KernelValue| Value::String(setting.as_ref().split_ascii_whitespace().join(" ")).into();
+        let stated = wanted.sysctls.get(key).map_or(Reading::Absent, text);
+        let before = recorded.and_then(|prior| prior.sysctls.get(key)).map_or(Reading::Unknown, text);
+        let now = kernel_settings.map_or(Reading::Unknown, |seen| seen.live.get::<str>(key.as_ref()).cloned().map(Value::String).into());
+        Field::compared(format!("upkeep.sysctls.{key}"), [stated, before, now])
     });
-    let [firewall, boot, live] = match firewalls {
-        Some(Ok(actual)) => {
-            let was_enabled = recorded.map(|held| held.firewall);
-            let has_policy = !actual.policy.is_empty();
-            let policy = Field::compared("upkeep.firewall.enabled", [value(wanted.firewall), known(was_enabled), value(has_policy)]);
-            let expected = wanted.firewall.then_some(true);
-            let kept = was_enabled.filter(|enabled| *enabled);
-            let configuration = |field, observed| Field::compared(field, [known(expected), known(kept), known(observed)]);
-            let persisted = configuration("upkeep.firewall.persistentRules", has_policy.then_some(actual.persistent_rules));
-            let [desired, applied] = policies.map(|entry| entry.map_or(Reading::Unknown, |rule| json!([rule]).into()));
-            let configured = Field::compared("upkeep.firewall.policy", [desired, applied, json!(actual.policy).into()]);
-            let boot = actual.boot_unit.map(|enabled| configuration("upkeep.firewall.bootUnit", has_policy.then_some(enabled)).into_iter().collect());
-            let live = actual.live.map(|live| {
-                let present = has_policy.then_some(live.is_some());
-                let matches = live.and_then(|live| live.matches).filter(|_| has_policy);
-                configuration("upkeep.firewall.liveTable", present).into_iter().chain(configuration("upkeep.firewall.liveRules", matches)).collect()
-            });
-            [Ok(policy.into_iter().chain(configured).chain(persisted).collect()), boot, live]
-        }
-        Some(Err(error)) => [Err(error), Ok(Vec::new()), Ok(Vec::new())],
-        None => [Ok(Vec::new()), Ok(Vec::new()), Ok(Vec::new())],
+    let profile = {
+        let actual = kernel_settings.and_then(|seen| seen.profile.as_ref());
+        let desired = sysctl::profile(&settings(&wanted.sysctls));
+        let before = recorded.and_then(|prior| sysctl::profile(&settings(&prior.sysctls)));
+        let missing = recorded.map_or(Reading::Unknown, |_| Reading::Absent);
+        let absent = kernel_settings.map_or(Reading::Unknown, |_| Reading::Absent);
+        Field::compared("upkeep.sysctlProfile", private_readings(desired.as_ref(), before.as_ref(), missing, actual, absent))
     };
-    let (fields, unread): (Vec<_>, Vec<_>) = [packages, files, sysctls, firewall, boot, live].into_iter().partition_result();
-    (fields.into_iter().flatten().collect(), unread)
+    let declared = match desired_policy {
+        Some(rule) => json!([rule]).into(),
+        None if wanted.firewall => Reading::Unknown,
+        None => Reading::Absent,
+    };
+    let enabled = |policies: &BTreeSet<firewall::Firewall>| !policies.is_empty();
+    let policy = |policies: Option<&BTreeSet<firewall::Firewall>>| policies.map_or(Reading::Unknown, |entries| enabled(entries).then(|| json!(entries)).into());
+    let applied = managed.applied.filter(|policies| !recorded_firewall || enabled(policies));
+    let actual = firewalls.as_ref().and_then(|result| result.as_ref().ok());
+    let observed = actual.map(|seen| &seen.policy);
+    let active = actual.filter(|seen| enabled(&seen.policy));
+    let live = active.and_then(|seen| seen.live.as_ref().ok());
+    let was_enabled = applied.as_ref().map(enabled);
+    let expected = wanted.firewall.then_some(true);
+    let kept = was_enabled.filter(|&present| present);
+    let configuration = |field, present| Field::compared(field, [known(expected), known(kept), known(present)]);
+    let firewall_fields = [
+        Field::compared("upkeep.firewall.enabled", [Value::Bool(wanted.firewall).into(), known(was_enabled), known(observed.map(enabled))]),
+        Field::compared("upkeep.firewall.policy", [declared, policy(applied.as_ref()), policy(observed)]),
+        configuration("upkeep.firewall.persistentRules", active.map(|seen| seen.persistent_rules)),
+        configuration("upkeep.firewall.bootUnit", active.and_then(|seen| seen.boot_unit.as_ref().ok().copied())),
+        configuration("upkeep.firewall.liveTable", live.map(Option::is_some)),
+        configuration("upkeep.firewall.liveRules", live.and_then(Option::as_ref).and_then(|rules| rules.matches)),
+    ];
+    let fields = packages.chain(fingerprints).chain(kernel).chain(profile).chain(firewall_fields.into_iter().flatten()).collect();
+    let missing_policy = (recorded_firewall && applied.is_none()).then(|| machine.malformed("recorded host firewall policy", None));
+    let missing_rules = live.and_then(Option::as_ref).filter(|rules| rules.matches.is_none()).map(|_| machine.malformed("live firewall fingerprint", None));
+    let failures = match firewalls {
+        Some(Ok(seen)) if enabled(&seen.policy) => [seen.boot_unit.err(), seen.live.err()],
+        Some(Err(error)) => [Some(error), None],
+        _ => [None, None],
+    };
+    let unread = [installed.err(), files.err(), sysctls.err(), missing_policy, missing_rules].into_iter().chain(failures).flatten().collect();
+    (fields, unread)
 }
 
-fn private_readings<T: PartialEq>(declared: Option<&T>, recorded: Option<&T>, missing: Reading, observed: Option<&T>) -> [Reading; 3] {
-    let current = || json!("declared");
-    let prior = |value: &T| if Some(value) == declared { current() } else { json!("recorded") };
-    let now = |value: &T| if Some(value) == declared || recorded == Some(value) { prior(value) } else { json!("changed") };
-    [declared.map(|_| current()).into(), recorded.map_or(missing, |value| prior(value).into()), observed.map(now).into()]
-}
+// --- [FIREWALL]
 
 pub(crate) fn policy(named: &Environment, host: &Machine, routes: &[Addressed], (port, observed, inventory): (NonZero<u16>, Option<&ssh::Observation>, &Inventory)) -> Option<firewall::Firewall> {
     let observed = observed?;
-    let addresses = observed.addresses()?;
     let ssh = observed.login.and_then(|(_, address)| NonZero::new(address.port())).unwrap_or(port);
-    let overlays = named
+    let interfaces = named
         .machines
         .iter()
+        .filter(|machine| machine.id != host.id)
         .filter_map(|machine| {
             let name = machine.id.name();
-            let facts = if machine.id == host.id { observed } else { inventory.machines.get(name)?.host.as_ref()? };
-            let interfaces = facts.addresses()?;
-            let peers = inventory.peers.iter().filter(|peer| peer.ready && peer.name.as_deref() == Some(name.as_ref()));
-            let peer = peers.filter(|peer| !peer.observed.addresses.is_disjoint(&interfaces)).exactly_one().ok()?;
-            Some(&interfaces & &peer.observed.addresses)
+            Some((name.clone(), inventory.machines.get(name)?.host.as_ref()?.addresses()?))
         })
-        .flatten()
-        .map(IpNet::from);
+        .chain(iter::once((host.id.name().clone(), observed.addresses()?)))
+        .collect::<BTreeMap<_, _>>();
+    let addresses = interfaces.get(host.id.name())?;
+    let overlays = demand::overlay_addresses(&interfaces, &inventory.peers).into_values().flatten().map(IpNet::from);
     let here = |ingress: &Ingress| ingress.machine == host.id;
     let public = named.public_ingress(routes).filter(|ingress| here(ingress)).into_iter().flat_map(Ingress::ports).collect();
     let private_port = (named.ingress.as_ref().is_some_and(here) && routes.iter().any(|held| held.route.visibility == Visibility::Private)).then(|| ingress::Entry::Private.port());
@@ -198,6 +229,6 @@ pub(crate) fn policy(named: &Environment, host: &Machine, routes: &[Addressed], 
     let operators = operators.flat_map(|network| named.operator_ranges(network).iter().map(IpNet::trunc));
     let is_private = host.server().is_some_and(|login| login.private == Some(true));
     let operators = operators.chain(private.iter().copied().filter(|_| is_private)).collect();
-    let private_addresses = addresses.into_iter().filter(|ip| private.iter().any(|source| source.contains(ip))).collect();
+    let private_addresses = addresses.iter().copied().filter(|ip| private.iter().any(|source| source.contains(ip))).collect();
     Some(firewall::Firewall { ssh, operators, public, private, private_addresses, private_port })
 }

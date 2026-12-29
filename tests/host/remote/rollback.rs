@@ -1,6 +1,7 @@
 use core::error::Error;
 use std::sync::Arc;
 
+use hyper::Method;
 use rstest::rstest;
 use rustix::process::Signal;
 use serde_json::json;
@@ -31,6 +32,24 @@ async fn a_rollback_returns_the_changed_app_alone_and_the_next_one_returns_it_fo
     assert_eq!((machine.served("example.org").await?.as_str(), unchanged().await?), ("first", beside), "a saved rollback returns the release before the current one");
     let (_, changed) = machine.changes(async { succeeded(machine.replayed().await?) }).await?;
     assert_eq!(changed, Vec::<String>::new(), "a finished rollback repeats without a change");
+
+    let address = "app:web/release".parse()?;
+    let target = machine.state().await?.record(&address).and_then(Record::basis).ok_or("no running web release")?;
+    let running = machine.running().await?;
+    machine.docker.remove(running.get("app.web.serve.1").ok_or("no web container")?).await?;
+    succeeded(machine.engine(&["rollback", "production", "--to", &target.to_string(), "--apply"]).output().await?)?;
+    let state = machine.state().await?;
+    let restored = state.applied().and_then(|held| held.restores);
+    assert_eq!((restored, machine.served("example.org").await?.as_str()), (Some(target), "first"), "replacing a lost container still restores the selected app release");
+
+    let current = state.record(&address).and_then(Record::basis).ok_or("no replacement web release")?;
+    succeeded(machine.engine(&["release", "resume", "production"]).output().await?)?;
+    machine.saved(&["rollback", "production", "--to", &current.to_string()]).await?;
+    succeeded(machine.replayed().await?)?;
+    let held = machine.state().await?;
+    assert_eq!(held.applied().and_then(|release| release.restores), Some(current), "an explicit rollback records its target even when its app is already running");
+    succeeded(machine.replayed().await?)?;
+    assert_eq!(machine.state().await?.basis()?, held.basis()?, "replaying the same rollback leaves its release in place");
     Ok(())
 }
 
@@ -48,12 +67,12 @@ async fn a_rollback_goes_on_with_the_target_of_an_interrupted_one(#[case] interr
     define("second")?;
     machine.converge().await?;
     define("third")?;
-    machine.through(&line, |_, uri| uri.path().ends_with("/containers/create"))?;
-    assert!(interrupt_worker(&line, machine.engine(interrupted).args(is_chosen.then_some(&first)), Signal::KILL).await?, "the run ends with its first container");
+    machine.through(&line, |method, uri| *method == Method::PUT && uri.path().ends_with("/archive"))?;
+    assert!(interrupt_worker(&line, machine.engine(interrupted).args(is_chosen.then_some(&first)), Signal::KILL).await?, "the run ends during the route switch");
     machine.reconnect()?;
     for word in returned {
         succeeded(machine.engine(&["rollback", "production", "--apply"]).output().await?)?;
-        assert_eq!(machine.served("example.org").await?, word);
+        assert_eq!((machine.served("example.org").await?.as_str(), machine.state().await?.pending()), (word, None));
     }
     Ok(())
 }

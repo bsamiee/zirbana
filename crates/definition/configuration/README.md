@@ -73,15 +73,17 @@ Generated files need no package, except for SQL queries and [messages](#04-messa
 
 When a queue or stream states a `message`, the file declares its type and a connection that holds it. The type is named after the queue, or else the key of the resource, with `Message` at the end. Keys of one named queue share it. With it, a type checker refuses a wrong message in `send`, and handlers get their payload typed.
 
-| [INDEX] | [LANGUAGE] | [TYPE]                      | [CONNECTION_OF_A_RECEIVER]                                    | [PACKAGE] |
-| :-----: | :--------- | :-------------------------- | :------------------------------------------------------------ | :-------- |
-|  [01]   | TypeScript | `type ReceiptsMessage`      | `QueueReceiver & jobs.QueueReceiver<ReceiptsMessage>`         | `zirbana` |
-|  [02]   | Python     | `TypedDict` or `type` alias | `QueueReceiver[ReceiptsMessage]`                              | `zirbana` |
-|  [03]   | C#         | `record`, or the plain type | `MessageConnection<QueueReceiverConnection, ReceiptsMessage>` | `Zirbana` |
+| [INDEX] | [LANGUAGE] | [TYPE]                      | [CONNECTION_OF_A_RECEIVER]                                    | [PACKAGE]        |
+| :-----: | :--------- | :-------------------------- | :------------------------------------------------------------ | :--------------- |
+|  [01]   | TypeScript | `type ReceiptsMessage`      | `QueueReceiver & jobs.QueueReceiver<ReceiptsMessage>`         | `zirbana`        |
+|  [02]   | Python     | `TypedDict` or `type` alias | `QueueReceiver[ReceiptsMessage]`                              | Standard library |
+|  [03]   | C#         | `record`, or the plain type | `MessageConnection<QueueReceiverConnection, ReceiptsMessage>` | `Zirbana`        |
 
 - `message` takes the JSON Schema keywords `type`, `properties`, `required`, `items`, `enum`, `const`, `anyOf`, `oneOf` and `description` alone
 - Each schema has to state one type, so an object needs `properties` and an array `items`
 - Nested objects are named after their place, as `ReceiptsMessageLinesItem`. A second type of one name gets a number
+- TypeScript uses `number | bigint` for numeric message fields. Send integers outside the safe `number` range as `bigint`
+- Python readers return the app's dataclasses. Both `get_inbox()` and `resources().inbox` keep the receiver's role, connection fields and message type
 - C# reads a value of more than one kind as `JsonElement`, and an `enum` as the type of its values
 - Only C# checks a message when it arrives, and only for its required fields
 - JavaScript, Rust and browser apps get the connection without a type, and so do C# apps without the package

@@ -1,11 +1,13 @@
-use core::{fmt, num::NonZero};
+use core::{fmt, iter, num::NonZero};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::Seek,
 };
 
-use futures::{StreamExt, TryStreamExt, future::join, stream};
+use futures::future::{join, join3};
+use futures::{StreamExt, TryStreamExt, stream};
+use itertools::{Itertools, process_results};
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -15,13 +17,14 @@ use zirbana::names::Name;
 use zirbana::project::{Document, Rename, Renames};
 use zirbana::provider::Store;
 use zirbana::reference::{Address, Kind, Segment};
-use zirbana_backup::{Archive, Repository, RepositoryError};
+use zirbana_backup::{Archive, Repository};
 use zirbana_docker::DockerError;
 use zirbana_docker::containers::{id_of, labels};
 use zirbana_jobs::postgres::restoration::RelayProgress;
 use zirbana_jobs::postgres::schema::Schema;
 use zirbana_placement::catalog::ServiceEngine;
-use zirbana_placement::services::ShareKind;
+use zirbana_placement::placement::Intent;
+use zirbana_placement::services::{Instance, ServicePlacement, ShareKind};
 use zirbana_postgres::backup::VerifiedRestore;
 use zirbana_postgres::docker::{ArchiveReader, DatabaseCopy, Identity, archived_database};
 use zirbana_provisioning::execution::Outputs;
@@ -29,12 +32,12 @@ use zirbana_provisioning::graph::Action;
 use zirbana_valkey::container::Engine;
 
 use super::replacement::{Paused, Runtime, Writers, pause_writers, resume, runtime};
-use super::{Archives, DataRestoration, Database, Source, data, databases, lost_machine, replacement};
+use super::{Archives, DataRestoration, Database, Source, data, databases, key_value, lost_machine, replacement};
 use crate::disclosure::Withheld;
 use crate::errors::both;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
-use crate::ownership::NAMESPACE;
+use crate::ownership::{NAMESPACE, WorkloadLabel, labelled};
 use crate::plan::placement;
 use crate::requests::backups::ArchiveId;
 use crate::requests::{Phase, Progress};
@@ -42,6 +45,7 @@ use crate::rollout::{self, Applied};
 use crate::services::ServiceTarget;
 use crate::services::postgres::queues::session;
 use crate::state::{Claim, Snapshot};
+use crate::volumes::directories::Directory;
 use crate::{DeploymentError, record};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -58,7 +62,15 @@ pub struct Restoration {
     pub restores: Vec<Restoring>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resources: Vec<DataRestoration>,
-    pub(crate) replacement: bool,
+    pub scope: RestoreScope,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum RestoreScope {
+    Database,
+    AllDatabases,
+    MachineRecovery,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -67,14 +79,11 @@ pub struct Restoring {
     pub database: Database,
     pub machine: Name,
     pub resources: BTreeSet<Address>,
-    pub archive: Uuid,
-    #[schemars(with = "String")]
-    pub captured: Timestamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<Uuid>,
+    pub archive: Archive,
     pub difference: Difference,
     pub target: Target,
-    pub digest: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -96,7 +105,7 @@ pub struct ObjectDifference {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Target {
     Postgres { system: u64, oid: u32, limit: i32 },
-    KeyValue { engine: Engine, container: String, volume: record::Retained },
+    KeyValue { engine: Engine, container: String, volume: Box<record::Retained> },
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -147,21 +156,25 @@ pub struct Forgotten {
     pub removed: Vec<Retained>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct Recovery {
-    staging: Vec<Option<u32>>,
-    prepared: BTreeMap<usize, Prepared>,
-    paused: BTreeMap<Name, Paused>,
-    stage: Stage,
+    staging: Vec<Option<u32>> = Vec::new(),
+    prepared: BTreeMap<usize, Prepared> = BTreeMap::new(),
+    paused: BTreeMap<Name, Paused> = BTreeMap::new(),
+    stage: Stage = Stage::Preparing,
     reservation: Uuid,
-    #[serde(default)]
-    owners: BTreeSet<Address>,
+    owners: BTreeSet<Address> = BTreeSet::new(),
 }
 
 impl Recovery {
     pub(crate) fn renamed(self, renames: &Renames) -> Result<Self, zirbana_state::StateFailure> {
         let paused = crate::state::renames::remap(self.paused, |machine, held| Ok((renames.name::<{ Kind::Machine }>(machine), held.renamed(renames))))?;
         Ok(Self { paused, owners: self.owners.renamed(renames), ..self })
+    }
+
+    fn excluded(&self, state: &Snapshot, placement: &Intent) -> Result<BTreeSet<Address>, DeploymentError> {
+        let waiting = replacement::writers(state, &placement.dependencies)?;
+        Ok(waiting.into_keys().chain(self.owners.iter().cloned()).collect())
     }
 }
 
@@ -192,18 +205,15 @@ struct Prepared {
     verified: VerifiedRestore,
 }
 
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Stage {
-    #[default]
     Preparing,
     Pausing,
     Sealing,
     Switching,
     Resuming,
-    Aborting {
-        reopen: bool,
-    },
+    Aborting { reopen: bool },
 }
 
 struct Cutover<'held> {
@@ -224,8 +234,23 @@ impl Cutover<'_> {
         let (id, mounted) = key_value_volume(self.state, target, &entry.database).await?;
         let engine = key_value(target.stored.ownership()?.engine);
         match &entry.target {
-            Target::KeyValue { engine: reviewed, volume, .. } if expected.is_none_or(|expected| id == expected) && engine == Some(*reviewed) && mounted == *volume => Ok(id),
+            Target::KeyValue { engine: reviewed, volume, .. } if expected.is_none_or(|expected| id == expected) && engine == Some(*reviewed) && mounted == **volume => Ok(id),
             _ => Err(refused(&entry.database, "the container, engine or data volume changed after review")),
+        }
+    }
+
+    async fn review(&self, entry: &Restoring, repository: &Repository, reserved: Option<&Archive>, stage: Stage) -> Result<(), DeploymentError> {
+        let archive = &entry.archive;
+        (archive.subject == entry.database.subject() && reserved.is_none_or(|held| held.same_capture(archive) && held.version == archive.version))
+            .ok_or_else(|| refused(&entry.database, "its archive selection changed after review"))?;
+        if matches!(stage, Stage::Switching) {
+            return Ok(());
+        }
+        repository.reviewed(archive).await?;
+        let target = self.service(entry)?;
+        match &entry.target {
+            Target::Postgres { .. } => entry.require_postgres(&target.postgres()?.database_copies(&[&entry.database.name]).await?, stage),
+            Target::KeyValue { container, .. } => self.key_value(entry, target, Some(container)).await.map(drop),
         }
     }
 }
@@ -241,13 +266,59 @@ struct Data<'restore> {
 
 // --- [PLANS]
 
+impl RestoreScope {
+    fn select(
+        instances: &[Instance<impl ServicePlacement>],
+        state: &Snapshot,
+        pins: &lost_machine::Pins,
+        selected: Option<&Database>,
+    ) -> Result<(Self, BTreeMap<Database, BTreeSet<Address>>), DeploymentError> {
+        let scope = match selected {
+            Some(_) => Self::Database,
+            None if pins.databases.is_empty() && pins.resources.is_empty() => Self::AllDatabases,
+            None => Self::MachineRecovery,
+        };
+        let wanted = |database: &Database| match scope {
+            Self::Database => selected == Some(database),
+            Self::AllDatabases => true,
+            Self::MachineRecovery => pins.databases.contains_key(database),
+        };
+        let shares = instances.iter().flat_map(|instance| {
+            databases(iter::once(instance)).filter(|(database, share)| !share.is_read() && wanted(database)).map(move |(database, share)| {
+                let ownership = state.services.stored(&database.instance)?.ownership()?;
+                let volume = instance.volume.as_ref().map_or_else(|| instance.address(), Address::from);
+                (instance.placed.engine() == Some(ownership.engine)
+                    && instance.category == ownership.category
+                    && instance.address() == state.services.address(&database.instance)
+                    && state.service_volume(&database.instance).is_some_and(|(point, _)| point.replica.owner == volume)
+                    && ownership.shares.get(share.object()) == Some(&share.owner))
+                .ok_or_else(|| refused(&database, "its deployed engine, volume or writable owner differs from the declaration"))?;
+                Ok::<_, DeploymentError>((database, [share.owner.clone()]))
+            })
+        });
+        let groups = process_results(shares, |shares| zirbana::errors::grouped::<_, _, BTreeSet<_>>(shares))?;
+        pins.databases
+            .iter()
+            .filter(|(database, _)| wanted(database))
+            .try_for_each(|(database, (_, pin))| (groups.get(database) == Some(&pin.owners)).ok_or_else(|| refused(database, "its lost database ownership changed")))?;
+        let affected = groups.into_iter().map(|(database, declared)| {
+            let ownership = state.services.stored(&database.instance)?.ownership()?;
+            let owners = match ownership.engine {
+                ServiceEngine::Valkey | ServiceEngine::Redis => ownership.shares.values().cloned().collect(),
+                _ => declared,
+            };
+            Ok::<_, DeploymentError>((database, owners))
+        });
+        Ok((scope, affected.collect::<Result<_, _>>()?))
+    }
+}
+
 pub(crate) async fn plan(
     run: &Run,
     document: &Document,
     environment: &Name,
     host: &Host,
-    selected: Option<&Database>,
-    archive: ArchiveId,
+    selection: Option<(Database, ArchiveId)>,
     keep_until: Option<Timestamp>,
 ) -> Result<Restoration, DeploymentError> {
     let archives = Archives::open(run, document, environment, host).await?;
@@ -255,13 +326,13 @@ pub(crate) async fn plan(
         let (operator, state) = (&archives.operator, archives.operator.state().await?);
         lost_machine::ready(&state, archives.named)?;
         match pending(&state)? {
-            Some((mut plan, recovery)) if plan.matches(selected, &archive) => {
+            Some((mut plan, recovery)) => {
+                plan.matches(selection.as_ref()).ok_or_else(|| plan.unfinished())?;
                 if matches!(recovery.stage, Stage::Switching) {
                     Box::pin(data::reconsider(run, &archives, &state, &mut plan.resources, keep_until)).await?;
                 }
                 return Ok(plan);
             }
-            Some((plan, _)) => return Err(plan.unfinished()),
             None => data::ensure_idle(&state)?,
         }
         let keep_until = keep_until
@@ -269,56 +340,31 @@ pub(crate) async fn plan(
             .filter(|until| *until > Timestamp::now())
             .ok_or_else(|| refused(environment, "state a future time with --keep-until, or declare a backup schedule with keep"))?;
         let instances = placement(document, archives.named, &state.native())?.resources.instances;
-        let lost_machine::Pins { databases: pinned, resources: pins } = lost_machine::pins(&state)?;
-        let resources = match selected {
-            None => data::lost_plans(run, &archives, &state, keep_until, &pins).await?,
-            Some(_) => Vec::new(),
+        let pins = lost_machine::pins(&state)?;
+        let (selected, archive) = selection.as_ref().map_or((None, &ArchiveId::Latest), |(database, archive)| (Some(database), archive));
+        let (scope, groups) = RestoreScope::select(&instances, &state, &pins, selected)?;
+        let resources = match scope {
+            RestoreScope::MachineRecovery => data::lost_plans(run, &archives, &state, keep_until, &pins.resources).await?,
+            RestoreScope::Database | RestoreScope::AllDatabases => Vec::new(),
         };
-        let is_replacement = selected.map_or(!pinned.is_empty() || !resources.is_empty(), |database| pinned.contains_key(database));
-        let all = selected.is_none();
-        let selected = databases(&instances).filter(|(database, _)| selected.map_or_else(|| !is_replacement || pinned.contains_key(database), |selected| selected == database));
-        let groups = zirbana::errors::grouped::<_, _, BTreeSet<_>>(selected.filter(|(_, share)| !share.is_read()).map(|(database, share)| (database, [share.owner.clone()])));
-        if all && let Some(missing) = pinned.keys().find(|db| !groups.contains_key(*db)) {
-            return Err(refused(missing, "its lost database is no longer declared"));
-        }
         (!(groups.is_empty() && resources.is_empty())).ok_or_else(|| refused(environment, "choose a deployed database or key-value store. Adopt an existing database before replacing it"))?;
         let repository = archives.repository().await?;
-        let reading = stream::iter(groups).map(async |(database, declared)| {
+        let reading = stream::iter(groups).map(async |(database, owners)| {
             let machine = operator.machine_of(&database.instance, &state)?.ok_or_else(|| database.unmanaged())?.clone();
             let docker = operator.docker(Some(&machine), &state).await?;
             let held = ServiceTarget { docker: &docker, project: &operator.project, stored: state.services.stored(&database.instance)?, bound: run.parallel };
-            let pin = pinned.get(&database);
-            let affected = owners(&database, &state, pin, declared)?;
-            let retained = pin.filter(|point| archive.matches(point.id, point.version.as_deref()));
+            let (recovery, pin) = pins.databases.get(&database).map(|(request, pin)| (*request, pin)).unzip();
+            let retained = pin.filter(|point| archive.matches(point.archive.id, point.archive.version.as_deref()));
             let archive = match retained {
-                Some(recovery) => recovery.open(repository).await?,
+                Some(point) => repository.reviewed(&point.archive).await?,
                 None => archive.find(repository, database.subject(), || DeploymentError::NoArchive(database.clone())).await?,
             };
-            let (source, file) = open(repository, &archive).await?;
+            let (source, file) = open(repository, &archive, &database, held).await?;
             let (target, difference) = changes(&state, held, &database, source, file).await?;
-            Ok::<_, DeploymentError>(Restoring {
-                database,
-                machine,
-                resources: affected,
-                archive: archive.id,
-                captured: archive.captured,
-                difference,
-                target,
-                digest: archive.sha256,
-                version: archive.version,
-            })
+            Ok::<_, DeploymentError>(Restoring { database, machine, resources: owners, recovery, archive, difference, target })
         });
         let restores = reading.buffered(run.parallel.get()).try_collect().await?;
-        Ok(Restoration {
-            id: Uuid::now_v7(),
-            environment: environment.clone(),
-            backend: document.backend.clone(),
-            store: archives.store.clone().into(),
-            keep_until,
-            restores,
-            resources,
-            replacement: is_replacement,
-        })
+        Ok(Restoration { id: Uuid::now_v7(), environment: environment.clone(), backend: document.backend.clone(), store: archives.store.clone().into(), keep_until, restores, resources, scope })
     })
     .await
 }
@@ -326,16 +372,21 @@ pub(crate) async fn plan(
 impl Restoration {
     fn entry(&self, index: usize) -> Result<&Restoring, DeploymentError> { self.restores.get(index).ok_or_else(|| refused(self.id, format_args!("has no restoration for recorded entry {index}"))) }
 
-    fn affected(&self) -> BTreeSet<Address> { self.restores.iter().flat_map(|entry| entry.resources.iter().cloned()).chain(self.resources.iter().map(|resource| resource.owner().clone())).collect() }
+    fn affected(&self) -> BTreeSet<Address> { self.restores.iter().flat_map(|entry| &entry.resources).chain(self.resources.iter().map(DataRestoration::owner)).cloned().collect() }
 
     fn machines(&self) -> BTreeSet<Name> { self.restores.iter().map(|entry| &entry.machine).chain(self.resources.iter().map(DataRestoration::machine)).cloned().collect() }
 
-    fn matches(&self, selected: Option<&Database>, archive: &ArchiveId) -> bool {
-        match selected {
-            Some(database) => self.resources.is_empty() && matches!(self.restores.as_slice(), [entry] if entry.database == *database && archive.matches(entry.archive, entry.version.as_deref())),
-            None => matches!(archive, ArchiveId::Latest),
+    fn archives(&self) -> impl Iterator<Item = &Archive> { self.restores.iter().map(|entry| &entry.archive).chain(self.resources.iter().map(|resource| &resource.archive)) }
+
+    fn matches(&self, selection: Option<&(Database, ArchiveId)>) -> bool {
+        match (selection, self.scope, self.restores.as_slice()) {
+            (Some((database, archive)), RestoreScope::Database, [entry]) => entry.database == *database && archive.matches(entry.archive.id, entry.archive.version.as_deref()),
+            (None, RestoreScope::MachineRecovery | RestoreScope::AllDatabases, _) => true,
+            _ => false,
         }
     }
+
+    fn marker(&self, entry: &Restoring) -> String { format!("{} {} {}", self.id, entry.archive.id, entry.archive.sha256) }
 
     fn unfinished(&self) -> DeploymentError { refused(&self.environment, format_args!("restore {} is unfinished. Repeat its backup restore command or apply its saved plan", self.id)) }
 
@@ -356,8 +407,16 @@ pub(super) fn refused(subject: impl fmt::Display, reason: impl fmt::Display) -> 
 fn address(id: Uuid) -> Result<Address, DeploymentError> { Ok(Address::from(Segment::Backup).child(Segment::Snapshot(Name::try_new(format!("restore-{id}"))?))) }
 
 fn pending(state: &Snapshot) -> Result<Option<(Restoration, Recovery)>, DeploymentError> {
-    let active = state.records.iter().find_map(|(address, record)| matches!(address.segments(), [Segment::Backup, Segment::Snapshot(_)]).then(|| record.open()).flatten());
-    active.map(|open| Ok((serde_path_to_error::deserialize(&open.work)?, open.receipt.as_ref().map(serde_path_to_error::deserialize).transpose()?.unwrap_or_default()))).transpose()
+    let active = state.records.iter().find_map(|(address, record)| match address.segments() {
+        [Segment::Backup, Segment::Snapshot(_)] => record.open(),
+        _ => None,
+    });
+    active
+        .map(|open| {
+            let receipt = open.receipt.as_ref().ok_or(DeploymentError::Unresolved("restore progress"))?;
+            Ok((serde_path_to_error::deserialize(&open.work)?, serde_path_to_error::deserialize(receipt)?))
+        })
+        .transpose()
 }
 
 pub(super) fn accepted(state: &mut Snapshot, parent: &Address, resource: &DataRestoration) -> Result<(), DeploymentError> {
@@ -373,7 +432,7 @@ pub(super) fn accepted(state: &mut Snapshot, parent: &Address, resource: &DataRe
 
 pub(super) fn reserved(state: &Snapshot, database: &Database, id: Uuid, version: Option<&str>) -> Result<bool, DeploymentError> {
     Ok(pending(state)?.is_some_and(|(plan, _)| {
-        plan.restores.iter().any(|entry| entry.database == *database && entry.archive == id && (entry.version.is_none() || version.is_none() || entry.version.as_deref() == version))
+        plan.restores.iter().any(|entry| entry.database == *database && entry.archive.id == id && (entry.archive.version.is_none() || version.is_none() || entry.archive.version.as_deref() == version))
     }))
 }
 
@@ -387,33 +446,24 @@ pub(super) fn reservation(state: &Snapshot) -> Result<Option<Uuid>, DeploymentEr
 
 pub(crate) fn ensure_idle(state: &Snapshot) -> Result<(), DeploymentError> { pending(state)?.map_or(Ok(()), |(plan, _)| Err(plan.unfinished())) }
 
-async fn open(repository: &Repository, archive: &Archive) -> Result<(Source, File), DeploymentError> { Ok((archive.read_description()?, repository.download(archive).await?)) }
-
-fn owners(database: &Database, state: &Snapshot, pin: Option<&lost_machine::PinnedArchive>, mut declared: BTreeSet<Address>) -> Result<BTreeSet<Address>, DeploymentError> {
-    let ownership = state.services.stored(&database.instance)?.ownership()?;
-    declared.extend(ownership.shares.iter().filter(|(name, _)| ownership.engine != ServiceEngine::Postgres || **name == database.name).map(|(_, owner)| owner.clone()));
-    declared.extend(pin.into_iter().flat_map(|pin| pin.owners.iter().cloned()));
-    Ok(declared)
+async fn open(repository: &Repository, archive: &Archive, database: &Database, target: ServiceTarget<'_>) -> Result<(Source, File), DeploymentError> {
+    let source: Source = archive.read_description()?;
+    (archive.subject == database.subject() && source.matches(database, target.stored.ownership()?.engine)).ok_or_else(|| refused(database, "the archive belongs to a different engine or database"))?;
+    Ok((source, repository.download(archive).await?))
 }
 
 impl Restoring {
-    fn require_postgres(&self, copies: &BTreeMap<String, DatabaseCopy>) -> Result<(), DeploymentError> {
+    fn require_postgres(&self, copies: &BTreeMap<String, DatabaseCopy>, stage: Stage) -> Result<(), DeploymentError> {
         let current = copies.get(&self.database.name);
-        matches!(self.target, Target::Postgres { system, oid, limit } if current.is_some_and(|copy| copy.identity == (Identity { system, oid }) && copy.limit == limit))
-            .ok_or_else(|| refused(&self.database, "its cluster, database or connection limit changed after review"))
-    }
-
-    async fn archive(&self, repository: &Repository) -> Result<Archive, DeploymentError> {
-        let (database, id) = (&self.database, self.archive);
-        let subject = database.subject();
-        let archive = repository.find_version(&subject, id, self.version.as_deref()).await?.ok_or_else(|| RepositoryError::Missing { subject, id })?;
-        ((&self.digest, self.captured, &self.version) == (&archive.sha256, archive.captured, &archive.version)).then_some(archive).ok_or_else(|| refused(database, "its archive changed after review"))
+        matches!((&self.target, current), (Target::Postgres { system, oid, limit }, Some(copy))
+            if copy.identity == (Identity { system: *system, oid: *oid }) && (copy.limit == *limit || matches!(stage, Stage::Sealing) && copy.limit == 0))
+        .ok_or_else(|| refused(&self.database, "its cluster, database or connection limit changed after review"))
     }
 }
 
 async fn changes(state: &Snapshot, target: ServiceTarget<'_>, database: &Database, source: Source, file: File) -> Result<(Target, Difference), DeploymentError> {
-    match (target.stored.ownership()?.engine, source) {
-        (ServiceEngine::Postgres, Source::Postgres(snapshot)) if snapshot.database == database.name => {
+    match source {
+        Source::Postgres(snapshot) => {
             let server = target.postgres()?;
             let requested = [database.name.as_str()];
             let dump = tokio::task::spawn_blocking(move || archived_database(file)).await.map_err(std::io::Error::from)??;
@@ -427,7 +477,7 @@ async fn changes(state: &Snapshot, target: ServiceTarget<'_>, database: &Databas
             let difference = Difference::Postgres { source_system: snapshot.system, reader: dump.reader, bytes: dump.bytes, required_bytes, objects };
             Ok((Target::Postgres { system, oid, limit: current.limit }, difference))
         }
-        (engine @ (ServiceEngine::Valkey | ServiceEngine::Redis), Source::Valkey(dataset)) if database.name == "0" && key_value(engine) == Some(dataset.engine) => {
+        Source::Valkey(dataset) => {
             let (container, volume) = key_value_volume(state, target, database).await?;
             let image = target.docker.image_of(&container).await?;
             let namespace = NAMESPACE;
@@ -436,15 +486,14 @@ async fn changes(state: &Snapshot, target: ServiceTarget<'_>, database: &Databas
             let (current, archived) = tokio::join!(measuring, loading);
             let (current, archived_keys) = both(current.map_err(DeploymentError::from), archived.map_err(DeploymentError::from))?;
             let current_keys = current.databases.values().filter_map(|stats| stats.get("keys")).sum();
-            Ok((Target::KeyValue { engine: dataset.engine, container, volume }, Difference::KeyValue { current_keys, archived_keys }))
+            Ok((Target::KeyValue { engine: dataset.engine, container, volume: Box::new(volume) }, Difference::KeyValue { current_keys, archived_keys }))
         }
-        _ => Err(refused(database, "the archive belongs to a different engine or database")),
     }
 }
 
 async fn key_value_volume(state: &Snapshot, target: ServiceTarget<'_>, database: &Database) -> Result<(String, record::Retained), DeploymentError> {
     let (point, volume) = state.service_volume(&database.instance).ok_or_else(|| database.unmanaged())?;
-    let directory = volume.backing.as_ref().map(|backing| crate::storage::volume_path(state, &backing.disk, &backing.directory)).transpose()?;
+    let directory = Directory::on_host(state, target.project, target.docker, &point.replica.owner, volume).await?;
     let name = target.container();
     let (current, mounted) = join(target.docker.container(&name), target.docker.volume(&volume.volume)).await;
     let (current, mounted) = both(current.map_err(DeploymentError::from), mounted.map_err(DeploymentError::from))?;
@@ -452,17 +501,14 @@ async fn key_value_volume(state: &Snapshot, target: ServiceTarget<'_>, database:
     let mounted = mounted.ok_or_else(|| refused(database, "its durable data volume is unavailable"))?;
     volume.refusal(point, Some(&mounted)).map_or(Ok(()), |reason| Err(refused(database, reason)))?;
     let data = current.mounts.iter().flatten().find(|mount| mount.destination.as_deref() == Some(zirbana_valkey::container::DATA));
-    (target.project.owns(labels(&current)) && target.project.owns_volume(&mounted, directory.as_deref()) && data.and_then(|mount| mount.name.as_ref()) == Some(&volume.volume))
-        .ok_or_else(|| refused(database, "its container does not mount the recorded data volume"))?;
+    let labels = labels(&current);
+    let engine = target.stored.ownership()?.engine;
+    (target.project.owns(labels)
+        && labelled(labels, WorkloadLabel::ServiceEngine) == Some(<&str>::from(engine))
+        && volume.matches(point, target.project, &mounted, directory.as_deref())
+        && data.and_then(|mount| mount.name.as_ref()) == Some(&volume.volume))
+    .ok_or_else(|| refused(database, "its container does not mount the recorded data volume"))?;
     Ok((id_of(&current)?.to_owned(), record::Retained { created: record::created(&mounted), ..volume.clone() }))
-}
-
-const fn key_value(engine: ServiceEngine) -> Option<Engine> {
-    match engine {
-        ServiceEngine::Redis => Some(Engine::Redis),
-        ServiceEngine::Valkey => Some(Engine::Valkey),
-        _ => None,
-    }
 }
 
 // --- [CUTOVER]
@@ -472,21 +518,45 @@ impl Restoration {
         self.restores.iter().try_for_each(|entry| (state.home(&entry.database.instance) == Some(&entry.machine)).ok_or_else(|| refused(&entry.database, "its placement changed after review")))
     }
 
+    async fn review_databases(&self, instances: &[Instance<impl ServicePlacement>], cutover: &Cutover<'_>, repository: &Repository, stage: Stage) -> Result<(), DeploymentError> {
+        let pins = lost_machine::pins(cutover.state)?;
+        let changed = || refused(&self.environment, "the databases or machine recovery selections changed after review");
+        let selected = match (self.scope, self.restores.as_slice(), self.resources.as_slice()) {
+            (RestoreScope::Database, [entry], []) => Some(&entry.database),
+            (RestoreScope::AllDatabases, [_, ..], []) => None,
+            (RestoreScope::MachineRecovery, _, resources) if pins.resources.keys().eq(resources.iter().map(DataRestoration::owner).sorted_unstable()) => None,
+            _ => return Err(changed()),
+        };
+        let (scope, groups) = RestoreScope::select(instances, cutover.state, &pins, selected)?;
+        (scope == self.scope && groups.keys().eq(self.restores.iter().map(|entry| &entry.database))).ok_or_else(changed)?;
+        let reviewing = stream::iter(self.restores.iter().zip(groups)).map(async |(entry, (database, owners))| {
+            let (recovery, pin) = pins.databases.get(&database).map(|(request, pin)| (*request, pin)).unzip();
+            (entry.recovery == recovery).ok_or_else(changed)?;
+            (entry.resources == owners).ok_or_else(|| refused(&database, "its ownership changed after review"))?;
+            let reserved = pin.map(|pin| &pin.archive).filter(|held| self.scope == RestoreScope::MachineRecovery || entry.archive.id == held.id && entry.archive.version == held.version);
+            cutover.review(entry, repository, reserved, stage).await
+        });
+        reviewing.buffered(cutover.bound.get()).try_collect().await
+    }
+
     pub(crate) async fn apply(self, run: &Run, document: &Document, host: &Host) -> Result<Restored, DeploymentError> {
         let archives = Archives::open(run, document, &self.environment, host).await?;
         (self.backend == document.backend && self.store == archives.store.clone().into()).ok_or_else(|| refused(&self.environment, "the backend or archive store changed after review"))?;
-        let operator = &archives.operator;
+        let (operator, id) = (&archives.operator, self.id);
         operator
-            .reviewed(run, zirbana_state::Scope::everything(), format_args!("backup restore {} {}", self.environment, self.id), async |review| {
+            .reviewed(run, zirbana_state::Scope::everything(), format_args!("backup restore {} {id}", archives.named.id.name()), async |review| {
                 let state = review.state();
                 lost_machine::ready(&state, archives.named)?;
                 let address = self.address()?;
-                let result = |applied, verified| Restored { restoration: self.clone(), retained: self.retained(), verified, applied };
+                let result = |restoration: Self, applied, verified| {
+                    let retained = restoration.retained();
+                    Restored { restoration, retained, verified, applied }
+                };
                 match state.record(&address) {
                     Some(held) if held.removed().is_some() => return Err(refused(self.id, "its former data was already retired")),
                     Some(held) if let Some(done) = &held.standing => {
                         let verified = state.output(&address, "verified")?.unwrap_or_default();
-                        return (done.work == serde_json::to_value(&self)?).then(|| result(None, verified)).ok_or_else(|| refused(self.id, "a different restore already completed under this ID"));
+                        return (done.work == serde_json::to_value(&self)?).then(|| result(self, None, verified)).ok_or_else(|| refused(id, "a different restore already completed under this ID"));
                     }
                     _ => (),
                 }
@@ -494,80 +564,49 @@ impl Restoration {
                 let placement = placement(document, archives.named, &state.native())?;
                 let affected = self.affected();
                 let writers = Writers::for_data(&state, &placement.dependencies, &affected, self.machines());
-                let (mut recovery, resumed) = match pending(&state)? {
-                    Some((mut plan, held)) if plan.id == self.id && data::revises(&self.resources, &plan.resources) => {
-                        plan.resources.clone_from(&self.resources);
-                        (self == plan).ok_or_else(|| plan.unfinished())?;
-                        (held, true)
-                    }
-                    Some((plan, _)) => return Err(plan.unfinished()),
-                    None => {
-                        data::ensure_idle(&state)?;
-                        (self.keep_until > Timestamp::now()).ok_or_else(|| refused(&self.environment, "the restore plan expired. Plan the restore again"))?;
-                        let awaiting = lost_machine::awaiting(&state)?;
-                        let recovering = !awaiting.is_disjoint(&affected);
-                        (self.replacement == recovering).ok_or_else(|| refused(&self.environment, "the machine recovery changed after review"))?;
-                        let owners = if recovering {
-                            let daemons = writers.machines.iter().map(|machine| Address::from(Segment::Machine(machine.clone())).child(Segment::Daemons));
-                            writers.owners.iter().cloned().chain(daemons).collect()
-                        } else {
-                            BTreeSet::new()
-                        };
-                        (Recovery { reservation: Uuid::new_v4(), owners, ..Recovery::default() }, false)
-                    }
-                };
+                let (mut recovery, resumed) = self.progress(&state, &writers)?;
                 self.require_placement(&state)?;
                 let claim = review.claim;
-                let runtime = runtime(operator, &state, claim, run.parallel, &writers.machines).await?;
+                let runtime = run.bounded(async || runtime(operator, &state, claim, run.parallel, &writers.machines).await).await?;
                 let cutover = Cutover { operator, state: &state, claim, runtime: &runtime, bound: run.parallel };
-                if !resumed {
-                    let shares = databases(&placement.resources.instances).filter(|(_, share)| !share.is_read());
-                    let mut groups = zirbana::errors::grouped::<_, _, BTreeSet<_>>(shares.map(|(database, share)| (database, [share.owner.clone()])));
-                    let pins = lost_machine::pins(&state)?;
-                    self.restores.iter().try_for_each(|entry| {
-                        let database = &entry.database;
-                        let changed = || refused(database, "its ownership changed after review");
-                        let declared = groups.remove(database).ok_or_else(changed)?;
-                        (entry.resources == owners(database, &state, pins.databases.get(database), declared)?).ok_or_else(changed)
-                    })?;
-                    self.resources.iter().try_for_each(|resource| resource.require_placement(&archives, &state))?;
-                    if state.renaming() {
-                        let repository = archives.repository().await?;
-                        let databases = stream::iter(&self.restores).map(async |entry| {
-                            entry.archive(repository).await?;
-                            let target = cutover.service(entry)?;
-                            match &entry.target {
-                                Target::Postgres { .. } => entry.require_postgres(&target.postgres()?.database_copies(&[&entry.database.name]).await?),
-                                Target::KeyValue { container, .. } => cutover.key_value(entry, target, Some(container)).await.map(drop),
+                let repository = run.bounded(async || archives.repository().await).await?;
+                let eligibility = match recovery.stage {
+                    Stage::Aborting { .. } | Stage::Resuming => Ok(()),
+                    phase =>
+                        run.bounded(async || {
+                            writers.containers(&runtime, operator, run.parallel).await?;
+                            self.review_databases(&placement.resources.instances, &cutover, repository, phase).await?;
+                            match self.resources.as_slice() {
+                                [] => Ok(()),
+                                resources => Box::pin(data::review(run, &archives, &state, resources)).await,
                             }
-                        });
-                        databases.buffered(run.parallel.get()).try_collect::<()>().await?;
-                        stream::iter(&self.resources).map(async |resource| resource.source(repository).await.map(drop)).buffered(run.parallel.get()).try_collect::<()>().await?;
+                        })
+                        .await,
+                };
+                match (resumed, recovery.stage, eligibility) {
+                    (_, _, Err(error @ DeploymentError::Ended { .. })) => return Err(error),
+                    (true, Stage::Preparing | Stage::Pausing | Stage::Sealing, Err(error)) => {
+                        review.accept().await?;
+                        let cleanup = self.abort(&cutover, &mut recovery, repository, &placement, &error).await;
+                        return DeploymentError::cleaned(Err(error), cleanup);
                     }
+                    (_, _, eligibility) => eligibility?,
                 }
                 review.accept().await?;
                 if !resumed {
                     let work = serde_json::to_value(&self)?;
                     let receipt = serde_json::to_value(&recovery)?;
-                    let repository = archives.repository().await?;
-                    let databases = self.restores.iter().map(async |entry| {
-                        let archive = entry.archive(repository).await?;
-                        repository.reserve_subject(&archive.subject, recovery.reservation).await?;
-                        Ok::<_, DeploymentError>(repository.reserve(&archive, recovery.reservation).await?)
-                    });
-                    let resources = self.resources.iter().map(|resource| resource.reserve(repository, recovery.reservation));
-                    let reserving = stream::iter(databases.map(futures::future::Either::Left).chain(resources.map(futures::future::Either::Right)));
-                    let failures = reserving.buffer_unordered(run.parallel.get()).filter_map(async |reservation| reservation.err()).collect::<Vec<_>>().await;
-                    if let Err(error) = DeploymentError::all(failures) {
-                        return DeploymentError::cleaned(Err(error), self.release(repository, recovery.reservation, run.parallel).await);
+                    let reserving = async || super::reserve(self.archives(), claim, repository, recovery.reservation, run.parallel).await;
+                    if let Err(error) = run.bounded(reserving).await {
+                        return DeploymentError::cleaned(Err(error), super::release(self.archives(), claim, repository, recovery.reservation, run.parallel).await);
                     }
                     claim.record(&address, |held| held.intend(&address, Action::Run, work, receipt, None)).await??;
                 }
                 run.progressed(Progress::Change { address: address.clone(), phase: Phase::Started { request: self.id, resumed } });
-                let declared = databases(&placement.resources.instances).filter_map(|(database, share)| matches!(share.kind, ShareKind::Database { .. }).then_some(database)).collect();
-                let applied = Box::pin(self.execute(run, &archives, &cutover, &writers, &mut recovery, &declared)).await?;
+                Box::pin(self.execute(run, &archives, &cutover, &writers, &mut recovery, &placement)).await?;
+                let applied = Box::pin(self.finish(run, &placement, &cutover, &recovery, repository)).await?;
                 let verified = recovery.prepared.into_iter().map(|(index, copy)| Ok((self.entry(index)?.database.to_string(), copy.verified))).collect::<Result<_, DeploymentError>>()?;
-                let result = result(applied, verified);
+                let result = result(self, applied, verified);
                 if result.complete() {
                     let outputs = Outputs::default().with("retained", &result.retained)?.with("verified", &result.verified)?;
                     claim.record(&address, |held| held.complete(outputs)).await?;
@@ -578,8 +617,32 @@ impl Restoration {
             .await
     }
 
-    async fn record(&self, claim: &Claim, recovery: &Recovery) -> Result<(), DeploymentError> {
-        let receipt = serde_json::to_value(recovery)?;
+    fn progress(&self, state: &Snapshot, writers: &Writers) -> Result<(Recovery, bool), DeploymentError> {
+        let pending = pending(state)?;
+        let resumed = pending.is_some();
+        let mut recovery = match pending {
+            Some((prior, recovery)) if self == &prior => recovery,
+            Some((prior, recovery)) if prior.id == self.id && matches!(recovery.stage, Stage::Switching) && data::revises(&self.resources, &prior.resources) => {
+                (self == &Self { resources: self.resources.clone(), ..prior }).ok_or_else(|| self.unfinished())?;
+                recovery
+            }
+            Some((prior, _)) => return Err(prior.unfinished()),
+            None => {
+                data::ensure_idle(state)?;
+                (self.keep_until > Timestamp::now()).ok_or_else(|| refused(&self.environment, "the restore plan expired. Plan the restore again"))?;
+                Recovery { reservation: Uuid::new_v4(), .. }
+            }
+        };
+        if self.scope == RestoreScope::MachineRecovery || self.restores.iter().any(|entry| entry.recovery.is_some()) {
+            let daemons = writers.machines.iter().map(|machine| Address::from(Segment::Machine(machine.clone())).child(Segment::Daemons));
+            recovery.owners.extend(writers.owners.iter().cloned().chain(daemons));
+        }
+        Ok((recovery, resumed))
+    }
+
+    async fn record(&self, claim: &Claim, recovery: &mut Recovery, stage: Stage) -> Result<(), DeploymentError> {
+        recovery.stage = stage;
+        let receipt = serde_json::to_value(&*recovery)?;
         claim
             .record(&self.address()?, |held| {
                 let open = held.latest.as_mut().filter(|held| held.outcome.is_none()).ok_or(DeploymentError::Unresolved("restore"))?;
@@ -589,131 +652,123 @@ impl Restoration {
             .await?
     }
 
-    async fn execute(
-        &self,
-        run: &Run,
-        archives: &Archives<'_>,
-        cutover: &Cutover<'_>,
-        writers: &Writers,
-        recovery: &mut Recovery,
-        declared: &BTreeSet<Database>,
-    ) -> Result<Option<Applied>, DeploymentError> {
+    async fn execute(&self, run: &Run, archives: &Archives<'_>, cutover: &Cutover<'_>, writers: &Writers, recovery: &mut Recovery, placement: &Intent) -> Result<(), DeploymentError> {
         let claim = cutover.claim;
         let repository = archives.repository().await?;
         let resumed = matches!(recovery.stage, Stage::Switching);
         let prepared = match recovery.stage {
-            Stage::Resuming => return Box::pin(self.finish(run, archives, cutover, recovery, repository)).await,
+            Stage::Resuming => return Ok(()),
             Stage::Aborting { .. } => Err(refused(self.id, "resuming cleanup of the refused restore")),
-            Stage::Preparing | Stage::Pausing | Stage::Sealing | Stage::Switching =>
-                async {
-                    if matches!(recovery.stage, Stage::Preparing) {
-                        for (index, entry) in self.restores.iter().enumerate() {
-                            let target = cutover.service(entry)?;
-                            let archive = entry.archive(repository).await?;
-                            let (source, file) = open(repository, &archive).await?;
-                            claim.admit().await?;
-                            let staged = self.stage(index, Data { entry, target, source, file }, cutover, recovery).await?;
-                            if let Some(prepared) = staged {
-                                recovery.prepared.insert(index, prepared);
-                                self.record(claim, recovery).await?;
+            stage =>
+                run.bounded(async || {
+                    let pausing = match stage {
+                        Stage::Preparing => {
+                            for (index, entry) in self.restores.iter().enumerate() {
+                                let target = cutover.service(entry)?;
+                                let (source, file) = open(repository, &repository.reviewed(&entry.archive).await?, &entry.database, target).await?;
+                                claim.admit().await?;
+                                self.stage(index, Data { entry, target, source, file }, cutover, recovery).await?;
                             }
+                            Stage::Pausing
                         }
-                        recovery.stage = Stage::Pausing;
-                    }
+                        phase => phase,
+                    };
                     if !resumed {
                         (self.keep_until > Timestamp::now()).ok_or_else(|| refused(&self.environment, "the restore plan expired. Plan the restore again"))?;
                         self.admit_exchanges(cutover, recovery).await?;
                     }
                     let active = writers.participants(cutover.runtime, cutover.operator, cutover.state, run.parallel).await?;
                     active.into_iter().for_each(|(machine, active)| recovery.paused.entry(machine).or_default().extend(active));
-                    self.record(claim, recovery).await?;
+                    self.record(claim, recovery, pausing).await?;
                     pause_writers(cutover.runtime, &recovery.paused, claim).await?;
-                    if matches!(recovery.stage, Stage::Pausing) {
-                        recovery.stage = Stage::Sealing;
-                        self.record(claim, recovery).await?;
+                    if matches!(pausing, Stage::Pausing) {
+                        self.record(claim, recovery, Stage::Sealing).await?;
                     }
-                    self.connections(cutover, recovery, false).await?;
-                    self.receipts(cutover, &recovery.prepared, declared).await
-                }
+                    self.connections(cutover, recovery).await?;
+                    self.receipts(cutover, &recovery.prepared, placement).await
+                })
                 .await,
         };
-        if let Err(error) = prepared {
-            if resumed {
-                return Err(error);
+        match prepared {
+            Err(error @ DeploymentError::Ended { .. }) => return Err(error),
+            Err(error) if !resumed => {
+                let cleanup = self.abort(cutover, recovery, repository, placement, &error).await;
+                return DeploymentError::cleaned(Err(error), cleanup);
             }
-            let reopen = matches!(recovery.stage, Stage::Sealing | Stage::Aborting { reopen: true });
-            recovery.stage = Stage::Aborting { reopen };
-            let cleanup = async {
-                self.record(claim, recovery).await?;
-                if reopen {
-                    self.connections(cutover, recovery, true).await?;
-                }
-                resume(cutover.runtime, &recovery.paused, &recovery.owners, claim).await?;
-                self.abandon(cutover, recovery).await?;
-                self.release(repository, recovery.reservation, run.parallel).await?;
-                claim.record(&self.address()?, |held| held.reject(error.to_string())).await?;
-                Ok(())
-            }
-            .await;
-            return DeploymentError::cleaned(Err(error), cleanup);
+            result => result?,
         }
-        recovery.stage = Stage::Switching;
-        self.record(claim, recovery).await?;
-        for (index, entry) in self.restores.iter().enumerate() {
-            let address = entry.resources.first().cloned().unwrap_or_else(|| cutover.state.services.address(&entry.database.instance));
-            run.progressed(Progress::Change { address: address.clone(), phase: Phase::Started { request: self.id, resumed } });
-            claim.admit().await?;
-            self.exchange(index, entry, cutover, recovery.prepared.get(&index)).await?;
-            run.progressed(Progress::Change { address, phase: Phase::Completed });
+        if !resumed {
+            self.record(claim, recovery, Stage::Switching).await?;
         }
         let parent = self.address()?;
-        for resource in &self.resources {
-            run.progressed(Progress::Change { address: resource.owner().clone(), phase: Phase::Started { request: self.id, resumed } });
+        let started = |address: Address| {
+            run.progressed(Progress::Change { address: address.clone(), phase: Phase::Started { request: self.id, resumed } });
+            address
+        };
+        let exchanges = stream::iter(self.restores.iter().enumerate()).then(async |(index, entry)| {
+            let address = started(entry.resources.first().cloned().unwrap_or_else(|| cutover.state.services.address(&entry.database.instance)));
+            run.bounded(async || {
+                claim.admit().await?;
+                self.exchange(index, entry, cutover, recovery.prepared.get(&index)).await
+            })
+            .await?;
+            Ok::<_, DeploymentError>(address)
+        });
+        let transfers = stream::iter(&self.resources).then(async |resource| {
+            let address = started(resource.owner().clone());
             Box::pin(resource.restore_in_claim(run, archives, &claim.state(), data::Execution::Integrated { claim, parent: &parent })).await?;
-            run.progressed(Progress::Change { address: resource.owner().clone(), phase: Phase::Completed });
-        }
-        recovery.stage = Stage::Resuming;
-        self.record(claim, recovery).await?;
-        Box::pin(self.finish(run, archives, cutover, recovery, repository)).await
+            Ok(address)
+        });
+        exchanges.chain(transfers).map_ok(|address| run.progressed(Progress::Change { address, phase: Phase::Completed })).try_collect::<()>().await?;
+        self.record(claim, recovery, Stage::Resuming).await
     }
 
-    async fn release(&self, repository: &Repository, request: Uuid, bound: NonZero<usize>) -> Result<(), DeploymentError> {
-        let databases = self.restores.iter().map(async |entry| repository.release(&entry.database.subject(), request).await.map_err(DeploymentError::from));
-        let resources = self.resources.iter().map(|resource| resource.release(repository, request));
-        let releasing = stream::iter(databases.map(futures::future::Either::Left).chain(resources.map(futures::future::Either::Right)));
-        DeploymentError::all(releasing.buffer_unordered(bound.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await)
+    async fn abort(&self, cutover: &Cutover<'_>, recovery: &mut Recovery, repository: &Repository, placement: &Intent, error: &DeploymentError) -> Result<(), DeploymentError> {
+        let claim = cutover.claim;
+        let reopen = matches!(recovery.stage, Stage::Sealing | Stage::Aborting { reopen: true });
+        self.record(claim, recovery, Stage::Aborting { reopen }).await?;
+        let restarting = async {
+            self.connections(cutover, recovery).await?;
+            let blocked = recovery.excluded(cutover.state, placement)?;
+            resume(cutover.runtime, &recovery.paused, &blocked, claim).await
+        };
+        let releasing = super::release(self.archives(), claim, repository, recovery.reservation, cutover.bound);
+        let outcomes: [_; 3] = join3(restarting, self.abandon(cutover, recovery), releasing).await.into();
+        DeploymentError::all(outcomes.into_iter().filter_map(Result::err))?;
+        claim.record(&self.address()?, |held| held.reject(error.to_string())).await?;
+        Ok(())
     }
 
-    async fn finish(&self, run: &Run, archives: &Archives<'_>, cutover: &Cutover<'_>, recovery: &Recovery, repository: &Repository) -> Result<Option<Applied>, DeploymentError> {
+    async fn finish(&self, run: &Run, placement: &Intent, cutover: &Cutover<'_>, recovery: &Recovery, repository: &Repository) -> Result<Option<Applied>, DeploymentError> {
         let (operator, claim) = (cutover.operator, cutover.claim);
-        self.connections(cutover, recovery, true).await?;
-        self.release(repository, recovery.reservation, run.parallel).await?;
         let restored = self.restores.iter().map(|entry| entry.database.clone()).collect();
         let resources = self.resources.iter().map(|resource| resource.owner().clone()).collect();
-        lost_machine::recovered(claim, repository, &restored, &resources).await?;
-        let current = claim.state();
-        let dependencies = placement(operator.document, archives.named, &current.native())?.dependencies;
-        let blocked = replacement::writers(&current, &dependencies)?.into_keys().collect::<BTreeSet<_>>();
-        let excluded = &blocked | &recovery.owners;
+        run.bounded(async || {
+            self.connections(cutover, recovery).await?;
+            super::release(self.archives(), claim, repository, recovery.reservation, run.parallel).await?;
+            lost_machine::recovered(claim, repository, &restored, &resources).await
+        })
+        .await?;
+        let excluded = recovery.excluded(&claim.state(), placement)?;
         let applied = Box::pin(rollout::recover(run, operator.document, &self.environment, operator.host, claim, &recovery.owners)).await;
-        DeploymentError::cleaned(applied, resume(cutover.runtime, &recovery.paused, &excluded, claim).await)
+        DeploymentError::cleaned(applied, run.bounded(async || resume(cutover.runtime, &recovery.paused, &excluded, claim).await).await)
     }
 
-    async fn stage(&self, index: usize, Data { entry, target, source, mut file }: Data<'_>, cutover: &Cutover<'_>, recovery: &mut Recovery) -> Result<Option<Prepared>, DeploymentError> {
+    async fn stage(&self, index: usize, Data { entry, target, source, mut file }: Data<'_>, cutover: &Cutover<'_>, recovery: &mut Recovery) -> Result<(), DeploymentError> {
         let claim = cutover.claim;
         match (&entry.target, source, &entry.difference) {
-            (Target::Postgres { system, .. }, Source::Postgres(snapshot), Difference::Postgres { .. }) if snapshot.database == entry.database.name => {
+            (Target::Postgres { system, .. }, Source::Postgres(_), Difference::Postgres { .. }) => {
                 let server = target.postgres()?;
                 let candidate = candidate(self.id, index);
                 let copies = server.database_copies(&[&candidate, &entry.database.name]).await?;
-                entry.require_postgres(&copies)?;
-                let marker = format!("{} {} {}", self.id, entry.archive, entry.digest);
+                entry.require_postgres(&copies, recovery.stage)?;
+                let marker = self.marker(entry);
                 let staging = recovery.staging.get(index).copied().flatten().map(|oid| Identity { system: *system, oid });
-                match (copies.get(&candidate), recovery.prepared.get(&index)) {
+                let (identity, verified) = match (copies.get(&candidate), recovery.prepared.get(&index)) {
                     (Some(copy), known) if Some(copy.identity) == staging && copy.limit == 0 && copy.comment.as_deref() == Some(marker.as_str()) => match known {
-                        Some(known) if known.oid == copy.identity.oid => Ok(None),
-                        None => Self::prepared(target, &candidate, file, copy.identity, &marker, None).await.map(Some),
-                        Some(_) => Err(refused(&entry.database, "its staged database identity changed")),
+                        Some(known) if known.oid == copy.identity.oid => return Ok(()),
+                        None => (copy.identity, None),
+                        Some(_) => return Err(refused(&entry.database, "its staged database identity changed")),
                     },
                     (None, None) => {
                         let identity = match staging {
@@ -721,28 +776,31 @@ impl Restoration {
                             None => {
                                 let identity = server.recovery_identity(*system).await?;
                                 recovery.staging.push(Some(identity.oid));
-                                self.record(claim, recovery).await?;
+                                self.record(claim, recovery, Stage::Preparing).await?;
                                 identity
                             }
                         };
                         claim.admit().await?;
                         let verified = Box::pin(server.stage_recovery(tokio::fs::File::from_std(file.try_clone()?), &candidate, &marker, identity)).await?;
-                        Self::prepared(target, &candidate, file, identity, &marker, Some(verified)).await.map(Some)
+                        (identity, Some(verified))
                     }
-                    _ => Err(refused(&entry.database, "its recovered database changed during preparation")),
-                }
+                    _ => return Err(refused(&entry.database, "its recovered database changed during preparation")),
+                };
+                let prepared = Self::prepared(target, &candidate, file, identity, &marker, verified).await?;
+                recovery.prepared.insert(index, prepared);
+                self.record(claim, recovery, Stage::Preparing).await
             }
             (Target::KeyValue { engine, container, .. }, Source::Valkey(dataset), Difference::KeyValue { .. }) if *engine == dataset.engine => {
-                cutover.key_value(entry, target, Some(container)).await?;
                 let image = target.docker.image_of(container).await?;
                 dataset.rehearse(target.docker, &NAMESPACE, image.id.as_ref(), file.try_clone()?.into()).await?;
+                cutover.key_value(entry, target, Some(container)).await?;
                 if recovery.staging.len() == index {
                     recovery.staging.push(None);
-                    self.record(claim, recovery).await?;
+                    self.record(claim, recovery, Stage::Preparing).await?;
                 }
                 file.rewind()?;
                 dataset.engine.stage_restore(target.docker, &NAMESPACE, container, &self.id.to_string(), file.into()).await?;
-                Ok(None)
+                Ok(())
             }
             _ => Err(refused(&entry.database, "the archive changed after review")),
         }
@@ -768,21 +826,35 @@ impl Restoration {
             None => archive.inventory.verify(&Box::pin(server.inventory(candidate)).await?)?,
         };
         let schema = Schema::default();
-        let relay = session(server.endpoints, candidate, async |connection| schema.relay_progress(connection).await).await?;
+        let relay = session(&server, candidate, Some(identity.system), async |connection| schema.relay_progress(connection).await).await?;
         Ok(Prepared { oid, comment: archive.comment().map(str::to_owned), relay, verified })
     }
 
     async fn admit_exchanges(&self, cutover: &Cutover<'_>, recovery: &Recovery) -> Result<(), DeploymentError> {
-        let allowing = stream::iter(recovery.prepared.keys()).map(async |&index| {
-            let entry = self.entry(index)?;
+        let allowing = stream::iter(self.restores.iter().enumerate()).map(async |(index, entry)| {
             let target = cutover.service(entry)?;
-            let (candidate, former) = (candidate(self.id, index), self.location(index, entry));
-            Ok::<_, DeploymentError>(target.postgres()?.admit_exchange(&candidate, &entry.database.name, &former).await?)
+            match &entry.target {
+                Target::KeyValue { container, .. } => cutover.key_value(entry, target, Some(container)).await.map(drop),
+                Target::Postgres { .. } => {
+                    let (candidate, former) = (candidate(self.id, index), self.location(index, entry));
+                    let server = target.postgres()?;
+                    let copies = server.database_copies(&[&candidate, &entry.database.name]).await?;
+                    entry.require_postgres(&copies, recovery.stage)?;
+                    let staged = recovery.prepared.get(&index).zip(copies.get(&candidate));
+                    staged
+                        .filter(|(known, copy)| copy.identity.oid == known.oid && copy.limit == 0 && copy.comment.as_ref() == Some(&self.marker(entry)))
+                        .ok_or_else(|| refused(&entry.database, "its recovered database changed during preparation"))?;
+                    Ok(server.admit_exchange(&candidate, &entry.database.name, &former).await?)
+                }
+            }
         });
-        allowing.buffered(cutover.bound.get()).try_collect::<Vec<_>>().await.map(drop)
+        allowing.buffered(cutover.bound.get()).try_collect().await
     }
 
-    async fn connections(&self, cutover: &Cutover<'_>, recovery: &Recovery, reopen: bool) -> Result<(), DeploymentError> {
+    async fn connections(&self, cutover: &Cutover<'_>, recovery: &Recovery) -> Result<(), DeploymentError> {
+        if matches!(recovery.stage, Stage::Aborting { reopen: false }) {
+            return Ok(());
+        }
         let connecting = stream::iter(&recovery.prepared).then(async |(&index, prepared)| {
             let entry = self.entry(index)?;
             let Target::Postgres { system, oid, limit } = entry.target else { return Err(refused(&entry.database, "has no PostgreSQL restoration")) };
@@ -790,23 +862,21 @@ impl Restoration {
             let server = target.postgres()?;
             let database = &entry.database.name;
             let held = server.database_copies(&[database]).await?;
-            let current = held
-                .get(database)
-                .filter(|copy| {
-                    copy.identity.system == system
-                        && match recovery.stage {
-                            Stage::Resuming => copy.identity.oid == prepared.oid,
-                            Stage::Switching => [oid, prepared.oid].contains(&copy.identity.oid),
-                            _ => copy.identity.oid == oid,
-                        }
-                })
-                .ok_or_else(|| refused(&entry.database, "its cluster or database changed during the restore"))?;
-            if !reopen || current.limit != limit {
-                [0, limit].contains(&current.limit).ok_or_else(|| refused(&entry.database, "its connection limit changed during the restore"))?;
-                cutover.claim.admit().await?;
-                server.restore_connections(database, current.identity, if reopen { limit } else { 0 }).await?;
-            }
-            Ok::<_, DeploymentError>(())
+            let changed = || refused(&entry.database, "its cluster or database changed during the restore");
+            let current = held.get(database).filter(|copy| copy.identity.system == system).ok_or_else(changed)?;
+            let observed = current.identity.oid;
+            let reopen = (current.limit != limit).then_some(limit);
+            let desired = match recovery.stage {
+                Stage::Sealing if observed == oid => Some(0),
+                Stage::Switching if [oid, prepared.oid].contains(&observed) => Some(0),
+                Stage::Resuming if observed == prepared.oid => reopen,
+                Stage::Aborting { reopen: true } if observed == oid => reopen,
+                _ => return Err(changed()),
+            };
+            [0, limit].contains(&current.limit).ok_or_else(|| refused(&entry.database, "its connection limit changed during the restore"))?;
+            let Some(desired) = desired else { return Ok(()) };
+            cutover.claim.admit().await?;
+            Ok::<_, DeploymentError>(server.restore_connections(database, current.identity, desired).await?)
         });
         DeploymentError::all(connecting.collect::<Vec<_>>().await.into_iter().filter_map(Result::err))
     }
@@ -821,7 +891,7 @@ impl Restoration {
                 let previous = Identity { system: *system, oid: *oid };
                 let ids = server.database_copies(&[serving, &candidate, &former]).await?;
                 let restored = prepared.ok_or_else(|| refused(&entry.database, "no recovered database was recorded"))?;
-                let marker = format!("{} {} {}", self.id, entry.archive, entry.digest);
+                let marker = self.marker(entry);
                 match (ids.get(serving), ids.get(&candidate), ids.get(&former)) {
                     (Some(current), None, Some(old)) if current.identity.oid == restored.oid && old.identity == previous => Ok(()),
                     (Some(current), Some(copy), None) if current.identity == previous && copy.identity.oid == restored.oid && copy.limit == 0 && copy.comment.as_deref() == Some(marker.as_str()) =>
@@ -840,30 +910,39 @@ impl Restoration {
 fn candidate(id: Uuid, index: usize) -> String { format!("copy_{}_{index}", id.simple()) }
 
 impl Restoration {
-    async fn receipts(&self, cutover: &Cutover<'_>, prepared: &BTreeMap<usize, Prepared>, declared: &BTreeSet<Database>) -> Result<(), DeploymentError> {
+    async fn receipts(&self, cutover: &Cutover<'_>, prepared: &BTreeMap<usize, Prepared>, placement: &Intent) -> Result<(), DeploymentError> {
         if prepared.is_empty() {
             return Ok(());
         }
         let (operator, state, runtime, bound) = (cutover.operator, cutover.state, cutover.runtime, cutover.bound);
-        let selected = prepared.iter().map(|(&index, copy)| Ok((&self.entry(index)?.database, &copy.relay))).collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
+        let selected = prepared
+            .iter()
+            .map(|(&index, copy)| {
+                let entry = self.entry(index)?;
+                let Target::Postgres { system, .. } = entry.target else { return Err(refused(&entry.database, "has no PostgreSQL restoration")) };
+                Ok((&entry.database, (system, &copy.relay)))
+            })
+            .collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
+        let declared = databases(&placement.resources.instances).filter_map(|(database, share)| matches!(share.kind, ShareKind::Database { .. }).then_some(database));
         let historical = state
-            .stored()
-            .filter_map(|(name, _)| {
-                let held = state.services.instances.get(name)?.ownership.as_ref()?;
+            .services
+            .instances
+            .iter()
+            .filter_map(|(name, instance)| {
+                let held = instance.ownership.as_ref()?;
                 (held.engine == ServiceEngine::Postgres).then_some((name, held))
             })
             .flat_map(|(instance, held)| held.shares.keys().map(|name| Database { instance: instance.clone(), name: name.clone() }));
-        let postgres = declared.iter().chain(selected.keys().copied()).cloned().chain(historical).collect::<BTreeSet<_>>();
+        let postgres = declared.chain(historical).collect::<BTreeSet<_>>();
         let reading = stream::iter(postgres).map(async |database| {
             let machine = state.home(&database.instance).ok_or_else(|| database.unmanaged())?;
             let docker = &runtime.get(machine).ok_or_else(|| refused(machine, "cannot read relay receipts"))?.docker;
             let target = ServiceTarget { docker, project: &operator.project, stored: state.services.stored(&database.instance)?, bound };
             let schema = Schema::default();
-            let current = session(target.postgres()?.endpoints, &database.name, async |connection| schema.relay_progress(connection).await).await?;
-            let proposed = selected.get(&database).copied();
-            if proposed.is_some_and(|copy| copy.behind(&current)) {
-                return Err(refused(&database, "the archive predates live relay receipts or pruned outbox messages"));
-            }
+            let (expected, proposed) = selected.get(&database).copied().unzip();
+            let server = target.postgres()?;
+            let current = session(&server, &database.name, expected, async |connection| schema.relay_progress(connection).await).await?;
+            proposed.is_none_or(|copy| !copy.behind(&current)).ok_or_else(|| refused(&database, "the archive predates live relay receipts or pruned outbox messages"))?;
             Ok::<_, DeploymentError>((database.to_string(), (current, proposed)))
         });
         let complete: BTreeMap<_, _> = reading.buffered(bound.get()).try_collect().await?;
@@ -900,7 +979,7 @@ impl Restoration {
                 (Target::Postgres { system, .. }, Some(oid)) => {
                     let server = target.postgres()?;
                     let candidate = candidate(self.id, index);
-                    let marker = format!("{} {} {}", self.id, entry.archive, entry.digest);
+                    let marker = self.marker(entry);
                     server.discard_staged_recovery(&candidate, &marker, Identity { system: *system, oid }).await?;
                 }
                 (Target::KeyValue { engine, container, .. }, None) => {
@@ -911,8 +990,7 @@ impl Restoration {
             }
             Ok::<_, DeploymentError>(())
         });
-        DeploymentError::all(dropping.collect::<Vec<_>>().await.into_iter().filter_map(Result::err))?;
-        Ok(())
+        DeploymentError::all(dropping.collect::<Vec<_>>().await.into_iter().filter_map(Result::err))
     }
 }
 
@@ -922,23 +1000,23 @@ pub(crate) fn retaining(state: &Snapshot) -> Result<BTreeSet<Address>, Deploymen
     ensure_idle(state)?;
     data::ensure_idle(state)?;
     let now = Timestamp::now();
-    let mut retained = BTreeSet::new();
-    for (address, record) in &state.records {
-        if let [Segment::Backup, Segment::Snapshot(_)] = address.segments()
-            && let Some(held) = &record.standing
-        {
-            let plan = serde_path_to_error::deserialize::<_, Restoration>(&held.work)?;
-            for entry in plan.restores.iter().filter(|_| plan.keep_until > now) {
+    let plans = state.records.iter().filter_map(|(address, record)| {
+        let [Segment::Backup, Segment::Snapshot(_)] = address.segments() else { return None };
+        Some(serde_path_to_error::deserialize::<_, Restoration>(&record.standing.as_ref()?.work))
+    });
+    process_results(plans, |plans| {
+        plans
+            .filter(|plan| plan.keep_until > now)
+            .flat_map(|plan| plan.restores)
+            .flat_map(|entry| {
                 let name = &entry.database.instance;
-                retained.insert(state.services.address(name));
-                if let Some((point, volume)) = state.service_volume(name) {
-                    retained.insert(point.replica.owner.clone());
-                    retained.extend(volume.backing.iter().map(|mount| Address::from(&mount.disk)));
-                }
-            }
-        }
-    }
-    Ok(retained)
+                let storage =
+                    state.service_volume(name).into_iter().flat_map(|(point, volume)| iter::once(point.replica.owner.clone()).chain(volume.backing.iter().map(|mount| Address::from(&mount.disk))));
+                iter::once(state.services.address(name)).chain(storage)
+            })
+            .collect()
+    })
+    .map_err(DeploymentError::from)
 }
 
 pub(crate) async fn former(run: &Run, document: &Document, environment: &Name, host: &Host, id: Uuid) -> Result<FormerData, DeploymentError> {
@@ -1033,7 +1111,7 @@ impl fmt::Display for Restoration {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(out, "Restore {} in {}. During the exchange, writers and the outbox relay stop", self.id, self.environment)?;
         self.restores.iter().try_for_each(|entry| {
-            writeln!(out, "{} on {} from {} at {}", entry.database, entry.machine, super::archive_id(entry.archive, entry.version.as_deref()), entry.captured)?;
+            writeln!(out, "{} on {} from {} at {}", entry.database, entry.machine, super::archive_id(entry.archive.id, entry.archive.version.as_deref()), entry.archive.captured)?;
             entry.resources.iter().try_for_each(|resource| writeln!(out, "  {resource}"))?;
             match &entry.difference {
                 Difference::Postgres { source_system, reader, bytes, required_bytes, objects } => {
@@ -1043,8 +1121,8 @@ impl fmt::Display for Restoration {
                 Difference::KeyValue { current_keys, archived_keys } => writeln!(out, "  {current_keys} live keys, {archived_keys} keys in the restored archive"),
             }
         })?;
-        self.resources.iter().try_for_each(|resource| writeln!(out, "{resource}"))?;
-        writeln!(out, "Former data stays until at least {}", self.keep_until)
+        self.restores.first().map(|_| writeln!(out, "Former database contents stay until at least {}", self.keep_until)).transpose()?;
+        self.resources.iter().try_for_each(|resource| write!(out, "{resource}"))
     }
 }
 
@@ -1053,10 +1131,7 @@ impl fmt::Display for Restored {
         writeln!(out, "Restored {} in {}", self.restoration.id, self.restoration.environment)?;
         self.verified.iter().try_for_each(|(database, verified)| verified.changed.iter().try_for_each(|difference| writeln!(out, "  {database} {difference}")))?;
         self.retained.iter().try_for_each(|held| writeln!(out, "  {} keeps its former data at {} until at least {}", held.database, held.location, self.restoration.keep_until))?;
-        self.restoration
-            .resources
-            .iter()
-            .try_for_each(|resource| writeln!(out, "  {} keeps its former data in archive {} until at least {}", resource.owner(), resource.former_archive(), self.restoration.keep_until))?;
+        self.restoration.resources.iter().try_for_each(|resource| resource.report(out))?;
         self.applied.iter().try_for_each(|applied| write!(out, "{applied}"))
     }
 }

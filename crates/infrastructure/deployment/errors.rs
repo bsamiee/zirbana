@@ -36,7 +36,7 @@ use zirbana_provisioning::execution::{ChangeError, Failure, Fault};
 use zirbana_provisioning::graph::Invalid;
 use zirbana_registry::RegistryError;
 use zirbana_registry::credentials::InvalidHost;
-use zirbana_reverse_proxy::RouteError;
+use zirbana_reverse_proxy::traefik::RouteError;
 use zirbana_service_manager::ServiceError;
 use zirbana_service_manager::supervision::Signal;
 use zirbana_ssh::SshError;
@@ -54,12 +54,13 @@ use crate::delivery::ReconcileError;
 use crate::development::checkouts::CheckoutError;
 use crate::network::connectivity::PathError;
 use crate::report::{Plan, Scope};
-use crate::requests::SuggestedCall;
 use crate::requests::backups::BackupList;
 use crate::requests::releases::{self, Destroy};
 use crate::requests::state::{Inspect, Repair, Revisions};
+use crate::requests::{SuggestedCall, SuggestedRemoval};
 use crate::retirement::RemovalError;
 use crate::rollback::RestoreError;
+use crate::runs::RunHandle;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -199,6 +200,16 @@ impl DeploymentError {
         })
     }
 
+    pub(crate) fn retained_run(&self) -> Option<&RunHandle> {
+        self.leaves(None)
+            .filter_map(|(_, leaf)| match leaf {
+                Self::RunFailed { failure, .. } => failure.run.as_ref(),
+                _ => None,
+            })
+            .exactly_one()
+            .ok()
+    }
+
     fn leaves<'held>(&'held self, within: Option<&'held Name>) -> Box<dyn Iterator<Item = (Option<&'held Name>, &'held Self)> + 'held> {
         match self {
             Self::At { subject: Subject::Declared(address), source } if let [Segment::Environment(name)] = address.segments() => source.leaves(Some(name)),
@@ -219,19 +230,19 @@ impl DeploymentError {
             let advised = |advice: fn(Name) -> SuggestedCall| target.cloned().map(advice);
             match leaf {
                 Self::RunFailed { failure, .. } => failure.next.clone(),
-                Self::PartialPlan(plan) => plan.inventory()?.failures.iter().find_map(|failure| failure.advice_within(Some(&plan.environment))),
-                Self::Store(StateFailure::Held { environment, .. }) => named(environment).map(SuggestedCall::of::<Inspect>),
-                Self::Store(StateFailure::Changed { environment, .. }) => named(environment).map(SuggestedCall::of::<releases::Plan>),
-                Self::Stale { environment, .. } => Some(SuggestedCall::of::<releases::Plan>(environment.clone())),
-                Self::Foreign(foreign) if let Some(RestoreError::Changed(environment)) = foreign.downcast_ref() => Some(SuggestedCall::of::<Revisions>(environment.clone())),
-                Self::Change(ChangeError { fault: Fault::Stale, .. }) => advised(SuggestedCall::of::<releases::Plan>),
-                Self::Change(ChangeError { fault: Fault::Open, .. }) => advised(SuggestedCall::of::<Repair>),
-                Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) | Self::Retirement(RemovalError::Deploying(_)) => advised(SuggestedCall::of::<Inspect>),
-                Self::Retirement(RemovalError::Stale { selection, .. }) => advised(SuggestedCall::of::<Destroy>).map(|call| call.selecting(selection)),
+                Self::PartialPlan(plan) if plan.inventory().is_some() => plan.failures().find_map(|failure| failure.advice_within(Some(&plan.environment))),
+                Self::Store(StateFailure::Held { environment, .. }) => named(environment).map(Inspect::suggest),
+                Self::Store(StateFailure::Changed { environment, .. }) => named(environment).map(releases::Plan::suggest),
+                Self::Stale { environment, .. } => Some(releases::Plan::suggest(environment.clone())),
+                Self::Foreign(foreign) if let Some(RestoreError::Changed(environment)) = foreign.downcast_ref() => Some(Revisions::suggest(environment.clone())),
+                Self::Change(ChangeError { fault: Fault::Stale, .. }) => advised(releases::Plan::suggest),
+                Self::Change(ChangeError { fault: Fault::Open, .. }) => advised(Repair::suggest),
+                Self::Change(ChangeError { fault: Fault::Unresolved(_), .. }) | Self::Retirement(RemovalError::Deploying(_)) => advised(Inspect::suggest),
+                Self::Retirement(RemovalError::Stale { selection, .. }) => target.cloned().map(|environment| Destroy::suggest(SuggestedRemoval::new(environment, selection))),
                 Self::Repository(RepositoryError::Missing { .. } | RepositoryError::Damaged { .. } | RepositoryError::Description { .. })
                 | Self::Unread(_)
                 | Self::NoArchive(_)
-                | Self::IncompleteBackup => advised(SuggestedCall::of::<BackupList>),
+                | Self::IncompleteBackup => advised(BackupList::suggest),
                 _ => None,
             }
         })
@@ -258,7 +269,16 @@ impl DeploymentError {
     }
 
     #[must_use]
-    pub fn needs_group(&self) -> bool { self.leaves(None).any(|(_, leaf)| matches!(leaf, Self::Regroup)) && !self.leaves(None).any(|(_, leaf)| matches!(leaf, Self::Ended { .. })) }
+    pub fn needs_group(&self) -> bool {
+        self.leaves(None)
+            .try_fold(false, |needed, (_, leaf)| match leaf {
+                Self::Ended { .. } => None,
+                Self::RunFailed { failure, .. } if failure.cancelled => None,
+                Self::Regroup => Some(true),
+                _ => Some(needed),
+            })
+            .unwrap_or_default()
+    }
 
     #[must_use]
     pub fn class(&self) -> FailureClass {
@@ -299,13 +319,8 @@ impl DeploymentError {
         self.leaves(None)
             .flat_map(|(_, leaf)| match leaf {
                 Self::Definition(error) => error.diagnostics(),
-                Self::PartialPlan(plan) => match &plan.scope {
-                    Scope::Local { failures, .. } => failures,
-                    Scope::Named { inventory, .. } => &inventory.failures,
-                }
-                .iter()
-                .flat_map(Self::diagnostics)
-                .collect(),
+                Self::PartialPlan(plan) => plan.failures().flat_map(Self::diagnostics).collect(),
+                Self::RunFailed { failure, .. } => failure.diagnostics.clone(),
                 _ => Vec::new(),
             })
             .collect()

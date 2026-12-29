@@ -3,13 +3,13 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use email_address::{EmailAddress, Options};
-use http::uri::PathAndQuery;
 use itertools::Itertools;
 use percent_encoding::percent_decode_str;
 use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::app::App;
+use crate::app::process::Http;
 use crate::environment::{Environment, Scope, divided};
 use crate::errors::{InvalidValue, Refusal, Site, contested, grouped, prefixed, repeated};
 use crate::names::{Domain, HttpsEndpoint, text};
@@ -105,7 +105,7 @@ where Address: From<T>
 // --- [PATHS]
 
 text! {
-    RoutePath(withheld "a path such as `/api`, with no query, fragment or space", "/[^?#]*") where |path: &str| !path.contains(char::is_whitespace) && path.parse::<PathAndQuery>().is_ok();
+    RoutePath(withheld "a path starting with one slash, such as `/api`, with no query, fragment or space", Http::PATH) where |path: &str| Http::parse_path(path).is_some();
 }
 
 impl RoutePath {

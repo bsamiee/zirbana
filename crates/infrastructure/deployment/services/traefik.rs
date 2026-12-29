@@ -7,10 +7,9 @@ use nonempty_collections::NEVec;
 use zirbana::app::process::{Probe, Ready};
 use zirbana::names::Name;
 use zirbana_docker::containers::files::Upload;
-use zirbana_reverse_proxy::RouteError;
-use zirbana_reverse_proxy::traefik::configuration::{Middleware, Router, Server, segment_rule};
+use zirbana_reverse_proxy::traefik::configuration::{Middleware, Router, Routes, Server, segment_rule};
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Startup};
-use zirbana_reverse_proxy::traefik::{Administration, Proxy, Routes, configuration};
+use zirbana_reverse_proxy::traefik::{Administration, Proxy, RouteError, configuration};
 
 use super::ServiceTarget;
 use super::containers::ServiceContainer;
@@ -60,29 +59,45 @@ pub(super) fn listeners<'front>(fronts: impl IntoIterator<Item = (&'front Name, 
 
 // --- [BUCKETS]
 
-fn bucket_route((front, bucket): &(Name, String)) -> (String, Router) { (format!("{front}_bucket_{bucket}"), router(front, 3, segment_rule(&format!("/{bucket}")))) }
-
 fn serving(target: ServiceTarget<'_>) -> Proxy<ProxyContainer<'_>> {
     let host = ProxyContainer { docker: target.docker, container: target.container() };
     Proxy { host, administration: ADMINISTRATION, directory: DIRECTORY.to_owned() }
 }
 
-pub(super) async fn tighten_buckets<'route>(target: ServiceTarget<'_>, desired: &'route [(Name, String)]) -> Result<BTreeSet<&'route (Name, String)>, DeploymentError> {
+fn bucket(front: &Name, name: &str) -> Router { router(front, 3, segment_rule(&format!("/{name}"))) }
+
+pub(super) async fn tighten_buckets<'front>(
+    target: ServiceTarget<'_>,
+    front: &Name,
+    selected: &BTreeMap<&str, bool>,
+    retires: bool,
+    fronts: impl IntoIterator<Item = &'front Name>,
+) -> Result<Routes, DeploymentError> {
     let proxy = serving(target);
     let (held, active) = tokio::join!(proxy.installed(BUCKETS), proxy.loaded());
-    let (held, active) = (held?.unwrap_or_default(), active?);
-    let is_retained = |entry: &&(Name, String)| {
-        let (name, route) = bucket_route(entry);
-        held.routers.get(&name) == Some(&route)
-    };
-    let retained = desired.iter().filter(is_retained).collect::<BTreeSet<_>>();
-    if held.routers.len() != retained.len() || !active.serves(BUCKETS, &held) {
-        load_buckets(target, retained.iter().copied()).await?;
+    let (mut held, active) = (held?.unwrap_or_default(), active?);
+    let present = retires.then(|| fronts.into_iter().map(AsRef::<str>::as_ref).collect::<BTreeSet<_>>());
+    let prefix = format!("{front}_bucket_");
+    let before = held.routers.len();
+    held.routers.retain(|name, route| match name.strip_prefix(&prefix).filter(|_| route.service.as_str() == front.as_ref()) {
+        Some(name) => match selected.get(name) {
+            Some(&locked) => !locked && *route == bucket(front, name),
+            None => !retires,
+        },
+        None => present.as_ref().is_none_or(|names| names.contains(route.service.as_str())),
+    });
+    if before != held.routers.len() || !active.serves(BUCKETS, &held) {
+        proxy.install(BUCKETS, &held, Ready::within().into()).await?;
     }
-    Ok(retained)
+    Ok(held)
 }
 
-pub(super) async fn load_buckets(target: ServiceTarget<'_>, buckets: impl IntoIterator<Item = &(Name, String)>) -> Result<(), DeploymentError> {
-    let routes = Routes { routers: buckets.into_iter().map(bucket_route).collect(), ..Routes::default() };
-    serving(target).install(BUCKETS, &routes, Ready::within().into()).await.map(drop)
+pub(super) async fn load_buckets(target: ServiceTarget<'_>, mut held: Routes, front: &Name, selected: &BTreeMap<&str, bool>) -> Result<(), DeploymentError> {
+    let before = held.routers.len();
+    let unlocked = selected.iter().filter(|(_, locked)| !**locked);
+    held.routers.extend(unlocked.map(|(name, _)| (format!("{front}_bucket_{name}"), bucket(front, name))));
+    if before != held.routers.len() {
+        serving(target).install(BUCKETS, &held, Ready::within().into()).await?;
+    }
+    Ok(())
 }

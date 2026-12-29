@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use itertools::{Either, Itertools};
 use oci_spec::distribution::Reference;
 use oci_spec::image::Digest;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_with::{TryFromInto, serde_as};
@@ -28,8 +28,8 @@ use crate::application::image::Builds;
 use crate::ingress::Publication;
 use crate::record::Replica;
 use crate::report::Schema;
-use crate::state::Snapshot;
 use crate::state::renames::rekey;
+use crate::state::{Snapshot, sealed};
 use crate::values::Values;
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -53,22 +53,6 @@ pub(crate) struct Contents {
     pub(crate) credentials: BTreeSet<crate::rotation::Generation>,
 }
 
-#[serde_as]
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Running {
-    #[serde_as(as = "BTreeMap<TryFromInto<Id<{ Kind::Machine }>>, _>")]
-    pub images: BTreeMap<Name, Digest>,
-    #[serde_as(as = "Vec<(_, _)>")]
-    pub containers: BTreeMap<Replica, String>,
-    pub routes: Option<Publication>,
-    pub last_runs: BTreeMap<Address, String>,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [CONTENTS]
-
 impl Rename for Contents {
     fn renamed(self, renames: &Renames) -> Self {
         let schemas = self.schemas.into_iter().map(|schema| Schema { owner: schema.owner.renamed(renames), ..schema }).collect();
@@ -77,17 +61,25 @@ impl Rename for Contents {
 }
 
 impl Contents {
-    pub(crate) fn new(app: &App, named: &Environment, placement: &Placement, schemas: &[Schema], builds: &Builds<'_>, values: Values<'_>, state: &mut Snapshot) -> Result<Self, DeploymentError> {
+    pub(crate) fn new(
+        app: &App,
+        named: &Environment,
+        placement: &Placement,
+        schemas: &[Schema],
+        builds: &Builds<'_>,
+        values: Values<'_>,
+        (state, key): (&Snapshot, &SecretString),
+    ) -> Result<Self, DeploymentError> {
         let credentials = crate::rotation::generations(app, values.document, &placement.resources.instances, state);
         if let Some((contents, _)) = builds.restored.get(app.id.name()) {
             return Ok(Self { credentials, ..contents.clone() });
         }
         let id = Address::from(&app.id);
         let schemas = schemas.iter().filter(|schema| id.contains(&schema.owner)).cloned().collect::<Vec<_>>();
-        let secrets = app.secrets().map(|(key, name)| {
-            let key = app_secret(&app.id, key, name);
-            let value = values.secrets.get(key.as_ref()).map(ExposeSecret::expose_secret);
-            (key, value)
+        let secrets = app.secrets().map(|(variable, name)| {
+            let secret = app_secret(&app.id, variable, name);
+            let value = values.secrets.get(secret.as_ref()).map(ExposeSecret::expose_secret);
+            (secret, value)
         });
         let on = placement.processes.iter().filter(|run| run.process.app == app.id).map(|run| (&run.process, &run.on)).collect::<Vec<_>>();
         let is_own = |target: &Address| id.contains(target);
@@ -95,17 +87,15 @@ impl Contents {
         let overrides = named.overrides.iter().filter(|stated| stated.app == app.id).cloned().collect::<Vec<_>>();
         let routes = named.routes.iter().filter(|route| matches!(&route.target, Target::Declared(address) if is_own(address)));
         let routes = routes.map(|route| Route { options: ResourceOptions::default(), ..route.clone() }).collect::<Vec<_>>();
-        let key = state.key().unwrap_or_else(Snapshot::fresh_key);
-        state.keep_key(&key);
         let environments = app
             .processes()
             .map(|(name, process)| {
                 let owner = id.child(Segment::Process(name.clone()));
-                values.specification(&owner, &key, app.environment(Some(process))).map(|env| (name, env))
+                values.specification(&owner, key, app.environment(Some(process))).map(|env| (name, env))
             })
             .collect::<Result<BTreeMap<_, _>, _>>()?;
         let (built, app, secrets) = (builds.identities(app.id.name())?, app.stated(), secrets.collect::<BTreeMap<_, _>>());
-        let identities = built.into_iter().map(|built| state.fingerprint(&(&app, &place, &overrides, &routes, &schemas, &on, &secrets, &environments, built))).collect::<Result<Vec<_>, _>>()?;
+        let identities = built.into_iter().map(|built| sealed(key, &(&app, &place, &overrides, &routes, &schemas, &on, &secrets, &environments, built))).collect::<Result<Vec<_>, _>>()?;
         let recorded = state.record(&id.child(Segment::Release)).into_iter().flat_map(|record| record.open().into_iter().chain(&record.standing));
         let repository = values.document.registry(named).filter(|_| !matches!(app.source, Source::Image(_))).cloned();
         let held = recorded
@@ -129,15 +119,17 @@ impl Contents {
     }
 }
 
-pub(crate) fn without_apps(named: &Environment, omit: impl Fn(&Name) -> bool) -> Environment {
-    let is_app = |address: &Address| address.root().try_as_app_ref().is_some_and(&omit);
-    let place = named.place.iter().filter(|rule| !matches!(&rule.workload, Workload::Declared(address) if is_app(address))).cloned().collect();
-    let routes = named.routes.iter().filter(|route| !matches!(&route.target, Target::Declared(address) if is_app(address))).cloned().collect();
-    let overrides = named.overrides.iter().filter(|stated| !omit(stated.app.name())).cloned().collect();
-    Environment { apps: None, overrides, place, routes, ..named.clone() }
+#[serde_as]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Running {
+    #[serde_as(as = "BTreeMap<TryFromInto<Id<{ Kind::Machine }>>, _>")]
+    pub images: BTreeMap<Name, Digest>,
+    #[serde_as(as = "Vec<(_, _)>")]
+    pub containers: BTreeMap<Replica, String>,
+    pub routes: Option<Publication>,
+    pub last_runs: BTreeMap<Address, String>,
 }
-
-// --- [EVIDENCE]
 
 impl Running {
     pub(crate) fn renamed(self, renames: &Renames) -> Result<Self, zirbana_state::StateFailure> {
@@ -156,6 +148,17 @@ impl Running {
     pub(crate) fn on<'running>(&'running self, machine: &Name) -> impl Iterator<Item = &'running str> {
         self.containers.iter().filter(move |(replica, _)| replica.machine.as_ref() == Some(machine)).map(|(_, id)| id.as_str())
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+pub(crate) fn without_apps(named: &Environment, omit: impl Fn(&Name) -> bool) -> Environment {
+    let is_app = |address: &Address| address.root().try_as_app_ref().is_some_and(&omit);
+    let mut retained = Environment { apps: None, ..named.clone() };
+    retained.place.retain(|rule| !matches!(&rule.workload, Workload::Declared(address) if is_app(address)));
+    retained.routes.retain(|route| !matches!(&route.target, Target::Declared(address) if is_app(address)));
+    retained.overrides.retain(|stated| !omit(stated.app.name()));
+    retained
 }
 
 pub(crate) fn evidence<T: DeserializeOwned>(request: &Request<Address>, name: &str) -> Result<Option<T>, DeploymentError> {

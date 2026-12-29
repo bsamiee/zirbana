@@ -66,6 +66,7 @@ pub struct Internet {
     #[debug(skip)]
     authority: CertifiedIssuer<'static, KeyPair>,
     fault: Mutex<Option<(Arc<Line>, Loss, bool)>>,
+    connections: AtomicUsize,
     written: AtomicUsize,
     pub address: String,
 }
@@ -91,6 +92,9 @@ impl Internet {
         if self.cloud.is_near() { &MISREADS } else { MISREADS.split_at(2).0 }
     }
 
+    #[must_use]
+    pub fn connections(&self) -> usize { self.connections.load(Ordering::Relaxed) }
+
     pub fn written(&self) -> usize { self.written.swap(0, Ordering::Relaxed) }
 
     pub async fn reset(&self) -> Outcome {
@@ -106,6 +110,7 @@ impl Internet {
 
     async fn respond(self: Arc<Self>, request: Request<Incoming>) -> io::Result<Response<Full<Bytes>>> {
         if request.method() == Method::CONNECT {
+            self.connections.fetch_add(1, Ordering::Relaxed);
             if !self.cloud.is_reached() {
                 return Ok(reply(StatusCode::BAD_GATEWAY, "").map(Full::new));
             }
@@ -269,7 +274,7 @@ pub fn connected(cloud: impl Cloud + 'static, run: impl FnOnce(&Internet, &Runti
     let variables =
         [("https_proxy", Some(OsString::from(&address))), ("HTTPS_PROXY", Some(OsString::from(&address))), ("SSL_CERT_FILE", Some(trusted.path().into())), ("NO_PROXY", None), ("no_proxy", None)];
     let is_near = cloud.is_near();
-    let internet = Arc::new(Internet { cloud: Box::new(cloud), authority, fault: Mutex::default(), written: AtomicUsize::new(0), address });
+    let internet = Arc::new(Internet { cloud: Box::new(cloud), authority, fault: Mutex::default(), connections: AtomicUsize::new(0), written: AtomicUsize::new(0), address });
     temp_env::with_vars(variables, || {
         let runtime = Builder::new_current_thread().enable_all().start_paused(is_near).build()?;
         runtime.block_on(async {

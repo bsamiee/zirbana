@@ -422,6 +422,11 @@ class Attachment(TypedDict):
     machine: str
 
 
+class Attempt(TypedDict):
+    host: str
+    id: str
+
+
 type Attempts = int | Literal["unlimited"]
 
 
@@ -561,8 +566,10 @@ class Backends(TypedDict):
 
 
 class Backing(TypedDict):
+    archive: str | None
     directory: str
     disk: str
+    owner: str
 
 
 class Backup(TypedDict):
@@ -822,6 +829,7 @@ class BucketEvidence(TypedDict):
 class BucketRestore(TypedDict):
     archive: list[int]
     bucket: str
+    conditions: RestoreConditions
     operations: dict[str, BucketRestoreOperationsOperation]
 
 
@@ -854,6 +862,9 @@ class BucketRestoreOperationsOperationReplaceReplaceCurrentRevision(TypedDict):
     modified: list[int] | None
     properties: list[int]
     version: str | None
+
+
+type BucketStore = Literal["aws", "backblaze", "cloudflare", "digitalocean", "rustfs", "seaweedfs", "s3Compatible"]
 
 
 class BuildImages(TypedDict):
@@ -1299,39 +1310,33 @@ type DataEffect = Literal["none", "retained", "copied", "rewritten", "deleted", 
 
 
 class DataRestoration(TypedDict):
-    archive: str
+    archive: Archive
     backend: str
     bucket: BucketRestore | None
-    captured: str
-    digest: str
     environment: str
     id: str
-    interveningArchives: NotRequired[list[str]]
+    interveningArchives: NotRequired[list[Preservation]]
     keepUntil: str
     machine: str
+    recovery: NotRequired[str | None]
     store: Store
-    subject: Subject
     target: Data
-    version: str | None
     volume: Retained | None
 
 
 class DataRestored(TypedDict):
-    archive: str
+    archive: Archive
     backend: str
     bucket: BucketRestore | None
-    captured: str
-    digest: str
     environment: str
     formerArchive: str
     id: str
-    interveningArchives: NotRequired[list[str]]
+    interveningArchives: NotRequired[list[Preservation]]
     keepUntil: str
     machine: str
+    recovery: NotRequired[str | None]
     store: Store
-    subject: Subject
     target: Data
-    version: str | None
     volume: Retained | None
 
 
@@ -1357,39 +1362,9 @@ class DatabaseActivity(TypedDict):
     transaction_age: int
 
 
-class DatabaseReportOfArrayOfConflictingMessage(TypedDict):
+class DatabaseReport[T](TypedDict):
     database: Database
-    result: list[ConflictingMessage]
-
-
-class DatabaseReportOfArrayOfDeadLetter(TypedDict):
-    database: Database
-    result: list[DeadLetter]
-
-
-class DatabaseReportOfBoolean(TypedDict):
-    database: Database
-    result: bool
-
-
-class DatabaseReportOfGroupChange(TypedDict):
-    database: Database
-    result: GroupChange
-
-
-class DatabaseReportOfInt64(TypedDict):
-    database: Database
-    result: int
-
-
-class DatabaseReportOfQueueState(TypedDict):
-    database: Database
-    result: QueueState
-
-
-class DatabaseReportOfReplay(TypedDict):
-    database: Database
-    result: Replay
+    result: T
 
 
 class DatabaseSizes(TypedDict):
@@ -1504,6 +1479,7 @@ class DeliveryReportWorkflow(TypedDict):
 class DeliveryStatus(TypedDict):
     accepted: str | None
     attempts: int
+    completedParts: int
     delivery: str
     endpointId: str
     failure: str | None
@@ -1515,6 +1491,7 @@ class DeliveryStatus(TypedDict):
     retryAt: str | None
     suppressed: str | None
     uncertain: bool
+    uncertainPart: int | None
 
 
 class Demand(TypedDict):
@@ -1610,6 +1587,11 @@ class DigitaloceanZone(TypedDict):
     id: str
     mark: NotRequired[str | None]
     protect: NotRequired[bool]
+
+
+class DirectSender(TypedDict):
+    replicas: int
+    role: str
 
 
 class Disk(TypedDict):
@@ -1757,7 +1739,13 @@ class EffectContainerContainer(TypedDict):
 
 
 class EffectHost(TypedDict):
-    host: Emptying
+    host: EffectHostHost
+
+
+class EffectHostHost(TypedDict):
+    emptying: Emptying
+    firewall: bool
+    sysctls: bool
 
 
 class EffectMachine(TypedDict):
@@ -1823,6 +1811,9 @@ class EndpointSample(TypedDict):
     outcome: ReadingOfBatch
     refused: NotRequired[list[str]]
     target: str
+
+
+type Enforcement = Literal["supported", "requested", "unsupported"]
 
 
 class Environment(TypedDict):
@@ -2177,10 +2168,10 @@ class FormerData(TypedDict):
     environment: str
     id: str
     keepUntil: str
-    replacement: bool
     resources: NotRequired[list[DataRestoration]]
     restores: list[Restoring]
     retained: list[RetainedDatabase]
+    scope: RestoreScope
     store: Store
 
 
@@ -3015,6 +3006,11 @@ class LocalDocker(TypedDict):
     start: NotRequired[Literal["login"] | None]
 
 
+class LocalVolume(TypedDict):
+    archive: str | None
+    owner: str
+
+
 class Location(TypedDict):
     region: NotRequired[str | None]
     zone: NotRequired[str | None]
@@ -3155,7 +3151,9 @@ class MachineStatus(TypedDict):
 
 
 class MaintainInput(TypedDict):
+    completed: NotRequired[str | None]
     environment: str
+    retry: NotRequired[str | None]
 
 
 class Maintained(TypedDict):
@@ -3175,6 +3173,7 @@ class MaintenanceReport(TypedDict):
     hosts: list[Maintained]
     open: bool
     pending: str | None
+    uncertain: Outstanding | None
     window: Window | None
 
 
@@ -3281,7 +3280,7 @@ class MessageBindingStored(TypedDict):
 class MessageBindingStoredStored(TypedDict):
     partition: int | None
     retention: str
-    senders: dict[str, int]
+    senders: dict[str, DirectSender]
     size: str | None
 
 
@@ -3494,6 +3493,9 @@ class ObjectDifference(TypedDict):
     archive: JsonValue
     current: JsonValue
     object: str
+
+
+type ObjectProperty = Literal["contentType", "contentEncoding", "contentDisposition", "contentLanguage", "cacheControl", "expires", "websiteRedirect", "userMetadata", "tags", "versionId", "lastModified", "retention", "legalHold", "eventHold"]
 
 
 class ObjectStorage(TypedDict):
@@ -3745,6 +3747,12 @@ class Outputs(TypedDict):
     values: dict[str, JsonValue]
 
 
+class Outstanding(TypedDict):
+    attempt: Attempt
+    command: PackageCommand
+    invocation: str
+
+
 type Overlap = Literal["skip", "queue", "allow"]
 
 
@@ -3772,6 +3780,9 @@ class Package(TypedDict):
     packages: NotRequired[SystemPackages | None]
     path: str
     secrets: list[str]
+
+
+type PackageCommand = Literal["refresh", "configure", "repair-security", "security", "repair-docker", "docker"]
 
 
 class PageOfErrorGroup(TypedDict):
@@ -4243,6 +4254,11 @@ class PreparedTransaction(TypedDict):
     transaction: float
 
 
+class Preservation(TypedDict):
+    id: str
+    keepUntil: str
+
+
 class Pressure(TypedDict):
     full: NotRequired[dict[str, float] | None]
     some: dict[str, float]
@@ -4394,7 +4410,13 @@ class ProgramValuePublicUrlPublicUrl(TypedDict):
     local: NotRequired[str | None]
 
 
-type Progress = ProgressSession | ProgressRun | ProgressRunEvent | ProgressChange
+type Progress = ProgressSession | ProgressRun | ProgressSlackRetry | ProgressBucketRestore | ProgressRunEvent | ProgressChange
+
+
+class ProgressBucketRestore(TypedDict):
+    address: str
+    conditions: RestoreConditions
+    kind: Literal["bucketRestore"]
 
 
 class ProgressChange(TypedDict):
@@ -4423,6 +4445,14 @@ class ProgressRunEvent(TypedDict):
 class ProgressSession(TypedDict):
     kind: Literal["session"]
     value: Session
+
+
+class ProgressSlackRetry(TypedDict):
+    delivery: str
+    kind: Literal["slackRetry"]
+    occurrence: str
+    part: int
+    receiver: str
 
 
 class ProjectBilling(TypedDict):
@@ -4643,39 +4673,9 @@ class QueueReplayInput(TypedDict):
     job: str
 
 
-class QueueReportOfArrayOfConflictingMessage(TypedDict):
+class QueueReport[T](TypedDict):
     address: str
-    databases: list[DatabaseReportOfArrayOfConflictingMessage]
-
-
-class QueueReportOfArrayOfDeadLetter(TypedDict):
-    address: str
-    databases: list[DatabaseReportOfArrayOfDeadLetter]
-
-
-class QueueReportOfBoolean(TypedDict):
-    address: str
-    databases: list[DatabaseReportOfBoolean]
-
-
-class QueueReportOfGroupChange(TypedDict):
-    address: str
-    databases: list[DatabaseReportOfGroupChange]
-
-
-class QueueReportOfInt64(TypedDict):
-    address: str
-    databases: list[DatabaseReportOfInt64]
-
-
-class QueueReportOfQueueState(TypedDict):
-    address: str
-    databases: list[DatabaseReportOfQueueState]
-
-
-class QueueReportOfReplay(TypedDict):
-    address: str
-    databases: list[DatabaseReportOfReplay]
+    databases: list[DatabaseReport[T]]
 
 
 class QueueResolveInput(TypedDict):
@@ -5019,6 +5019,9 @@ class ReleaseResumeInput(TypedDict):
 type Removal = Literal["stopped", "running", "term-end"]
 
 
+type RemovalTarget = Literal["archive", "markers"]
+
+
 type RemoveReport = RemoveReportReceipt | RemoveReportPlan | RemoveReportArchiveRemoved
 
 
@@ -5042,6 +5045,7 @@ class RemoveReportPlanRemoval(TypedDict):
     source: RemovedSource
     store: Store
     subject: Subject
+    target: RemovalTarget
     version: str | None
 
 
@@ -5264,10 +5268,31 @@ class Restoration(TypedDict):
     environment: str
     id: str
     keepUntil: str
-    replacement: bool
     resources: NotRequired[list[DataRestoration]]
     restores: list[Restoring]
+    scope: RestoreScope
     store: Store
+
+
+type RestoreCondition = RestoreConditionIfNoneMatchAny | RestoreConditionIfMatchEtag
+
+
+class RestoreConditionIfMatchEtag(TypedDict):
+    enforcement: Enforcement
+    header: Literal["ifMatchEtag"]
+
+
+class RestoreConditionIfNoneMatchAny(TypedDict):
+    enforcement: Enforcement
+    header: Literal["ifNoneMatchAny"]
+
+
+class RestoreConditions(TypedDict):
+    add: UploadConditions | None
+    deleteObject: RestoreCondition | None
+    etagOmissions: list[ObjectProperty]
+    replace: UploadConditions | None
+    store: BucketStore
 
 
 type RestoreReport = RestoreReportReceipt | RestoreReportLocalPlan | RestoreReportServiceRestored | RestoreReportResourcePlan | RestoreReportResourceRestored | RestoreReportHostedPlan | RestoreReportRestored | RestoreReportHostedBackups
@@ -5323,6 +5348,9 @@ class RestoreReportServiceRestored(TypedDict):
     value: RestoredService
 
 
+type RestoreScope = Literal["database", "allDatabases", "machineRecovery"]
+
+
 class Restored(TypedDict):
     failures: list[str]
     former: Recorded
@@ -5342,24 +5370,22 @@ class RestoredService(TypedDict):
     environment: str
     id: str
     keepUntil: str
-    replacement: bool
     resources: NotRequired[list[DataRestoration]]
     restores: list[Restoring]
     retained: list[RetainedDatabase]
+    scope: RestoreScope
     store: Store
     verified: NotRequired[dict[str, VerifiedRestore]]
 
 
 class Restoring(TypedDict):
-    archive: str
-    captured: str
+    archive: Archive
     database: Database
     difference: RestoringDifference
-    digest: str
     machine: str
+    recovery: NotRequired[str | None]
     resources: list[str]
     target: RestoringTarget
-    version: NotRequired[str | None]
 
 
 type RestoringDifference = RestoringDifferencePostgres | RestoringDifferenceKeyValue
@@ -5452,6 +5478,7 @@ class Resumed(TypedDict):
 class Retained(TypedDict):
     backing: NotRequired[Backing | None]
     created: str | None
+    local: NotRequired[LocalVolume | None]
     volume: str
 
 
@@ -6546,16 +6573,59 @@ class Subscription(TypedDict):
 
 
 class SuggestedArguments(TypedDict):
-    delete: NotRequired[list[str] | None]
-    directory: NotRequired[str | None]
     environment: str
-    workloads: NotRequired[bool | None]
 
 
-class SuggestedCall(TypedDict):
+type SuggestedCall = SuggestedCallPlan | SuggestedCallDestroy | SuggestedCallStateInspect | SuggestedCallStateHistory | SuggestedCallStateRepair | SuggestedCallBackupList
+
+
+class SuggestedCallBackupList(TypedDict):
     arguments: SuggestedArguments
     directory: NotRequired[str | None]
-    name: str
+    name: Literal["backup list"]
+
+
+class SuggestedCallDestroy(TypedDict):
+    arguments: SuggestedRemoval
+    directory: NotRequired[str | None]
+    name: Literal["destroy"]
+
+
+class SuggestedCallPlan(TypedDict):
+    arguments: SuggestedArguments
+    directory: NotRequired[str | None]
+    name: Literal["plan"]
+
+
+class SuggestedCallStateHistory(TypedDict):
+    arguments: SuggestedArguments
+    directory: NotRequired[str | None]
+    name: Literal["state history"]
+
+
+class SuggestedCallStateInspect(TypedDict):
+    arguments: SuggestedArguments
+    directory: NotRequired[str | None]
+    name: Literal["state inspect"]
+
+
+class SuggestedCallStateRepair(TypedDict):
+    arguments: SuggestedArguments
+    directory: NotRequired[str | None]
+    name: Literal["state repair"]
+
+
+type SuggestedRemoval = SuggestedRemovalObsolete | SuggestedRemovalWorkloads
+
+
+class SuggestedRemovalObsolete(TypedDict):
+    delete: list[str]
+    environment: str
+
+
+class SuggestedRemovalWorkloads(TypedDict):
+    environment: str
+    workloads: Literal[True]
 
 
 class Summary(TypedDict):
@@ -6790,6 +6860,11 @@ class Upkeep(TypedDict):
     firewall: bool
     packages: list[str]
     sysctls: dict[str, str]
+
+
+class UploadConditions(TypedDict):
+    completeMultipartUpload: RestoreCondition
+    putObject: RestoreCondition
 
 
 class Usage(TypedDict):
@@ -7070,17 +7145,17 @@ PLAN: Final[Operation[PlanInput, Plan]] = Operation("plan")
 PREVIEW_LIST: Final[Operation[PreviewListInput, Listed]] = Operation("preview list")
 PREVIEW_REMOVE: Final[Operation[PreviewRemoveInput, PreviewRemoveRemoved]] = Operation("preview remove")
 PRUNE: Final[Operation[PruneInput, PruneRemoved]] = Operation("prune")
-QUEUE_CANCEL: Final[Operation[QueueCancelInput, QueueReportOfBoolean]] = Operation("queue cancel")
-QUEUE_CONFLICTS: Final[Operation[QueueConflictsInput, QueueReportOfArrayOfConflictingMessage]] = Operation("queue conflicts")
-QUEUE_DEAD: Final[Operation[QueueDeadInput, QueueReportOfArrayOfDeadLetter]] = Operation("queue dead")
-QUEUE_DISCARD: Final[Operation[QueueDiscardInput, QueueReportOfBoolean]] = Operation("queue discard")
-QUEUE_PAUSE: Final[Operation[QueuePauseInput, QueueReportOfBoolean]] = Operation("queue pause")
-QUEUE_RELEASE: Final[Operation[QueueReleaseInput, QueueReportOfBoolean]] = Operation("queue release")
-QUEUE_REPLAY: Final[Operation[QueueReplayInput, QueueReportOfReplay]] = Operation("queue replay")
-QUEUE_RESOLVE: Final[Operation[QueueResolveInput, QueueReportOfBoolean]] = Operation("queue resolve")
-QUEUE_SEEK: Final[Operation[QueueSeekInput, QueueReportOfGroupChange]] = Operation("queue seek")
-QUEUE_STATUS: Final[Operation[QueueStatusInput, QueueReportOfQueueState]] = Operation("queue status")
-QUEUE_VERSION: Final[Operation[QueueVersionInput, QueueReportOfInt64]] = Operation("queue version")
+QUEUE_CANCEL: Final[Operation[QueueCancelInput, QueueReport[bool]]] = Operation("queue cancel")
+QUEUE_CONFLICTS: Final[Operation[QueueConflictsInput, QueueReport[list[ConflictingMessage]]]] = Operation("queue conflicts")
+QUEUE_DEAD: Final[Operation[QueueDeadInput, QueueReport[list[DeadLetter]]]] = Operation("queue dead")
+QUEUE_DISCARD: Final[Operation[QueueDiscardInput, QueueReport[bool]]] = Operation("queue discard")
+QUEUE_PAUSE: Final[Operation[QueuePauseInput, QueueReport[bool]]] = Operation("queue pause")
+QUEUE_RELEASE: Final[Operation[QueueReleaseInput, QueueReport[bool]]] = Operation("queue release")
+QUEUE_REPLAY: Final[Operation[QueueReplayInput, QueueReport[Replay]]] = Operation("queue replay")
+QUEUE_RESOLVE: Final[Operation[QueueResolveInput, QueueReport[bool]]] = Operation("queue resolve")
+QUEUE_SEEK: Final[Operation[QueueSeekInput, QueueReport[GroupChange]]] = Operation("queue seek")
+QUEUE_STATUS: Final[Operation[QueueStatusInput, QueueReport[QueueState]]] = Operation("queue status")
+QUEUE_VERSION: Final[Operation[QueueVersionInput, QueueReport[int]]] = Operation("queue version")
 REBIND: Final[Operation[RebindInput, Rebound]] = Operation("rebind")
 REINDEX: Final[Operation[ReindexInput, Rebuilt]] = Operation("reindex")
 RELEASE_RESUME: Final[Operation[ReleaseResumeInput, Resumed]] = Operation("release resume")
@@ -7189,6 +7264,7 @@ __all__ = [
     "AssetDetailsImage",
     "AssetDetailsSnapshot",
     "Attachment",
+    "Attempt",
     "Attempts",
     "Availability",
     "AwsEc2",
@@ -7268,6 +7344,7 @@ __all__ = [
     "BucketRestoreOperationsOperationReplace",
     "BucketRestoreOperationsOperationReplaceReplace",
     "BucketRestoreOperationsOperationReplaceReplaceCurrentRevision",
+    "BucketStore",
     "BuildImages",
     "BurnRate",
     "BurnRateRule",
@@ -7343,13 +7420,7 @@ __all__ = [
     "DataVolume",
     "Database",
     "DatabaseActivity",
-    "DatabaseReportOfArrayOfConflictingMessage",
-    "DatabaseReportOfArrayOfDeadLetter",
-    "DatabaseReportOfBoolean",
-    "DatabaseReportOfGroupChange",
-    "DatabaseReportOfInt64",
-    "DatabaseReportOfQueueState",
-    "DatabaseReportOfReplay",
+    "DatabaseReport",
     "DatabaseSizes",
     "DeadLetter",
     "DeadLetterCause",
@@ -7386,6 +7457,7 @@ __all__ = [
     "DigitaloceanLaunch",
     "DigitaloceanPostgres",
     "DigitaloceanZone",
+    "DirectSender",
     "Disk",
     "DiskActivity",
     "DiskFilesystem",
@@ -7414,6 +7486,7 @@ __all__ = [
     "EffectContainer",
     "EffectContainerContainer",
     "EffectHost",
+    "EffectHostHost",
     "EffectMachine",
     "EffectNetwork",
     "EffectNetworkNetwork",
@@ -7427,6 +7500,7 @@ __all__ = [
     "Emptying",
     "Endpoint",
     "EndpointSample",
+    "Enforcement",
     "Environment",
     "EnvironmentDaemonsDaemon",
     "EnvironmentDaemonsDaemonKeepSupervision",
@@ -7608,6 +7682,7 @@ __all__ = [
     "Listed",
     "Local",
     "LocalDocker",
+    "LocalVolume",
     "Location",
     "Lock",
     "LockActivity",
@@ -7688,6 +7763,7 @@ __all__ = [
     "NextHopPeering",
     "NodePackage",
     "ObjectDifference",
+    "ObjectProperty",
     "ObjectStorage",
     "Objective",
     "ObjectiveReport",
@@ -7728,6 +7804,7 @@ __all__ = [
     "OutputPublic",
     "OutputSecret",
     "Outputs",
+    "Outstanding",
     "Overlap",
     "Override",
     "Owner",
@@ -7737,6 +7814,7 @@ __all__ = [
     "PREVIEW_REMOVE",
     "PRUNE",
     "Package",
+    "PackageCommand",
     "PageOfErrorGroup",
     "PageOfQueueStatus",
     "PageOfRouteStatistics",
@@ -7808,6 +7886,7 @@ __all__ = [
     "PostgresStructure",
     "PowerState",
     "PreparedTransaction",
+    "Preservation",
     "Pressure",
     "PreviewListInput",
     "PreviewRemoveInput",
@@ -7839,10 +7918,12 @@ __all__ = [
     "ProgramValuePublicUrl",
     "ProgramValuePublicUrlPublicUrl",
     "Progress",
+    "ProgressBucketRestore",
     "ProgressChange",
     "ProgressRun",
     "ProgressRunEvent",
     "ProgressSession",
+    "ProgressSlackRetry",
     "ProjectBilling",
     "Property",
     "Protocol",
@@ -7889,13 +7970,7 @@ __all__ = [
     "QueuePauseInput",
     "QueueReleaseInput",
     "QueueReplayInput",
-    "QueueReportOfArrayOfConflictingMessage",
-    "QueueReportOfArrayOfDeadLetter",
-    "QueueReportOfBoolean",
-    "QueueReportOfGroupChange",
-    "QueueReportOfInt64",
-    "QueueReportOfQueueState",
-    "QueueReportOfReplay",
+    "QueueReport",
     "QueueResolveInput",
     "QueueSeekInput",
     "QueueState",
@@ -7981,6 +8056,7 @@ __all__ = [
     "Relation",
     "ReleaseResumeInput",
     "Removal",
+    "RemovalTarget",
     "RemoveReport",
     "RemoveReportArchiveRemoved",
     "RemoveReportPlan",
@@ -8027,6 +8103,10 @@ __all__ = [
     "Restart",
     "Restorable",
     "Restoration",
+    "RestoreCondition",
+    "RestoreConditionIfMatchEtag",
+    "RestoreConditionIfNoneMatchAny",
+    "RestoreConditions",
     "RestoreReport",
     "RestoreReportHostedBackups",
     "RestoreReportHostedPlan",
@@ -8037,6 +8117,7 @@ __all__ = [
     "RestoreReportResourceRestored",
     "RestoreReportRestored",
     "RestoreReportServiceRestored",
+    "RestoreScope",
     "Restored",
     "RestoredService",
     "Restoring",
@@ -8264,6 +8345,15 @@ __all__ = [
     "Subscription",
     "SuggestedArguments",
     "SuggestedCall",
+    "SuggestedCallBackupList",
+    "SuggestedCallDestroy",
+    "SuggestedCallPlan",
+    "SuggestedCallStateHistory",
+    "SuggestedCallStateInspect",
+    "SuggestedCallStateRepair",
+    "SuggestedRemoval",
+    "SuggestedRemovalObsolete",
+    "SuggestedRemovalWorkloads",
     "Summary",
     "SummaryPhase",
     "Supervision",
@@ -8304,6 +8394,7 @@ __all__ = [
     "UpInput",
     "UpgradePrice",
     "Upkeep",
+    "UploadConditions",
     "Usage",
     "Verification",
     "VerificationDatabase",

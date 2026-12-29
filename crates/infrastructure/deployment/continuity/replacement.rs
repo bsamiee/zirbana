@@ -1,28 +1,27 @@
-use core::num::NonZero;
+use core::{iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use bollard::models::ContainerSummaryStateEnum;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, future::OptionFuture, stream};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use zirbana::daemon::{BACKUP, LIVENESS, OUTBOX_RELAY};
 use zirbana::machine::Reach;
 use zirbana::names::Name;
 use zirbana::project::{Rename, Renames};
-use zirbana::reference::{Address, Kind, Segment};
-use zirbana_docker::containers::names;
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana_docker::{Docker, Label};
 use zirbana_machine::Machine;
 use zirbana_placement::dependencies::{Dependencies, Relation};
 use zirbana_provisioning::graph::Action;
-use zirbana_service_manager::{Control, ProcessState, ServiceId, ServiceManager};
+use zirbana_service_manager::{Control, ServiceId, ServiceManager};
 
 use super::{lost_machine, service_restore::refused};
 use crate::DeploymentError;
 use crate::application::application;
 use crate::machines::daemons::{manager, service_prefix};
 use crate::operator::Operator;
-use crate::ownership::{WorkloadLabel, labelled};
+use crate::ownership::{WorkloadLabel, has_same_owner, labelled};
 use crate::state::{Claim, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -31,6 +30,7 @@ pub(super) struct Runtime<'claim> {
     pub(super) docker: Docker,
     manager: ServiceManager,
     claim: &'claim Claim,
+    bound: NonZero<usize>,
 }
 
 #[serde_as]
@@ -75,10 +75,53 @@ impl Writers {
     pub(super) fn for_data(state: &Snapshot, dependencies: &Dependencies, data: &BTreeSet<Address>, machines: BTreeSet<Name>) -> Self {
         let owners = writers_for(state, dependencies, data).into_keys().collect();
         let mounts = state.volumes.0.iter().filter_map(|(point, held)| {
-            let owner = &point.replica.owner;
-            (owner.kind() == Kind::Volume && data.contains(owner)).then_some((point.replica.machine.clone()?, [(owner.clone(), held.volume.clone())]))
+            let owner = data.get(&point.replica.owner).filter(|owner| owner.kind() == Kind::Volume)?;
+            Some((point.replica.machine.clone()?, [(owner.clone(), held.volume.clone())]))
         });
         Self { owners, machines, volumes: zirbana::errors::grouped(mounts), cutover: true }
+    }
+
+    pub(super) async fn containers(&self, runtime: &BTreeMap<Name, Runtime<'_>>, operator: &Operator<'_>, bound: NonZero<usize>) -> Result<BTreeMap<Name, Paused>, DeploymentError> {
+        let renames = operator.document.renames(operator.environment);
+        let ownership = operator.project.labels();
+        let paused = |resource: &Address| refused(resource, "unpause its container before restoring data");
+        let reading = stream::iter(runtime).map(async |(machine, Runtime { docker, claim, .. })| {
+            claim.admit().await?;
+            let containers = docker.project_containers(&operator.project).await?;
+            let managed = containers.into_iter().filter_map(|held| {
+                let labels = held.labels.as_ref();
+                has_same_owner(labels, Some(&ownership)).then_some(())?;
+                let container = || {
+                    labelled(labels, Label::Name)
+                        .filter(|_| [WorkloadLabel::ServiceEngine, WorkloadLabel::Ingress].into_iter().all(|label| labelled(labels, label).is_none()))
+                        .and_then(|name| name.parse::<Id<{ Kind::Container }>>().ok())
+                        .map(|id| Address::from(&id))
+                };
+                let declared = application(&held).map(|app| Address::from(Segment::App(app))).or_else(container)?;
+                let writer = self.owners.get(&renames.current(&declared))?;
+                match held.state? {
+                    ContainerSummaryStateEnum::PAUSED => Some(Err(paused(writer))),
+                    ContainerSummaryStateEnum::RUNNING | ContainerSummaryStateEnum::RESTARTING => Some(Ok((held.id?, writer.clone()))),
+                    _ => None,
+                }
+            });
+            let managed = managed.collect::<Result<BTreeMap<_, _>, _>>()?;
+            let known = &managed;
+            let mounted = stream::iter(self.volumes.get(machine).into_iter().flatten()).then(async |(owner, volume)| {
+                let consumers = docker.volume_consumers(volume).await?;
+                let active = consumers.into_iter().filter(move |(id, running)| *running && !known.contains_key(id));
+                Ok::<_, DeploymentError>(stream::iter(active.map(move |(id, _)| Ok::<_, DeploymentError>((id, owner)))))
+            });
+            let active = mounted.try_flatten().and_then(async |(id, owner)| {
+                let state = docker.container(&id).await?.and_then(|held| held.state);
+                (state.and_then(|state| state.paused) != Some(true)).ok_or_else(|| paused(owner))?;
+                Ok((id, owner.clone()))
+            });
+            let mut writers = active.try_collect::<BTreeMap<_, _>>().await?;
+            writers.extend(managed);
+            Ok::<_, DeploymentError>((machine.clone(), Paused { writers, ..Paused::default() }))
+        });
+        reading.buffered(bound.get()).try_collect().await
     }
 
     pub(super) async fn participants(
@@ -89,61 +132,34 @@ impl Writers {
         bound: NonZero<usize>,
     ) -> Result<BTreeMap<Name, Paused>, DeploymentError> {
         crate::workloads::pause(operator, state, &self.owners, bound).await?;
-        let named = operator.environment;
-        let renames = &operator.document.renames(named);
+        let mut selected = self.containers(runtime, operator, bound).await?;
+        let renames = operator.document.renames(operator.environment);
         let prefix = &service_prefix(&operator.project);
-        let custom = self
-            .owners
-            .iter()
-            .filter_map(|owner| match owner.segments() {
-                [Segment::Container(name)] => Some((operator.project.container_name(name), owner)),
-                _ => None,
-            })
-            .collect::<BTreeMap<_, _>>();
-        let reading = stream::iter(runtime).map(async |(machine, Runtime { docker, manager, claim })| {
+        let reading = stream::iter(&mut selected).map(async |(machine, Paused { writers, services })| {
+            let Runtime { manager, claim, .. } = runtime.get(machine).ok_or_else(|| refused(machine, "its writers have no reachable machine"))?;
+            let affected = |id: &ServiceId| match id.name.strip_prefix(prefix)? {
+                LIVENESS if self.cutover && !writers.is_empty() => Some(Address::from(Segment::Machine(machine.clone())).child(Segment::Daemon(LIVENESS.parse().ok()?))),
+                BACKUP | OUTBOX_RELAY if self.machines.contains(machine) => Some(Address::from(Segment::Machine(machine.clone())).child(Segment::Daemons)),
+                name => self.owners.get(&renames.current(&Segment::Daemon(name.parse().ok()?).into())).cloned(),
+            };
             claim.admit().await?;
-            manager.recover(prefix, bound).await?;
-            let (containers, services) = tokio::join!(docker.project_containers(&operator.project), manager.observe(prefix, &[]));
-            let active =
-                containers?.into_iter().filter(|held| matches!(held.state, Some(ContainerSummaryStateEnum::RUNNING | ContainerSummaryStateEnum::RESTARTING | ContainerSummaryStateEnum::PAUSED)));
-            let managed = active.filter_map(|held| {
-                let labels = held.labels.as_ref();
-                let container = || {
-                    labelled(labels, Label::Name)
-                        .filter(|_| [WorkloadLabel::ServiceEngine, WorkloadLabel::Ingress].into_iter().all(|label| labelled(labels, label).is_none()))
-                        .and_then(|name| Name::try_new(name).ok())
-                        .map(Segment::Container)
-                };
-                let owner = application(&held).map(Segment::App).or_else(container).map(|owner| renames.current(&owner.into()));
-                let owner = owner.filter(|owner| self.owners.contains(owner)).or_else(|| names(&held).find_map(|name| custom.get(name).copied().cloned()))?;
-                Some((held.id?, owner))
-            });
-            let mut writers = BTreeMap::new();
-            for (owner, volume) in self.volumes.get(machine).into_iter().flatten() {
-                writers.extend(docker.volume_consumers(volume).await?.into_iter().filter_map(|(id, running)| running.then(|| (id, owner.clone()))));
-            }
-            writers.extend(managed);
-            let services = services?
+            manager.recover_selected(prefix, bound, |id| affected(id).is_some()).await?;
+            *services = manager
+                .observe(prefix, &[])
+                .await?
                 .services
                 .into_iter()
                 .filter_map(|(id, status)| {
-                    let owner = match id.name.strip_prefix(prefix)? {
-                        LIVENESS if self.cutover && !writers.is_empty() => Address::from(Segment::Machine(machine.clone())).child(Segment::Daemon(LIVENESS.parse().ok()?)),
-                        BACKUP | OUTBOX_RELAY if self.machines.contains(machine) => Address::from(Segment::Machine(machine.clone())).child(Segment::Daemons),
-                        name => self.owners.get(&renames.current(&Segment::Daemon(name.parse().ok()?).into()))?.clone(),
-                    };
-                    let mode = match (status.is_active(), status.process) {
-                        (true, _) => Some(ControlMode::Activation),
-                        (false, ProcessState::Running { .. }) => Some(ControlMode::Service),
-                        (false, ProcessState::NotLoaded | ProcessState::Ended(_)) => None,
-                    };
+                    let owner = affected(&id)?;
+                    let mode = status.is_active().then_some(ControlMode::Activation).or_else(|| status.needs_stop().then_some(ControlMode::Service));
                     let enabled = status.enabled == Some(true);
                     (mode.is_some() || enabled).then_some((id, (mode, enabled, owner)))
                 })
                 .collect();
-            Ok::<_, DeploymentError>((machine.clone(), Paused { writers, services }))
+            Ok::<_, DeploymentError>(())
         });
-        reading.buffered(bound.get()).try_collect().await
+        reading.buffered(bound.get()).try_collect::<()>().await?;
+        Ok(selected)
     }
 }
 
@@ -161,28 +177,35 @@ pub(crate) fn waiting(operator: &Operator<'_>, state: &Snapshot) -> Result<BTree
     })
 }
 
-pub(crate) fn writers_for(state: &Snapshot, dependencies: &Dependencies, data: &BTreeSet<Address>) -> BTreeMap<Address, BTreeSet<Address>> {
+fn writers_for(state: &Snapshot, dependencies: &Dependencies, data: &BTreeSet<Address>) -> BTreeMap<Address, BTreeSet<Address>> {
     if data.is_empty() {
         return BTreeMap::new();
     }
-    let declared = dependencies.links().iter().flat_map(|link| [Some((&link.to, &link.from)), (link.relation == Relation::Runs).then_some((&link.from, &link.to))].into_iter().flatten());
+    let declared = dependencies.links().iter().flat_map(|link| iter::once((&link.to, &link.from)).chain((link.relation == Relation::Runs).then_some((&link.from, &link.to))));
     let recorded = state
         .records
         .iter()
         .flat_map(|(owner, record)| record.live().filter(|request| request.action != Action::Remove).flat_map(move |request| request.dependencies.iter().map(move |dependency| (dependency, owner))));
-    let consumers = zirbana::errors::grouped::<_, _, Vec<_>>(declared.chain(recorded).map(|(dependency, consumer)| (dependency, [consumer])));
-    let mut writers = BTreeMap::<_, BTreeSet<_>>::new();
-    for resource in data {
-        let mut seen = BTreeSet::from([resource]);
-        let mut pending = vec![resource];
-        while let Some(dependency) = pending.pop() {
+    let consumers = zirbana::errors::grouped::<_, _, Vec<_>>(declared.chain(dependencies.readers()).chain(recorded).map(|(dependency, consumer)| (dependency, [consumer])));
+    let volumes = dependencies.links().iter().filter(|link| link.from.kind() == Kind::Instance && link.to.kind() == Kind::Volume).map(|link| (&link.from, &link.to)).collect::<BTreeMap<_, _>>();
+    let backing = dependencies.links().iter().filter_map(|link| Some((&link.from, *volumes.get(&link.to)?))).collect::<BTreeMap<_, _>>();
+    let writers = data.iter().flat_map(|resource| {
+        let consumers = &consumers;
+        let home = state.services.home(resource);
+        let readers = home.into_iter().flat_map(|(instance, name)| super::readers(state, instance, name));
+        let stored = home.and_then(|(instance, _)| state.service_volume(instance)).map(|(point, _)| &point.replica.owner).filter(|owner| owner.kind() == Kind::Volume);
+        let mounts = backing.get(resource).copied().into_iter().chain(stored).flat_map(|volume| consumers.get(volume).into_iter().flatten().copied()).filter(|owner| writer(owner).is_some());
+        let mut seen = iter::once(resource).chain(readers).chain(mounts).collect::<BTreeSet<_>>();
+        let mut pending = seen.iter().copied().collect::<Vec<_>>();
+        iter::from_fn(move || {
+            let dependency = pending.pop()?;
             pending.extend(consumers.get(dependency).into_iter().flatten().copied().filter(|consumer| seen.insert(*consumer)));
-            if let Some(owner) = writer(dependency) {
-                writers.entry(owner).or_default().insert(resource.clone());
-            }
-        }
-    }
-    writers
+            Some(dependency)
+        })
+        .filter_map(writer)
+        .map(move |owner| (owner, [resource.clone()]))
+    });
+    zirbana::errors::grouped(writers)
 }
 
 pub(crate) fn writer(address: &Address) -> Option<Address> {
@@ -211,7 +234,7 @@ pub(super) async fn runtime<'claim>(
         let docker = claim.fenced(Docker::connect(zirbana_docker::Host::from(&ssh))?);
         let reached = Machine::from(ssh);
         let home = reached.home().await?;
-        Ok::<_, DeploymentError>((machine.id.name().clone(), Runtime { docker, manager: manager(reached, &home), claim }))
+        Ok::<_, DeploymentError>((machine.id.name().clone(), Runtime { docker, manager: manager(reached, &home), claim, bound }))
     });
     connecting.buffered(bound.get()).try_collect().await
 }
@@ -231,40 +254,36 @@ pub(crate) async fn pause(operator: &Operator<'_>, claim: &Claim, waiting: &BTre
 }
 
 pub(super) async fn pause_writers(runtime: &BTreeMap<Name, Runtime<'_>>, paused: &BTreeMap<Name, Paused>, claim: &Claim) -> Result<(), DeploymentError> {
-    for (name, participants) in paused {
+    let stopping = stream::iter(paused).then(async |(name, participants)| {
         let Runtime { docker, manager, .. } = runtime.get(name).ok_or_else(|| refused(name, "its writers have no reachable machine"))?;
-        for (service, (_, enabled, _)) in &participants.services {
-            let current = async || Ok::<_, DeploymentError>(claim.admit().await?);
-            if *enabled {
-                manager.control_with(service, Control::Disable, current).await?;
-            }
-            manager.control_with(service, Control::Stop, current).await?;
-        }
-        for container in participants.writers.keys() {
-            docker.stop(container).await?;
-        }
-    }
-    Ok(())
+        let controls = participants.services.iter().flat_map(|(service, (_, enabled, _))| enabled.then_some(Control::Disable).into_iter().chain([Control::Stop]).map(move |action| (service, action)));
+        let stop = async |(service, action)| manager.control_with(service, action, async || Ok::<_, DeploymentError>(claim.admit().await?)).await;
+        stream::iter(controls).then(stop).try_collect::<()>().await?;
+        stream::iter(participants.writers.keys()).then(|container| docker.stop(container)).try_collect::<()>().await?;
+        Ok::<_, DeploymentError>(())
+    });
+    stopping.try_collect().await
 }
 
 pub(super) async fn resume(runtime: &BTreeMap<Name, Runtime<'_>>, paused: &BTreeMap<Name, Paused>, excluding: &BTreeSet<Address>, claim: &Claim) -> Result<(), DeploymentError> {
     let starting = stream::iter(paused).then(async |(name, participants)| {
-        let Runtime { docker, manager, .. } = runtime.get(name).ok_or_else(|| refused(name, "its writers have no reachable machine"))?;
-        let launches = participants.writers.iter().filter(|(_, owner)| !excluding.contains(*owner)).map(async |(container, _)| Ok::<_, DeploymentError>(docker.launch(container).await.map(drop)?));
+        let Runtime { docker, manager, bound, .. } = runtime.get(name).ok_or_else(|| refused(name, "its writers have no reachable machine"))?;
+        let launches = participants.writers.iter().filter(|(_, owner)| !excluding.contains(*owner)).map(async |(container, _)| docker.launch(container).await.map(drop).map_err(DeploymentError::from));
         let services = participants.services.iter().filter(|(_, (_, _, owner))| !excluding.contains(owner)).map(async |(service, (mode, enabled, _))| {
-            if *enabled {
-                manager.control_with(service, Control::Enable, async || Ok::<_, DeploymentError>(claim.admit().await?)).await?;
-            }
-            claim.admit().await?;
+            let current = async || Ok::<_, DeploymentError>(claim.admit().await?);
+            OptionFuture::from(enabled.then(|| manager.control_with(service, Control::Enable, current))).await.transpose()?;
             match mode {
-                Some(ControlMode::Activation) => manager.resume(service).await?,
-                Some(ControlMode::Service) => manager.control(service, Control::Start).await?,
+                Some(ControlMode::Activation) => {
+                    claim.admit().await?;
+                    manager.resume(service).await?;
+                }
+                Some(ControlMode::Service) => manager.control_with(service, Control::Start, current).await?,
                 None => (),
             }
             Ok::<_, DeploymentError>(())
         });
-        let (started, resumed) = tokio::join!(futures::future::join_all(launches), futures::future::join_all(services));
-        DeploymentError::all(started.into_iter().chain(resumed).filter_map(Result::err))
+        let starting = stream::iter(launches).buffered(bound.get()).chain(stream::iter(services).buffered(bound.get()));
+        DeploymentError::all(starting.filter_map(async |result| result.err()).collect::<Vec<_>>().await)
     });
     DeploymentError::all(starting.collect::<Vec<_>>().await.into_iter().filter_map(Result::err))
 }

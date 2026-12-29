@@ -19,7 +19,7 @@ use crate::errors::{ErrorCode, JobsError};
 use crate::job::{Cancellation, CancellationReason, Completion, InitialPosition, Outcome};
 use crate::postgres::Postgres;
 use crate::worker::{Worker, WorkerConfig, WorkerEvent};
-use crate::workflow::{Answer, Ask, Call, Delivery, OpenEffect, Settlement};
+use crate::workflow::{Answer, Ask, Call, Delivery, OpenEffect, Question, RequestMode, Settlement};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -67,6 +67,7 @@ impl Source {
 pub enum Request {
     Complete(Completion),
     Ask(Ask),
+    Decoded { delivery: Uuid, request: u32 },
     Check { delivery: Uuid, request: u32, within: Option<u32> },
     Completed { delivery: Uuid, request: u32 },
     Failed { delivery: Uuid, request: u32, reason: Option<String> },
@@ -200,6 +201,7 @@ async fn route_requests(
             Ok(
                 request @ (Request::Complete(Completion { delivery, .. })
                 | Request::Ask(Ask { delivery, .. })
+                | Request::Decoded { delivery, .. }
                 | Request::Check { delivery, .. }
                 | Request::Completed { delivery, .. }
                 | Request::Failed { delivery, .. }),
@@ -245,10 +247,10 @@ async fn handle_delivery(
         pending().await
     };
     let answering = async {
-        let told = |call| delivery.worker.call((lease.id, lease.delivery), call);
+        let address = (lease.id, lease.delivery);
         let ask = |request, call| {
             let answer = match call {
-                Some(command) => told(command).left_future(),
+                Some(command) => delivery.worker.call(address, command).left_future(),
                 None => async {
                     let postgres = delivery.worker.postgres.as_ref().ok_or(JobsError::UnsupportedOperation { operation: "read a transaction outcome" })?;
                     let completed = postgres.has_completed(&lease).await?;
@@ -276,11 +278,13 @@ async fn handle_delivery(
                     Err(failure) => respond(Response::Refused { delivery: lease.delivery, request, reason: Report::new(failure).to_string() }),
                 },
                 line = requests.recv() => match line {
-                    Some(Ok(Request::Ask(step))) => asked.push(ask(step.request, Some(Call::Ask(step, None)))),
-                    Some(Ok(Request::Check { request, within, .. })) => asked.push(ask(request, Some(Call::Check { within }))),
+                    Some(Ok(Request::Ask(step))) => asked.push(ask(step.request, Some(Question::Ask(step, RequestMode::Typed)))),
+                    Some(Ok(Request::Decoded { request, .. })) => delivery.worker.tell(address, Call::Decoded(request)),
+                    Some(Ok(Request::Check { request, within, .. })) => asked.push(ask(request, Some(Question::Check { within }))),
                     Some(Ok(Request::Completed { request, .. })) => asked.push(ask(request, None)),
-                    Some(Ok(Request::Failed { request, reason, .. })) => drop(told(Call::Fail { request, reason })),
-                    Some(Ok(Request::Complete(Completion { outcome, .. }))) => break outcome,
+                    Some(Ok(Request::Failed { request, reason, .. })) => delivery.worker.tell(address, Call::Fail { request, reason }),
+                    Some(Ok(Request::Complete(Completion { id, outcome, .. }))) if id == lease.id => break outcome,
+                    Some(Ok(Request::Complete(_))) => {}
                     Some(Err(malformed)) => {
                         let reason = Report::new(malformed).to_string();
                         tracing::error!(job = %lease.id, delivery = %lease.delivery, reason, "Worker client sent a message that cannot be read");

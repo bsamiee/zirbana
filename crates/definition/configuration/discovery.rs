@@ -1,4 +1,4 @@
-use core::num::NonZero;
+use core::{fmt, num::NonZero};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -132,12 +132,12 @@ impl Workspace<'_> {
             _ => inaccessible(project)(source),
         })?;
         let CommandOutput { status, stdout, stderr } = process.output(empty()).await.map_err(inaccessible(project))?;
-        let redact = |output: String| environment.iter().filter(|(_, value)| !value.is_empty()).fold(output, |text, (_, value)| text.replace(*value, "[secret]"));
         (status == ExitStatus::Exited(0)).ok_or_else(|| {
-            let output = [&stdout, &stderr].map(|bytes| redact(String::from_utf8_lossy(bytes).into_owned())).into_iter().filter(|text| !text.trim().is_empty());
-            refused(project, format_args!("is refused by {tool}, which {status}: {}", output.map(|text| text.trim().to_owned()).format("\n")))
+            let streams = [&stdout, &stderr].into_iter().map(|bytes| String::from_utf8_lossy(bytes)).filter(|text| !text.trim().is_empty());
+            let output = streams.format_with("\n", |text, format| format(&text.trim()));
+            refused(project, format_args!("is refused by {tool}, which {status}: {}", diagnostic(environment, output)))
         })?;
-        read(&stdout).map_err(|source| unavailable(redact(format!("its answer has another form: {source}"))))
+        read(&stdout).map_err(|source| unavailable(format!("its answer has another form: {}", diagnostic(environment, source))))
     }
 }
 
@@ -195,4 +195,13 @@ impl Target {
 pub struct Toolchain<'root> {
     pub path: Option<&'root OsStr> = None,
     pub compiler_root: Option<&'root Path> = None,
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn diagnostic(environment: &[(&str, &str)], detail: impl fmt::Display) -> impl fmt::Display {
+    fmt::from_fn(move |formatter| match environment.iter().find(|(_, value)| !value.is_empty()) {
+        Some((name, _)) => write!(formatter, "(details withheld because `{name}` is private)"),
+        None => detail.fmt(formatter),
+    })
 }

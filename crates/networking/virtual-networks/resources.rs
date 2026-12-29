@@ -50,17 +50,28 @@ pub struct Network {
     pub default: bool,
 }
 
+impl Network {
+    #[must_use]
+    pub fn covers(&self, prefixes: &BTreeSet<IpNet>, ipv6: bool, provider: Provider) -> bool { self.address_space(prefixes, ipv6, provider, true) == Standing::Settled }
+
+    fn address_space(&self, prefixes: &BTreeSet<IpNet>, ipv6: bool, provider: Provider, ready: bool) -> Standing {
+        let is_assigned = |range: &IpNet| ipv6 && range.addr().is_ipv6();
+        let is_kept = self.prefixes.iter().all(|range| is_assigned(range) || prefixes.iter().any(|wanted| wanted.contains(range)));
+        let is_ranged = match provider {
+            Provider::Digitalocean => !self.prefixes.is_empty(),
+            Provider::Google => self.prefixes.is_empty(),
+            _ => prefixes.is_subset(&self.prefixes),
+        };
+        let is_whole = is_ranged && (!ipv6 || self.prefixes.iter().any(is_assigned));
+        standing((!is_kept).then_some(Refusal::Unsupported("its address ranges can grow and not shrink")), ready, is_whole)
+    }
+}
+
 impl zirbana_accounts::Resource for Network {
     type Change<'input> = &'input NetworkSpec;
     type Request<'input> = &'input NetworkSpec;
 
-    fn compare(found: &Observation<Self>, wanted: &&NetworkSpec, provider: Provider) -> Standing {
-        let held = &found.observed.prefixes;
-        let is_assigned = |range: &IpNet| wanted.ipv6 && range.addr().is_ipv6();
-        let is_kept = held.iter().all(|range| is_assigned(range) || wanted.prefixes.iter().any(|wanted| wanted.contains(range)));
-        let is_whole = (held.is_empty() || provider == Provider::Digitalocean || wanted.prefixes.is_subset(held)) && (!wanted.ipv6 || held.iter().any(is_assigned));
-        standing((!is_kept).then_some(Refusal::Unsupported("its address ranges can grow and not shrink")), found.ready, is_whole)
-    }
+    fn compare(found: &Observation<Self>, wanted: &&NetworkSpec, provider: Provider) -> Standing { found.observed.address_space(&wanted.prefixes, wanted.ipv6, provider, found.ready) }
 
     fn removal(found: &Observation<Self>) -> Standing { standing(None, true, found.observed.default) }
 }

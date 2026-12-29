@@ -1,9 +1,10 @@
 use core::{assert_matches, error::Error, iter, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use axum::http::Method;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use proptest::collection::vec;
 use proptest::prelude::{ProptestConfig, any, prop_assert, prop_assert_eq};
 use proptest::property_test;
@@ -16,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zirbana::project::{Document, Project, Rename, Version};
 use zirbana::reference::{Address, Segment};
-use zirbana::{app::App, app::source::Source, decoding::read, environment::Environment, literal};
+use zirbana::{app::App, app::source::Source, decoding::read, environment::Environment, literal, machine::upkeep::Maintenance};
 use zirbana_accounts::digitalocean::Client;
 use zirbana_accounts_tests::{Shelf, connected};
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
@@ -24,6 +25,8 @@ use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::observation::import_releases;
 use zirbana_deployment::plan::{Apps, Executable, Target, inspect};
 use zirbana_deployment::record::{MountPoint, Replica, Retained};
+use zirbana_deployment::requests::invoke;
+use zirbana_deployment::requests::releases::{Destroy, Review};
 use zirbana_deployment::requests::workloads::{Status, WorkloadRun};
 use zirbana_deployment::retirement::{self, Difference, RemovalError, Selection, report};
 use zirbana_deployment::rollout::{Outcome, apply};
@@ -75,7 +78,7 @@ impl Edit {
             Self::Enrolled => state.hosts.extend([(machine, "ssh-ed25519".to_owned())]),
             Self::Stored => {
                 let replica = Replica { owner: address.clone(), machine: Some(machine), number: None };
-                state.volumes.0.insert(MountPoint { replica, path: "/data".to_owned() }, Retained { volume: instance.to_string(), created: None, backing: None });
+                state.volumes.0.insert(MountPoint { replica, path: "/data".to_owned() }, Retained { volume: instance.to_string(), created: None, .. });
             }
             Self::Interrupted => {
                 let record = state.records.entry(address.clone()).or_default();
@@ -161,9 +164,11 @@ fn a_committed_release_names_the_request_each_app_runs(#[strategy = pasts()] pas
         prop_assert_eq!((history, recorded.state.applied()), (want, recorded.releases.last().map(|(identity, _)| identity)), "after {:?}", step);
     }
     for (identity, _) in &recorded.releases {
-        let reused = DeploymentIdentity { fingerprint: Fingerprint::of(&"another definition")?, ..identity.clone() };
-        let refused = recorded.state.begin_release(&reused, &BTreeSet::from([Segment::Release.into()]));
-        assert_matches!(refused, Err(StateFailure::Conflict { .. }), "{} names one deployment", identity.revision);
+        let revision = Revision { at: identity.revision.at.checked_add(SignedDuration::from_nanos(1))?, ..identity.revision };
+        for reused in [DeploymentIdentity { fingerprint: Fingerprint::of(&"another definition")?, ..identity.clone() }, DeploymentIdentity { revision, ..identity.clone() }] {
+            let refused = recorded.state.begin_release(&reused, &BTreeSet::from([Segment::Release.into()]));
+            assert_matches!(refused, Err(StateFailure::Conflict { .. }), "{} already names {identity:?}, cannot reuse it for {reused:?}", identity.revision.id);
+        }
     }
 }
 
@@ -415,6 +420,39 @@ fn an_apply_of_the_same_definition_writes_no_record(#[strategy = pasts()] past: 
 
 // --- [SAVED_PLANS]
 
+#[tokio::test]
+async fn a_removal_cannot_apply_and_save_the_same_review() -> Result<(), Box<dyn Error>> {
+    let checkout = Checkout::of(Document::new(literal!(Name, "shop")))?;
+    let path = checkout.host.root.join("removal.json");
+    let review = Review { apply: true, out: Some(path.clone()) };
+    let request = Destroy { environment: checkout.environment, workloads: true, delete: Vec::new(), review };
+    let result = invoke(request, &Run::new("destroy", checkout.host.started), &checkout.host).await;
+    assert_matches!(result, Err((error, None)) if matches!(error.as_ref(), DeploymentError::Destination { name, .. } if Path::new(name) == path));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_saved_plan_releases_a_new_maintenance_window_without_machine_changes() -> Result<(), Box<dyn Error>> {
+    let production = Environment { id: "environment:production".parse()?, .. };
+    let mut checkout = Checkout::of(Document { environments: vec![production], ..Document::new(literal!(Name, "shop")) })?;
+    let (first, _) = planned(&checkout).await?;
+    let previous = applied(&first, &checkout).await?.release.ok_or("missing first release")?;
+    let window = Maintenance { opens: "0 2 * * SUN".parse()?, within: "1h".parse()? };
+    checkout.document.environments.first_mut().ok_or("missing environment")?.maintenance = Some(window.clone());
+
+    let (saved, _) = planned(&checkout).await?;
+    let released = applied(&saved, &checkout).await?.release.ok_or("missing maintenance release")?;
+    let state = checkout.state().await?;
+    assert_ne!(released.revision, previous.revision);
+    assert_eq!(state.applied(), Some(&released));
+    assert_eq!(state.declared.as_deref().and_then(|held| held.maintenance.as_ref()), Some(&window));
+
+    let (unchanged, _) = planned(&checkout).await?;
+    assert_eq!(applied(&unchanged, &checkout).await?.release.as_ref(), Some(&released));
+    assert_eq!(checkout.state().await?.basis()?, state.basis()?);
+    Ok(())
+}
+
 #[property_test(config = ProptestConfig::with_cases(16))]
 fn a_saved_plan_holds_until_a_record_changes_and_then_names_it(#[strategy = pasts()] past: Past, #[strategy = select(&EDITS[..])] edit: Edit, #[strategy = any::<Index>()] at: Index) {
     runtime()?.block_on(async {
@@ -515,6 +553,35 @@ fn a_saved_removal_holds_through_the_release_of_an_app_beside_it(#[strategy = pa
 
 // --- [ROLLBACKS]
 
+#[test]
+fn a_rollback_cannot_attribute_an_app_to_a_different_release() -> Result<(), Box<dyn Error>> {
+    runtime()?.block_on(async {
+        let checkout = Checkout::of(guarded()?)?;
+        let Checkout { document, environment, host, .. } = &checkout;
+        let app = document.apps.first().ok_or("the document declares no app")?;
+        for version in ["first", "second"] {
+            checkout.update(|state| release(state, app, version, Segment::Release.into())).await??;
+        }
+        let state = checkout.state().await?;
+        let history = state.history().collect::<Vec<_>>();
+        let [second, first] = history.as_array().ok_or("the state records two releases")?;
+        let name = app.id.name();
+        let restore = async |release: Revision| {
+            let plan = rollback::Rollback::deserialize(json!({
+                "backend": document.backend, "environment": environment, "basis": state.basis()?, "moves": {},
+                "release": release, "selected": [&app.id],
+                "apps": { (name.as_ref()): { "from": second.apps.get(name), "to": first.apps.get(name) } }
+            }))?;
+            Box::pin(plan.restore(&Run::new("rollback", host.started), document, host)).await
+        };
+        let missing = Revision::new(first.release.revision.at);
+        assert_matches!(restore(missing).await, Err(DeploymentError::Foreign(error)) if matches!(error.downcast_ref(), Some(rollback::RestoreError::Unknown(id)) if *id == missing.id));
+        assert_matches!(restore(second.release.revision).await, Err(DeploymentError::Foreign(error)) if matches!(error.downcast_ref(), Some(rollback::RestoreError::Changed(named)) if named == environment));
+        assert_eq!(checkout.state().await?.basis()?, state.basis()?);
+        Ok(())
+    })
+}
+
 #[rstest]
 #[case::of_the_state_it_was_planned_on(false)]
 #[case::of_a_state_with_another_release_since(true)]
@@ -567,9 +634,9 @@ fn a_rollback_goes_on_with_the_one_of_an_app_after_a_later_apply_of_another_was_
             let covered = BTreeSet::from([holder.parse::<Address>()?]);
             checkout.update(|state| state.begin_release(&identity, &covered)).await??;
         }
-        let planned = Box::pin(rollback::plan(&Run::new("rollback", host.started), document, environment, host, None)).await?.to_string();
-        let [from, to] = [second, first].map(|held| held.apps.get(app.id.name()).map_or_default(ToString::to_string));
-        assert!(planned.contains(&format!("  web returns from release {from} to {to}\n")), "{planned}");
+        let planned = Box::pin(rollback::plan(&Run::new("rollback", host.started), document, environment, host, None)).await?;
+        let [from, to] = [second, first].map(|held| held.apps.get(app.id.name()).copied());
+        assert_eq!(planned.apps(), &BTreeMap::from([(app.id.name().clone(), rollback::Restored { from, to })]));
         Ok::<_, Box<dyn Error>>(())
     };
     connected(shelf, |_, runtime| temp_env::with_var("DIGITALOCEAN_TOKEN", Some("token"), || runtime.block_on(returning())))

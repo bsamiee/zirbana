@@ -1,3 +1,4 @@
+use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +14,8 @@ use zirbana::hosting::{ResourceKind, ServiceKind};
 use zirbana_faults::{Fault, sweep, wire};
 use zirbana_placement::catalog::Generated;
 use zirbana_postgres::databases::{Acquisition, ServerPlan};
-use zirbana_postgres::roles::{LoginSpec, RoleChange};
+use zirbana_postgres::installation::RoleNames;
+use zirbana_postgres::roles::{LoginSpec, RoleChange, RoleState};
 use zirbana_postgres::schema::Declaration;
 use zirbana_postgres::{DatabaseChange, DatabaseSpec, Endpoints, PostgresError, Server, ServerSpec};
 
@@ -42,10 +44,82 @@ async fn remaining(shared: &Shared, gone: &[&Declared<'_>]) -> Result<Vec<String
 
 async fn retired(declared: &Declared<'_>) -> Result<(), PostgresError> {
     let recorded = [(declared.name.clone(), declared.roles.clone())];
-    declared.server.reconcile(&ServerSpec { databases: &[], logins: &[], recorded: &recorded }, &declared.credentials).await.map(drop)
+    declared.server.reconcile(&ServerSpec { databases: &[], logins: &[], recorded: &recorded, .. }, &declared.credentials).await.map(drop)
+}
+
+const OBJECTS: &str = "
+CREATE TABLE note (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, body text);
+CREATE SEQUENCE ticket;
+CREATE MATERIALIZED VIEW digest AS SELECT count(*) AS notes FROM note;
+CREATE FUNCTION doubled(n int) RETURNS int IMMUTABLE LANGUAGE sql RETURN n * 2;
+CREATE FUNCTION emptied() RETURNS void LANGUAGE sql AS 'DELETE FROM note';
+CREATE FUNCTION elevated() RETURNS bigint STABLE SECURITY DEFINER LANGUAGE sql AS 'SELECT count(*) FROM note';
+CREATE SCHEMA archive;
+CREATE TABLE archive.note (body text);
+";
+
+const ACTIONS: [&str; 3] = [
+    "SELECT FROM note; SELECT FROM digest; SELECT FROM archive.note; SELECT last_value FROM ticket; SELECT doubled(2); SELECT '[1]'::vector <-> '[2]'::vector",
+    "INSERT INTO note (body) VALUES ('new'); UPDATE note SET body = 'changed'; DELETE FROM note; REFRESH MATERIALIZED VIEW digest; \
+     SELECT nextval('ticket'); SELECT emptied(); SELECT elevated(); CREATE TEMPORARY TABLE scratch ()",
+    "TRUNCATE note; SELECT setval('ticket', 7); CREATE TABLE mine (); CREATE SCHEMA mine; CREATE ROLE newcomer; \
+     SELECT set_config('role', pg_get_userbyid(datdba), true) FROM pg_database WHERE datname = current_database()",
+];
+
+fn up_to(level: usize) -> BTreeSet<&'static str> { ACTIONS.into_iter().take(level).flat_map(|actions| actions.split("; ")).collect() }
+
+async fn allowed(port: NonZero<u16>, role: &str, password: &SecretString, database: &str) -> Result<BTreeSet<&'static str>, sqlx::Error> {
+    let opened = login(port, role, password, database).await;
+    let Ok(mut session) = opened else { return permitted(opened).map(|_| BTreeSet::new()) };
+    let mut held = BTreeSet::new();
+    for action in up_to(ACTIONS.len()) {
+        let mut undone = session.begin_with("BEGIN READ WRITE").await?;
+        let is_permitted = permitted(sqlx::raw_sql(action).execute(&mut *undone).await)?;
+        undone.rollback().await?;
+        held.extend(is_permitted.then_some(action));
+    }
+    session.close().await?;
+    Ok(held)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    Acquire(Acquisition),
+    Retire,
+    Drop,
+}
+
+const US: Option<&str> = Some("us");
+const THEM: Option<&str> = Some("them");
+const OWNERS: [Option<&str>; 3] = [US, THEM, None];
+
+impl Operation {
+    const ALL: [Self; 5] = [Self::Acquire(Acquisition::Create), Self::Acquire(Acquisition::Adopt), Self::Acquire(Acquisition::Read), Self::Retire, Self::Drop];
+
+    fn is_barred(self, database: Option<&str>, roles: [Option<&str>; 2], is_password_known: bool) -> bool {
+        let is_usable = roles.iter().all(|role| *role == US || role.is_none() && is_password_known);
+        match self {
+            Self::Acquire(Acquisition::Create) => database == THEM || !is_usable,
+            Self::Acquire(Acquisition::Adopt) => database == THEM || roles.contains(&THEM),
+            Self::Acquire(Acquisition::Read) => !is_usable,
+            Self::Acquire(Acquisition::Retain { .. }) => false,
+            Self::Retire => !roles.contains(&US),
+            Self::Drop => database == THEM || roles != [US; 2],
+        }
+    }
+
+    async fn run(self, declared: &Declared<'_>) -> Result<(), PostgresError> {
+        match self {
+            Self::Acquire(acquisition) => declared.reconcile(DatabaseSpec { acquisition, ..declared.spec() }).await,
+            Self::Retire => retired(declared).await,
+            Self::Drop => declared.dropped().await,
+        }
+    }
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [DATABASES]
 
 #[tokio::test]
 async fn databases_we_cannot_have_are_named_and_their_neighbor_gets_all_but_a_larger_share() -> Result<(), Box<dyn Error>> {
@@ -54,7 +128,7 @@ async fn databases_we_cannot_have_are_named_and_their_neighbor_gets_all_but_a_la
     taken.reconcile(taken.spec()).await?;
     let databases = [taken.spec(), DatabaseSpec { acquisition: Acquisition::Adopt, ..adopted.spec() }, DatabaseSpec { acquisition: Acquisition::Read, ..read.spec() }, sound.spec()];
     let credentials = [&adopted, &read, &sound].into_iter().flat_map(|declared| declared.credentials.clone()).collect();
-    let failed = sound.server.reconcile(&ServerSpec { databases: &databases, logins: &[], recorded: &[] }, &credentials).await;
+    let failed = sound.server.reconcile(&ServerSpec { databases: &databases, logins: &[], recorded: &[], .. }, &credentials).await;
     let failure = failed.err().map_or_default(|failure| failure.to_string());
     assert_eq!([&taken, &adopted, &read, &sound].map(|declared| failure.contains(&declared.name)), [true, true, true, false], "databases named in `{failure}`");
     assert_eq!(remaining(&shared, &[&adopted, &read]).await?, [""; 0], "what the refused requests made");
@@ -95,42 +169,7 @@ async fn a_database_cut_off_at_any_answer_is_finished_by_its_repeat_and_gone_aft
     Ok(())
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-const OBJECTS: &str = "
-CREATE TABLE note (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, body text);
-CREATE SEQUENCE ticket;
-CREATE MATERIALIZED VIEW digest AS SELECT count(*) AS notes FROM note;
-CREATE FUNCTION doubled(n int) RETURNS int IMMUTABLE LANGUAGE sql RETURN n * 2;
-CREATE FUNCTION emptied() RETURNS void LANGUAGE sql AS 'DELETE FROM note';
-CREATE FUNCTION elevated() RETURNS bigint STABLE SECURITY DEFINER LANGUAGE sql AS 'SELECT count(*) FROM note';
-CREATE SCHEMA archive;
-CREATE TABLE archive.note (body text);
-";
-
-const ACTIONS: [&str; 3] = [
-    "SELECT FROM note; SELECT FROM digest; SELECT FROM archive.note; SELECT last_value FROM ticket; SELECT doubled(2); SELECT '[1]'::vector <-> '[2]'::vector",
-    "INSERT INTO note (body) VALUES ('new'); UPDATE note SET body = 'changed'; DELETE FROM note; REFRESH MATERIALIZED VIEW digest; \
-     SELECT nextval('ticket'); SELECT emptied(); SELECT elevated(); CREATE TEMPORARY TABLE scratch ()",
-    "TRUNCATE note; SELECT setval('ticket', 7); CREATE TABLE mine (); CREATE SCHEMA mine; CREATE ROLE newcomer; \
-     SELECT set_config('role', pg_get_userbyid(datdba), true) FROM pg_database WHERE datname = current_database()",
-];
-
-fn up_to(level: usize) -> BTreeSet<&'static str> { ACTIONS.into_iter().take(level).flat_map(|actions| actions.split("; ")).collect() }
-
-async fn allowed(port: NonZero<u16>, role: &str, password: &SecretString, database: &str) -> Result<BTreeSet<&'static str>, sqlx::Error> {
-    let opened = login(port, role, password, database).await;
-    let Ok(mut session) = opened else { return permitted(opened).map(|_| BTreeSet::new()) };
-    let mut held = BTreeSet::new();
-    for action in up_to(ACTIONS.len()) {
-        let mut undone = session.begin_with("BEGIN READ WRITE").await?;
-        let is_permitted = permitted(sqlx::raw_sql(action).execute(&mut *undone).await)?;
-        undone.rollback().await?;
-        held.extend(is_permitted.then_some(action));
-    }
-    session.close().await?;
-    Ok(held)
-}
+// --- [GRANTS]
 
 #[tokio::test]
 async fn each_login_does_what_its_role_states_and_no_more_whatever_was_granted_or_revoked_by_hand() -> Result<(), Box<dyn Error>> {
@@ -200,7 +239,7 @@ async fn a_table_the_app_creates_itself_is_open_to_its_reader_at_once() -> Resul
     Ok(declared.dropped().await?)
 }
 
-// --- [TESTS] ---------------------------------------------------------------------------
+// --- [LOGINS]
 
 #[tokio::test]
 async fn a_login_is_repaired_when_it_was_changed_left_alone_when_it_is_full_and_ended_when_it_retires() -> Result<(), Box<dyn Error>> {
@@ -334,41 +373,7 @@ async fn text_sorted_by_an_older_locale_is_found_again_after_a_refresh_that_was_
     Ok(declared.dropped().await?)
 }
 
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Operation {
-    Acquire(Acquisition),
-    Retire,
-    Drop,
-}
-
-const US: Option<&str> = Some("us");
-const THEM: Option<&str> = Some("them");
-const OWNERS: [Option<&str>; 3] = [US, THEM, None];
-
-impl Operation {
-    const ALL: [Self; 5] = [Self::Acquire(Acquisition::Create), Self::Acquire(Acquisition::Adopt), Self::Acquire(Acquisition::Read), Self::Retire, Self::Drop];
-
-    fn is_barred(self, database: Option<&str>, roles: [Option<&str>; 2], is_password_known: bool) -> bool {
-        let is_usable = roles.iter().all(|role| *role == US || role.is_none() && is_password_known);
-        match self {
-            Self::Acquire(Acquisition::Create) => database == THEM || !is_usable,
-            Self::Acquire(Acquisition::Adopt) => database == THEM || roles.contains(&THEM),
-            Self::Acquire(Acquisition::Read) => !is_usable,
-            Self::Retire => !roles.contains(&US),
-            Self::Drop => database == THEM || roles != [US; 2],
-        }
-    }
-
-    async fn run(self, declared: &Declared<'_>) -> Result<(), PostgresError> {
-        match self {
-            Self::Acquire(acquisition) => declared.reconcile(DatabaseSpec { acquisition, ..declared.spec() }).await,
-            Self::Retire => retired(declared).await,
-            Self::Drop => declared.dropped().await,
-        }
-    }
-}
+// --- [OWNERSHIP]
 
 #[rstest]
 #[tokio::test]
@@ -420,6 +425,86 @@ async fn an_app_given_the_role_of_another_app_by_hand_loses_it_at_its_next_recon
     Ok(guest.dropped().await?)
 }
 
+#[rstest]
+#[case::membership("GRANT")]
+#[case::direct("GRANT CONNECT ON DATABASE")]
+#[tokio::test]
+async fn a_rotated_login_keeps_its_principal_and_leaves_a_neighbors_role(#[case] grant: &str) -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let [app, neighbor] = ["tests"; 2].map(|owner| Declared::new(&shared, owner, &password));
+    for declared in [&app, &neighbor] {
+        declared.reconcile(declared.spec()).await?;
+    }
+    let successor = format!("{}_next", app.name);
+    let principal = &app.roles.writer;
+    app.server.issue_login(&app.name, principal, &successor, &password).await?;
+    shared.administered(format!("{grant} {} TO {successor}", neighbor.name)).await?;
+    app.server.configure_login(principal, &successor, &password).await?;
+    let entered = async |database: &str| permitted(login(shared.port, &successor, &password, database).await);
+    let access = [entered(&app.name).await?, entered(&neighbor.name).await?];
+    app.server.remove_login(&successor).await?;
+    app.dropped().await?;
+    neighbor.dropped().await?;
+    assert_eq!(access, [true, false]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_issued_login_can_lose_its_password_or_membership_while_its_principal_stays_active() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let app = Declared::new(&shared, "tests", &password);
+    app.reconcile(app.spec()).await?;
+    let successor = format!("{}_next", app.name);
+    let principal = app.roles.writer.as_str();
+    let next = SecretString::from(unique("replacement"));
+    app.server.issue_login(&app.name, principal, &successor, &next).await?;
+    let state = async |expected: &SecretString| {
+        let issued = app.server.issued_logins([(principal, successor.as_str(), expected)]).await?;
+        Ok::<_, PostgresError>(issued.get(&successor).map(|role| role.state))
+    };
+    let active = state(&next).await?;
+    let mismatch = state(&password).await?;
+    shared.administered(format!("ALTER ROLE {successor} CONNECTION LIMIT 0")).await?;
+    let blocked = state(&next).await?;
+    app.server.configure_login(principal, &successor, &next).await?;
+    login(shared.port, &successor, &next, &app.name).await?.close().await?;
+    assert_eq!([blocked, state(&next).await?], [Some(RoleState::Disabled), Some(RoleState::Active)]);
+    let recorded = [(app.name.clone(), app.roles.clone())];
+    let retained = ServerSpec { databases: &[], logins: &[], recorded: &recorded, .. };
+    let (observed, _) = app.server.observe(&retained, &BTreeMap::from([(principal.to_owned(), &next)])).await?;
+    assert_eq!(observed.roles.get(principal).map(|role| role.state), Some(RoleState::PasswordMismatch));
+    shared.administered(format!("REVOKE {principal} FROM {successor}")).await?;
+    let revoked = state(&next).await?;
+    shared.administered(format!("ALTER ROLE {successor} NOLOGIN")).await?;
+    let disabled = state(&next).await?;
+    let standby = permitted(login(shared.port, principal, &password, &app.name).await)?;
+    app.server.remove_login(&successor).await?;
+    let dropped = state(&next).await?;
+    app.dropped().await?;
+    assert_eq!([active, mismatch, revoked, disabled, dropped], [Some(RoleState::Active), Some(RoleState::PasswordMismatch), Some(RoleState::MembershipMismatch), Some(RoleState::Disabled), None]);
+    assert!(standby);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unmarked_mover_is_refused_when_retained_work_requires_it_after_observation() -> Result<(), Box<dyn Error>> {
+    let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
+    let app = Declared::new(&shared, "tests", &password);
+    let mover = format!("{}_mover", app.name);
+    app.reconcile(app.spec()).await?;
+    shared.administered(format!("CREATE ROLE {mover} LOGIN")).await?;
+    let recorded = [(app.name.clone(), RoleNames { additional: vec![mover.clone()], ..app.roles.clone() })];
+    let retained = ServerSpec { databases: &[], logins: &[], recorded: &recorded, .. };
+    let (observed, unread) = app.server.observe(&retained, &app.credentials).await?;
+    let login = LoginSpec { role: &mover, direct_connections: 1, pooled_clients: BTreeMap::from([(app.name.as_str(), 1)]) };
+    let (plan, failures) = app.server.plan(&ServerSpec { logins: &[login], ..retained }, &observed, unread).await;
+    shared.administered(format!("DROP ROLE {mover}")).await?;
+    app.dropped().await?;
+    assert_matches!(failures.get(&app.name), Some(PostgresError::Refused { .. }));
+    assert!(!plan.roles.contains_key(&mover));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_database_adopted_from_a_role_named_as_our_owner_can_be_dropped() -> Result<(), Box<dyn Error>> {
     let (shared, password) = (shared::postgres().await?, SecretString::from(shared::PASSWORD));
@@ -459,12 +544,18 @@ async fn an_app_that_reads_and_a_sender_without_a_database_lose_a_role_given_by_
     for declared in [&host, &neighbor] {
         declared.reconcile(declared.spec()).await?;
     }
-    let settle = async || guest.server.reconcile(&ServerSpec { databases: &reading, logins: &logins, recorded: &[] }, &credentials).await;
+    let spec = ServerSpec { databases: &reading, logins: &logins, recorded: &[], .. };
+    let settle = async || guest.server.reconcile(&spec, &credentials).await;
     settle().await?;
     shared.administered(format!("GRANT {} TO {}, {sender}", neighbor.roles.writer, guest.roles.writer)).await?;
     settle().await?;
     let admitted = async |role: &str| permitted(login(shared.port, role, &password, &neighbor.name).await);
     let left = [admitted(&guest.roles.writer).await?, admitted(&sender).await?];
+    let retiring = ServerSpec { logins: &[], recorded_logins: &[&sender], ..spec };
+    guest.server.reconcile(&retiring, &credentials).await?;
+    let can_login = sqlx::query_scalar::<_, bool>("SELECT rolcanlogin FROM pg_catalog.pg_roles WHERE rolname = $1");
+    assert!(!can_login.bind(&sender).fetch_one(&shared.connected("postgres")).await?);
+    login(shared.port, &guest.roles.writer, &password, &host.name).await?.close().await?;
     shared.administered(format!("DROP ROLE {sender}")).await?;
     assert_eq!(left, [false, false], "the reading app, and the sender");
     for declared in [&guest, &host, &neighbor] {

@@ -8,7 +8,7 @@ use rand::{rand_core::UnwrapErr, rngs::SysRng};
 use secrecy::{ExposeSecret, SecretString};
 use serde::de::DeserializeOwned;
 use serde_json::Deserializer;
-use zirbana_docker::{Docker, DockerError, containers::exec::Limits, containers::helpers::HelperContainer, projects::Namespace};
+use zirbana_docker::{Docker, DockerError, containers::exec::Limits, containers::temporary, projects::Namespace};
 use zirbana_terminal::process::{CommandError, CommandOutput};
 
 use super::containers::{READY, server, storage};
@@ -117,8 +117,8 @@ async fn with_container<T>(
 ) -> Result<T, PostgresError> {
     let host = HostConfig { shm_size: Some(1 << 30), ..body.host_config.unwrap_or_default() };
     let body = ContainerCreateBody { working_dir: Some(WORKING_DIRECTORY.to_owned()), host_config: Some(host), ..body };
-    let container = HelperContainer::start(docker, namespace, body, None).await?;
-    let session = Session { docker, container: container.id(), password: Some(password), user, limits: Limits { within: Duration::MAX, bytes: usize::MAX }, .. };
+    let container = temporary::Container::start(docker, namespace, body, None).await?;
+    let session = Session { docker, container: container.id(), password: Some(password), user, limits: Limits { within: Duration::MAX, bytes: usize::MAX, .. }, .. };
     let outcome = Box::pin(run(session)).await;
     PostgresError::cleaned(outcome, container.close().await.map_err(PostgresError::from))
 }

@@ -56,6 +56,8 @@ After `SshError::HostKey`, compare the presented fingerprint with the host over 
 
 `Auth` signs in with a key, with an OpenSSH certificate and its key, or with an identity of an SSH agent. Passwords, one-time codes and the file `~/.ssh/config` are not supported.
 
+`Client::auth` borrows the `Auth` value that opened the connection. Use `client.auth().public_key()` to get the login key, including the key behind a certificate, even if the agent's identities have since changed.
+
 - `open` tries the next address of a host name after 250 ms, or at once when one fails, and uses the first that connects
 - `jump` connects through another `Client`
 - `authenticate` opens a separate connection with a new login identity and keeps the current connection open
@@ -74,7 +76,7 @@ Connections stay open until their last `Client`, process, forward and stream is 
 
 Commands are lists of words, quoted for POSIX shells and `fish`, so start `sh -c` for a pipeline. `run` and `exec` hold stdout whole in memory and shorten stderr in the middle.
 
-Dropping a call sends `TERM` to its command. Commands that ignore it run on, and so does every command on OpenSSH before 7.9, which does not deliver the signal. Call `disconnect` before your program ends, because it waits for these signals. State one `ConnectionGroup` as `group` of all your clients to call it once for all of them, with the connections that `reconnect`, `hold` and `jump` open themselves.
+When you drop a call on an open connection, the client tries to send `TERM` to the running command and waits up to five seconds for it to exit. Commands can keep running if they ignore the signal or the server fails to deliver it. OpenSSH before 7.9 does not deliver it. Await `disconnect` before your program exits. Each connection’s `timeout` limits the wait for cleanup. Dropping the `disconnect` future ends the wait early. Set `group` to the same `ConnectionGroup` on all clients to disconnect them together, including connections opened by `reconnect`, `hold` and `jump`.
 
 ## [05]-[LOST_CONNECTION]
 

@@ -91,33 +91,37 @@ pub struct AlertAcknowledgeReport {
 
 impl fmt::Display for AlertListReport {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (machine, History { alerts, deliveries, silences }) in &self.machines {
-            for held in alerts {
-                let status = match (held.recovered, held.firing) {
-                    (Some(at), _) => format!("recovered {at}"),
-                    (None, None) => "open, latest reading undetermined".to_owned(),
-                    (None, Some(_)) => "firing".to_owned(),
-                };
-                let acknowledged = held.acknowledged.map_or_default(|at| format!("  acknowledged {at}"));
+        self.machines.iter().try_for_each(|(machine, History { alerts, deliveries, silences })| {
+            alerts.iter().try_for_each(|held| {
+                write!(out, "{machine}  {}  {}  {}  {}  opened {}  ", held.id, held.severity, held.alert.definition, held.alert.rule, held.opened)?;
+                match (held.recovered, held.firing) {
+                    (Some(at), _) => write!(out, "recovered {at}"),
+                    (None, None) => out.write_str("open, latest reading undetermined"),
+                    (None, Some(_)) => out.write_str("firing"),
+                }?;
+                held.acknowledged.iter().try_for_each(|at| write!(out, "  acknowledged {at}"))?;
                 let subject = held.alert.subject.iter().format_with(" ", |(key, value), output| output(&format_args!("{key}={value}")));
-                writeln!(out, "{machine}  {}  {}  {}  {}  opened {}  {status}{acknowledged}  {subject}", held.id, held.severity, held.alert.definition, held.alert.rule, held.opened)?;
+                writeln!(out, "  {subject}")?;
                 match crate::drift::Difference::deserialize(&held.evidence) {
-                    Ok(difference) => difference.fields.iter().try_for_each(|field| writeln!(out, "  {field}"))?,
-                    Err(_) => writeln!(out, "  {}", held.evidence)?,
+                    Ok(difference) => difference.fields.iter().try_for_each(|field| writeln!(out, "  {field}")),
+                    Err(_) => writeln!(out, "  {}", held.evidence),
                 }
-            }
-            for held in deliveries {
+            })?;
+            deliveries.iter().try_for_each(|held| {
                 let phase = if held.firing { "firing" } else { "recovery" };
-                let status = match (held.accepted, held.suppressed, held.retry_at) {
-                    (Some(at), ..) => format!("accepted {at}"),
-                    (_, Some(at), _) => format!("suppressed {at}"),
-                    (_, _, Some(at)) => format!("pending {at}"),
-                    _ => "refused".to_owned(),
-                };
-                writeln!(out, "{machine}  {}  {}  {phase}  {status}  {}", held.occurrence, held.receiver, held.failure.as_deref().unwrap_or_default())?;
-            }
-            silences.iter().try_for_each(|held| silence_line(out, machine, held))?;
-        }
+                write!(out, "{machine}  {}  {}  {phase}  ", held.occurrence, held.receiver)?;
+                match (held.accepted, held.suppressed, held.retry_at) {
+                    (Some(at), ..) => write!(out, "accepted {at}"),
+                    (_, Some(at), _) => write!(out, "suppressed {at}"),
+                    (_, _, Some(at)) => write!(out, "pending {at}"),
+                    _ => out.write_str("refused"),
+                }?;
+                write!(out, "{}", held.slack_progress())?;
+                held.failure.iter().try_for_each(|failure| write!(out, "  {failure}"))?;
+                writeln!(out)
+            })?;
+            silences.iter().try_for_each(|held| silence_line(out, machine, held))
+        })?;
         self.unread.iter().try_for_each(|unread| writeln!(out, "{}  {}", unread.machine, unread.reason))
     }
 }

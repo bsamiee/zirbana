@@ -235,7 +235,7 @@ pub(crate) async fn place_key(project: &Project, machine: &Observation<Machine>,
         (KeyAuthority::Machine, true) | (KeyAuthority::Guest, false) => Ok(()),
         (KeyAuthority::Guest, true) | (KeyAuthority::Machine, false) => {
             let placed = present.then(|| format!("{}:{}", key.user, key.public));
-            let retained = keys.lines().filter(|line| !same_key(line, key)).chain(placed.as_deref()).join("\n");
+            let retained = keys.lines().filter(|line| key_entry(line, key).is_none()).chain(placed.as_deref()).join("\n");
             held.items.retain(|item| item.key.as_deref() != Some(SSH_KEYS));
             held.items.push(metadata::Items::new().set_key(SSH_KEYS).set_value(retained));
             let operation = instances::SetMetadataRequest::new().set_zone(path.place.name()).set_instance(path.name).set_body(held).submit(project).await?;
@@ -248,28 +248,38 @@ fn metadata_value<'held>(metadata: Option<&'held Metadata>, key: &str) -> Option
 
 async fn authority(project: &Project, local: Option<&Metadata>, key: LoginKey<'_>) -> Result<KeyAuthority, ProviderError> {
     let inherits = !metadata_value(local, BLOCK_PROJECT_KEYS).is_some_and(enabled);
-    let login = metadata_value(local, OS_LOGIN);
-    let shared = OptionFuture::from((inherits || login.is_none()).then(|| shared_metadata(project))).await.transpose()?.flatten();
-    let governed = login.or_else(|| metadata_value(shared.as_ref(), OS_LOGIN)).is_some_and(enabled);
-    let inherited = inherits && metadata_value(shared.as_ref(), SSH_KEYS).is_some_and(|keys| keys.lines().any(|line| same_key(line, key)));
-    let mut matching = metadata_value(local, SSH_KEYS).unwrap_or_default().lines().filter(|line| same_key(line, key));
-    Ok(match matching.next() {
-        _ if governed || inherited => KeyAuthority::Shared,
-        Some(first) if first.contains("google-ssh") || matching.any(|line| line.contains("google-ssh")) => KeyAuthority::Shared,
-        Some(_) => KeyAuthority::Machine,
-        None => KeyAuthority::Guest,
+    let login = metadata_value(local, OS_LOGIN).map(enabled);
+    let instance =
+        metadata_value(local, SSH_KEYS).into_iter().flat_map(str::lines).filter_map(|line| key_entry(line, key)).max_by_key(|owner| *owner == KeyAuthority::Shared).unwrap_or(KeyAuthority::Guest);
+    let shared = match (login, instance) {
+        (Some(true), _) | (_, KeyAuthority::Shared) => return Ok(KeyAuthority::Shared),
+        (Some(false), _) if !inherits => return Ok(instance),
+        _ => shared_metadata(project).await?,
+    };
+    let inherited_login = metadata_value(shared.as_ref(), OS_LOGIN).filter(|_| login.is_none());
+    let inherited_keys = metadata_value(shared.as_ref(), SSH_KEYS).filter(|_| inherits);
+    Ok(match (inherited_login, inherited_keys) {
+        (Some(setting), _) if enabled(setting) => KeyAuthority::Shared,
+        (_, Some(keys)) if keys.lines().any(|line| key_entry(line, key).is_some()) => KeyAuthority::Shared,
+        _ => instance,
     })
 }
 
 fn enabled(value: &str) -> bool { value.eq_ignore_ascii_case("true") || value == "1" }
 
-fn same_key(line: &str, key: LoginKey<'_>) -> bool {
-    line.split_once(':').is_some_and(|(user, public)| user == key.user && public.split_whitespace().take(2).eq(key.public.split_whitespace().take(2)))
+fn key_entry(line: &str, key: LoginKey<'_>) -> Option<KeyAuthority> {
+    let (user, public) = line.split_once(':')?;
+    let mut fields = public.split_whitespace();
+    let identity: (&str, &str) = fields.next_tuple()?;
+    (user == key.user && key.public.split_whitespace().next_tuple() == Some(identity)).then(|| match fields.next() {
+        Some("google-ssh") => KeyAuthority::Shared,
+        _ => KeyAuthority::Machine,
+    })
 }
 
 async fn shared_metadata(project: &Project) -> Result<Option<Metadata>, ProviderError> {
     let found = project.client.open(Projects::builder()).await?.get().set_project(&project.id).send().await;
-    Ok(optional(found, "read the metadata of the project")?.and_then(|found| found.common_instance_metadata))
+    found.map(|native| native.common_instance_metadata).map_err(ProviderError::sdk(PROVIDER, "read the metadata of the project"))
 }
 
 async fn register(project: &Project, public_key: &str) -> Result<(), ProviderError> {

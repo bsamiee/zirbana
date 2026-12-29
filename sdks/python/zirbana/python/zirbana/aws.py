@@ -52,6 +52,7 @@ class Ec2(Declaration):
     __slots__ = ()
 
 
+
 def ec2(
     *,
     instance_type: str,
@@ -82,6 +83,7 @@ class Rds(Declaration):
     __slots__ = ()
 
 
+
 def rds(*, class_: str, region: str, credential: str | None = None, security_groups: ListOf[str] | None = None) -> Rds:
     """Amazon RDS for PostgreSQL in an AWS region. New servers require databases without extensions, schema files, queues or streams.
 
@@ -103,6 +105,7 @@ class ObjectStorage(Declaration):
     __slots__ = ()
 
 
+
 def object_storage(*, region: str, credential: str | None = None) -> ObjectStorage:
     """Amazon S3 for app object storage. Provisioning is unavailable.
 
@@ -119,6 +122,7 @@ class Vpc(Declaration):
     __slots__ = ()
 
 
+
 def vpc(region: str, /, *, credential: str | None = None) -> Vpc:
     """Amazon VPC in one region."""
     return build(Vpc, {"region": region, "credential": credential}, tag="aws.vpc")
@@ -128,6 +132,7 @@ class SecretsManager(Declaration):
     """An AWS Secrets Manager secret holding a JSON object of string values."""
 
     __slots__ = ()
+
 
 
 def secrets_manager(
@@ -159,6 +164,7 @@ class S3(Declaration):
     __slots__ = ()
 
 
+
 def s3(bucket: str, /, *, credential: str | None = None, region: str | None = None) -> S3:
     """An existing Amazon S3 bucket.
 
@@ -173,6 +179,7 @@ class Route53(Declaration):
     """Amazon Route 53 public hosted zone. State its hosted zone ID as `existing` or `adopt` when the account holds several zones of the domain."""
 
     __slots__ = ()
+
 
 
 def route53(

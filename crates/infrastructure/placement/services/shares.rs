@@ -1,4 +1,5 @@
 use core::{fmt, iter, num::NonZero};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use itertools::Itertools;
@@ -8,11 +9,10 @@ use zirbana::project::{Rename, Renames};
 use zirbana::quantities::{Days, Duration, Size};
 use zirbana::reference::{Address, Id, Kind, Origin};
 use zirbana::resource::postgres::{Extension, Limits, Structure};
+use zirbana::resource::{Identity, bucket::WebOrigin};
 use zirbana::values::SettingValue;
-use zirbana::{resource::bucket::WebOrigin, resource::identity::Identity};
 use zirbana_postgres::installation::{Installation, InvalidSettings};
 
-use super::sender_role;
 use crate::postgres::{EngineRole, engine_role, installation};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -38,10 +38,10 @@ impl Share {
     #[must_use]
     pub const fn is_read(&self) -> bool { matches!(self.origin, Origin::Existing(_)) }
 
-    pub fn logins(&self) -> impl Iterator<Item = (&Address, String)> {
-        let roles = if matches!(self.kind, ShareKind::Database { .. }) { EngineRole::VARIANTS } else { &[] };
-        let own = iter::chain([self.native_name.clone()], roles.iter().map(move |&role| engine_role(&self.native_name, role))).map(move |login| (&self.owner, login));
-        own.chain(self.kind.received().flat_map(|(_, senders)| senders.keys()).map(|sender| (sender, sender_role(sender))))
+    pub fn logins(&self) -> impl Iterator<Item = (&Address, Cow<'_, str>)> {
+        let roles = self.database().into_iter().flat_map(|_| EngineRole::VARIANTS).map(move |&role| Cow::Owned(engine_role(&self.native_name, role)));
+        let own = iter::chain([Cow::Borrowed(self.native_name.as_str())], roles).map(move |login| (&self.owner, login));
+        own.chain(self.kind.received().flat_map(|(_, senders)| senders).map(|(owner, sender)| (owner, Cow::Borrowed(sender.role.as_str()))))
     }
 
     pub(super) fn database(&self) -> Option<(&str, &BTreeSet<Extension>)> {
@@ -80,12 +80,7 @@ impl ShareKind {
         .flatten()
     }
 
-    pub fn received(&self) -> impl Iterator<Item = (&MessageBinding, &BTreeMap<Address, usize>)> {
-        self.messages().filter_map(|message| match &message.delivery {
-            DeliveryMode::Stored { senders, .. } => Some((message, senders)),
-            DeliveryMode::Forwarded(_) => None,
-        })
-    }
+    pub fn received(&self) -> impl Iterator<Item = (&MessageBinding, &BTreeMap<Address, DirectSender>)> { self.messages().filter_map(|message| Some((message, message.delivery.senders()?))) }
 }
 
 impl fmt::Display for ShareKind {
@@ -137,23 +132,37 @@ impl MessageBinding {
     pub fn renamed(self, renames: &Renames) -> Result<Self, Address> { Ok(Self { name: self.name.renamed(renames), delivery: self.delivery.renamed(renames)?, ..self }) }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, Serialize, schemars::JsonSchema)]
+pub struct DirectSender {
+    pub role: String,
+    pub replicas: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, Serialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum DeliveryMode {
     #[display("stays here for {retention}, senders [{}]", senders.keys().format(", "))]
-    Stored { retention: Duration, partition: Option<NonZero<u32>>, size: Option<Size>, senders: BTreeMap<Address, usize> },
+    Stored { retention: Duration, partition: Option<NonZero<u32>>, size: Option<Size>, senders: BTreeMap<Address, DirectSender> },
     #[display("lives with {_0}")]
     Forwarded(Id<{ Kind::App }>),
 }
 
 impl DeliveryMode {
+    #[must_use]
+    pub const fn senders(&self) -> Option<&BTreeMap<Address, DirectSender>> {
+        match self {
+            Self::Stored { senders, .. } => Some(senders),
+            Self::Forwarded(_) => None,
+        }
+    }
+
     pub fn renamed(self, renames: &Renames) -> Result<Self, Address> {
         match self {
             Self::Forwarded(app) => Ok(Self::Forwarded(app.renamed(renames))),
             Self::Stored { retention, partition, size, senders } => {
                 let mut moved = BTreeMap::new();
-                for (sender, replicas) in senders {
-                    moved.try_insert(sender.renamed(renames), replicas).map_err(|taken| taken.entry.key().clone())?;
+                for (owner, sender) in senders {
+                    moved.try_insert(owner.renamed(renames), sender).map_err(|taken| taken.entry.key().clone())?;
                 }
                 Ok(Self::Stored { retention, partition, size, senders: moved })
             }

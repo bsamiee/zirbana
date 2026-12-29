@@ -1,6 +1,6 @@
 #![feature(default_field_values)]
 
-use core::{error::Error, fmt::Debug, num::NonZero, slice, time::Duration};
+use core::{error::Error, fmt::Debug, mem::DropGuard, num::NonZero, slice, time::Duration};
 use std::{collections::HashMap, io, path::Path, sync::Arc};
 
 use bollard::models::{ContainerCreateBody, ExecConfig};
@@ -18,8 +18,8 @@ use zirbana_docker::client::hosts::SYSTEM_SOCKET;
 use zirbana_docker::containers::exec::Attached;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::Check;
-use zirbana_docker::containers::helpers::IMAGES;
 use zirbana_docker::containers::ports::published;
+use zirbana_docker::containers::temporary::IMAGES;
 use zirbana_docker::expiry::Sweep;
 use zirbana_docker::projects::plan::{Change, Plan};
 use zirbana_docker::{ContainerSpec, Docker, DockerError, Host, Label, Namespace, Project};
@@ -39,6 +39,7 @@ mod replacement;
 mod scopes;
 mod statistics;
 mod storage;
+mod supervision;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -79,10 +80,12 @@ fn cut(folder: &Path, line: &Arc<Line>) -> Outcome<(Docker, AbortOnDropHandle<io
 }
 
 async fn until_killed<T>(line: &Line, work: impl Future<Output = T>) -> Outcome<Option<T>> {
-    let process = Runtime::new()?;
-    let ended = if line.lives() { line.until_killed(work).await } else { process.wrap(line.until_killed(work)).await };
-    process.shutdown_background();
-    Ok(ended)
+    let interrupted = line.until_killed(work);
+    let process = (!line.lives()).then(Runtime::new).transpose()?.map(|runtime| DropGuard::new(runtime, Runtime::shutdown_background));
+    Ok(match process {
+        Some(runtime) => runtime.wrap(interrupted).await,
+        None => interrupted.await,
+    })
 }
 
 async fn at_each_write(fault: Fault, trial: impl AsyncFn(&Arc<Line>) -> Outcome<()>) -> Outcome<()> {

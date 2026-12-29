@@ -59,6 +59,8 @@ Store `owner` before the first call. It marks the network and everything made in
 
 Change the declaration and call `reconcile` again. Pass the `Topology` of the last successful run as `previous`, or what you dropped stays and costs money. Before that run, `removals` returns what it removes, and `changes` what it creates or changes. `NetworkSpec` serializes: store the specifications, and replace them only after a run returned `Ok`.
 
+Use `Network::covers` to compare observed ranges with the prefixes and IPv6 choice of a saved declaration. AWS and Azure must report each declared block. DigitalOcean reports the default subnet range, which must lie inside a declared block. Google Cloud assigns ranges to subnets and reports none on the network. Read `Observation::ready` separately for changes still in progress.
+
 After an error, a lost reply or a stopped program, call it again with the same values. When one change fails, the others go on, and a single error is returned. Until the next run, old and new firewall rules can be open together, and at Azure and DigitalOcean a new network can stand without a firewall.
 
 Let one process at a time reconcile a network, as nothing here holds a lock. Runs at the same time can create an AWS network twice.
@@ -114,7 +116,11 @@ You can lock yourself out or open too much:
 - On AWS, any `ingress`, even an empty set, attaches an internet gateway, with a route for subnets you did not declare too
 - New instances in the declared subnets then get a public IPv4 address
 
-Rules of others are never changed. `Firewall`, which `observe` returns, holds them in `unmanaged` and `undecoded`. `reconcile` refuses a rule of yours that a denial shuts out as a whole. At Azure, a denial from the service tag `Internet` counts for every address, so it also refuses a stated private range. Denials of a part, or of single machines, are in `undecoded` alone. Some are never read: network ACLs of private subnets at AWS, firewall policies at Google Cloud, and security groups of network interfaces at Azure.
+`Firewall` lists other owners' rules in `unmanaged` and `undecoded`. When an unmanaged rule covers a request, `reconcile` leaves that rule with its owner and skips creating a duplicate. If the owner withdraws access, the next run opens the requested rule.
+
+Provider implementations pass the requested rules and a priority allocator to `Firewall::new`. Only missing rules need a priority. Azure keeps the priorities of existing rules and assigns free priorities in request order, including when a subnet needs to rejoin its security group.
+
+`reconcile` refuses a rule that a denial blocks in full. At Azure, a denial from the service tag `Internet` counts for every address, including private ranges. Partial denials and denials for individual machines appear in `undecoded`. Reads exclude network ACLs of private subnets at AWS, firewall policies at Google Cloud and security groups of network interfaces at Azure.
 
 ## [05]-[REMOVAL]
 

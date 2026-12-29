@@ -16,6 +16,7 @@ class B2(Declaration):
     __slots__ = ()
 
 
+
 def b2(bucket: str, /, *, credential: str | None = None) -> B2:
     """Existing Backblaze B2 bucket for backups. The bucket region comes from the account credentials.
 

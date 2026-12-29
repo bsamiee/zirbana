@@ -79,7 +79,7 @@ reqwest = { workspace = true, features = ["json", "rustls"] }
 rmcp.workspace = true
 rstest.workspace = true
 russh.workspace = true
-rustix = { workspace = true, features = ["fs", "process"] }
+rustix = { workspace = true, features = ["event", "fs", "process"] }
 secrecy.workspace = true
 serde_path_to_error.workspace = true
 sqlx = { workspace = true, features = ["derive", "postgres"] }
@@ -87,35 +87,36 @@ tar.workspace = true
 temp-env.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = { workspace = true, features = ["codec", "rt"] }
-toml.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 walkdir.workspace = true
 zirbana-accounts.workspace = true
 zirbana-accounts-tests.workspace = true
 zirbana-backup.workspace = true
+zirbana-backup-tests.workspace = true
 zirbana-build.workspace = true
+zirbana-code-hosts.workspace = true
 zirbana-code-hosts-tests.workspace = true
 zirbana-configuration.workspace = true
 zirbana-docker.workspace = true
-zirbana-backup-tests.workspace = true
 zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true
 zirbana-filesystem = { workspace = true, features = ["cache"] }
 zirbana-jobs-tests.workspace = true
 zirbana-lima.workspace = true
+zirbana-machine = { workspace = true, features = ["ssh"] }
+zirbana-managed-databases.workspace = true
 zirbana-monitoring = { workspace = true, features = ["storage"] }
 zirbana-object-storage = { workspace = true, features = ["tenants"] }
 zirbana-placement.workspace = true
 zirbana-placement-tests.workspace = true
 zirbana-postgres = { workspace = true, features = ["client"] }
 zirbana-project-tests.workspace = true
-zirbana-ssh-tests.workspace = true
 zirbana-provisioning.workspace = true
 zirbana-registry.workspace = true
-zirbana-reverse-proxy.workspace = true
 zirbana-service-manager = { workspace = true, features = ["manager"] }
 zirbana-ssh.workspace = true
+zirbana-ssh-tests.workspace = true
 zirbana-state = { workspace = true, features = ["postgres"] }
 zirbana-state-tests.workspace = true
 zirbana-valkey = { workspace = true, features = ["docker"] }

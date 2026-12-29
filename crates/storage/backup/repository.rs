@@ -1,3 +1,4 @@
+use core::ops::Bound::{Included, Unbounded};
 use core::{cmp::Reverse, future::ready, num::NonZero, time::Duration};
 use std::collections::BTreeSet;
 use std::io::{self, Seek};
@@ -42,6 +43,19 @@ pub enum RepositoryError {
     Storage(#[from] ProviderError),
 }
 
+enum Reservation<'request> {
+    Subject(&'request Subject),
+    Archive(&'request Archive),
+    Rehearsal(&'request Archive),
+}
+
+struct Deletion<'mark> {
+    attempt: &'mark str,
+    id: Uuid,
+    revision: Uuid,
+    successor: Option<Uuid>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Repository {
     store: Arc<dyn Store>,
@@ -63,29 +77,46 @@ impl Repository {
     #[must_use]
     pub fn can_discard_unfinished(&self) -> bool { self.store.can_discard_unfinished() }
 
-    pub async fn rehearsed(&self, archive: &Archive) -> Result<(), RepositoryError> { self.protect(archive, None).await }
+    // --- [PROTECTION]
 
-    pub async fn reserve(&self, archive: &Archive, request: Uuid) -> Result<(), RepositoryError> { self.protect(archive, Some(request)).await }
-
-    async fn protect(&self, archive: &Archive, request: Option<Uuid>) -> Result<(), RepositoryError> {
-        let revision = archive.revision();
-        let marker = match request {
-            Some(request) => format!(".reserved/{}/{revision}/{request}", archive.id),
-            None => format!(".rehearsed/{revision}"),
-        };
-        self.mark(&archive.subject, &marker).await?;
-        let prefix = format!("{}{}", self.prefix, archive.subject.object_prefix());
-        let listed = self.store.list(&format!("{prefix}.")).await?;
-        let marks = markers(&prefix, &listed);
-        let refused = |reason| self.store.provider().refuse(self.key(&archive.subject, archive.id), Refusal::State(reason));
-        (marks.contains(marker.as_str()) && request.is_none_or(|request| !released(&marks, &request.to_string())))
-            .ok_or_else(|| refused("the archive marker is absent or released. Start a new request"))?;
-        let deleting = deletions(&marks).any(|(_, id, held)| id == archive.id && (archive.version.is_none() || held == id || held == revision));
-        (!deleting).ok_or_else(|| refused("a deletion is unresolved. Let pruning finish or retry it before recovery"))?;
-        self.require_capture(archive, archive.version.as_deref()).await
+    pub async fn rehearsed(&self, archive: &Archive) -> Result<(), RepositoryError> {
+        let request = Uuid::new_v4();
+        let published = async {
+            self.protect(Reservation::Rehearsal(archive), request).await?;
+            let revision = archive.revision();
+            self.mark(&archive.subject, format!(".rehearsed/{}/{revision}/{}/{request}", archive.id, proof(archive, revision))).await?;
+            Ok(())
+        }
+        .await;
+        published.and(self.release(&archive.subject, request).await)
     }
 
-    pub async fn reserve_subject(&self, subject: &Subject, request: Uuid) -> Result<(), RepositoryError> { Ok(self.mark(subject, format!(".pending/{request}")).await?) }
+    pub async fn reserve(&self, archive: &Archive, request: Uuid) -> Result<(), RepositoryError> { self.protect(Reservation::Archive(archive), request).await }
+
+    pub async fn reserve_subject(&self, subject: &Subject, request: Uuid) -> Result<(), RepositoryError> { self.protect(Reservation::Subject(subject), request).await }
+
+    async fn protect(&self, reservation: Reservation<'_>, request: Uuid) -> Result<(), RepositoryError> {
+        let pending = || format!(".pending/{request}");
+        let (subject, selected, marker) = match reservation {
+            Reservation::Subject(subject) => (subject, None, pending()),
+            Reservation::Archive(archive) => (&archive.subject, Some(archive), format!(".reserved/{}/{}/{request}", archive.id, archive.revision())),
+            Reservation::Rehearsal(archive) => (&archive.subject, Some(archive), pending()),
+        };
+        self.mark(subject, &marker).await?;
+        let prefix = format!("{}{}", self.prefix, subject.object_prefix());
+        let listed = self.store.list(&format!("{prefix}.")).await?;
+        let marks = markers(&prefix, &listed);
+        (marks.contains(marker.as_str()) && !released(&marks, &request.to_string()))
+            .ok_or_else(|| self.store.provider().refuse(subject, Refusal::State("the reservation is absent or released. Start a new request")))?;
+        OptionFuture::from(selected.map(async |archive| {
+            (!deleting(&marks, archive))
+                .ok_or_else(|| self.store.provider().refuse(self.key(subject, archive.id), Refusal::State("a deletion is unresolved. Let pruning finish or retry it before recovery")))?;
+            self.reviewed(archive).await
+        }))
+        .await
+        .transpose()
+        .map(drop)
+    }
 
     pub async fn pending(&self, subject: &Subject) -> Result<BTreeSet<Uuid>, ProviderError> {
         let prefix = format!("{}{}", self.prefix, subject.object_prefix());
@@ -98,7 +129,7 @@ impl Repository {
     pub async fn reserved(&self, subject: &Subject, id: Uuid, version: Option<&str>) -> Result<bool, ProviderError> {
         let prefix = format!("{}{}", self.prefix, subject.object_prefix());
         let listed = self.store.list(&format!("{prefix}.")).await?;
-        Ok(protection(&markers(&prefix, &listed), id, version).0)
+        Ok(reserved(&markers(&prefix, &listed), id, version))
     }
 
     pub async fn release(&self, subject: &Subject, request: Uuid) -> Result<(), RepositoryError> { Ok(self.mark(subject, format!(".released/{request}")).await?) }
@@ -114,7 +145,7 @@ impl Repository {
     // --- [DISCOVERY]
 
     pub async fn list(&self, subject: Option<&Subject>, concurrency: NonZero<usize>) -> Result<(Vec<Archive>, Vec<Unread>), RepositoryError> {
-        self.describe(self.listed(subject).await?.into_iter().map(|(owner, id, _)| (owner, id, None)), concurrency).await
+        self.describe(self.listed(subject).await?.map(|(owner, id)| (owner, id, None)), concurrency).await
     }
 
     pub async fn versions(&self, subject: Option<&Subject>, concurrency: NonZero<usize>) -> Result<(Vec<Archive>, Vec<Unread>), RepositoryError> {
@@ -137,20 +168,18 @@ impl Repository {
     pub async fn latest(&self, subject: &Subject) -> Result<Option<Archive>, RepositoryError> { self.latest_matching(subject, |_| true).await }
 
     pub async fn latest_matching(&self, subject: &Subject, eligible: impl Fn(&Archive) -> bool) -> Result<Option<Archive>, RepositoryError> {
-        let mut listed = self.listed(Some(subject)).await?;
-        listed.sort_unstable_by_key(|(.., saved)| Reverse(*saved));
-        stream::iter(listed)
+        stream::iter(self.listed(Some(subject)).await?)
             .map(Ok::<_, RepositoryError>)
-            .try_fold(None::<Archive>, async |newest, (_, id, saved)| match newest {
-                Some(newest) if newest.captured.as_second() > saved.as_second() => Ok(Some(newest)),
-                newest => Ok(newest.into_iter().chain(self.find(subject, id).await?.filter(&eligible)).max_by_key(Archive::capture_order)),
+            .try_fold(None::<Archive>, async |newest, (_, id)| {
+                let found = self.find(subject, id).await?.filter(&eligible);
+                Ok(newest.into_iter().chain(found).max_by_key(Archive::capture_order))
             })
             .await
     }
 
-    async fn listed(&self, subject: Option<&Subject>) -> Result<Vec<(Subject, Uuid, Timestamp)>, RepositoryError> {
+    async fn listed(&self, subject: Option<&Subject>) -> Result<impl Iterator<Item = (Subject, Uuid)>, RepositoryError> {
         let prefix = format!("{}{}", self.prefix, subject.map_or_default(Subject::object_prefix));
-        Ok(self.store.list(&prefix).await?.into_iter().filter_map(|(key, saved)| self.parse_key(&key).map(|(owner, id)| (owner, id, saved))).collect())
+        Ok(self.store.list(&prefix).await?.into_iter().filter_map(move |(key, _)| self.parse_key(&key)))
     }
 
     pub async fn find(&self, subject: &Subject, id: Uuid) -> Result<Option<Archive>, RepositoryError> { self.find_version(subject, id, None).await }
@@ -164,10 +193,12 @@ impl Repository {
         }
     }
 
-    async fn require_capture(&self, archive: &Archive, version: Option<&str>) -> Result<(), RepositoryError> {
+    pub async fn reviewed(&self, archive: &Archive) -> Result<Archive, RepositoryError> { self.require_capture(archive, archive.version.as_deref()).await }
+
+    async fn require_capture(&self, archive: &Archive, version: Option<&str>) -> Result<Archive, RepositoryError> {
         let Archive { subject, id, .. } = archive;
         let found = self.find_version(subject, *id, version).await?.ok_or_else(|| RepositoryError::Missing { subject: subject.clone(), id: *id })?;
-        (found.version == archive.version && found.same_capture(archive)).ok_or_else(|| RepositoryError::Conflict { subject: subject.clone(), id: *id })
+        (found.version == archive.version && found.same_capture(archive)).then_some(found).ok_or_else(|| RepositoryError::Conflict { subject: subject.clone(), id: *id })
     }
 
     // --- [TRANSFER]
@@ -181,9 +212,17 @@ impl Repository {
         let hold = retain_until.map(Hold::Until);
         let archive = Archive { subject: subject.clone(), id, captured, is_scheduled, version: None, bytes, sha256, hold, description };
         let (key, metadata) = (self.key(subject, id), self.format.encode_metadata(&archive));
-        match self.store.create(&key, ArchiveUpload { file, content_type: self.format.content_type, metadata: &metadata, retain_until }).await {
+        let dispatches = async || {
+            let prefix = format!("{}{}", self.prefix, subject.object_prefix());
+            let listed = self.store.list(&format!("{prefix}.retention/dispatch/{id}/")).await?;
+            let marks = markers(&prefix, &listed);
+            (!unanswered(&marks).any(|pending| pending == id)).ok_or_else(|| self.store.provider().refuse(&key, Refusal::State("a key deletion has no answer. Choose another archive ID")))?;
+            Ok::<_, ProviderError>(listed.into_iter().map(|(name, _)| name).collect::<BTreeSet<_>>())
+        };
+        let before = dispatches().await?;
+        let saved = match self.store.create(&key, ArchiveUpload { file, content_type: self.format.content_type, metadata: &metadata, retain_until }).await {
             Ok(Uploaded::Stored { version }) => Ok(Archive { version, ..archive }),
-            Err(error) if error.is_rejected() && error.status() != Some(http::StatusCode::CONFLICT) => Err(error.into()),
+            Err(error) if error.is_rejected() && error.status() != Some(http::StatusCode::CONFLICT) => Err(RepositoryError::Storage(error)),
             undecided => match (self.store.find(&key, None).await, undecided) {
                 (Ok(Some(object)), _) => {
                     let stored = self
@@ -200,7 +239,8 @@ impl Repository {
                 (Err(unread), Ok(_)) => Err(unread.into()),
                 (Ok(None), Ok(_)) => Err(RepositoryError::Missing { subject: subject.clone(), id }),
             },
-        }
+        }?;
+        (dispatches().await? == before).then_some(saved).ok_or_else(|| RepositoryError::Conflict { subject: subject.clone(), id })
     }
 
     pub async fn download(&self, archive: &Archive) -> Result<File, RepositoryError> {
@@ -228,42 +268,97 @@ impl Repository {
 
     pub async fn remove(&self, subject: &Subject, id: Uuid, version: Option<&str>) -> Result<Option<ProviderError>, ProviderError> { self.delete(subject, id, version, None).await }
 
-    async fn delete(&self, subject: &Subject, id: Uuid, version: Option<&str>, expiry: Option<(&Archive, bool)>) -> Result<Option<ProviderError>, ProviderError> {
+    pub async fn unfinished_removal(&self, subject: &Subject, id: Uuid, version: Option<&str>) -> Result<bool, ProviderError> {
+        let prefix = format!("{}{}", self.prefix, subject.object_prefix());
+        let listed = self.store.list(&format!("{prefix}.retention/")).await?;
+        let revision = Archive::version_id(id, version);
+        Ok(deletions(&markers(&prefix, &listed)).any(|entry| entry.id == id && entry.revision == revision))
+    }
+
+    pub async fn finish_removal(&self, subject: &Subject, id: Uuid, version: Option<&str>) -> Result<Option<ProviderError>, ProviderError> {
+        let prefix = format!("{}{}", self.prefix, subject.object_prefix());
+        let listed = self.store.list(&format!("{prefix}.")).await?;
+        let marks = markers(&prefix, &listed);
+        let key = self.key(subject, id);
+        self.store.find(&key, version).await?.is_none().ok_or_else(|| self.store.provider().refuse(&key, Refusal::State("the archive is present. Review the removal again")))?;
+        Ok(self.finish(subject, &prefix, id, Archive::version_id(id, version), &marks).await.err())
+    }
+
+    async fn finish(&self, subject: &Subject, prefix: &str, id: Uuid, revision: Uuid, marks: &BTreeSet<&str>) -> Result<(), ProviderError> {
+        let mut attempts = deletions(marks).filter(|entry| entry.id == id && entry.revision == revision).peekable();
+        let cleanup = attempts.peek().is_some().then(async || {
+            stream::iter(proofs(marks, id, revision))
+                .then(async |(name, _)| {
+                    let marker = format!("{prefix}{name}");
+                    let found = self.store.find(&marker, None).await?;
+                    OptionFuture::from(found.as_ref().map(|object| self.store.remove(&marker, object.version.as_deref()))).await.transpose().map(drop)
+                })
+                .try_collect::<()>()
+                .await
+        });
+        OptionFuture::from(cleanup).await.transpose()?;
+        stream::iter(attempts).then(async |entry| self.mark(subject, format!(".retention/finished/{}", entry.attempt)).await).try_collect::<()>().await
+    }
+
+    async fn delete(&self, subject: &Subject, id: Uuid, version: Option<&str>, expiry: Option<(&Archive, Option<Uuid>)>) -> Result<Option<ProviderError>, ProviderError> {
         let (key, prefix) = (self.key(subject, id), format!("{}{}", self.prefix, subject.object_prefix()));
         let revision = Archive::version_id(id, version);
-        let attempt = format!("{id}/{revision}/{}", Uuid::new_v4());
+        let request = Uuid::new_v4();
+        let protected = expiry.and_then(|(_, next)| next).map_or_default(|next| format!("/{next}"));
+        let attempt = format!("{id}/{revision}/{request}{protected}");
         self.mark(subject, format!(".retention/deleting/{attempt}")).await?;
+        let eligible = |marks: &BTreeSet<&str>| {
+            deletions(marks).any(|entry| entry.attempt == attempt).ok_or_else(|| self.store.provider().refuse(&key, Refusal::State("another deletion already finished this request")))?;
+            (!reserved(marks, id, version)).ok_or_else(|| self.store.provider().refuse(&key, Refusal::State("a restore needs it")))
+        };
         let outcome = async {
-            let listed = self.store.list(&format!("{prefix}.")).await?;
+            let listed = self.store.list(&prefix).await?;
             let marks = markers(&prefix, &listed);
-            let (reserved, rehearsed) = protection(&marks, id, version);
-            (!reserved).then_some(()).ok_or_else(|| self.store.provider().refuse(&key, Refusal::State("a restore needs it")))?;
-            OptionFuture::from(expiry.map(async |(archive, was_rehearsed)| {
-                let current = self.store.find(&key, None).await?.and_then(|object| self.format.decode_metadata(subject, id, object).ok());
-                let eligible = current.is_some_and(|found| found.version == archive.version && found.same_capture(archive) && !found.hold.is_some_and(|hold| hold.is_active(Timestamp::now())));
-                (eligible && (was_rehearsed || !rehearsed)).ok_or_else(|| self.store.provider().refuse(&key, Refusal::State("its contents or protection changed during pruning")))
+            eligible(&marks)?;
+            OptionFuture::from(expiry.map(async |(archive, successor)| {
+                let changed = || self.store.provider().refuse(&key, Refusal::State("its contents or protection changed during pruning"));
+                let current = async |candidate| {
+                    let object = self.store.find(&self.key(subject, candidate), None).await?.ok_or_else(changed)?;
+                    self.format.decode_metadata(subject, candidate, object).map_err(|_| changed())
+                };
+                OptionFuture::from(rehearsed(&marks, archive).then(async || {
+                    let newer = current(successor.ok_or_else(changed)?).await?;
+                    (newer.capture_order() > archive.capture_order() && rehearsed(&marks, &newer) && !deleting(&marks, &newer)).ok_or_else(changed)
+                }))
+                .await
+                .transpose()?;
+                let found = current(id).await?;
+                (found.version == archive.version && found.same_capture(archive) && found.hold.is_none_or(|hold| !hold.is_active(Timestamp::now()))).ok_or_else(changed)
             }))
             .await
             .transpose()?;
-            self.store.remove(&key, version).await?;
-            let earlier = deletions(&marks).filter(|(name, archive, held)| *archive == id && *held == revision && *name != attempt.as_str()).map(|(name, ..)| name.to_owned()).collect::<Vec<_>>();
-            Ok::<_, ProviderError>((rehearsed, earlier))
+            let present = version.is_some() || listed.iter().any(|(name, _)| name == &key);
+            let dispatch = (present && version.is_none()).then(|| format!(".retention/dispatch/{id}/{request}"));
+            let permission = OptionFuture::from(dispatch.as_ref().map(async |name| {
+                self.mark(subject, format!("{name}/sent")).await?;
+                let fresh = self.store.list(&format!("{prefix}.")).await?;
+                eligible(&markers(&prefix, &fresh))
+            }))
+            .await
+            .transpose();
+            let removed = OptionFuture::from((present && permission.is_ok()).then(|| self.store.remove(&key, version))).await.transpose();
+            let confirmed = removed.as_ref().err().is_none_or(ProviderError::is_rejected);
+            let answered = OptionFuture::from(dispatch.filter(|_| confirmed).map(async |name| self.mark(subject, format!("{name}/answered")).await)).await.transpose();
+            permission?;
+            removed?;
+            Ok::<_, ProviderError>(match answered {
+                Ok(_) => self.finish(subject, &prefix, id, revision, &marks).await.err(),
+                Err(error) => Some(error),
+            })
         }
         .await;
-        let settlement = async {
-            let earlier = outcome.iter().flat_map(|(_, earlier)| earlier.iter().map(String::as_str));
-            stream::iter(core::iter::once(attempt.as_str()).chain(earlier)).then(async |name| self.mark(subject, format!(".retention/finished/{name}")).await).try_collect::<()>().await
-        };
-        let settled = OptionFuture::from((!outcome.as_ref().is_err_and(|error| !error.is_rejected())).then_some(settlement)).await.transpose();
-        let (rehearsed, _) = outcome?;
-        let cleaned = OptionFuture::from((settled.is_ok() && rehearsed).then(async || {
-            let marker = format!("{prefix}.rehearsed/{revision}");
-            let found = self.store.find(&marker, None).await?;
-            OptionFuture::from(found.as_ref().map(|object| self.store.remove(&marker, object.version.as_deref()))).await.transpose().map(drop)
-        }))
-        .await
-        .transpose();
-        Ok(settled.err().or(cleaned.err()))
+        match outcome {
+            Err(error) if error.is_rejected() => {
+                drop(self.mark(subject, format!(".retention/finished/{attempt}")).await);
+                Err(error)
+            }
+            result => result,
+        }
     }
 
     pub async fn prune(
@@ -310,21 +405,22 @@ impl Repository {
         let marks = markers(&prefix, fresh.as_deref().unwrap_or(&listed));
         let in_use = pending(&marks).next().is_some();
         let reserved = reservations(&marks).collect::<BTreeSet<_>>();
-        let marked = |archive: &Archive| marks.contains(format!(".rehearsed/{}", archive.revision()).as_str());
-        let rehearsed = archives.iter().chain(saved).filter(|archive| marked(archive)).max_by_key(|archive| archive.capture_order());
-        let preserved = [latest, rehearsed].map(|archive| archive.map(Archive::revision));
+        let unresolved = deletions(&marks).map(|entry| (entry.id, entry.revision)).chain(unanswered(&marks).map(|id| (id, id))).collect::<BTreeSet<_>>();
+        let proven = |archive: &&Archive| !covers(&unresolved, archive) && rehearsed(&marks, archive);
+        let newest = archives.iter().find(proven).into_iter().chain(saved.filter(proven)).map(Archive::capture_order).max();
+        let scheduled = latest.map(|archive| archive.id);
         let now = Timestamp::now();
-        let is_expired = |archive: &Archive| {
+        let expired = archives.into_iter().filter(|archive| {
             let aged = archive.is_scheduled && cutoff.is_some_and(|cutoff| Duration::try_from(cutoff.duration_since(archive.captured)).is_ok_and(|age| age > keep));
-            let revision = archive.revision();
-            let held = match archive.version {
-                None => reserved.range((archive.id, Uuid::nil())..=(archive.id, Uuid::max())).next().is_some(),
-                Some(_) => reserved.contains(&(archive.id, revision)) || reserved.contains(&(archive.id, archive.id)),
-            };
-            !in_use && ends(archive).map_or(aged, |end| end <= now) && !archive.hold.is_some_and(|hold| hold.is_active(now)) && !preserved.contains(&Some(revision)) && !held
-        };
-        let removals = stream::iter(archives.into_iter().filter(is_expired)).map(async |archive| {
-            let deletion = apply.then(|| self.delete(subject, archive.id, archive.version.as_deref(), Some((&archive, marked(&archive)))));
+            !in_use && scheduled != Some(archive.id) && ends(archive).map_or(aged, |end| end <= now) && archive.hold.is_none_or(|hold| !hold.is_active(now)) && !covers(&reserved, archive)
+        });
+        let candidates = expired.filter_map(|archive| {
+            let marked = rehearsed(&marks, &archive);
+            let successor = newest.filter(|order| marked && *order > archive.capture_order()).map(|(_, id)| id);
+            (!marked || successor.is_some()).then_some((archive, successor))
+        });
+        let removals = stream::iter(candidates).map(async |(archive, successor)| {
+            let deletion = apply.then(|| self.delete(subject, archive.id, archive.version.as_deref(), Some((&archive, successor))));
             match OptionFuture::from(deletion).await.transpose() {
                 Ok(warning) => Some(Ok((archive, warning.flatten()))),
                 Err(source) if matches!(source.refusal(), Some(Refusal::State(_))) => None,
@@ -341,11 +437,9 @@ impl Repository {
     }
 
     pub async fn discard_unfinished(&self, subject: &Subject, select: impl Fn(Uuid, Timestamp) -> bool + Sync, concurrency: NonZero<usize>) -> Result<(), RepositoryError> {
-        if !self.pending(subject).await?.is_empty() {
-            return Ok(());
-        }
         let is_selected = |key: &str, received| self.parse_key(key).is_some_and(|(_, id)| select(id, received));
-        let failed = self.store.discard_unfinished(&format!("{}{}", self.prefix, subject.object_prefix()), &is_selected, concurrency).await?;
+        let discard = self.pending(subject).await?.is_empty().then(async || self.store.discard_unfinished(&format!("{}{}", self.prefix, subject.object_prefix()), &is_selected, concurrency).await);
+        let failed = OptionFuture::from(discard).await.transpose()?.unwrap_or_default();
         let left = failed.into_iter().filter_map(|(key, failure)| self.parse_key(&key).map(|(owner, id)| (owner, id, failure))).collect::<Vec<_>>();
         left.is_empty().ok_or_else(|| RepositoryError::Unremoved { removed: Vec::new(), left, unsettled: Vec::new(), unread: Vec::new() })
     }
@@ -357,10 +451,41 @@ fn markers<'list>(prefix: &str, listed: &'list [(String, Timestamp)]) -> BTreeSe
     listed.iter().filter_map(|(key, _)| key.strip_prefix(prefix).filter(|name| name.starts_with('.'))).collect()
 }
 
-fn protection(marks: &BTreeSet<&str>, id: Uuid, version: Option<&str>) -> (bool, bool) {
+fn proof(archive: &Archive, revision: Uuid) -> Uuid {
+    let Archive { captured, is_scheduled, bytes, sha256, description, .. } = archive;
+    Uuid::new_v5(&revision, format!("{captured}:{is_scheduled}:{bytes}:{sha256}:{description}").as_bytes())
+}
+
+fn rehearsed(marks: &BTreeSet<&str>, archive: &Archive) -> bool {
+    let revision = archive.revision();
+    let expected = proof(archive, revision);
+    proofs(marks, archive.id, revision).any(|(_, found)| found == expected)
+}
+
+fn proofs<'mark>(marks: &'mark BTreeSet<&'mark str>, id: Uuid, revision: Uuid) -> impl Iterator<Item = (&'mark str, Uuid)> {
+    let directory = format!(".rehearsed/{id}/{revision}/");
+    marks.range::<str, _>((Included(directory.as_str()), Unbounded)).copied().map_while(move |name| name.strip_prefix(&directory).map(|suffix| (name, suffix))).filter_map(|(name, suffix)| {
+        let (capture, request) = suffix.split_once('/')?;
+        request.parse::<Uuid>().ok()?;
+        Some((name, capture.parse().ok()?))
+    })
+}
+
+fn reserved(marks: &BTreeSet<&str>, id: Uuid, version: Option<&str>) -> bool {
     let selected = Archive::version_id(id, version);
-    let reserved = pending(marks).next().is_some() || reservations(marks).any(|(archive, held)| archive == id && (version.is_none() || held == id || held == selected));
-    (reserved, marks.contains(format!(".rehearsed/{selected}").as_str()))
+    pending(marks).next().is_some() || reservations(marks).any(|(archive, held)| archive == id && (version.is_none() || held == id || held == selected))
+}
+
+fn deleting(marks: &BTreeSet<&str>, archive: &Archive) -> bool {
+    unanswered(marks).any(|id| id == archive.id)
+        || deletions(marks).any(|entry| entry.id == archive.id && (archive.version.is_none() || entry.revision == entry.id || entry.revision == archive.revision()))
+}
+
+fn covers(revisions: &BTreeSet<(Uuid, Uuid)>, archive: &Archive) -> bool {
+    match archive.version {
+        None => revisions.range((archive.id, Uuid::nil())..=(archive.id, Uuid::max())).next().is_some(),
+        Some(_) => revisions.contains(&(archive.id, archive.revision())) || revisions.contains(&(archive.id, archive.id)),
+    }
 }
 
 fn released(marks: &BTreeSet<&str>, request: &str) -> bool { marks.contains(format!(".released/{request}").as_str()) || marks.contains(format!(".retention/abandoned/{request}").as_str()) }
@@ -373,19 +498,29 @@ fn pending(marks: &BTreeSet<&str>) -> impl Iterator<Item = Uuid> {
 }
 
 fn reservations(marks: &BTreeSet<&str>) -> impl Iterator<Item = (Uuid, Uuid)> {
-    marks.iter().filter_map(|key| {
+    let requested = marks.iter().filter_map(|key| {
         let (id, remaining) = key.strip_prefix(".reserved/")?.split_once('/')?;
         let (version, request) = remaining.split_once('/')?;
         (!released(marks, request)).then_some((id.parse().ok()?, version.parse().ok()?))
+    });
+    requested.chain(deletions(marks).filter_map(|entry| entry.successor.map(|id| (id, id))))
+}
+
+fn unanswered(marks: &BTreeSet<&str>) -> impl Iterator<Item = Uuid> {
+    marks.iter().filter_map(|key| {
+        let sent = key.strip_suffix("/sent")?;
+        let (id, _) = sent.strip_prefix(".retention/dispatch/")?.split_once('/')?;
+        (!marks.contains(format!("{sent}/answered").as_str())).then_some(id.parse().ok()?)
     })
 }
 
-fn deletions<'mark>(marks: &'mark BTreeSet<&'mark str>) -> impl Iterator<Item = (&'mark str, Uuid, Uuid)> {
+fn deletions<'mark>(marks: &'mark BTreeSet<&'mark str>) -> impl Iterator<Item = Deletion<'mark>> {
     marks.iter().filter_map(|key| {
         let attempt = key.strip_prefix(".retention/deleting/")?;
         let (id, remaining) = attempt.split_once('/')?;
-        let (revision, _) = remaining.split_once('/')?;
-        (!marks.contains(format!(".retention/finished/{attempt}").as_str())).then_some((attempt, id.parse().ok()?, revision.parse().ok()?))
+        let (revision, request) = remaining.split_once('/')?;
+        let successor = request.split_once('/').and_then(|(_, held)| held.parse().ok());
+        (!marks.contains(format!(".retention/finished/{attempt}").as_str())).then_some(Deletion { attempt, id: id.parse().ok()?, revision: revision.parse().ok()?, successor })
     })
 }
 

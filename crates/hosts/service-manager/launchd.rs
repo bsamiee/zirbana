@@ -292,11 +292,12 @@ fn calendar_intervals(Recurrence { years, months, days, from_end, weekdays, hour
 
 // --- [DECODING]
 
-pub(crate) fn decode_settings(bytes: &[u8]) -> Vec<(Difference, [String; 1])> {
-    const VARIABLES: &str = "EnvironmentVariables";
-    let list = plist::from_bytes::<Dictionary>(bytes).unwrap_or_default();
-    let variables = list.get(VARIABLES).and_then(Value::as_dictionary).into_iter().flatten().map(|(name, value)| (Difference::Variable(name.clone()), [format!("{value:?}")]));
-    let settings = list.iter().filter(|(name, _)| *name != VARIABLES).map(|(name, value)| (Difference::Setting(name.clone()), [format!("{value:?}")]));
+pub(crate) fn decode_settings(bytes: &[u8]) -> io::Result<Vec<(Difference, [String; 1])>> {
+    let mut list = plist::from_bytes::<Dictionary>(bytes).map_err(|source| io::Error::new(ErrorKind::InvalidData, source))?;
+    let malformed = || io::Error::new(ErrorKind::InvalidData, "launchd requires a dictionary of strings for EnvironmentVariables");
+    let environment = list.remove("EnvironmentVariables").map(|value| value.into_dictionary().ok_or_else(malformed)).transpose()?;
+    let variables = environment.into_iter().flatten().map(|(name, value)| Ok((Difference::Variable(name), [value.into_string().ok_or_else(malformed)?])));
+    let settings = list.into_iter().map(|(name, value)| Ok((Difference::Setting(name), [serde_json::to_string(&value)?])));
     variables.chain(settings).collect()
 }
 

@@ -1,12 +1,15 @@
-use core::{assert_matches, net::Ipv4Addr};
+use core::{assert_matches, net::Ipv4Addr, slice};
 use std::net::TcpListener;
 
 use itertools::Itertools;
+use nonempty_collections::nev;
+use rstest::rstest;
 use serde_json::json;
-use zirbana_docker::{ConflictOwner, DockerError, Owner, containers::helpers::IMAGES};
+use zirbana_docker::containers::{is_running, temporary::IMAGES};
+use zirbana_docker::{Conflict, ConflictOwner, DockerError, Label, Owner, Project, projects::plan::Plan};
 use zirbana_docker_tests::{Object, docker, own};
 
-use crate::{Outcome, echoing, engine, mounted_web, port, project, refusal, shown, with_settings};
+use crate::{BOUND, Outcome, echoing, engine, mounted_web, port, project, refusal, shown, with_settings};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -42,6 +45,37 @@ async fn conflicts_identify_the_session_that_owns_the_resources() -> Outcome<()>
         assert_matches!(&refused, DockerError::Conflict(conflicts) if conflicts.iter().all(|conflict| conflict.owner == ConflictOwner::Session(owner.clone())) && conflicts.len().get() == 3,
             "{refused}");
     }
+    Ok(())
+}
+
+#[rstest]
+#[case::different_session(|project: Project| project.owned_by(Owner { home: "ours".to_owned(), session: "other".to_owned(), engine: "1.4.2".to_owned() }), "export")]
+#[case::different_name(core::convert::identity, "report")]
+#[case::different_project(|project: Project| Project::helper(project.namespace), "export")]
+#[tokio::test]
+async fn only_an_owned_invocation_can_share_the_project_network_across_apply(#[case] holder: fn(Project) -> Project, #[case] label: &str) -> Outcome<()> {
+    let (engine, project) = (engine()?, project("invocation")?);
+    let web = mounted_web(&project)?;
+    engine.converge(&web).await.map_err(shown)?;
+    let launch = async |owner: &Project, task: &str, recorded: &str| {
+        let invocation = |name: &str| format!("{}.run.{name}", owner.namespace);
+        let name = invocation(task);
+        let labels = Some([(owner.namespace.key(Label::Invocation), invocation(recorded))].into());
+        let spec = echoing(owner, &name);
+        let body = bollard::models::ContainerCreateBody { networking_config: web.body.networking_config.clone(), labels, ..spec.body };
+        let command = zirbana_docker::ContainerSpec { name, body, ..spec };
+        let id = engine.create(&command).await?;
+        engine.launch(&id).await?;
+        Outcome::Ok(id)
+    };
+    let report = launch(&project, "report", "report").await?;
+    let observed = engine.observe_project(&project, BOUND).await.map_err(shown)?;
+    let plan = Plan::new(&project, slice::from_ref(&web), &[], &observed)?;
+    engine.apply_plan(&project, plan, BOUND).await.map_err(shown)?;
+    assert_matches!(engine.container(&report).await?, Some(held) if is_running(&held));
+    let owner = ConflictOwner::ForeignEndpoint(launch(&holder(project.clone()), "export", label).await?);
+    let refused = refusal(engine.converge(&web).await)?;
+    assert_matches!(refused, DockerError::Conflict(conflicts) if conflicts == nev![Conflict { name: project.network().name, owner }]);
     Ok(())
 }
 

@@ -15,6 +15,8 @@ zirbana-monitoring = { git = "https://github.com/bsamiee/zirbana", rev = "<revis
 This function checks a shop each minute, stores the result and sends alerts to a webhook. When you start it again, it continues where it stopped.
 
 ```rust
+#![feature(default_field_values)]
+
 use std::error::Error;
 use std::path::Path;
 use std::pin::pin;
@@ -40,6 +42,7 @@ pub async fn watch_shop(endpoint: Url, receiver: Url) -> Result<(), Box<dyn Erro
         receiver: Receiver::webhook(receiver, Default::default(), limit)?,
         minimum: Severity::Error,
         limit: const { std::num::NonZeroU32::new(32).unwrap() },
+        ..
     }];
 
     let mut checks = pin!(probe.checks());
@@ -173,7 +176,7 @@ Keep a receiver's name and endpoint to resume outstanding deliveries. An endpoin
 |  [03]   | Slack      | Summary, times, evidence and occurrence ID through an incoming webhook |
 |  [04]   | Mail       | Firing and recovery messages through SMTP with stable `Message-ID`     |
 
-Slack messages split at 4,000 characters, with the occurrence ID on every part. `deliver_to` records each confirmation before sending the next part. After an interruption it resumes at the first part without a stored confirmation. Only acceptance of every part completes delivery.
+Slack messages split at 4,000 characters, with the occurrence ID on every part. If the escaped ID leaves too little room for even one of the message's characters after escaping, `Receiver::send` returns `DeliveryError::Setting` before posting any part. Only acceptance of every part completes delivery. A receiver that saw a partial firing still gets recovery.
 
 - `DeliveryReport::failures` names each failure. Permanent refusals have no retry time
 - Lost replies can cause repeats. Recovery follows an accepted or uncertain firing attempt
@@ -181,3 +184,15 @@ Slack messages split at 4,000 characters, with the occurrence ID on every part. 
 - `attempts` lists provider receipts, failures and unanswered attempts for one delivery
 - `accepted` returns alert identities with a firing receipt in retained history
 - Pending notifications retain their occurrences until acceptance, refusal or suppression
+
+### [03.3]-[SLACK_RETRIES]
+
+`deliver_to` records the part it is about to send and how many preceding parts Slack confirmed. If the sender stops or loses the reply, reopen the same store and read `delivery_status`. For example, `completed_parts: 2` and `uncertain_part: Some(3)` mean that Slack may already have posted part 3. Part numbers start at 1.
+
+On the next due attempt, the sender skips the confirmed parts and emits a `tracing` warning before repeating the unconfirmed part. Set `Destination.on_slack_retry` to `Some(&callback)` to receive a `SlackRetry` with the receiver, delivery, occurrence and part in place of the log message.
+
+If Slack refuses a retry, the earlier outcome remains unknown. Once Slack confirms the part, the delivery advances and `attempts` retains each attempt's `uncertain_part` and `resent_part`. If Slack refused the first attempt, the sender can retry that part without a duplicate warning.
+
+After the warning callback returns, the sender renews its claim. If another sender took over, `deliver_to` returns `StoreError::Displaced` before resending. If the claim changed while awaiting a reply, `DeliveryError::Record` keeps the receipt or refusal alongside `StoreError::Displaced`. Read `delivery_status` for the current sender's progress and retry time.
+
+`Receiver::send` sends directly without a store. Use `deliver_to` for progress that survives interruption.

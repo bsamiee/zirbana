@@ -100,7 +100,7 @@ async fn startup_refuses_each_drift_and_reconciling_repairs_it_beside_what_the_a
     ] {
         sqlx::raw_sql(drift).execute(&mut *owner).await?;
         assert_matches!(schema.install(&mut owner).await, Err(JobsError::Schema { source: deref!(PostgresError::SchemaChanged { .. }), .. }), "a start after {drift}");
-        assert_eq!([schema.reconcile(&mut owner).await?, schema.reconcile(&mut owner).await?], [SchemaChange::Repaired, SchemaChange::Unchanged], "after {drift}");
+        assert_eq!([schema.reconcile(&mut owner, None).await?, schema.reconcile(&mut owner, None).await?], [SchemaChange::Repaired, SchemaChange::Unchanged], "after {drift}");
         assert_eq!(objects(&server, &pool).await?.symmetric_difference(&declared).collect::<Vec<_>>(), [""; 0], "what pg_dump reads differently after {drift} was repaired");
     }
     for (made, name) in [
@@ -109,7 +109,7 @@ async fn startup_refuses_each_drift_and_reconciling_repairs_it_beside_what_the_a
         ("ALTER TABLE jobs.job ADD CONSTRAINT short CHECK (length(key) < 9)", "short"),
     ] {
         sqlx::raw_sql(made).execute(&mut *owner).await?;
-        let refused = schema.reconcile(&mut owner).await;
+        let refused = schema.reconcile(&mut owner, None).await;
         assert_matches!(&refused, Err(JobsError::Schema { source: deref!(PostgresError::Refused { subject, .. }), .. }) if subject.contains(name), "after {made}");
         assert_eq!(objects(&server, &pool).await?.iter().filter(|line| line.contains(name)).count().min(1), 1, "what {made} made, after the refusal");
         sqlx::raw_sql("DROP INDEX IF EXISTS jobs.by_hand; ALTER TABLE jobs.job DROP COLUMN IF EXISTS paid, DROP CONSTRAINT IF EXISTS short").execute(&mut *owner).await?;
@@ -130,7 +130,7 @@ async fn an_installation_is_refused_before_it_touches_a_function_or_a_schema_of_
         sqlx::raw_sql(AssertSqlSafe(taken)).execute(&mut *owner).await?;
         let comment = sqlx::query_scalar::<_, String>(AssertSqlSafe(format!("SELECT format('COMMENT ON SCHEMA billing IS %L', {record})"))).fetch_one(&mut *owner).await?;
         sqlx::raw_sql(AssertSqlSafe(comment)).execute(&mut *owner).await?;
-        for answer in [billing.install(&mut owner).await.map(drop), billing.reconcile(&mut owner).await.map(drop)] {
+        for answer in [billing.install(&mut owner).await.map(drop), billing.reconcile(&mut owner, None).await.map(drop)] {
             assert_matches!(answer, Err(JobsError::Schema { source: deref!(PostgresError::UnmanagedSchema { .. }), .. }), "{record} and an identity of type {identity}");
         }
         assert_eq!(number(&pool, "SELECT cents FROM billing.installation").await?, 1_999, "the row of the application");

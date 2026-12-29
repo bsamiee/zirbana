@@ -1,7 +1,6 @@
 use core::fmt;
 use std::borrow::Cow;
 
-use futures::future::OptionFuture;
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -11,8 +10,6 @@ use zirbana::project::Document;
 use zirbana::provider::Store;
 use zirbana::reference::{Address, Kind, Origin};
 use zirbana_backup::{Defect, Hold, Repository, RepositoryError, Subject};
-use zirbana_placement::catalog::ServiceEngine;
-use zirbana_provisioning::record::Request;
 
 use super::{Archives, Database, data, lost_machine, service_restore};
 use crate::DeploymentError;
@@ -20,11 +17,17 @@ use crate::accounts::requirements::Scope;
 use crate::changes::origin;
 use crate::disclosure::Withheld;
 use crate::host::{Host, Run};
-use crate::record::InstanceRecord;
 use crate::retirement::{RemovalError, protected};
 use crate::state::Snapshot;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+enum RemovalTarget {
+    Archive,
+    Markers,
+}
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -36,6 +39,7 @@ pub struct Removal {
     subject: Subject,
     archive: Uuid,
     version: Option<String>,
+    target: RemovalTarget,
     bytes: Option<u64>,
     digest: Option<String>,
     #[schemars(with = "Option<String>")]
@@ -44,8 +48,12 @@ pub struct Removal {
 
 impl fmt::Display for Removal {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { store, source, archive, version, bytes, captured, .. } = self;
-        write!(out, "Delete archive {} of `{source}` from {store}, ", super::archive_id(*archive, version.as_deref()))?;
+        let Self { store, source, archive, version, target, bytes, captured, .. } = self;
+        let id = super::archive_id(*archive, version.as_deref());
+        match target {
+            RemovalTarget::Markers => return writeln!(out, "Finish removal markers for missing archive {id} of `{source}` in {store}"),
+            RemovalTarget::Archive => write!(out, "Delete archive {id} of `{source}` from {store}, ")?,
+        }
         match (bytes.map(bytesize::ByteSize), captured) {
             (Some(size), Some(captured)) => writeln!(out, "{size}, captured {captured}"),
             (Some(size), None) => writeln!(out, "{size}, which cannot be read"),
@@ -69,11 +77,16 @@ impl Source {
         }
     }
 
-    fn owner(&self, state: &Snapshot) -> Address {
-        match self {
-            Self::Database(database) => owner(state, database).cloned().unwrap_or_else(|| state.services.address(&database.instance)),
-            Self::Resource(address) => data::current_owner(state, address),
-        }
+    fn scope(&self, state: &Snapshot) -> zirbana_state::Scope {
+        let scope = zirbana_state::Scope::default();
+        let (instance, name) = match self {
+            Self::Database(database) => (&database.instance, Cow::Borrowed(database.name.as_str())),
+            Self::Resource(address) => {
+                let Some(bucket) = bucket(state, address) else { return scope.reading([address]) };
+                bucket
+            }
+        };
+        scope.reading([state.services.address(instance)]).reading(owners(state, instance, &name))
     }
 }
 
@@ -98,12 +111,17 @@ impl fmt::Display for Removed {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [REMOVAL]
+
 pub async fn plan(run: &Run, document: &Document, environment: &Name, host: &Host, source: &Source, archive: Uuid, version: Option<&str>) -> Result<Removal, DeploymentError> {
     let archives = Archives::open_for(run, document, environment, host, Scope::Prune).await?;
     run.bounded(async || {
         let state = archives.operator.state().await?;
-        let found = archives.removal(&archives.deletion().await?, &state, source, archive, version).await?;
-        Ok(found.ok_or_else(|| RepositoryError::Missing { subject: source.subject(&state), id: archive })?)
+        let repository = archives.deletion().await?;
+        let plan = archives.removal(&repository, &state, source, archive, version).await?;
+        (plan.target == RemovalTarget::Archive || repository.unfinished_removal(&plan.subject, archive, version).await?)
+            .ok_or_else(|| RepositoryError::Missing { subject: plan.subject.clone(), id: archive })?;
+        Ok(plan)
     })
     .await
 }
@@ -116,19 +134,25 @@ impl Removal {
         is_declared.ok_or_else(|| refused(source, *archive, "the definition names another backend or backup store than its plan. Plan its removal again"))?;
         let archives = Archives::open_for(run, document, environment, host, Scope::Prune).await?;
         let state = run.bounded(async || archives.operator.state().await).await?;
-        let read = source.owner(&state);
+        let scope = source.scope(&state);
         let deletion = run.bounded(async || archives.deletion().await).await?;
-        let removing = archives.operator.reviewed(run, zirbana_state::Scope::default().reading([read]), format!("backup remove {environment}"), async |review| {
+        let removing = archives.operator.reviewed(run, scope, format!("backup remove {environment}"), async |review| {
             run.bounded(async || {
-                let found = archives.removal(&deletion, &review.state(), source, *archive, version.as_deref()).await?;
-                let removed = OptionFuture::from(found.map(async |standing| {
-                    (standing == self).ok_or_else(|| refused(source, *archive, "it is another one than its plan shows. Plan its removal again"))?;
-                    review.accept().await?;
-                    Ok::<_, DeploymentError>(deletion.remove(&standing.subject, *archive, version.as_deref()).await?)
-                }));
-                let outcome = removed.await.transpose()?;
-                let marker_failure = outcome.as_ref().and_then(Option::as_ref).map(ToString::to_string);
-                Ok(Removed { source: source.clone(), archive: *archive, version: version.clone(), was_absent: outcome.is_none(), marker_failure })
+                let standing = archives.removal(&deletion, &review.state(), source, *archive, version.as_deref()).await?;
+                (standing == self || standing.target == RemovalTarget::Markers && standing.subject == self.subject)
+                    .ok_or_else(|| refused(source, *archive, "the archive changed after review. Plan its removal again"))?;
+                review.accept().await?;
+                let warning = match standing.target {
+                    RemovalTarget::Archive => deletion.remove(&standing.subject, *archive, version.as_deref()).await?,
+                    RemovalTarget::Markers => deletion.finish_removal(&standing.subject, *archive, version.as_deref()).await?,
+                };
+                Ok(Removed {
+                    source: standing.source,
+                    archive: *archive,
+                    version: standing.version,
+                    was_absent: standing.target == RemovalTarget::Markers,
+                    marker_failure: warning.map(|error| error.to_string()),
+                })
             })
             .await
         });
@@ -137,43 +161,41 @@ impl Removal {
 }
 
 impl Archives<'_> {
-    async fn removal(&self, repository: &Repository, state: &Snapshot, source: &Source, archive: Uuid, version: Option<&str>) -> Result<Option<Removal>, DeploymentError> {
+    async fn removal(&self, repository: &Repository, state: &Snapshot, source: &Source, archive: Uuid, version: Option<&str>) -> Result<Removal, DeploymentError> {
         let subject = source.subject(state);
-        let owner = source.owner(state);
         let pins = lost_machine::pins(state)?;
         let pinned = match source {
             Source::Database(database) => pins.databases.get(database),
-            Source::Resource(address) => {
-                let reused = *address != owner && crate::plan::placement(self.operator.document, self.named, &state.native())?.dependencies.declares(address);
-                (!reused && matches!(owner.kind(), Kind::Volume | Kind::Bucket) && data::covered(state, &owner))
+            Source::Resource(owner) => {
+                (matches!(owner.kind(), Kind::Volume | Kind::Bucket) && data::covered(state, owner))
                     .then_some(())
                     .ok_or_else(|| refused(source, archive, "choose the current address of an archived bucket or standalone volume"))?;
-                pins.resources.get(&owner)
+                pins.resources.get(owner)
             }
         };
-        let (version, bytes, hold, captured, digest, former) = match repository.find_version(&subject, archive, version).await {
-            Ok(None) => return Ok(None),
+        let (target, version, bytes, hold, captured, digest, former) = match repository.find_version(&subject, archive, version).await {
+            Ok(None) => (RemovalTarget::Markers, version.map(str::to_owned), None, None, None, None, None),
             Ok(Some(read)) => {
                 let former = data::former_until(&read);
-                (read.version, Some(read.bytes), read.hold, Some(read.captured), Some(read.sha256), former)
+                (RemovalTarget::Archive, read.version, Some(read.bytes), read.hold, Some(read.captured), Some(read.sha256), former)
             }
             Err(RepositoryError::Unread(unread)) => match unread.defect {
-                Defect::Field { version: unread_version, bytes, hold, .. } => (unread_version, Some(bytes), hold, None, None, None),
-                Defect::Undescribed { .. } => (version.map(str::to_owned), None, None, None, None, None),
+                Defect::Field { version: unread_version, bytes, hold, .. } => (RemovalTarget::Archive, unread_version, Some(bytes), hold, None, None, None),
+                Defect::Undescribed { .. } => (RemovalTarget::Archive, version.map(str::to_owned), None, None, None, None, None),
             },
             Err(error) => return Err(error.into()),
         };
         let pending = match source {
             Source::Database(database) => service_restore::reserved(state, database, archive, version.as_deref())?,
-            Source::Resource(_) => data::reserved(state, &owner, archive, version.as_deref())?,
+            Source::Resource(owner) => data::reserved(state, owner, archive, version.as_deref())?,
         };
         let reserved = pending
-            || pinned.is_some_and(|pin| pin.id == archive && (pin.version.is_none() || version.is_none() || pin.version == version))
+            || pinned.is_some_and(|(_, pin)| pin.archive.id == archive && (pin.archive.version.is_none() || version.is_none() || pin.archive.version == version))
             || repository.reserved(&subject, archive, version.as_deref()).await?;
         (!reserved).then_some(()).ok_or_else(|| refused(source, archive, "a restore or machine recovery needs it"))?;
         let protected_address = match source {
-            Source::Database(database) => protection(state, database),
-            Source::Resource(_) => state.protection(&owner),
+            Source::Database(database) => protection(state, &database.instance, &database.name),
+            Source::Resource(owner) => resource_protection(state, owner),
         };
         let now = Timestamp::now();
         let former = former.filter(|end| *end > now).map(|end| format!("the restore keeps the former contents until {end}"));
@@ -183,22 +205,41 @@ impl Archives<'_> {
         });
         kept.map_or(Ok(()), |reason| Err(refused(source, archive, reason)))?;
         let (backend, environment, store) = (self.operator.document.backend.clone(), self.named.id.name().clone(), self.store.clone().into());
-        Ok(Some(Removal { backend, environment, store, source: source.clone(), subject, archive, version, bytes, digest, captured }))
+        Ok(Removal { backend, environment, store, source: source.clone(), subject, archive, version, target, bytes, digest, captured })
     }
 }
 
-pub(super) fn protection<'state>(state: &'state Snapshot, database: &Database) -> Option<&'state Address> {
-    let server = &state.services.address(&database.instance);
-    let is_whole = state.services.stored(&database.instance).and_then(InstanceRecord::ownership).is_ok_and(|held| held.engine != ServiceEngine::Postgres);
-    let covering = |held: &&Address| is_whole || server.contains(held);
-    owner(state, database).and_then(|owner| state.protection(owner)).or_else(|| state.protections(server).find(covering))
+// --- [PROTECTION]
+
+fn bucket<'state>(state: &'state Snapshot, owner: &Address) -> Option<(&'state Name, Cow<'state, str>)> {
+    let Kind::Bucket = owner.kind() else { return None };
+    state.services.home(owner).map(|(instance, name)| (instance, Cow::Borrowed(name))).or_else(|| {
+        let request = state.record(owner)?.standing.as_ref()?;
+        let Origin::Existing(name) = origin(&request.work)? else { return None };
+        let (instance, _) = request.dependencies.iter().find_map(|dependency| state.services.server(dependency))?;
+        Some((instance, Cow::Owned(name)))
+    })
 }
 
-fn owner<'state>(state: &'state Snapshot, Database { instance, name }: &Database) -> Option<&'state Address> {
-    let (server, existing) = (state.services.address(instance), Some(Origin::Existing(name.clone())));
-    let is_read = |request: &Request<Address>| request.dependencies.contains(&server) && origin(&request.work) == existing;
-    let owned = state.services.instances.get(instance).and_then(|held| held.ownership.as_ref()?.shares.get(name));
-    owned.or_else(|| state.records.iter().find(|(_, record)| record.live().any(is_read)).map(|(address, _)| address))
+pub(super) fn resource_protection<'state>(state: &'state Snapshot, owner: &Address) -> Option<&'state Address> {
+    state.protection(owner).or_else(|| {
+        let (instance, name) = bucket(state, owner)?;
+        protection(state, instance, &name)
+    })
+}
+
+pub(super) fn protection<'state>(state: &'state Snapshot, instance: &Name, name: &str) -> Option<&'state Address> {
+    let server = &state.services.address(instance);
+    owners(state, instance, name).find_map(|owner| state.protection(owner)).or_else(|| state.protections(server).find(|held| server.contains(held)))
+}
+
+fn owners<'state>(state: &'state Snapshot, instance: &Name, name: &str) -> impl Iterator<Item = &'state Address> {
+    let ownership = state.services.instances.get(instance).and_then(|held| held.ownership.as_deref());
+    let owned = ownership.into_iter().flat_map(move |held| {
+        let whole = super::key_value(held.engine).is_some();
+        held.shares.iter().filter(move |(object, _)| whole || *object == name).map(|(_, owner)| owner)
+    });
+    owned.chain(super::readers(state, instance, name))
 }
 
 fn refused(source: &Source, archive: Uuid, reason: impl Into<Cow<'static, str>>) -> DeploymentError {

@@ -8,14 +8,20 @@
     "explorer.excludeGitIgnore": true,
     "explorer.fileNesting.enabled": true,
     "explorer.fileNesting.patterns": {
+        "*.cs": "${capture}.g.cs",
+        "*.csproj": "${capture}.targets",
+        "*.md": "${capture}.html",
         "*.rs": "${capture}.sql",
         ".gitignore": ".gitattributes",
         "Cargo.toml": ".rustfmt.toml, Cargo.lock, rust-toolchain.toml",
+        "catalog.rs": "images.toml",
         "CLAUDE.md": "AGENTS.md",
+        "ecosystems.rs": "images.toml",
         "flake.nix": "flake.lock",
-        "package.json": ".oxlintrc.json, pnpm-lock.yaml, pnpm-workspace.yaml, tsconfig*.json",
+        "package.json": ".oxlintrc.json, bun.lock, bunfig.toml, package-lock.json, pnpm-lock.yaml, pnpm-workspace.yaml, tsconfig*.json, yarn.lock",
         "pyproject.toml": "uv.lock",
-        "README.md": "LICENSE"
+        "README.md": "LICENSE",
+        "temporary.rs": "images.toml"
     },
 
     // --- [FILES] -----------------------------------------------------------------------

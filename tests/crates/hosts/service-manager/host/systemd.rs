@@ -1,18 +1,19 @@
 use core::error::Error;
 use core::num::NonZero;
 use core::time::Duration;
-use core::{assert_matches, slice};
+use core::{assert_matches, pin::pin, slice};
 
 use futures::StreamExt;
 use tokio::time::timeout;
 use zirbana_machine::Machine;
 use zirbana_service_manager::plan::Action;
 use zirbana_service_manager::supervision::{Check, Period, Restart, Scope, Signal, Stop};
-use zirbana_service_manager::{Control, Folders, LogEntry, LogStart, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceManager, Severity, Timing};
+use zirbana_service_manager::{Control, Folders, LogEntry, LogStart, ProcessState, Readiness, Schedule, Service, ServiceError, ServiceId, ServiceManager, Severity, Timing};
 use zirbana_ssh_tests::Container;
 use zirbana_terminal::process::ExitStatus;
 
 use super::fixtures::{HOURLY, PARALLEL, PREFIX, actions, first, manager, sleeper};
+use super::reconciliation::until_started;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
@@ -59,10 +60,27 @@ async fn a_service_is_stopped_signalled_and_read_by_name() -> Result<(), Box<dyn
 async fn an_interrupted_change_stops_an_older_plan_and_a_user_unit_returns_with_the_next_login() -> Result<(), Box<dyn Error>> {
     let (container, client) = Container::start().await?;
     let services = manager(Machine::from(client)).await?;
-    let waiting = [unready(Scope::User, Duration::from_mins(5))];
-    let stale = services.plan(PREFIX, &waiting, &services.observe(PREFIX, &waiting).await.map_err(first)?).map_err(first)?;
-    assert_matches!(timeout(Duration::from_secs(3), services.apply(&stale, PARALLEL)).await, Err(_), "the change was dropped while it waited");
-    assert_matches!(services.apply(&stale, PARALLEL).await.map_err(first), Err(ServiceError::Interrupted { .. }));
+    let waiting = unready(Scope::User, Duration::from_mins(5));
+    let original = slice::from_ref(&waiting);
+    let initial = services.observe(PREFIX, original).await.map_err(first)?;
+    let stale = services.plan(PREFIX, original, &initial).map_err(first)?;
+    let alternate = sleeper("web", Scope::System, "600");
+    let system = services.plan(PREFIX, slice::from_ref(&alternate), &initial).map_err(first)?.of(|id| *id == alternate.id);
+    let pending = until_started(&services, &waiting.id, services.apply(&stale, PARALLEL)).await?;
+
+    let process = async |id: &ServiceId| services.status(id.scope, &id.name).await.map(|status| status.unwrap_or_default().process);
+    assert_matches!(services.apply(&system, PARALLEL).await.map_err(first), Err(ServiceError::Interrupted { service }) if service == waiting.id);
+    let other = sleeper("api", Scope::User, "600");
+    let selected = |id: &ServiceId| *id == other.id;
+    services.recover_selected(PREFIX, PARALLEL, selected).await.map_err(first)?;
+    let wanted = slice::from_ref(&other);
+    let plan = services.plan(PREFIX, wanted, &services.observe(PREFIX, wanted).await.map_err(first)?).map_err(first)?.of(selected);
+    assert_eq!(plan.interrupted().next(), None, "the interrupted change belongs to {}", waiting.id);
+    services.apply(&plan, PARALLEL).await.map_err(first)?;
+    assert_matches!(process(&other.id).await?, ProcessState::Running { .. });
+    assert_eq!(process(&waiting.id).await?, pending, "the interrupted service keeps its process");
+    let stale = stale.of(|id| *id == waiting.id);
+    assert_matches!(services.apply(&stale, PARALLEL).await.map_err(first), Err(ServiceError::Interrupted { service }) if service == waiting.id);
 
     let web = sleeper("web", Scope::User, "600");
     services.reconcile(PREFIX, slice::from_ref(&web), PARALLEL).await.map_err(first)?;
@@ -100,12 +118,10 @@ async fn a_change_that_loses_its_connection_is_reverted_through_a_new_one() -> R
     let web = sleeper("web", Scope::System, "600");
     services.reconcile(PREFIX, slice::from_ref(&web), PARALLEL).await.map_err(first)?;
     let waiting = unready(Scope::System, Duration::from_mins(5));
-    let losing = async {
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        container.exec(&["pkill", "--oldest", "--full", "^sshd-session: trial"])
-    };
-    let (failed, ended) = timeout(Duration::from_secs(20), async { tokio::join!(services.reconcile(PREFIX, slice::from_ref(&waiting), PARALLEL), losing) }).await?;
-    ended?;
+    let mut changing = pin!(services.reconcile(PREFIX, slice::from_ref(&waiting), PARALLEL));
+    until_started(&services, &waiting.id, changing.as_mut()).await?;
+    container.exec(&["pkill", "--oldest", "--full", "^sshd-session: trial"])?;
+    let failed = timeout(Duration::from_secs(20), changing).await?;
     assert!(failed.is_err() && services.machine.is_disconnected(), "{failed:?}");
     let next = manager(Machine::from(container.connect().await?)).await?;
     let observed = next.observe(PREFIX, slice::from_ref(&web)).await.map_err(first)?;
@@ -149,10 +165,12 @@ async fn a_schedule_and_a_service_take_over_a_name_from_each_other() -> Result<(
     let daemon = sleeper("export", Scope::System, "600");
     let timer = Service { program: "/usr/bin/true".to_owned(), arguments: Vec::new(), restart: Restart::Never, schedule: Some(HOURLY), ..daemon.clone() };
     let status = async || services.status(Scope::System, &daemon.id.name).await.map(Option::unwrap_or_default);
-    for wanted in [&timer, &daemon, &timer] {
+    for (wanted, next) in [(&timer, &daemon), (&daemon, &timer), (&timer, &daemon)] {
         services.reconcile(PREFIX, slice::from_ref(wanted), PARALLEL).await.map_err(first)?;
         let held = status().await?;
         assert_eq!((held.is_active(), held.next.is_some(), matches!(held.process, ProcessState::Running { .. })), (true, wanted.schedule.is_some(), wanted.schedule.is_none()), "{held:?}");
+        let observed = services.observe(PREFIX, slice::from_ref(next)).await.map_err(first)?;
+        assert_eq!(services.compare(next, &observed)?.enabled, held.enabled, "the installed unit still starts at boot");
     }
     for (action, enabled, is_active) in [(Control::Disable, false, true), (Control::Enable, true, true), (Control::Stop, true, false)] {
         services.control(&timer.id, action).await?;

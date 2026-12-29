@@ -43,6 +43,8 @@ struct Binary {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [DISCOVERY]
+
 pub(super) fn is_source(path: &Path) -> bool { path.extension().is_some_and(|extension| extension == "rs") }
 
 pub(super) fn is_input(path: &Path) -> bool { is_source(path) || iter::chain([MANIFEST, LOCKFILE], CONFIGURATION).any(|name| path.ends_with(name)) }
@@ -77,6 +79,8 @@ pub(super) fn runnable(path: &str, folder: &Path, bytes: &[u8], held: &BTreeMap<
         })
         .transpose()
 }
+
+// --- [EVALUATION]
 
 pub(super) async fn read<E: From<EcosystemError>>(
     application: &Application,
@@ -117,10 +121,13 @@ printf '%s\n' "$@" | xargs -n 1 -P "$(nproc)" sh -ec 'id=$(cargo pkgid --offline
     let owner = |path: &str| Path::new(path).ancestors().skip(1).find_map(|at| folders.get(at.to_str()?));
     let placeholders = held.keys().filter(|path| is_source(Path::new(path)) && owner(path).is_some_and(|index| !linked.contains(index))).cloned().collect();
     let sources = folders.iter().filter(|(_, index)| linked.contains(index)).map(|(at, _)| at.clone()).collect();
+    let omitted = BuildInputs::omitted(folders.keys().map(String::as_str), &sources);
     let manifests = folders.into_keys().chain([root.clone()]).map(|at| join(&at, MANIFEST)).chain(settings).collect();
     let steps = steps(application, &in_repository(&workspace.folder), binary, !files.is_empty());
-    Ok(BuildInputs { root: root.clone(), files, manifests, sources, placeholders, images, steps, .. })
+    Ok(BuildInputs { root: root.clone(), files, manifests, sources, omitted, placeholders, images, steps, .. })
 }
+
+// --- [BUILD]
 
 fn steps(application: &Application, folder: &str, binary: Option<&str>, pinned: bool) -> Steps {
     const INCREMENTAL: &str = r#"built=/target/sources

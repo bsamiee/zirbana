@@ -1,6 +1,7 @@
 use core::assert_matches;
 use core::cell::{Cell, RefCell};
 use core::error::Error;
+use core::pin::pin;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -14,9 +15,9 @@ use proptest::property_test;
 use proptest::sample::{Index, select};
 use rstest::rstest;
 use tempfile::TempDir;
-use tokio::time::sleep;
+use tokio::time::{advance, sleep};
 use zirbana_faults::{Broken, Fault, Line, interleaved, order, paused, sweep};
-use zirbana_state::{Claim, Files, Scope, StateFailure, Store, store::Stored};
+use zirbana_state::{Claim, Environment, Files, Scope, StateFailure, Store, store::Stored};
 use zirbana_state_tests::{Memory, Step, follows, holder, keeps, over};
 
 use crate::object_count;
@@ -67,6 +68,13 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
 
 async fn write_pair(claim: &Claim<String, String>, step: u32) -> Result<(), StateFailure> {
     claim.update(|draft| ["api", "web"].into_iter().try_for_each(|app| draft.set(format!("{app}/{step}"), Some("ready".to_owned())))).await
+}
+
+async fn interrupted_after_claim(fault: Fault) -> Result<(Environment, Arc<Line>), StateFailure> {
+    let opening = Arc::new(Line::intact());
+    drop(over(Memory::default().behind(&opening)).claim::<String, u8>(Scope::everything(), &holder("ann")).await?);
+    let line = Arc::new(Line::new(fault, opening.met()));
+    Ok((over(Memory::default().behind(&line)), line))
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
@@ -131,6 +139,23 @@ fn takeover_preserves_acknowledged_writes_and_fences_the_previous_writer(#[strat
     })??;
     prop_assert_eq!(kept, found, "state after the next holder read it");
     prop_assert!((acknowledged..=acknowledged + 1).contains(&kept.unwrap_or(0)), "{} acknowledged, {:?} kept", acknowledged, kept);
+}
+
+#[tokio::test]
+async fn a_delayed_takeover_cannot_end_a_successor_claim() -> Result<(), StateFailure> {
+    let (memory, scope) = (Memory::default(), Scope::everything());
+    let line = Arc::new(Line::new(Fault::Held, 1));
+    let (unlocker, store) = (over(memory.behind(&line)), over(memory));
+    let worker = holder("ann");
+    let previous = store.claim::<String, u8>(scope.clone(), &worker).await?;
+    let mut takeover = pin!(unlocker.take_over(&scope));
+    assert_matches!(line.until_killed(takeover.as_mut()).await, None, "takeover must pause after reading the current holder");
+    previous.release().await?;
+    let next = store.claim::<String, u8>(scope.clone(), &worker).await?;
+    line.release();
+    assert_eq!(takeover.await?, [], "the original claim ended independently");
+    next.set("web".to_owned(), Some(1)).await?;
+    next.release().await
 }
 
 #[property_test]
@@ -199,15 +224,70 @@ async fn each_change_appends_only_its_value_and_reads_once() -> Result<(), State
 
 // --- [RECOVERY]
 
+#[tokio::test]
+async fn a_saved_fence_does_not_keep_the_file_lock() -> Result<(), Box<dyn Error>> {
+    let folder = TempDir::new()?;
+    let files = over(Files::new(folder.path().to_owned()));
+    let local = files.claim::<String, u8>(Scope::everything(), &holder("ann")).await?;
+    let fence = local.fence();
+    drop(local);
+    assert_matches!(fence().await, Err(StateFailure::Ended { .. }), "the file lock was dropped");
+    files.claim::<String, u8>(Scope::everything(), &holder("bob")).await?.release().await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_claim_revokes_outstanding_fences() -> Result<(), StateFailure> {
+    let (environment, line) = interrupted_after_claim(Fault::Held).await?;
+    let shared = environment.claim::<String, u8>(Scope::everything(), &holder("ann")).await?;
+    let fence = shared.fence();
+    let mut pending = fence();
+    assert_matches!(line.until_killed(pending.as_mut()).await, None, "the head read must be in flight");
+    drop(shared);
+    line.release();
+    assert_matches!(pending.await, Err(StateFailure::Ended { .. }), "the outstanding read cannot authorize a request");
+    assert_matches!(fence().await, Err(StateFailure::Ended { .. }), "the lease is still visible to other workers");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_release_leaves_the_claim_closed_but_cleanup_retryable() -> Result<(), StateFailure> {
+    let (environment, line) = interrupted_after_claim(Fault::Held).await?;
+    let claim = environment.claim::<String, u8>(Scope::everything(), &holder("ann")).await?;
+    let fence = claim.fence();
+    assert_matches!(line.until_killed(claim.release()).await, None, "release must be interrupted before committing");
+    assert_matches!(fence().await, Err(StateFailure::Ended { .. }), "a client still holds the old fence");
+    assert_matches!(claim.require_current().await, Err(StateFailure::Ended { .. }), "the lease still exists in the store");
+    claim.release().await
+}
+
+#[tokio::test(start_paused = true)]
+async fn release_revokes_fences_while_a_write_holds_the_journal() -> Result<(), StateFailure> {
+    let (environment, line) = interrupted_after_claim(Fault::Held).await?;
+    let claim = environment.claim::<String, u8>(Scope::everything(), &holder("ann")).await?;
+    let fence = claim.fence();
+    let (address, submitted) = ("web".to_owned(), Some(7));
+    let mut writing = pin!(claim.set(address.clone(), submitted));
+    assert_matches!(line.until_killed(writing.as_mut()).await, None, "the write must still own the journal");
+    assert_matches!(claim.release().now_or_never(), None, "release must wait for the journal");
+    assert_matches!(fence().await, Err(StateFailure::Ended { .. }), "a client cannot start another effect while the journal drains");
+    line.release();
+    assert_matches!(writing.await, Err(StateFailure::Ended { .. }));
+    claim.release().await?;
+    assert_eq!(environment.inspect::<String, u8>().await?.state.get(&address).copied(), submitted);
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unreachable_store_allows_fenced_requests_until_lease_expiry() -> Result<(), StateFailure> {
-    let opening = Arc::new(Line::intact());
-    drop(over(Memory::default().behind(&opening)).claim::<String, String>(Scope::everything(), &holder("ann")).await?);
-    let environment = over(Memory::default().behind(&Arc::new(Line::new(Fault::KilledBefore, opening.met()))));
-    let fence = environment.claim::<String, String>(Scope::everything(), &holder("ann")).await?.fence();
-    let before_expiry = fence().await;
-    sleep(environment.lease).await;
-    assert_matches!((before_expiry, fence().await), (Ok(()), Err(StateFailure::Ended { .. })));
+    let (environment, line) = interrupted_after_claim(Fault::KilledBefore).await?;
+    let claim = environment.claim::<String, u8>(Scope::everything(), &holder("ann")).await?;
+    let fence = claim.fence();
+    let mut pending = fence();
+    assert_matches!(line.until_killed(pending.as_mut()).await, None, "the store stopped answering before expiry");
+    pending.await?;
+    advance(environment.lease).await;
+    assert_matches!(fence().await, Err(StateFailure::Ended { .. }), "only a live lease tolerates lost replies");
     Ok(())
 }
 

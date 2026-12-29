@@ -1,4 +1,4 @@
-use core::{fmt, iter::from_fn, net::IpAddr, str::FromStr, time::Duration};
+use core::{fmt, iter::from_fn, net::IpAddr, num::NonZero, str::FromStr, time::Duration};
 use std::collections::BTreeSet;
 
 use hickory_resolver::proto::rr::rdata::HTTPS;
@@ -27,6 +27,20 @@ pub enum Ttl {
 }
 
 impl Ttl {
+    pub(crate) const fn seconds(self) -> Option<u32> {
+        match self {
+            Self::Automatic => None,
+            Self::Seconds(seconds) => Some(seconds),
+        }
+    }
+
+    pub(crate) fn check(self, subject: impl fmt::Display) -> Result<(), DnsError> {
+        match self {
+            Self::Seconds(seconds) if seconds > i32::MAX.cast_unsigned() => Err(DnsError::refused(subject, "resolvers read a TTL above 2147483647 seconds as zero")),
+            _ => Ok(()),
+        }
+    }
+
     #[must_use]
     pub const fn lifetime(self) -> Duration {
         match self {
@@ -34,6 +48,10 @@ impl Ttl {
             Self::Seconds(seconds) => Duration::from_secs(1).saturating_mul(seconds),
         }
     }
+}
+
+impl From<Option<NonZero<u32>>> for Ttl {
+    fn from(seconds: Option<NonZero<u32>>) -> Self { seconds.map_or(Self::Automatic, |seconds| Self::Seconds(seconds.get())) }
 }
 
 // --- [RECORD_KEYS]
@@ -117,7 +135,7 @@ impl RecordSet {
     }
 
     #[cfg(any(feature = "aws", feature = "azure", feature = "digitalocean", feature = "google"))]
-    pub(crate) fn seconds(&self) -> Result<u32, DnsError> { if let Ttl::Seconds(seconds) = self.ttl { Ok(seconds) } else { Err(DnsError::unsupported(&self.key)) } }
+    pub(crate) fn seconds(&self) -> Result<u32, DnsError> { self.ttl.seconds().ok_or_else(|| DnsError::unsupported(&self.key)) }
 
     pub fn proxied(self) -> Result<Self, DnsError> {
         match self.key.kind {
@@ -127,9 +145,9 @@ impl RecordSet {
     }
 
     pub fn with_ttl(self, ttl: Ttl) -> Result<Self, DnsError> {
+        ttl.check(&self.key)?;
         match ttl {
             Ttl::Seconds(_) if self.proxied => Err(DnsError::refused(&self.key, "the provider chooses the TTL of a proxied record set")),
-            Ttl::Seconds(seconds) if seconds > i32::MAX.cast_unsigned() => Err(DnsError::refused(&self.key, "resolvers read a TTL above 2147483647 seconds as zero")),
             _ => Ok(Self { ttl, ..self }),
         }
     }
@@ -148,6 +166,8 @@ impl RecordSet {
     pub const fn is_proxied(&self) -> bool { self.proxied }
     #[must_use]
     pub const fn values(&self) -> &BTreeSet<RData> { &self.values }
+
+    pub fn zone_values(&self) -> impl Iterator<Item = String> { self.values.iter().map(|value| PresentationFormat::ZONE.write(value)) }
 }
 
 #[derive(Serialize, Deserialize, schemars::JsonSchema)]
@@ -163,13 +183,8 @@ struct RecordSetFields {
 }
 
 impl From<RecordSet> for RecordSetFields {
-    fn from(RecordSet { key, ttl, proxied, values }: RecordSet) -> Self {
-        let ttl = match ttl {
-            Ttl::Automatic => None,
-            Ttl::Seconds(seconds) => Some(seconds),
-        };
-        let values = values.iter().map(|value| PresentationFormat::ZONE.write(value)).collect();
-        Self { name: PresentationFormat::ZONE.name(&key.name), kind: key.kind.to_string(), ttl, proxied, values }
+    fn from(set: RecordSet) -> Self {
+        Self { name: PresentationFormat::ZONE.name(&set.key.name), kind: set.key.kind.to_string(), ttl: set.ttl.seconds(), proxied: set.proxied, values: set.zone_values().collect() }
     }
 }
 

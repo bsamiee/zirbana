@@ -1,7 +1,7 @@
 use core::{fmt, num::NonZero};
 use std::collections::BTreeSet;
 use std::error::Report;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -10,9 +10,8 @@ use shlex::Quoter;
 use zirbana::diagnostics::SourcePosition;
 use zirbana::names::Name;
 use zirbana_terminal::capture::{Capture, Contents};
-use zirbana_terminal::process::ExitStatus;
 
-use super::{Answers, Operation, Progress, Reply, Request};
+use super::{Answers, Progress, Reply, Request, SuggestedCall};
 use crate::host::{Host, Run};
 use crate::retirement::Selection;
 use crate::runs::RunHandle;
@@ -22,16 +21,17 @@ use crate::{Cancel, DeploymentError, FailureClass};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "camelCase")]
-pub enum OperationResult<T> {
+pub enum OperationResult<T, C = SuggestedCall> {
     Completed { result: T },
-    Failed { failure: Box<Failure<T>> },
+    Failed { failure: Box<Failure<T, C>> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Failure<T> {
+#[schemars(extend("x-result" = stringify!(Failure)))]
+pub struct Failure<T, C = SuggestedCall> {
     pub message: String,
     pub class: FailureClass,
-    pub next: Option<SuggestedCall>,
+    pub next: Option<C>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<RunHandle>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -41,45 +41,58 @@ pub struct Failure<T> {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct SuggestedCall {
-    pub name: String,
-    pub arguments: SuggestedArguments,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub directory: Option<PathBuf>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, derive_more::Display, derive_more::From)]
+#[serde(deny_unknown_fields)]
 pub struct SuggestedArguments {
     pub environment: Name,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub delete: Option<BTreeSet<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workloads: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub directory: Option<PathBuf>,
 }
 
-impl SuggestedCall {
-    pub(crate) fn of<O: Operation>(environment: Name) -> Self {
-        let arguments = SuggestedArguments { environment, delete: None, workloads: None, directory: None };
-        Self { name: O::NAME.to_owned(), arguments, directory: None }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(try_from = "bool", into = "bool")]
+#[schemars(inline, extend("const" = AllWorkloads))]
+pub struct AllWorkloads;
+
+impl From<AllWorkloads> for bool {
+    fn from(_: AllWorkloads) -> Self { true }
+}
+
+impl TryFrom<bool> for AllWorkloads {
+    type Error = &'static str;
+
+    fn try_from(selected: bool) -> Result<Self, Self::Error> { selected.then_some(Self).ok_or("expected true") }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+#[schemars(transform = SuggestedRemoval::exclusive)]
+pub enum SuggestedRemoval {
+    Obsolete { environment: Name, delete: BTreeSet<String> },
+    Workloads { environment: Name, workloads: AllWorkloads },
+}
+
+impl SuggestedRemoval {
+    pub(crate) fn new(environment: Name, selection: &Selection) -> Self {
+        match selection {
+            Selection::Obsolete { data } => Self::Obsolete { environment, delete: data.clone() },
+            Selection::Workloads => Self::Workloads { environment, workloads: AllWorkloads },
+        }
     }
 
-    pub(crate) fn selecting(self, selection: &Selection) -> Self {
-        let arguments = match selection {
-            Selection::Obsolete { data } => SuggestedArguments { delete: Some(data.clone()), ..self.arguments },
-            Selection::Workloads => SuggestedArguments { workloads: Some(true), ..self.arguments },
-        };
-        Self { arguments, ..self }
+    fn exclusive(schema: &mut schemars::Schema) {
+        let choices = schema.remove("anyOf");
+        schema.ensure_object().extend(choices.map(|choices| ("oneOf".to_owned(), choices)));
     }
 }
 
-impl fmt::Display for SuggestedCall {
+impl fmt::Display for SuggestedRemoval {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{} {}", self.name, self.arguments.environment)?;
-        self.arguments.workloads.unwrap_or_default().then(|| out.write_str(" --workloads")).transpose()?;
-        self.arguments.delete.iter().flatten().try_for_each(|named| write!(out, " --delete {}", Quoter::new().allow_nul(true).quote(named).map_err(|_| fmt::Error)?))
+        match self {
+            Self::Obsolete { environment, delete } => {
+                write!(out, "{environment}")?;
+                delete.iter().try_for_each(|named| write!(out, " --delete {}", Quoter::new().allow_nul(true).quote(named).map_err(|_| fmt::Error)?))
+            }
+            Self::Workloads { environment, .. } => write!(out, "{environment} --workloads"),
+        }
     }
 }
 
@@ -106,15 +119,20 @@ impl From<&zirbana::diagnostics::Diagnostic> for Diagnostic {
     }
 }
 
+impl<T, C> Failure<T, C> {
+    #[must_use]
+    pub const fn diagnostic(class: FailureClass, message: String) -> Self { Self { message, class, next: None, run: None, partial: None, cancelled: false, diagnostics: Vec::new() } }
+
+    #[must_use]
+    pub fn map_next<D>(self, map: impl FnOnce(C) -> D) -> Failure<T, D> { Failure { next: self.next.map(map), ..self } }
+}
+
 impl<T> Failure<T> {
     #[must_use]
     pub fn new(error: &DeploymentError, partial: Option<T>, directory: Option<&Path>) -> Self {
-        let next = error.advice().map(|call| SuggestedCall { directory: directory.map(Path::to_owned), ..call });
-        Self { message: Report::new(error).to_string(), class: error.class(), next, run: None, partial, cancelled: error.is_cancelled(), diagnostics: error.diagnostics() }
+        let next = error.advice().map(|call| call.in_directory(directory));
+        Self { message: Report::new(error).to_string(), class: error.class(), next, run: error.retained_run().cloned(), partial, cancelled: error.is_cancelled(), diagnostics: error.diagnostics() }
     }
-
-    #[must_use]
-    pub const fn diagnostic(class: FailureClass, message: String) -> Self { Self { message, class, next: None, run: None, partial: None, cancelled: false, diagnostics: Vec::new() } }
 }
 
 impl Failure<Value> {
@@ -122,8 +140,7 @@ impl Failure<Value> {
     pub fn from_error(error: &DeploymentError, partial: Option<Value>, directory: Option<&Path>) -> Self {
         match error.retained_failure() {
             Some(failure) => {
-                let mut retained = failure.clone();
-                retained.next.iter_mut().for_each(|call| call.directory = directory.map(Path::to_owned));
+                let retained = failure.clone().map_next(|call| call.in_directory(directory));
                 Self { partial: partial.or(retained.partial), ..retained }
             }
             None => Self::new(error, partial, directory),
@@ -182,36 +199,19 @@ impl From<Cancel> for Interruption {
     }
 }
 
-impl Execution {
-    #[must_use]
-    pub fn collect(ended: Result<Result<ExitStatus, Cancel>, DeploymentError>, stdout: Capture, stderr: Capture) -> (Self, Option<DeploymentError>) {
-        let (exit_code, signal, interruption, failure) = match ended {
-            Ok(Ok(ExitStatus::Exited(code))) => (Some(code), None, None, None),
-            Ok(Ok(ExitStatus::Signalled(signal))) => (None, Some(signal), None, None),
-            Ok(Err(cancel)) => (None, None, Some(cancel.into()), None),
-            Err(error) => (None, None, None, Some(error)),
-        };
-        (Self { exit_code, signal, stdout: stdout.into(), stderr: stderr.into(), interruption }, failure)
-    }
-
-    #[must_use]
-    pub fn has_output(&self) -> bool { [&self.stdout, &self.stderr].into_iter().any(|stream| !matches!(&stream.value, CapturedText::Whole(text) if text.is_empty())) }
-}
-
-struct Replies<'run> {
-    run: &'run Run,
-    values: Vec<Value>,
+enum Replies<'run> {
+    Each(Vec<Value>),
+    Latest { value: Option<Value>, session: Option<&'run Run> },
 }
 
 impl<R: Request> Reply<R> for Replies<'_> {
     fn send(&mut self, value: &R::Item<'_>) -> Result<(), DeploymentError> {
         let value = serde_json::to_value(value)?;
-        match R::ANSWERS {
-            Answers::Each | Answers::Once => self.values.push(value),
-            Answers::Held => {
-                self.run.progressed(Progress::Session { value: value.clone() });
-                self.values.clear();
-                self.values.push(value);
+        match self {
+            Self::Each(values) => values.push(value),
+            Self::Latest { value: latest, session } => {
+                session.iter().for_each(|run| run.progressed(Progress::Session { value: value.clone() }));
+                *latest = Some(value);
             }
         }
         Ok(())
@@ -221,11 +221,15 @@ impl<R: Request> Reply<R> for Replies<'_> {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub async fn invoke<R: Request>(request: R, run: &Run, host: &Host) -> Result<Value, (Box<DeploymentError>, Option<Value>)> {
-    let mut replies = Replies { run, values: Vec::new() };
+    let mut replies = match R::ANSWERS {
+        Answers::Each => Replies::Each(Vec::new()),
+        Answers::Once => Replies::Latest { value: None, session: None },
+        Answers::Held => Replies::Latest { value: None, session: Some(run) },
+    };
     let outcome = request.answer(run, host, &mut replies).await;
-    let value = match R::ANSWERS {
-        Answers::Each => (outcome.is_ok() || !replies.values.is_empty()).then_some(Value::Array(replies.values)),
-        Answers::Once | Answers::Held => replies.values.pop(),
+    let value = match replies {
+        Replies::Each(values) => (outcome.is_ok() || !values.is_empty()).then_some(Value::Array(values)),
+        Replies::Latest { value, .. } => value,
     };
     match outcome {
         Ok(()) => value.ok_or_else(|| (Box::new(DeploymentError::Reported(format!("{} ended before reporting its result", R::NAME))), None)),

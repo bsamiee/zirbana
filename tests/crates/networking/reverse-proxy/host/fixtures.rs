@@ -9,9 +9,9 @@ use async_trait::async_trait;
 use nonempty_collections::NEBTreeSet;
 use zirbana_docker_tests::{docker, named};
 use zirbana_faults::Line;
+use zirbana_reverse_proxy::traefik::configuration::Routes;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Startup};
-use zirbana_reverse_proxy::traefik::{Administration, Host, Proxy, Routes};
-use zirbana_reverse_proxy::{Route, RouteError};
+use zirbana_reverse_proxy::traefik::{Administration, Host, Proxy, Route, RouteError};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 

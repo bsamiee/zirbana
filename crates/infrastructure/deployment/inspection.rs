@@ -2,7 +2,7 @@ use core::{fmt, num::NonZero};
 use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
-use futures::{StreamExt, stream};
+use futures::{FutureExt, StreamExt, stream};
 use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use secrecy::SecretSlice;
@@ -16,7 +16,7 @@ use zirbana_state::{Claim, Holder, Readers, Scope, StateFailure, records::Finger
 
 use crate::delivery::preview;
 use crate::host::{Host, Run};
-use crate::state::{ClaimStore, Committed, DeploymentIdentity, Snapshot, state_key};
+use crate::state::{ClaimStore, Committed, DeploymentIdentity, Observation, Snapshot, state_key};
 use crate::{DeploymentError, accounts::Secrets, disclosure::Withheld};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -102,8 +102,8 @@ impl fmt::Display for ClaimRemoval {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { environment, addresses, removed } = self;
         match (removed.as_slice(), addresses.as_slice()) {
-            ([], []) => writeln!(out, "Nobody holds a claim on {environment}"),
-            ([], addresses) => writeln!(out, "Nobody holds {} in {environment}", addresses.iter().format(", ")),
+            ([], []) => writeln!(out, "Unlock ended no claims in {environment}"),
+            ([], addresses) => writeln!(out, "Unlock ended no claims overlapping {} in {environment}", addresses.iter().format(", ")),
             (removed, _) => removed.iter().try_for_each(|holder| writeln!(out, "Ended the claim on {environment} {holder}")),
         }
     }
@@ -138,7 +138,7 @@ impl Partition {
         }
     }
 
-    async fn acquire(&self, store: &ClaimStore, holder: &Holder, rewrite: &Rewrite) -> Result<Option<Claims>, StateFailure> {
+    async fn acquire(&self, store: &ClaimStore, holder: &Holder, rewrite: &Rewrite) -> Result<Option<Claims>, DeploymentError> {
         let environment = self.stored(store);
         let moving = matches!(rewrite, Rewrite::Moved { .. });
         let queue = match self {
@@ -150,13 +150,8 @@ impl Partition {
         };
         match environment.claim(Scope::everything(), holder).await {
             Ok(main) => Ok(Some(Claims { main, queue })),
-            Err(error) => {
-                OptionFuture::from(queue.as_ref().map(Claim::release)).await.transpose()?;
-                match error {
-                    StateFailure::Moved { .. } if moving => Ok(None),
-                    refused => Err(refused),
-                }
-            }
+            Err(StateFailure::Moved { .. }) if moving => release_queue(queue, Ok(None)).await,
+            Err(error) => release_queue(queue, Err(error)).await,
         }
     }
 }
@@ -198,21 +193,23 @@ impl fmt::Display for Rewritten {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 fn recipients(readers: &Readers) -> impl fmt::Display { fmt::from_fn(|out| readers.iter().try_for_each(|reader| writeln!(out, "Reader {}…", reader.get(..24).unwrap_or(reader)))) }
 
 fn placed(store: Option<&Store>) -> String { store.map_or_else(|| "the files of this computer".to_owned(), ToString::to_string) }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [ONE_ENVIRONMENT]
 
 pub async fn inspect(run: &Run, document: &Document, host: &Host, environment: &Name) -> Result<Inspection, DeploymentError> {
     run.bounded(async || {
         let storage = stored(document, host, environment, ClaimStore::declared).await?;
-        let named = storage.environment(environment);
-        let (inspected, readers) = tokio::join!(storage.inspect(environment), named.readers());
-        let ((state, holders), readers) = (inspected?, readers?);
-        let recorded = state.map(|state| {
+        let Observation { snapshot, holders, readers } = storage.inspect(environment).await?;
+        let readers = match readers {
+            None if document.state.is_some() && environment.as_ref() != LOCAL => storage.environment(environment).readers().await?,
+            recorded => recorded,
+        };
+        let recorded = snapshot.map(|state| {
             let (basis, revisions, pending, applied) = (state.basis()?, state.history().collect(), state.pending().cloned(), state.applied().cloned());
             let rotation = state.rotation.as_ref().map(|held| held.receipt(environment));
             Ok::<_, DeploymentError>(Box::new(StateRecord { basis, revisions, pending, applied, rotation, contents: state.into() }))
@@ -263,20 +260,25 @@ pub async fn transfer(run: &Run, document: &Document, host: &Host, to: Option<St
     let open = async |held: &Secrets| ClaimStore::declared_with(&target, host, held).await;
     let moving = each(run, document, host, &holder, rewrite, open, async |origin, destination, environment, claim| {
         let (from, target_store) = (environment.stored(origin), environment.stored(destination));
-        let Some(Claims { main, mut queue }) = claim else { return from.transfer::<Address, Snapshot>(&target_store, &holder).await };
-        let moved = main
-            .transfer(&target_store, &holder, async |_| {
-                crate::delivery::transfer(&from, &target_store, &holder).await?;
-                crate::controller::transfer(&from, &target_store, &holder).await?;
-                crate::monitoring::transfer(&from, &target_store, &holder).await?;
-                crate::workloads::transfer(&from, &target_store, &holder).await?;
-                match environment {
-                    Partition::PreviewIndex => Ok(()),
-                    _ => crate::runs::transfer(&from, &target_store, &holder, queue.take()).await,
-                }
-            })
-            .await;
-        moved.and(OptionFuture::from(queue.as_ref().map(Claim::release)).await.transpose().map(drop))
+        match claim {
+            None => from.transfer::<Address, Snapshot>(&target_store, &holder).await?,
+            Some(Claims { main, mut queue }) => {
+                let moved = main
+                    .transfer(&target_store, &holder, async |_| {
+                        crate::delivery::transfer(&from, &target_store, &holder).await?;
+                        crate::controller::transfer(&from, &target_store, &holder).await?;
+                        crate::monitoring::transfer(&from, &target_store, &holder).await?;
+                        crate::workloads::transfer(&from, &target_store, &holder).await?;
+                        match environment {
+                            Partition::PreviewIndex => Ok(()),
+                            _ => crate::runs::transfer(&from, &target_store, &holder, queue.take()).await,
+                        }
+                    })
+                    .await;
+                release_queue(queue, moved).await?;
+            }
+        }
+        crate::monitoring::moved(run, &target, host, &target_store, environment).await
     });
     Box::pin(moving).await
 }
@@ -303,7 +305,7 @@ pub async fn share(run: &Run, document: &Document, host: &Host, readers: Readers
                 OptionFuture::from(queue.take().map(|queue| crate::runs::share(&stored, &readers, &holder, queue))).await.transpose().map(drop)
             }))
             .await;
-            shared.and(OptionFuture::from(queue.as_ref().map(Claim::release)).await.transpose().map(drop))
+            release_queue(queue, shared).await
         },
     );
     Box::pin(sealing).await
@@ -316,7 +318,7 @@ async fn each<Beside>(
     holder: &Holder,
     rewrite: Rewrite,
     beside: impl AsyncFn(&Secrets) -> Result<Beside, DeploymentError>,
-    change: impl AsyncFn(&ClaimStore, &Beside, &Partition, Option<Claims>) -> Result<(), StateFailure>,
+    change: impl AsyncFn(&ClaimStore, &Beside, &Partition, Option<Claims>) -> Result<(), DeploymentError>,
 ) -> Result<(Rewritten, Option<DeploymentError>), DeploymentError> {
     let open = async |source: &Source| {
         let secrets = Secrets::read(source, host).await?;
@@ -355,8 +357,9 @@ async fn each<Beside>(
         }
     };
     let leading = ((store, other), first);
-    let listed = core::iter::once(&leading).chain(&opened).flat_map(|(stores, environments)| environments.iter().map(move |environment| (stores, environment))).collect::<Vec<_>>();
-    let changing = stream::iter(listed.iter().copied()).take_until(run.interrupted()).map(async |((source, companion), environment)| {
+    let listed = core::iter::once(&leading).chain(&opened).flat_map(|(stores, environments)| environments.iter().map(move |environment| (stores, environment)));
+    let interrupted = run.interrupted().shared();
+    let changing = stream::iter(listed.clone()).take_until(interrupted.clone()).map(async |((source, companion), environment)| {
         let result = match environment.acquire(source, holder, &rewrite).await {
             Ok(lease) => change(source, companion, environment, lease).await,
             Err(failure) => Err(failure),
@@ -364,27 +367,30 @@ async fn each<Beside>(
         (environment, result)
     });
     let changed = changing.buffer_unordered(run.parallel.get()).collect::<BTreeMap<_, _>>().await;
-    let complete = changed.len() == listed.len();
+    let ended = interrupted.now_or_never().map(|cancel| run.ended(cancel));
     let inaccessible = unread.iter().flat_map(|(partitions, _)| partitions);
-    let index_can_move = complete
+    let index_can_move = ended.is_none()
         && !inaccessible.clone().any(|partition| matches!(partition, Partition::Preview(_)))
         && changed.iter().all(|(partition, result)| !matches!(partition, Partition::Preview(_)) || result.is_ok());
     let ((origin, companion), _) = &leading;
     let indexed = match index_can_move.then_some(&index) {
         Some(partition) => Some((partition, change(origin, companion, partition, claim).await)),
-        None => OptionFuture::from(claim.as_ref().map(|held| held.main.release())).await.filter(Result::is_err).map(|result| (&index, result)),
+        None => OptionFuture::from(claim.as_ref().map(|held| held.main.release())).await.filter(Result::is_err).map(|result| (&index, result.map_err(DeploymentError::from))),
     };
-    let unstarted = (!complete).then(async || run.ended(run.interrupted().await));
-    let ended = OptionFuture::from(unstarted).await;
     let (completed, failed): (BTreeSet<_>, Vec<_>) = changed.into_iter().chain(indexed).partition_map(|(environment, result)| match result {
         Ok(()) => Either::Left(environment.clone()),
-        Err(error) => Either::Right((environment.clone(), DeploymentError::from(error))),
+        Err(error) => Either::Right((environment.clone(), error)),
     });
-    let remaining = listed.into_iter().map(|(_, environment)| environment).chain([&index]).chain(inaccessible).filter(|environment| !completed.contains(*environment)).cloned().collect();
+    let remaining = listed.map(|(_, environment)| environment).chain([&index]).chain(inaccessible).filter(|environment| !completed.contains(*environment)).cloned().collect();
     let unread = unread.into_iter().map(|(partitions, error)| error.during(format!("open state of {}", partitions.iter().format(", "))));
     let failed = failed.into_iter().map(|(partition, error)| error.during(format!("rewrite state of {partition}")));
     let failure = DeploymentError::all(unread.chain(failed).chain(ended)).err();
     Ok((Rewritten { backend: document.backend.clone(), rewrite, completed, remaining }, failure))
+}
+
+async fn release_queue<T>(queue: Option<Claim<Uuid, Timestamp>>, result: Result<T, StateFailure>) -> Result<T, DeploymentError> {
+    let released = OptionFuture::from(queue.as_ref().map(Claim::release)).await.transpose();
+    DeploymentError::cleaned(result.map_err(DeploymentError::from), released.map(drop).map_err(DeploymentError::from))
 }
 
 // --- [ACCESS]

@@ -60,15 +60,18 @@ Each package lists the rights its kinds need. Connecting asks the provider nothi
 - `cloudflare::Account` can leave its ID out while the token lists exactly one account
 - `google::Client::account` names the signed-in account by its email, and is `None` for an external account that impersonates none
 - Access tokens of Azure and session tokens of AWS end after a while, and are not renewed
+- `azure::Client::connect` defaults to Azure Public. Only `Credential::Environment` consults `AZURE_AUTHORITY_HOST` when no host is supplied
 - `ManagedIdentity` of Azure takes the client ID of a user-assigned identity, or `None` for the system-assigned one of the machine
 - `GitHub` of Azure exchanges a fresh assertion from `github::Identity` for each Azure token scope it needs
-- `Environment` passes over the system-assigned identity of an Azure machine, unless `AZURE_TOKEN_CREDENTIALS=prod` is set
+- `Environment` selects client secrets, workload identity or managed identity in that order, subject to `AZURE_TOKEN_CREDENTIALS`
+- `Environment` tries managed identity with `IDENTITY_ENDPOINT` or `AZURE_TOKEN_CREDENTIALS` set to `prod` or `ManagedIdentityCredential`
+- Developer tools supply the fallback when `Environment` selects no other credential
 
 ### [02.1]-[SECRET_VALUES]
 
 `doppler::Client::download` requests the static values of one Doppler config. It returns `None` when Doppler knows no such project or config.
 
-- Service tokens belong to one config, which Doppler returns whatever you ask for. `download` refuses the values of another one
+- Service tokens select one config. `download` requires the reply to identify both the requested project and config
 - Doppler adds `DOPPLER_PROJECT`, `DOPPLER_CONFIG` and `DOPPLER_ENVIRONMENT`. Leave them out when you pass the values on
 - Each call reads the present values, and nothing tells you of a later change
 
@@ -82,6 +85,10 @@ Each package lists the rights its kinds need. Connecting asks the provider nothi
 Each call returns `None` for a missing secret. A successful read returns `SecretVersion` with the payload in `value` and the provider's revision in `version` when available. AWS returns a version ID, Google and Azure return the versioned resource name or URL, and OpenBao returns the KV version number as text. A deleted or destroyed OpenBao version returns an error with its version number.
 
 AWS reads the current stage when the stage is omitted. Google, Azure and OpenBao use the current version when the version is omitted.
+
+OpenBao accepts a mount as shown by `bao secrets list`, including its trailing slash. Supply the path relative to the mount. A request for a specific version fails if the response omits that version or reports a different one.
+
+When a Doppler config or OpenBao entry contains malformed secret data, the client reports `ProviderError::Unusable` with the requested resource. It omits the JSON decoder's diagnostic because it can include the value that failed to decode.
 
 ## [03]-[OPERATIONS]
 
@@ -103,6 +110,10 @@ None of these calls waits for the provider. They return a `Submission`, which yo
 Marks are tags or labels with the key `owning-request`. `adopt`, `change` and `remove` refuse an object with another mark. After you lost the record of an object, pass the UUID in its mark to `adopt` as `lost`, and yours takes its place. `change` and `remove` also refuse one without a mark. Some kinds take none, and `Supplier::marks` is false for them. Only your record then names the owner, and a second program can take the same object.
 
 ## [04]-[LOST_REPLIES]
+
+`http::Client::fenced` runs an async callback before each write the client sends, including retries and attempts with a refreshed token. If the callback fails, the client skips that attempt and returns `ProviderError::NotSent` with the cause. GET and HEAD requests without a body and calls through `query` skip the callback.
+
+`Client::hosted` disables automatic redirects. When supplying a client to `Client::new`, set `redirect(reqwest::redirect::Policy::none())` on its builder. Redirects that reqwest follows internally bypass the callback.
 
 Providers can carry out an order and lose the reply. Take a new UUID for each order, and save it with the request before you call `create`. When `create` fails, ask the error:
 - `is_rejected()` is true -> nothing was made. Remove the cause and order again

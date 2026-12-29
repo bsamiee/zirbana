@@ -6,7 +6,9 @@ use std::{
     sync::Arc,
 };
 
-use axum::{Router, body::Bytes, http::HeaderMap};
+use axum::body::{Body, Bytes};
+use axum::{Router, http::HeaderMap};
+use futures::stream;
 use itertools::Itertools;
 use jiff::{SignedDuration, Timestamp};
 use proptest::sample::{select, subsequence};
@@ -14,18 +16,20 @@ use proptest::strategy::{Just, Strategy};
 use proptest::{array::uniform4, collection::vec};
 use proptest::{prop_oneof, property_test, test_runner::Config};
 use reqwest::StatusCode;
+use rstest::rstest;
 use serde::Deserialize;
 use serde_json::Deserializer;
 use sqlx::Connection;
 use sqlx_sqlite::{SqliteConnectOptions, SqliteConnection};
 use tempfile::TempDir;
-use tokio::task::JoinSet;
-use zirbana_faults::{ran, unflushed, wire::served};
+use tokio::runtime::Handle;
+use tokio::task::{JoinSet, spawn_blocking};
+use zirbana_faults::{Fault, Line, ran, unflushed, wire::served};
 use zirbana_monitoring::alerts::{Alert, AlertIdentity, Bound, Severity, ThresholdRule};
 use zirbana_monitoring::objectives::Availability;
 use zirbana_monitoring::probes::{self, Check, ProbeIdentity};
 use zirbana_monitoring::storage::lifecycle::{Evaluation, EvaluationPage, Observation};
-use zirbana_monitoring::storage::{DeliveryError, Destination, Notification, Receiver, StoreError};
+use zirbana_monitoring::storage::{DeliveryError, DeliveryFailure, DeliveryReport, Destination, Notification, Receiver, SlackRetry, StoreError};
 use zirbana_monitoring::{MonitoringStore, ServiceLevelObjective};
 use zirbana_telemetry::metrics::Instrument;
 use zirbana_telemetry::storage::{Sample, StoredSeries};
@@ -54,6 +58,45 @@ fn identity(definition: &str, rule: &str, name: &str) -> AlertIdentity { AlertId
 fn evaluation<E: serde::Serialize>(rule: &str, alerts: impl IntoIterator<Item = Alert<E>>) -> Result<Evaluation, serde_json::Error> {
     let observations = alerts.into_iter().map(|alert| Observation::from_alert(alert, Severity::Warning)).collect::<Result<_, _>>()?;
     Ok(Evaluation { rules: [rule.to_owned()].into(), observations, ..Evaluation::default() })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Lost {
+    Reply,
+    Sender,
+    Receipt,
+}
+
+async fn slack_alert(store: &MonitoringStore, endpoint: &str) -> Result<[Destination<'static>; 1], Failure> {
+    let receiver = Receiver::slack(endpoint.parse()?, REQUEST_TIMEOUT)?;
+    let destinations = [Destination { name: "oncall", receiver, .. }];
+    let notice = Alert { rule: "availability".to_owned(), subject: subject("cart"), firing: Some(true), evidence: "x".repeat(5_000) };
+    store.observe(SHOP, evaluation("availability", [notice])?, at(1), &destinations).await?;
+    Ok(destinations)
+}
+
+async fn during_slack_warning<T>(
+    store: MonitoringStore,
+    destination: Destination<'static>,
+    respond: impl AsyncFnOnce(SlackRetry) -> Result<T, StoreError>,
+) -> Result<(Result<DeliveryReport, StoreError>, T), Failure> {
+    let (warning, mut warned) = tokio::sync::mpsc::channel(1);
+    let delivery = spawn_blocking(move || {
+        let warn = |retry| {
+            let (resume, wait) = std::sync::mpsc::channel::<()>();
+            drop(warning.try_send((retry, resume)));
+            _ = wait.recv();
+        };
+        Handle::current().block_on(store.deliver_to(SHOP, &[Destination { on_slack_retry: Some(&warn), ..destination }], at(100)))
+    });
+    let response = async move {
+        let (retry, resume) = warned.recv().await.ok_or("no retry warning")?;
+        let result = respond(retry).await;
+        resume.send(())?;
+        result.map_err(Failure::from)
+    };
+    let (report, outcome) = tokio::join!(delivery, response);
+    Ok((report?, outcome?))
 }
 
 async fn pending(store: &MonitoringStore, definition: &str) -> Result<Vec<bool>, StoreError> {
@@ -112,6 +155,8 @@ fn steps() -> impl Strategy<Value = Vec<Step>> {
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+// --- [OBSERVATIONS]
 
 #[property_test(config = Config { cases: Config::default().cases / 4, ..Config::default() })]
 fn a_destination_is_owed_each_change_of_what_it_was_told_until_it_answers(#[strategy = steps()] steps: Vec<Step>) {
@@ -285,6 +330,8 @@ async fn an_incident_continues_in_a_file_whose_alert_table_an_earlier_release_de
     Ok(())
 }
 
+// --- [RECEIPTS]
+
 #[tokio::test]
 async fn a_refusal_is_named_with_its_reason_though_the_store_fails_after_it() -> Result<(), Failure> {
     let ((folder, store), receiver) = (open_store()?, Inbox::default());
@@ -297,7 +344,8 @@ async fn a_refusal_is_named_with_its_reason_though_the_store_fails_after_it() ->
     let mut file = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(folder.path().join("checks.sqlite"))).await?;
     sqlx::raw_sql("CREATE TRIGGER failing BEFORE UPDATE OF refused ON monitoring_delivery BEGIN SELECT RAISE(ABORT, 'disk full'); END").execute(&mut file).await?;
     let deliveries = store.deliver_to(SHOP, destinations, at(25)).await?;
-    assert_matches!(&*deliveries.failures, [failure] if matches!(&failure.source, DeliveryError::Record { outcome, .. } if outcome.contains("evidence is too deep.") && outcome.len() < 65_536));
+    assert_matches!(&*deliveries.failures, [failure] if matches!(&failure.source, DeliveryError::Record { outcome: Err(error), .. }
+        if matches!(&**error, DeliveryError::Http { status: StatusCode::BAD_REQUEST, reason: Some(reason), .. } if reason.len() <= 4_096)), "the original refusal and bounded response survive a recording failure");
     assert_eq!(pending(&store, SHOP).await?, [true]);
     sqlx::raw_sql("DROP TRIGGER failing").execute(&mut file).await?;
     receiver.state().reason.clear();
@@ -312,6 +360,243 @@ async fn a_refusal_is_named_with_its_reason_though_the_store_fails_after_it() ->
     assert_eq!(store.accepted(core::slice::from_ref(&cart)).await?, [cart].into());
     Ok(())
 }
+
+// --- [SLACK]
+
+#[rstest]
+#[case::no_room("x".repeat(4_000))]
+#[case::later_escape(format!("{}&", "x".repeat(4_000 - "\nOccurrence &amp;".len() - 4)))]
+#[tokio::test]
+async fn slack_refuses_an_occurrence_that_cannot_fit_with_every_character_before_posting(#[case] occurrence: String) -> Result<(), Failure> {
+    let requests = Arc::new(Line::intact());
+    let held = Arc::clone(&requests);
+    let receiver = async move || held.call(core::future::ready(Ok("ok")), || StatusCode::SERVICE_UNAVAILABLE).await;
+    let (endpoint, _serving) = served(Router::new().fallback(receiver)).await?;
+    let notification = Notification {
+        delivery: "delivery".to_owned(),
+        occurrence,
+        severity: Severity::Warning,
+        alert: identity(SHOP, "availability", "cart"),
+        firing: true,
+        since: at(1),
+        through: at(2),
+        evidence: "cart & checkout".into(),
+    };
+    let result = Receiver::slack(endpoint.parse()?, REQUEST_TIMEOUT)?.send(&notification).await;
+    assert_matches!((result, requests.met()), (Err(DeliveryError::Setting(_)), 0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn takeover_during_a_slack_warning_prevents_a_stale_resend() -> Result<(), Failure> {
+    let (folder, store) = open_store()?;
+    let requests = Arc::new(Line::new(Fault::Unanswered, 1));
+    let held = Arc::clone(&requests);
+    let receiver = async move || held.call(core::future::ready(Ok("ok")), || StatusCode::SERVICE_UNAVAILABLE).await;
+    let (endpoint, _serving) = served(Router::new().fallback(receiver)).await?;
+    let [destination] = slack_alert(&store, &endpoint).await?;
+    let replacement = MonitoringStore::new(&folder.path().join("checks.sqlite"));
+    let targets = [Destination { name: destination.name, receiver: Receiver::slack(endpoint.parse()?, REQUEST_TIMEOUT)?, .. }];
+    let first = store.deliver_to(SHOP, &targets, at(2)).await?;
+    assert_matches!(first.failures.as_slice(), [failure] if failure.uncertain_part == Some(2));
+    let (delayed, completed) = during_slack_warning(store, destination, async |_| replacement.deliver_to(SHOP, &targets, at(200)).await).await?;
+    assert_matches!(delayed, Err(StoreError::Displaced { .. }));
+    assert_eq!((completed.accepted, requests.met()), (1, 3), "only the new owner can resend part two");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_silence_between_slack_parts_delays_only_the_unposted_tail() -> Result<(), Failure> {
+    let (folder, store) = open_store()?;
+    let requests = Arc::new(Line::new(Fault::Held, 0));
+    let held = Arc::clone(&requests);
+    let receiver = async move || held.call(core::future::ready(Ok("ok")), || StatusCode::BAD_REQUEST).await;
+    let (endpoint, _serving) = served(Router::new().fallback(receiver)).await?;
+    let destinations = slack_alert(&store, &endpoint).await?;
+    let mut sending = core::pin::pin!(store.deliver_to(SHOP, &destinations, at(2)));
+    assert_matches!(requests.until_killed(sending.as_mut()).await, None);
+    let operator = MonitoringStore::new(&folder.path().join("checks.sqlite"));
+    let silence = operator.silence(SHOP, None, &subject("cart"), at(100), at(2), None).await?;
+    requests.release();
+    let paused = sending.await?;
+    assert_eq!((requests.met(), paused.accepted, paused.failures.len()), (1, 0, 0));
+    assert_matches!(store.delivery_status(SHOP, None).await?.as_slice(), [pending]
+        if pending.completed_parts == 1 && pending.uncertain_part.is_none() && !pending.uncertain && pending.retry_at.is_some());
+    let resumed = store.deliver_to(SHOP, &destinations, silence.until).await?;
+    assert_eq!((requests.met(), resumed.accepted), (2, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn acknowledging_a_slack_retry_warning_suppresses_the_resend_but_preserves_recovery() -> Result<(), Failure> {
+    let (folder, store) = open_store()?;
+    let requests = Arc::new(Line::new(Fault::Unanswered, 1));
+    let held = Arc::clone(&requests);
+    let receiver = async move || held.call(core::future::ready(Ok("ok")), || StatusCode::SERVICE_UNAVAILABLE).await;
+    let (endpoint, _serving) = served(Router::new().fallback(receiver)).await?;
+    let [destination] = slack_alert(&store, &endpoint).await?;
+    let first = store.deliver_to(SHOP, core::slice::from_ref(&destination), at(2)).await?;
+    assert_matches!(first.failures.as_slice(), [failure] if failure.uncertain_part == Some(2));
+    let operator = MonitoringStore::new(&folder.path().join("checks.sqlite"));
+    let (paused, acknowledged) = during_slack_warning(store.clone(), destination, async |retry: SlackRetry| operator.acknowledge_alert(&retry.occurrence, at(100)).await).await?;
+    assert_eq!(acknowledged.and_then(|occurrence| occurrence.acknowledged), Some(at(100)));
+    let paused = paused?;
+    assert_eq!((requests.met(), paused.accepted, paused.failures.len()), (2, 0, 0));
+    assert_matches!(store.delivery_status(SHOP, None).await?.as_slice(), [firing]
+        if firing.suppressed.is_some() && firing.completed_parts == 1 && firing.uncertain_part == Some(2) && firing.uncertain);
+    let destinations = [Destination { name: "oncall", receiver: Receiver::slack(endpoint.parse()?, REQUEST_TIMEOUT)?, .. }];
+    store.observe(SHOP, evaluation("availability", [alert("availability", "cart", Some(false))])?, at(101), &destinations).await?;
+    let recovery = store.deliver_to(SHOP, &destinations, at(102)).await?;
+    assert_eq!((requests.met(), recovery.accepted), (3, 1));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_slack_receipt_cannot_advance_another_senders_delivery() -> Result<(), Failure> {
+    let (folder, store) = open_store()?;
+    let requests = Arc::new(Line::new(Fault::Held, 0));
+    let held = Arc::clone(&requests);
+    let receiver = async move || held.call(core::future::ready(Ok("ok")), || StatusCode::BAD_REQUEST).await;
+    let (endpoint, _serving) = served(Router::new().fallback(receiver)).await?;
+    let [destination] = slack_alert(&store, &endpoint).await?;
+    let warnings = Mutex::new(Vec::new());
+    let warn = |retry: SlackRetry| warnings.lock().push((requests.met(), retry.part));
+    let destinations = [Destination { on_slack_retry: Some(&warn), ..destination }];
+    let mut late = core::pin::pin!(store.deliver_to(SHOP, &destinations, at(2)));
+    assert_matches!(requests.until_killed(late.as_mut()).await, None);
+    let replacement = MonitoringStore::new(&folder.path().join("checks.sqlite"));
+    let takeover = replacement.deliver_to(SHOP, &destinations, at(100)).await?;
+    requests.release();
+    let displaced = late.await?;
+    assert_matches!(displaced.failures.as_slice(), [failure] if failure.retry_at.is_none()
+        && matches!(&failure.source, DeliveryError::Record { outcome: Ok(_), source: StoreError::Displaced { .. } }));
+    assert_eq!((takeover.accepted, requests.met(), warnings.lock().as_slice()), (1, 3, [(1, 1)].as_slice()));
+    assert_matches!(store.delivery_status(SHOP, None).await?.as_slice(), [done] if done.completed_parts == 2 && done.accepted.is_some() && !done.uncertain);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_slack_tail_leaves_a_known_partial_firing_that_still_needs_recovery() -> Result<(), Failure> {
+    let (_folder, store) = open_store()?;
+    let requests = Arc::new(Line::new(Fault::Unsent, 1));
+    let held = Arc::clone(&requests);
+    let receiver = async move || held.call(core::future::ready(Ok("ok")), || StatusCode::BAD_REQUEST).await;
+    let (endpoint, _serving) = served(Router::new().fallback(receiver)).await?;
+    let destinations = slack_alert(&store, &endpoint).await?;
+    let attempted = store.deliver_to(SHOP, &destinations, at(2)).await?;
+    assert_matches!(&*attempted.failures, [failure] if matches!(failure.source, DeliveryError::Http { status: StatusCode::BAD_REQUEST, .. }) && failure.retry_at.is_none() && failure.uncertain_part.is_none(), "the second part was refused");
+    store.observe(SHOP, evaluation("availability", [alert("availability", "cart", Some(false))])?, at(3), &destinations).await?;
+    let recovery = store.deliver_to(SHOP, &destinations, at(4)).await?;
+    let status = store.delivery_status(SHOP, None).await?;
+    assert_matches!(&*status, [firing, end] if firing.completed_parts == 1 && firing.refused.is_some() && !firing.uncertain && end.accepted.is_some() && !end.firing, "a partial firing still needs recovery");
+    assert_eq!((recovery.accepted, requests.met()), (1, 3), "only recovery follows a permanent refusal");
+    Ok(())
+}
+
+#[rstest]
+#[case::silenced(Some(Duration::from_mins(1)))]
+#[case::refused(None)]
+#[tokio::test]
+async fn recovery_follows_an_unconfirmed_first_part_even_after_retries_end(#[case] silence: Option<Duration>) -> Result<(), Failure> {
+    let (_folder, store) = open_store()?;
+    let requests = Arc::new(Line::new(Fault::Unanswered, 0));
+    let held = Arc::clone(&requests);
+    let (endpoint, _serving) = served(Router::new().fallback(async move || {
+        let answer = match (silence, held.met()) {
+            (None, 1) => Err(StatusCode::BAD_REQUEST),
+            _ => Ok("ok"),
+        };
+        held.call(core::future::ready(answer), || StatusCode::SERVICE_UNAVAILABLE).await
+    }))
+    .await?;
+    let destinations = slack_alert(&store, &endpoint).await?;
+    let first = store.deliver_to(SHOP, &destinations, at(2)).await?;
+    assert_matches!(&*first.failures, [failure] if failure.uncertain_part == Some(1));
+    let expected = match silence {
+        Some(duration) => {
+            store.silence(SHOP, None, &subject("cart"), at(4).checked_add(duration)?, at(4), None).await?;
+            2
+        }
+        None => {
+            let retry = store.deliver_to(SHOP, &destinations, at(5)).await?;
+            assert_matches!(&*retry.failures, [failure] if failure.uncertain_part == Some(1) && failure.retry_at.is_none()
+                && matches!(failure.source, DeliveryError::Http { status: StatusCode::BAD_REQUEST, .. }));
+            3
+        }
+    };
+    store.observe(SHOP, evaluation("availability", [alert("availability", "cart", Some(false))])?, at(6), &destinations).await?;
+    let recovery = store.deliver_to(SHOP, &destinations, at(100)).await?;
+    assert_eq!((recovery.accepted, requests.met()), (1, expected));
+    assert_matches!(&*store.delivery_status(SHOP, None).await?, [firing, end]
+        if firing.completed_parts == 0 && firing.uncertain_part == Some(1) && firing.uncertain
+            && firing.suppressed.is_some() == silence.is_some() && firing.refused.is_some() == silence.is_none()
+            && !end.firing && end.accepted.is_some());
+    Ok(())
+}
+
+#[rstest]
+#[case::lost_reply(Lost::Reply)]
+#[case::interrupted(Lost::Sender)]
+#[case::lost_receipt(Lost::Receipt)]
+#[tokio::test]
+async fn an_unconfirmed_slack_part_survives_restart_and_rate_limiting(#[case] lost: Lost) -> Result<(), Failure> {
+    let (folder, store) = open_store()?;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let line = Arc::new(match lost {
+        Lost::Reply => Line::new(Fault::Unanswered, 1),
+        Lost::Sender => Line::new(Fault::Held, 1),
+        Lost::Receipt => Line::intact(),
+    });
+    let (inbox, replies) = (Arc::clone(&requests), Arc::clone(&line));
+    let (endpoint, _serving) = served(Router::new().fallback(async move |body: Bytes| {
+        inbox.lock().push(body);
+        let response = replies.call(core::future::ready(Ok("ok")), || io::Error::from(io::ErrorKind::ConnectionReset)).await;
+        let status = match replies.met() {
+            3 => StatusCode::TOO_MANY_REQUESTS,
+            _ => StatusCode::OK,
+        };
+        (status, Body::from_stream(stream::once(core::future::ready(response))))
+    }))
+    .await?;
+    let warnings = Mutex::new(Vec::new());
+    let warn = |retry: SlackRetry| warnings.lock().push((requests.lock().len(), retry));
+    let [destination] = slack_alert(&store, &endpoint).await?;
+    let destinations = [Destination { on_slack_retry: Some(&warn), ..destination }];
+    let path = folder.path().join("checks.sqlite");
+    if matches!(lost, Lost::Receipt) {
+        let mut db = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path)).await?;
+        sqlx::raw_sql("CREATE TRIGGER lost BEFORE UPDATE OF accepted ON monitoring_delivery WHEN NEW.attempts = 1 BEGIN SELECT RAISE(ABORT, 'disk full'); END").execute(&mut db).await?;
+    }
+    let first = line.until_killed(store.deliver_to(SHOP, &destinations, at(2))).await.transpose()?;
+    line.release();
+    let failures = first.as_ref().map(|report| report.failures.as_slice());
+    match lost {
+        Lost::Sender => assert_matches!(failures, None, "the sender stopped while waiting for the reply"),
+        Lost::Receipt => assert_matches!(failures, Some([DeliveryFailure { source: DeliveryError::Record { outcome: Ok(_), .. }, uncertain_part: Some(2), .. }])),
+        Lost::Reply => assert_matches!(failures, Some([DeliveryFailure { source: DeliveryError::Request(_) | DeliveryError::Reply(_), uncertain_part: Some(2), .. }])),
+    }
+    drop(store);
+    let reopened = MonitoringStore::new(&path);
+    let status = reopened.delivery_status(SHOP, None).await?;
+    let [pending] = status.as_array::<1>().ok_or("expected a single pending Slack delivery")?;
+    assert_eq!((pending.completed_parts, pending.uncertain_part, pending.uncertain), (1, Some(2), true), "the last request's reply is missing");
+    let throttled = reopened.deliver_to(SHOP, &destinations, at(100)).await?;
+    assert_matches!(throttled.failures.as_slice(), [DeliveryFailure { source: DeliveryError::Http { status: StatusCode::TOO_MANY_REQUESTS, .. }, uncertain_part: Some(2), .. }]);
+    let concurrent = MonitoringStore::new(&path);
+    let (left, right) = tokio::join!(reopened.deliver_to(SHOP, &destinations, at(200)), concurrent.deliver_to(SHOP, &destinations, at(200)));
+    assert_eq!(left?.accepted + right?.accepted, 1, "only one sender owns the retry");
+    let attempts = reopened.attempts(&pending.delivery).await?;
+    let history = attempts.iter().map(|part| (part.completed_parts, part.uncertain_part, part.resent_part)).collect::<Vec<_>>();
+    assert_eq!(history, [(1, Some(2), None), (1, None, Some(2)), (2, None, Some(2))], "each retry identifies the part that might be duplicated");
+    let settled = reopened.delivery_status(SHOP, None).await?;
+    assert_matches!(settled.as_slice(), [done] if done.accepted.is_some() && done.completed_parts == 2 && done.uncertain_part.is_none() && !done.uncertain, "both parts confirmed");
+    let duplicate = SlackRetry { delivery: pending.delivery.clone(), occurrence: pending.occurrence.clone(), receiver: pending.receiver.clone(), part: 2 };
+    assert_eq!(warnings.lock().as_slice(), [(2, duplicate.clone()), (3, duplicate)], "the duplicate warning comes before each resend");
+    assert_matches!(requests.lock().as_slice(), [head, tail, limited, accepted] if head != tail && tail == limited && tail == accepted, "only the unconfirmed part repeats");
+    Ok(())
+}
+
+// --- [WEBHOOKS]
 
 #[tokio::test]
 async fn a_repeated_notification_carries_the_key_of_the_first() -> Result<(), Failure> {
@@ -336,6 +621,8 @@ async fn a_repeated_notification_carries_the_key_of_the_first() -> Result<(), Fa
     assert!(notifications.last().is_some_and(|held| !held.firing) && pending(&store, SHOP).await?.is_empty(), "the end is told last");
     Ok(())
 }
+
+// --- [PROBES]
 
 #[tokio::test]
 async fn checks_leave_with_their_age_unless_a_firing_alert_covers_them() -> Result<(), Failure> {

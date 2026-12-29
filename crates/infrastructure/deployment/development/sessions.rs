@@ -193,10 +193,11 @@ pub async fn serve(
             None
         });
         docker.remove_scope(broker.removable(&identity, Some(key.as_ref())), bound).await?;
-        if let Some(_holding) = holding {
+        let discard = holding.map(async |_holding| {
             let discarded = discard_unneeded(&docker, &Project::new(NAMESPACE, key.as_ref()), &[], &[], true, bound).await;
             discarded.unwrap_or_else(|failure| tracing::warn!(%key, error = %Report::new(failure), "could not remove the session's images, which stay until `prune`"));
-        }
+        });
+        _ = OptionFuture::from(discard).await;
         existing(fs_err::tokio::remove_file(fixtures::lock(home, &broker.scope, key.as_ref())).await)?;
         tracing::info!(%key, "removed its objects");
         Ok::<_, DeploymentError>(())

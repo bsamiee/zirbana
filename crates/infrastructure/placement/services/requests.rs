@@ -11,7 +11,7 @@ use zirbana::values::ProgramValue;
 use zirbana::{app::App, app::source::Source, environment::Environment, errors::grouped, hosting::ServiceKind};
 use zirbana::{resource::Request, resource::bucket::Bucket, resource::postgres::Postgres};
 
-use super::{BucketPolicy, DeliveryMode, MessageBinding, NativeNames, Share, ShareKind};
+use super::{BucketPolicy, DeliveryMode, DirectSender, MessageBinding, NativeNames, Share, ShareKind};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -26,7 +26,7 @@ struct ResourceRequest<'app> {
 }
 
 impl ResourceRequest<'_> {
-    fn deliveries<'needs>(&'needs self, publishing: &BTreeMap<&Address, Vec<&'needs Self>>) -> Option<BTreeMap<&'needs Address, DeliveryMode>> {
+    fn deliveries<'needs>(&'needs self, publishing: &BTreeMap<&Address, Vec<&'needs Self>>, native: &NativeNames) -> Option<BTreeMap<&'needs Address, DeliveryMode>> {
         let (home, retention, partition, size) = match self.request {
             Request::Stream(Stream { retention, entries_per_partition, size, .. }) => Some((&self.owner, *retention, *entries_per_partition, *size)),
             Request::Queue(Queue { name: None, retention, .. }) | Request::Receive(Receive { queue: Received { retention, .. }, .. }) =>
@@ -35,7 +35,10 @@ impl ResourceRequest<'_> {
         }?;
         let (outboxes, senders): (Vec<_>, _) = publishing.get(&self.address).into_iter().flatten().partition_map(|sender| match &sender.database {
             Some(outbox) => Either::Left((outbox, DeliveryMode::Forwarded(self.app.id.clone()))),
-            None => Either::Right((sender.owner.clone(), sender.replicas)),
+            None => {
+                let role = native.resource(&sender.owner, ServiceKind::from(sender.request).server());
+                Either::Right((sender.owner.clone(), DirectSender { role, replicas: sender.replicas }))
+            }
         });
         Some(outboxes.into_iter().chain([(home, DeliveryMode::Stored { retention, partition, size, senders })]).collect())
     }
@@ -112,7 +115,7 @@ pub(super) fn requested(document: &Document, environment: Option<&Environment>, 
     let publishing = grouped::<_, _, Vec<_>>(publishing.map(|need| (&need.address, [need])));
     let messages = needs.iter().flat_map(|need| {
         let bound = move |delivery| MessageBinding { name: need.address.clone(), native_name: native.resource(&need.address, need.request.into()), delivery };
-        need.deliveries(&publishing).into_iter().flatten().map(move |(database, delivery)| (database, [bound(delivery)]))
+        need.deliveries(&publishing, native).into_iter().flatten().map(move |(database, delivery)| (database, [bound(delivery)]))
     });
     let mut messages = grouped::<_, _, BTreeSet<_>>(messages);
     let held = grouped::<_, _, Vec<_>>(needs.iter().map(|need| ((ServiceKind::from(need.request), &need.owner), [need])));

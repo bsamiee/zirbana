@@ -35,7 +35,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Fields are public, and `#![feature(default_field_values)]` fills those you leave out, as in `Queue { name, .. }`. `App::connections` lists the variables that each resource gives an app.
 
-Use `values::ProgramValue` in a program's `env`. A `ConnectionField` selects a field from `App::connection` by key. Omit its app to select a resource of the current app. `App::environment` combines app variables with the overrides of one process. `ProgramValue::parts` walks nested joins in order.
+Use `values::ProgramValue` in a program's `env`. A `ConnectionField` selects a field from `App::connection` by key. An `AppSetting` selects a setting. Both use the current app when you omit `app`. Containers and daemons must name the supplying app, including inside joins.
+
+`App::environment` combines app variables with the overrides of one process. `ProgramValue::parts` walks nested joins in order. If a process waits on itself, `compile` points to each reference in the cycle.
 
 Definitions that the `zirbana` command runs are in TypeScript or Python. Pass a document made in Rust to [`zirbana-deployment`](../../infrastructure/deployment/README.md).
 
@@ -70,6 +72,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 `decode` accepts documents from [compatible SDK versions](../../../docs/design/definition.md). It stops at the first unknown field or malformed value, and `SourceMap::shape` finds the line of that error. Rows of `positions.json` are a path, a file and a line, as in `[["apps", 0], "backend.ts", 12]`.
 
 `Document::schema` returns a JSON Schema for editors and code generators such as [`zirbana-bindings`](../bindings/README.md). It describes the form alone, so a document that fits it can still break a rule of `compile`.
+
+`schema::Annotation::Program` maps each connection interface and field to its encoding. A database URL carries credentials, while a process URL is plain text. Use `Encoding::is_public` to select the fields of a static site's connections.
 
 ## [03]-[COMPARE_WITH_RECORDS]
 

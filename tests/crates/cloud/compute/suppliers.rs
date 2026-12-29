@@ -295,6 +295,7 @@ fn azure_keeps_the_contract_and_lists_a_disk_declared_in_another_case_once() -> 
 #[test]
 fn google_keeps_the_contract() -> Outcome {
     let shelf = Shelf::google(|objects| {
+        objects.stock("projects", "compute/v1/projects/shop", &json!({ "name": "shop" }));
         for (scope, kind) in [("zones/europe-west1-b", "instances"), ("zones/europe-west1-b", "disks"), ("global", "snapshots"), ("global", "images"), ("regions/europe-west1", "addresses")] {
             objects.stock(kind, &format!("compute/v1/projects/shop/{scope}/{kind}/other"), &json!({ "name": "other", "id": "7000" }));
         }

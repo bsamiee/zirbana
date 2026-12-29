@@ -11,6 +11,7 @@ use serde_with::DeserializeFromStr;
 use tokio::io::AsyncWrite;
 use zirbana::names::Name;
 use zirbana::project::Document;
+use zirbana_terminal::capture::Capture;
 use zirbana_terminal::process::ExitStatus;
 
 use self::access::{Connect, Exec, Logs};
@@ -24,6 +25,7 @@ use self::telemetry::{Cost, Evaluation, Metrics, Probe, Query, ReleaseImport, Re
 use crate::delivery;
 use crate::disclosure::Printable;
 use crate::host::{Host, Run};
+use crate::runs::RunReport;
 use crate::{Cancel, Definition, DeploymentError, Language};
 
 // --- [MODULES] -------------------------------------------------------------------------
@@ -49,9 +51,6 @@ pub mod telemetry;
 pub mod upkeep;
 pub mod workloads;
 
-pub use progress::{Phase, Progress};
-pub use results::{CapturedStream, CapturedText, Diagnostic, Execution, Failure, Interruption, OperationResult, Position, SuggestedArguments, SuggestedCall, invoke};
-
 // --- [VALUES] --------------------------------------------------------------------------
 
 pub const PROGRESS_PREFIX: &str = "\u{1e}";
@@ -64,9 +63,8 @@ pub trait Operation: clap::Args + DeserializeOwned + JsonSchema + 'static {
     const NAME: &'static str;
     const ABOUT: &'static str;
     const EFFECT: Effect;
-    const PROJECT: Project = Project::Required;
 
-    fn project(&self) -> Project { Self::PROJECT }
+    fn project(&self) -> Project { Project::Required }
 }
 
 #[async_trait(?Send)]
@@ -83,6 +81,21 @@ pub trait Request: Operation {
 #[async_trait(?Send)]
 pub trait Command: Operation<Output = Execution> {
     async fn execute(self, run: &Run, host: &Host, streams: Option<Streams<'_>>) -> Result<Result<ExitStatus, Cancel>, DeploymentError>;
+
+    async fn capture(self, run: &Run, host: &Host, capture: impl Fn() -> Capture) -> Result<Execution, (Box<DeploymentError>, Option<Execution>)> {
+        let (mut stdout, mut stderr) = (capture(), capture());
+        let ended = self.execute(run, host, Some(Streams { stdout: &mut stdout, stderr: &mut stderr })).await;
+        let output = Execution { exit_code: None, signal: None, stdout: stdout.into(), stderr: stderr.into(), interruption: None };
+        match ended {
+            Ok(Ok(ExitStatus::Exited(code))) => Ok(Execution { exit_code: Some(code), ..output }),
+            Ok(Ok(ExitStatus::Signalled(signal))) => Ok(Execution { signal: Some(signal), ..output }),
+            Ok(Err(cancel)) => Ok(Execution { interruption: Some(cancel.into()), ..output }),
+            Err(error) => {
+                let captured = [&output.stdout, &output.stderr].into_iter().any(|stream| !matches!(&stream.value, CapturedText::Whole(text) if text.is_empty()));
+                Err((Box::new(error), captured.then_some(output)))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -127,6 +140,8 @@ pub enum Effect {
 
 pub trait Visitor {
     fn request<R: Request>(&mut self);
+
+    fn run<R: Request<Output = RunReport>>(&mut self, _: impl AsyncFnOnce(R, &Run, &Host) -> Result<RunReport, DeploymentError> + Clone + 'static) { self.request::<R>(); }
 
     fn command<C: Command>(&mut self);
 }
@@ -192,15 +207,17 @@ macro_rules! report_variants {
     };
 }
 
-pub(crate) use report_variants;
-
 macro_rules! operations {
     (
         $item:lifetime
         commands { $($command:literal $runs:ident $words:ty, $does:literal;)+ }
-        requests { $($name:literal $effect:ident $arguments:ty => $answer:path, $output:ty, $about:literal $([$answers:ident])? $({$project:ident $(=> $layout:path)?})? $(<$style:ident>)?;)+ }
+        requests { $(
+            $name:literal $effect:ident $arguments:ty => $answer:path, $output:ty, $about:literal
+            $([$answers:ident])? $({$($project:tt)+})? $(<$style:ident>)? $(@$visit:ident)? $(=> $suggestion:ident($data:ty))?;
+        )+ }
     ) => {
-        operations!(@stated $($command $runs $words, Execution, $does;)+ $($name $effect $arguments, operations!(@output $arguments $(, $answers)?), $about $(, $project $(=> $layout)?)?;)+);
+        operations!(@stated $($command $runs $words, Execution, $does;)+ $($name $effect $arguments, operations!(@output $arguments $(, $answers)?), $about $({$($project)+})?;)+);
+        operations!(@suggestions $($($name $suggestion($arguments, $data);)?)+);
 
         $(#[async_trait(?Send)]
         impl Request for $arguments {
@@ -216,22 +233,70 @@ macro_rules! operations {
         })+
 
         pub fn each(visitor: &mut impl Visitor) {
-            $(visitor.request::<$arguments>();)+
+            $(operations!(@visit visitor, $arguments, $answer $(, $visit)?);)+
             $(visitor.command::<$words>();)+
         }
     };
-    (@stated $($name:literal $effect:ident $arguments:ty, $output:ty, $about:literal $(, $project:ident $(=> $layout:path)?)?;)+) => {
+    (@suggestions $($name:literal $suggestion:ident($request:ty, $data:ty);)+) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize, JsonSchema, derive_more::Display)]
+        #[serde(tag = "name")]
+        pub enum SuggestedCall {
+            $(
+                #[serde(rename = $name)]
+                #[display("{} {}", $name, arguments)]
+                $suggestion {
+                    arguments: $data,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    directory: Option<PathBuf>,
+                },
+            )+
+        }
+
+        #[derive(Debug, Clone, Serialize, JsonSchema)]
+        #[serde(rename_all = "kebab-case", tag = "name", content = "arguments")]
+        #[schemars(deny_unknown_fields)]
+        pub enum ToolCall {
+            $(
+                $suggestion {
+                    #[serde(flatten)]
+                    arguments: $data,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    directory: Option<PathBuf>,
+                },
+            )+
+        }
+
+        impl SuggestedCall {
+            fn in_directory(self, path: Option<&Path>) -> Self {
+                match self { $(Self::$suggestion { arguments, directory } => Self::$suggestion { arguments, directory: path.map(Path::to_owned).or(directory) },)+ }
+            }
+
+            #[must_use]
+            pub fn into_tool(self, directory: Option<&Path>) -> ToolCall {
+                match self.in_directory(directory) {
+                    $(Self::$suggestion { arguments, directory } => ToolCall::$suggestion { arguments, directory },)+
+                }
+            }
+        }
+
+        $(impl $request {
+            pub(crate) fn suggest(arguments: impl Into<$data>) -> SuggestedCall { SuggestedCall::$suggestion { arguments: arguments.into(), directory: None } }
+        })+
+    };
+    (@stated $($name:literal $effect:ident $arguments:ty, $output:ty, $about:literal $({$($project:tt)+})?;)+) => {
         $(impl Operation for $arguments {
             type Output = $output;
 
             const NAME: &'static str = $name;
             const ABOUT: &'static str = $about;
             const EFFECT: Effect = Effect::$effect;
-            $(const PROJECT: Project = Project::$project;
-
-              $(fn project(&self) -> Project { $layout(self) })?)?
+            $(operations!(@project $($project)+);)?
         })+
     };
+    (@project $project:ident) => { fn project(&self) -> Project { Project::$project } };
+    (@project $layout:path) => { fn project(&self) -> Project { $layout(self) } };
+    (@visit $visitor:ident, $arguments:ty, $answer:path) => { $visitor.request::<$arguments>() };
+    (@visit $visitor:ident, $arguments:ty, $answer:path, $visit:ident) => { $visitor.$visit::<$arguments>($answer) };
     (@output $arguments:ty, Each) => { Vec<<$arguments as Request>::Item<'static>> };
     (@output $arguments:ty $(, $answers:ident)?) => { <$arguments as Request>::Item<'static> };
     (@format Report) => {
@@ -258,24 +323,26 @@ operations! {
     requests {
         "init" Create installation::Init => installation::init, installation::Installation, "Discover apps and write a backend definition" {Directory} <Typed>;
         "up" Change Up => development::up, crate::development::Followed<'item>, "Run the apps and their services locally, and follow edits" [Held];
-        "config" Read Config => development::config, development::Evaluated<'item>, "Print the evaluated definition as JSON" {Required => development::config_project};
+        "config" Read Config => development::config, development::Evaluated<'item>, "Print the evaluated definition as JSON" {development::config_project};
         "generate" Change Generate => development::generate, zirbana_configuration::Written, "Write each app's typed interface and list the files" <Typed>;
         "prune" Replace Prune => development::prune, crate::development::cleanup::Removed, "Remove what ended sessions, expired containers, deleted checkouts and unused engines left" {Directory};
         "rebind" Replace Rebind => development::rebind, crate::development::checkouts::Rebound,
-            "Give up a Docker engine that is gone, with its data, and bind the checkout to the one in use" {Optional => development::rebind_project} <Typed>;
-        "plan" Change Plan => releases::plan, crate::report::Plan, "Show placement, observed resources and proposed changes without applying them";
+            "Give up a Docker engine that is gone, with its data, and bind the checkout to the one in use" {development::rebind_project} <Typed>;
+        "plan" Change Plan => releases::plan, crate::report::Plan, "Show placement, observed resources and proposed changes without applying them" => Plan(SuggestedArguments);
         "apply" Replace Apply => releases::apply, releases::ApplyReport<'item>, "Apply the definition or a saved plan locally or on the environment's machines" <Report>;
         "rollback" Change Rollback => releases::rollback, releases::RollbackReport<'item>, "Plan the return to an earlier release of the apps, or restore it" <Report>;
         "repeat" Change Repeat => releases::repeat, releases::RepeatReport<'item>, "Show the last run of a task that failed or was lost, or run it again with the release of its app" <Report>;
-        "destroy" Change Destroy => releases::destroy, releases::DestroyReport<'item>, "Plan the removal of what an environment holds, or remove it" <Report>;
+        "destroy" Change Destroy => releases::destroy, releases::DestroyReport<'item>, "Plan the removal of what an environment holds, or remove it" <Report> => Destroy(SuggestedRemoval);
         "daemon status" Read Daemon<{ DaemonAction::Status }> => daemons::operate, daemons::Report, "Read the supervisor's state of an installed daemon" <Partial>;
         "daemon restart" Run Daemon<{ DaemonAction::Restart }> => daemons::operate, daemons::Report, "Ask the supervisor to restart an installed daemon" <Partial>;
-        "run follow" Read runs::Operation<{ runs::Action::Follow }> => runs::operate, crate::runs::RunReport, "Follow a retained operation from its saved position" <Typed>;
-        "run resume" Run runs::Operation<{ runs::Action::Resume }> => runs::operate, crate::runs::RunReport, "Continue an interrupted operation" <Typed>;
-        "run cancel" Change runs::Operation<{ runs::Action::Cancel }> => runs::operate, crate::runs::RunReport, "Ask a worker to stop and report its current state" <Typed>;
-        "state inspect" Read Inspect => state::inspect, crate::inspection::Inspection, "Read stored release identities, claims, assignments and operation receipts" <Typed>;
-        "state history" Read Revisions => state::history, crate::inspection::History, "List retained deployment revisions with the newest first" <Typed>;
-        "state repair" Change Repair => state::repair, crate::inspection::RepairReport, "Settle interrupted operations from their recorded and native evidence" <Partial>;
+        "run follow" Read runs::Operation<{ runs::Action::Follow }> => runs::operate, RunReport, "Follow a retained operation from its saved position" <Typed> @run;
+        "run resume" Run runs::Operation<{ runs::Action::Resume }> => runs::operate, RunReport, "Continue an interrupted operation" <Typed> @run;
+        "run cancel" Change runs::Operation<{ runs::Action::Cancel }> => runs::operate, RunReport, "Ask a worker to stop and report its current state" <Typed> @run;
+        "state inspect" Read Inspect => state::inspect, crate::inspection::Inspection,
+            "Read stored release identities, claims, assignments and operation receipts" <Typed> => StateInspect(SuggestedArguments);
+        "state history" Read Revisions => state::history, crate::inspection::History, "List retained deployment revisions with the newest first" <Typed> => StateHistory(SuggestedArguments);
+        "state repair" Change Repair => state::repair, crate::inspection::RepairReport,
+            "Settle interrupted operations from their recorded and native evidence" <Partial> => StateRepair(SuggestedArguments);
         "state settle" Change Settle => state::settle, crate::inspection::Decision, "Decide a request with a lost reply after looking at its supplier" <Partial>;
         "state adopt" Change Adopt => state::adopt, crate::inspection::Adoption, "Record the native identity of a declared existing machine" <Typed>;
         "state unlock" Replace Unlock => state::unlock, crate::inspection::ClaimRemoval, "Release the claim on an environment's state after the previous holder has stopped" <Typed>;
@@ -298,7 +365,8 @@ operations! {
         "inventory" Read drift::Inventory => drift::inventory, crate::drift::Inventory, "List objects visible in the environment's configured accounts";
         "reindex" Change Reindex => databases::reindex, databases::Rebuilt, "Rebuild the PostgreSQL indexes built before an update of their extension, beside reads and writes";
         "backup create" Create BackupCreate => backups::create, crate::continuity::Backups, "Archive databases, key-value stores, volumes or buckets";
-        "backup list" Read BackupList => backups::list, crate::continuity::Backups, "List archives for the environment, including databases removed from the definition" <Typed>;
+        "backup list" Read BackupList => backups::list, crate::continuity::Backups,
+            "List archives for the environment, including databases removed from the definition" <Typed> => BackupList(SuggestedArguments);
         "backup test" Create BackupTest => backups::test, backups::Verification, "Rehearse a database, key-value, volume or bucket restore in temporary storage" <Typed>;
         "backup remove" Change BackupRemove => backups::remove, backups::RemoveReport<'item>, "Plan the removal of one archive by its ID or remove it" <Report>;
         "backup restore" Change BackupRestore => backups::restore, backups::RestoreReport<'item>,
@@ -321,7 +389,7 @@ operations! {
         "metrics" Create Metrics => telemetry::sample, crate::metrics::Collection, "Sample hosts, containers, daemons, databases, queues, routes, certificates and declared Prometheus endpoints";
         "cost" Read Cost => telemetry::cost, crate::observation::cost::Report<'item>, "Report provider catalog tariffs and optional account billing evidence";
         "telemetry query" Read Query => telemetry::query, telemetry::QueryReport<'item>,
-            "Read retained OpenTelemetry evidence or project a service or error report" {Directory => telemetry::query_project} <Report>;
+            "Read retained OpenTelemetry evidence or project a service or error report" {telemetry::query_project} <Report>;
         "telemetry probe" Create Probe => telemetry::probe, zirbana_monitoring::probes::Check<'item>, "Probe an HTTP, TCP or TLS endpoint from this machine and retain the result" {Directory};
         "telemetry slo" Change Evaluation => telemetry::evaluate, zirbana_monitoring::objectives::ObjectiveReport<'item>,
             "Evaluate a service level objective against stored independent probes" {Directory};
@@ -335,3 +403,9 @@ operations! {
         "telemetry retention" Replace Retention => telemetry::retain, telemetry::RetentionReport, "Show or change how long the observation history keeps each signal and probe checks" {Directory};
     }
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use progress::{Phase, Progress};
+pub(crate) use report_variants;
+pub use results::{AllWorkloads, CapturedStream, CapturedText, Diagnostic, Execution, Failure, Interruption, OperationResult, Position, SuggestedArguments, SuggestedRemoval, invoke};

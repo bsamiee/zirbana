@@ -14,7 +14,7 @@ use zirbana_terminal::{TerminalError, program};
 pub(crate) enum CliError {
     #[error("a home directory is required through `HOME` or `--home`")]
     MissingHome,
-    #[error("`ZIRBANA_LOG` holds no filter of events")]
+    #[error("invalid log filter in `--log` or `ZIRBANA_LOG`")]
     Log(#[from] ParseError),
     #[error(transparent)]
     Transport(#[from] TransportError),
@@ -70,7 +70,7 @@ impl program::Failure for CommandFailure {
     fn next_command(&self) -> Option<String> {
         let CliError::Deployment(error) = self.error.as_ref() else { return None };
         let selected = match &self.directory {
-            Some(folder) => format!("-C {} ", shlex::try_quote(folder.to_str()?).ok()?),
+            Some(folder) => format!("--directory={} ", shlex::try_quote(folder.to_str()?).ok()?),
             None => String::new(),
         };
         Some(format!("{} {selected}{}", env!("CARGO_BIN_NAME"), error.advice()?))

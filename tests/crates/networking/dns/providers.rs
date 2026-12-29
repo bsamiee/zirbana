@@ -1,6 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use core::{cell::Cell, net::IpAddr, ops::Range, slice::from_ref};
+use core::{assert_matches, cell::Cell, net::IpAddr, ops::Range, slice::from_ref, time::Duration};
 use std::{collections::BTreeSet, sync::Arc};
 
 use hickory_resolver::proto::rr::rdata::{CNAME, MX, NS, PTR, SRV, TXT};
@@ -244,6 +244,44 @@ fn a_zone_names_every_record_beside_ours_or_fails(#[values(Provider::Azure, Prov
 }
 
 // --- [RECORDS]
+
+#[test]
+fn an_expired_settlement_leaves_the_previous_address_serving() -> Outcome {
+    with_provider(Provider::Cloudflare, |internet, runtime, zones| {
+        runtime.block_on(async {
+            let zone = open_zone(zones).await?;
+            let address = |ip| RecordSet::parse("www.example.com", "A", TTL, [ip]);
+            let previous = [address("192.0.2.1")?];
+            let desired = [address("192.0.2.2")?];
+            zone.publish(&publication(&zone, &[], &previous), false).await?;
+            let plan = zone.plan(&publication(&zone, &previous, &desired), false).await?;
+            internet.written();
+            assert_matches!(zone.settle(&plan, Duration::ZERO).await, Err(DnsError::Refused { subject, .. }) if subject == DOMAIN);
+            assert_eq!(zone.record_sets(&desired).await?.sets, previous);
+            assert_eq!(internet.written(), 0);
+            Ok(())
+        })
+    })
+}
+
+#[test]
+fn resuming_a_published_tunnel_detects_a_retargeted_proxy() -> Outcome {
+    with_provider(Provider::Cloudflare, |_, runtime, zones| {
+        runtime.block_on(async {
+            let zone = open_zone(zones).await?;
+            let tunnel = |target| RecordSet::parse("www.example.com", "CNAME", Ttl::Automatic, [target])?.proxied();
+            let first = [tunnel("one.example.net.")?];
+            let second = [tunnel("two.example.net.")?];
+            let sent = publication(&zone, &[], &first);
+            zone.publish(&sent, false).await?;
+            let resumed = zone.plan(&sent, true).await?;
+            zone.publish(&publication(&zone, &first, &second), false).await?;
+            assert_matches!(zone.apply(&resumed).await, Err(DnsError::Stale(_)));
+            assert_eq!(zone.record_sets(&first).await?.sets, second);
+            Ok(())
+        })
+    })
+}
 
 #[rstest]
 fn a_set_written_in_the_form_of_its_provider_reads_back_as_itself(#[values(Provider::Azure, Provider::Cloudflare, Provider::Digitalocean, Provider::Google)] provider: Provider) -> Outcome {

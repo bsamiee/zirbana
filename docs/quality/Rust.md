@@ -1,44 +1,36 @@
 # [RUST]
 
-`rust-toolchain.toml` selects a nightly toolchain. Use its language and library features where they express the contract directly.
+[`rust-toolchain.toml`](../../rust-toolchain.toml) selects the workspace nightly. Use [Rust program design](../rust/Rust.md) or its [searchable edition](../rust/Rust.html) for language features and [Rust architecture](../architecture/Rust.md) for crate boundaries and public paths.
 
 ## [01]-[CARGO]
 
-- Make an optional implementation with dependencies of its own an additive feature, such as `aws` of `zirbana-dns`, through `dep:<package>`
-- Gate the implementation together with its exports. Shared request types and traits stay available whichever providers are enabled
+[`zirbana-dns`](../../crates/networking/dns/Cargo.toml) groups the Route 53 client and its account support under `aws`. The same feature enables the implementation, its public path and the test targets that need it. Consumers can use the shared zone types and traits without enabling a provider.
+
 - Keep language feature attributes in the targets that use them
-- Declare a dependency feature in the package that uses it
-- Give packaged path dependencies registry versions. Include embedded assets, and name the toolchain a consumer needs
+- Give packaged path dependencies registry versions. Include embedded assets and name the toolchain a consumer needs
 
-Workspace builds enable the features of all members together, which hides one that a package forgot. To build each package with its own:
-
-```sh
-cargo check --workspace --config 'resolver.feature-unification="package"'
-```
+[`.cargo/config.toml`](../../.cargo/config.toml) unifies dependency features across the workspace even with `-p <package>`. Another member can supply a feature a package forgot to declare. Set `CARGO_RESOLVER_FEATURE_UNIFICATION=selected` on a command that selects only that package to isolate its feature requests.
 
 ## [02]-[PUBLIC_TYPES]
 
-- Keep implementation modules private by default. Open a public path to the types, operations and traits a caller uses together
-- Select single `pub use` items for types used often, or for an item of a private module
-- Give each input, error and associated type a path a caller can name. Depend directly on a package whose types appear in the public contract
-- Use the smallest scope that includes the readers of an item. Keep fields private when a write must preserve a relationship between them
-- Use distinct types for incompatible identities. `Id<const KIND: Kind>` separates app and machine IDs, and shares parsing and representation
-- Use `#[non_exhaustive]` for a public enum that can grow, such as `Provider` or an error. Leave it off where a caller has to handle each case, as with `DocumentError`
+- [`Id<const KIND: Kind>`](../../crates/definition/project/reference.rs) separates app and machine IDs while sharing their parser
+- Use `#[non_exhaustive]` for open enums such as `zirbana_accounts::Provider`. Keep closed enums such as `DocumentError` exhaustive
+- Give each operation the state it requires. Consume a handle when the operation ends its lifetime
 - Keep an unknown wire value when a provider can add cases, as `Software::Other(String)` of `managed-databases` does
 - Use `default_field_values` for defaults in Rust initializers, and keep them equal to the defaults in the document schema
 - Use `type_changing_struct_update` when a change of one field changes the type, as in `Observation::map`
 
 ## [03]-[DISPATCH_AND_BORROWING]
 
-- Take a closure for one supplied decision, and a trait for operations that share a contract. Seal a trait when only its owner can uphold it
-- Use generics for static dispatch, and a trait object when the caller chooses the implementation at runtime
-- Return `impl Trait` when callers need its bounds alone, and a named associated type when they must constrain the result themselves
-- Limit what an opaque return captures with `use<…>`. Use an associated type with a lifetime when the return borrows from its receiver
-- Take `AsyncFnOnce`, `AsyncFnMut` or `AsyncFn`, by call pattern, when the future of the call borrows arguments or captures
-- Box the future of a large operation at its entry point. Each package that awaits an `async fn` compiles its body and everything it awaits
-- State whether the future of a method can move to another thread, with `Send` in its return type or with return type notation at the caller
+[`ZoneClient`](../../crates/networking/dns/zones.rs) can hold an `Arc<dyn ZoneProvider>` chosen at runtime. The provider's `#[async_trait]` methods return boxed `Send` futures that can borrow the client and request. To spawn one with `tokio::spawn`, move owned inputs into the task and await the call there. The task and its output must both be `Send + 'static`.
 
-`ZoneClient` holds the `ZoneProvider` its caller chose, as a trait object. `#[async_trait]` erases the type of its futures and requires `Send`, so a caller can spawn an operation on any runtime. `Request::answer` of `deployment` returns a `LocalBoxFuture`, which stays on the thread that called it.
+[`Request::answer`](../../crates/infrastructure/deployment/requests.rs) uses `#[async_trait(?Send)]`. A caller can await it locally while it borrows the reply writer. Its associated type `Item<'answer>` lets each request choose an answer that borrows data for the duration of a reply.
+
+- Keep static dispatch when the caller knows the implementation. Box a future for type erasure, recursion or a measured size problem
+- Keep only type-dependent work generic. Share the concrete work across instantiations
+- Use a higher-ranked bound when a callback must accept every borrow its caller supplies. Tie borrowed results to that call
+- Use `AsyncFnOnce`, `AsyncFnMut` or `AsyncFn` by call pattern when the future borrows arguments or captures
+- Use return type notation when a generic caller needs `Send` on one method's future and local callers can do without it
 
 ## [04]-[SUSPENSION]
 
@@ -48,6 +40,6 @@ cargo check --workspace --config 'resolver.feature-unification="package"'
 - Keep the original key on unordered futures. Stop waiting on independent effects only if each can be abandoned or recovered
 - Bound independent work where its resource is held, and keep the permit through the request, stream or payload it limits
 - Move blocking operations off the runtime workers
-- Use fallible lazy initialization (`get_or_try_init`) for reads and repeatable creation. A failure leaves the cell empty for the next attempt
+- Reserve `get_or_try_init` for repeatable work. A failed initializer leaves the cell empty even if a remote change took effect
 
 [Ownership](API.md#03-ownership) has the rules on tasks, cancellation and release.

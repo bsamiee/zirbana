@@ -1,18 +1,19 @@
 use core::{mem, num::NonZero};
-use std::{path::PathBuf, rc::Rc, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
 use itertools::Itertools;
 use rmcp::handler::server::tool::{ToolCallContext, ToolRoute, ToolRouter};
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use rmcp::transport::async_rw::DEFAULT_MAX_LINE_LENGTH;
-use schemars::generate::SchemaSettings;
 use schemars::transform::{RecursiveTransform, Transform};
 use schemars::{JsonSchema, Schema};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use zirbana::quantities::Duration;
-use zirbana_deployment::FailureClass;
-use zirbana_deployment::requests::{self, Answers, Command, Effect, Execution, Failure, Operation, OperationResult, Request, Streams, Visitor};
+use zirbana_deployment::host::{Host, Run};
+use zirbana_deployment::requests::{self, Answers, Command, Effect, Failure, Operation, OperationResult, Request, ToolCall, Visitor};
+use zirbana_deployment::runs::RunReport;
+use zirbana_deployment::{DeploymentError, FailureClass};
 use zirbana_terminal::capture::Capture;
 
 use crate::results::{ToolOutcome, failed};
@@ -40,11 +41,12 @@ struct Arguments<Input> {
 }
 
 impl<Input: DeserializeOwned> Arguments<Input> {
-    fn decode(tool: &str, properties: &[String], mut arguments: JsonObject) -> Result<Self, String> {
+    fn decode(tool: &str, schema: &JsonObject, mut arguments: JsonObject) -> Result<Self, String> {
         fn deserialize<T: DeserializeOwned>(fields: JsonObject) -> Result<T, String> { serde_path_to_error::deserialize(Value::Object(fields)).map_err(|error| error.to_string()) }
 
-        arguments.keys().find(|name| !properties.contains(name)).map_or(Ok(()), |unknown| {
-            let known = properties.iter().format_with(", ", |name, out| out(&format_args!("`{name}`")));
+        let properties = schema.get("properties").and_then(Value::as_object);
+        arguments.keys().find(|name| properties.is_none_or(|known| !known.contains_key(*name))).map_or(Ok(()), |unknown| {
+            let known = properties.into_iter().flat_map(JsonObject::keys).format_with(", ", |name, out| out(&format_args!("`{name}`")));
             Err(format!("`{tool}` takes no `{unknown}`. It takes {known}"))
         })?;
         let scope = ["directory", "within"].into_iter().filter_map(|field| arguments.remove_entry(field)).collect();
@@ -58,56 +60,56 @@ struct ToolRegistration(ToolRouter<Connection>);
 
 impl Visitor for ToolRegistration {
     fn request<R: Request>(&mut self) {
-        let mut tool = tool::<R>();
+        let mut tool = tool::<R, R::Output>();
         let answering = match R::ANSWERS {
             Answers::Held => {
                 let about = format!("End the session `{}` holds for this directory. Its containers stop unless another session of the directory runs", tool.name);
                 let hints = ToolAnnotations::new().read_only(false).destructive(false).idempotent(true).open_world(false);
-                let down = Tool::new("down", about, JsonObject::new()).with_input_schema::<Scope>().with_raw_output_schema(output::<Stopped>()).with_annotations(hints);
+                let down = Tool::new("down", about, JsonObject::new()).with_input_schema::<Scope>().with_output_schema::<OperationResult<Stopped, ToolCall>>().with_annotations(hints);
                 self.0.add_route(route(down, Connection::stop_session));
                 tool.description = Some(format!("{}. Answers once they run, follows edits and holds them until `down`, the next call for this directory, or the end of this server", R::ABOUT).into());
                 route(tool, Connection::start_session::<R>)
             }
-            Answers::Once | Answers::Each => route(tool, run_request::<R>),
+            Answers::Once | Answers::Each => operation(tool, async |request: R, run, host, _| {
+                requests::invoke(request, &run, &host).await.map_or_else(|(error, partial)| ToolOutcome::Failed { error: *error, partial }, ToolOutcome::answered)
+            }),
         };
         self.0.add_route(answering);
     }
 
-    fn command<C: Command>(&mut self) { self.0.add_route(route(tool::<C>(), run_command::<C>)); }
+    fn run<R: Request<Output = RunReport>>(&mut self, handler: impl AsyncFnOnce(R, &Run, &Host) -> Result<RunReport, DeploymentError> + Clone + 'static) {
+        self.0.add_route(operation(tool::<R, RunReport<ToolCall>>(), async move |request: R, run, host, directory| match handler(request, &run, &host).await {
+            Ok(report) => ToolOutcome::answered(report.map_next(|call| call.into_tool(directory.as_deref()))),
+            Err(error) => ToolOutcome::Failed { error, partial: None },
+        }));
+    }
+
+    fn command<C: Command>(&mut self) {
+        self.0.add_route(operation(tool::<C, C::Output>(), async |command: C, run, host, _| match command.capture(&run, &host, capture).await {
+            Ok(execution) => ToolOutcome::executed(execution),
+            Err((error, partial)) => ToolOutcome::Failed { error: *error, partial: partial.map(|execution| json!(execution)) },
+        }));
+    }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [CALLS]
 
-async fn run_request<R: Request>(connection: Connection, call: Call, request: R) -> ToolOutcome {
-    match connection.prepare_run(R::NAME, request.project(), call).await {
-        Ok((run, host)) => requests::invoke(request, &run, &host).await.map_or_else(|(error, partial)| ToolOutcome::Failed { error: *error, partial }, ToolOutcome::answered),
+fn operation<O: Operation>(tool: Tool, work: impl AsyncFnOnce(O, Run, Host, Option<PathBuf>) -> ToolOutcome + Clone + 'static) -> ToolRoute<Connection> {
+    route(tool, async move |connection, call, operation: O| match connection.prepare_run(O::NAME, operation.project(), call).await {
+        Ok((run, host, directory)) => work(operation, run, host, directory).await,
         Err(error) => ToolOutcome::Failed { error, partial: None },
-    }
-}
-
-async fn run_command<C: Command>(connection: Connection, call: Call, command: C) -> ToolOutcome {
-    let (mut stdout, mut stderr) = (capture(), capture());
-    let output = async {
-        let (run, host) = connection.prepare_run(C::NAME, command.project(), call).await?;
-        command.execute(&run, &host, Some(Streams { stdout: &mut stdout, stderr: &mut stderr })).await
-    }
-    .await;
-    let (execution, failure) = Execution::collect(output, stdout, stderr);
-    match failure {
-        Some(error) => ToolOutcome::Failed { error, partial: execution.has_output().then(|| json!(execution)) },
-        None => ToolOutcome::Complete { result: json!(execution), unsuccessful: execution.exit_code != Some(0) },
-    }
+    })
 }
 
 fn route<Input: DeserializeOwned + 'static>(tool: Tool, work: impl AsyncFnOnce(Connection, Call, Input) -> ToolOutcome + Clone + 'static) -> ToolRoute<Connection> {
     let read_only = tool.annotations.as_ref().and_then(|hints| hints.read_only_hint);
-    let known = tool.input_schema.get("properties").and_then(Value::as_object).into_iter().flat_map(JsonObject::keys).cloned().collect::<Rc<[_]>>();
+    let schema = Arc::clone(&tool.input_schema);
     ToolRoute::new_dyn(tool, move |context: ToolCallContext<'_, Connection>| {
-        let (work, known) = (work.clone(), known.clone());
+        let (work, schema) = (work.clone(), Arc::clone(&schema));
         Box::pin(async move {
-            let Arguments { scope, request } = match Arguments::decode(&context.name, &known, context.arguments.unwrap_or_default()) {
+            let Arguments { scope, request } = match Arguments::decode(&context.name, &schema, context.arguments.unwrap_or_default()) {
                 Ok(asked) => asked,
                 Err(refused) => return Ok(failed(Box::new(Failure::diagnostic(FailureClass::Refused, refused))).into()),
             };
@@ -118,30 +120,21 @@ fn route<Input: DeserializeOwned + 'static>(tool: Tool, work: impl AsyncFnOnce(C
 
 // --- [SCHEMAS]
 
-pub(crate) fn tool_name(request: &str) -> String { request.replace(' ', "-") }
-
-fn tool<O: Operation>() -> Tool {
+fn tool<O: Operation, Output: JsonSchema + 'static>() -> Tool {
     let annotations = ToolAnnotations::new()
         .read_only(O::EFFECT == Effect::Read)
         .destructive(matches!(O::EFFECT, Effect::Replace | Effect::Run))
         .idempotent(!matches!(O::EFFECT, Effect::Create | Effect::Run))
         .open_world(true);
-    let mut tool = Tool::new_with_raw(tool_name(O::NAME), Some(O::ABOUT.into()), JsonObject::new())
+    let mut tool = Tool::new_with_raw(O::NAME.replace(' ', "-"), Some(O::ABOUT.into()), JsonObject::new())
         .with_input_schema::<Arguments<O>>()
-        .with_raw_output_schema(output::<O::Output>())
+        .with_output_schema::<OperationResult<Output, ToolCall>>()
         .with_annotations(annotations);
     let command = O::augment_args(clap::Command::default());
     let mut schema = Schema::from(Arc::unwrap_or_clone(tool.input_schema));
     RecursiveTransform(|level: &mut Schema| describe(&command, level)).transform(&mut schema);
     tool.input_schema = Arc::new(mem::take(schema.ensure_object()));
     tool
-}
-
-fn output<T: JsonSchema>() -> Arc<JsonObject> {
-    let mut schema = SchemaSettings::draft2020_12().for_serialize().into_generator().into_root_schema_for::<OperationResult<T>>();
-    let fields = schema.ensure_object();
-    fields.insert("type".to_owned(), json!("object"));
-    Arc::new(mem::take(fields))
 }
 
 fn describe(command: &clap::Command, schema: &mut Schema) {

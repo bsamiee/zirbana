@@ -23,7 +23,7 @@ const MANIFEST: &str = ".zirbana/generated.json";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct Written {
     pub files: Vec<PathBuf>,
     pub removed: Vec<PathBuf>,

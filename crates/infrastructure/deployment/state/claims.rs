@@ -19,7 +19,7 @@ use zirbana_docker::Docker;
 use zirbana_provisioning::execution::Ledger;
 use zirbana_provisioning::record::{Record, Request};
 use zirbana_state::records::{Draft, Fingerprint, Revision};
-use zirbana_state::{Environment, Files, Holder, Scope, StateFailure, StateKey, Store};
+use zirbana_state::{Environment, Files, Holder, Readers, Scope, StateFailure, StateKey, Store};
 
 use super::Snapshot;
 use crate::DeploymentError;
@@ -32,11 +32,7 @@ use crate::ownership::checkout;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
-pub struct ClaimStore {
-    environments: Environment,
-    renames: Arc<BTreeMap<Name, Renames>>,
-}
+// --- [RENAMES]
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct WorkloadRenames {
@@ -75,19 +71,20 @@ impl<'held> Review<'held> {
     }
 }
 
+// --- [STORES]
+
 #[derive(Debug)]
-#[must_use]
-pub struct Claim {
-    scope: Scope,
-    outside: Snapshot,
-    held: zirbana_state::Claim<Address, Snapshot>,
-    joined: Mutex<Option<(u64, Arc<Snapshot>)>>,
-    begun: OnceLock<(Uuid, Option<Fingerprint>)>,
+pub struct Observation {
+    pub snapshot: Option<Snapshot>,
+    pub holders: Vec<Holder>,
+    pub readers: Option<Readers>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [STORES]
+#[derive(Debug, Clone)]
+pub struct ClaimStore {
+    environments: Environment,
+    renames: Arc<BTreeMap<Name, Renames>>,
+}
 
 impl ClaimStore {
     pub fn new(store: impl Store + 'static, backend: &Name, key: Option<StateKey>) -> Self { Self::over(Arc::new(store), backend, key) }
@@ -143,13 +140,13 @@ impl ClaimStore {
 
     pub(crate) fn environment(&self, name: &Name) -> Environment { Environment { root: self.environments.root.clone().join(name.as_ref()), ..self.environments.clone() } }
 
-    pub async fn read(&self, environment: &Name) -> Result<Snapshot, StateFailure> { Ok(self.inspect(environment).await?.0.unwrap_or_default()) }
+    pub async fn read(&self, environment: &Name) -> Result<Snapshot, StateFailure> { Ok(self.inspect(environment).await?.snapshot.unwrap_or_default()) }
 
-    pub async fn inspect(&self, environment: &Name) -> Result<(Option<Snapshot>, Vec<Holder>), StateFailure> {
-        let held = self.environment(environment).inspect().await?;
-        let change = self.relocation(environment, &held.state).await?;
-        let snapshot = (!held.state.is_empty() || change.is_some()).then(|| projected(&held.state, change.as_ref()));
-        Ok((snapshot, held.claims.into_iter().map(|(holder, _)| holder).collect()))
+    pub async fn inspect(&self, environment: &Name) -> Result<Observation, StateFailure> {
+        let zirbana_state::Inspection { state, claims, readers } = self.environment(environment).inspect().await?;
+        let change = self.relocation(environment, &state).await?;
+        let snapshot = (!state.is_empty() || change.is_some()).then(|| projected(&state, change.as_ref()));
+        Ok(Observation { snapshot, holders: claims.into_iter().map(|(holder, _)| holder).collect(), readers })
     }
 
     pub async fn open(&self, environment: &Name, scope: Scope, holder: &Holder) -> Result<Claim, StateFailure> {
@@ -269,18 +266,21 @@ impl ClaimStore {
     }
 }
 
-fn workload_renames(held: &zirbana_state::Snapshot<Address, Snapshot>) -> Option<&WorkloadRenames> { held.get(&super::environment())?.workload_renames.as_ref() }
-
-fn projected(held: &zirbana_state::Snapshot<Address, Snapshot>, change: Option<&Relocation>) -> Snapshot {
-    let pending = workload_renames(held).map(|pending| &pending.renames);
-    let journal = pending.into_iter().chain(change.and_then(|change| change.journal.as_ref())).cloned().collect();
-    let moving = change.map_or_default(|change| change.moving.clone());
-    Snapshot { moving, journal, ..Snapshot::from(change.map_or(held, |change| &change.next)) }
-}
-
 // --- [CLAIMS]
 
+#[derive(Debug)]
+#[must_use]
+pub struct Claim {
+    scope: Scope,
+    outside: Snapshot,
+    held: zirbana_state::Claim<Address, Snapshot>,
+    joined: Mutex<Option<(u64, Arc<Snapshot>)>>,
+    begun: OnceLock<(Uuid, Option<Fingerprint>)>,
+}
+
 impl Ledger<Address> for Claim {
+    fn admit_change(&self) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> { Box::pin(self.admit().map_err(Into::into)) }
+
     fn read(&self, address: &Address) -> Option<Record<Address>> { self.held.state().get(address)?.records.get(address).cloned() }
 
     fn write<'write>(&'write self, address: &'write Address, record: Record<Address>) -> BoxFuture<'write, Result<(), Box<dyn Error + Send + Sync>>> {
@@ -399,6 +399,10 @@ impl Claim {
     pub async fn release(self) -> Result<(), StateFailure> { self.held.release().await }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [RECORDS]
+
 fn advanced(part: Snapshot, address: &Address, review: Option<Fingerprint>) -> Snapshot { Snapshot { changed_by: review.into_iter().map(|review| (address.clone(), review)).collect(), ..part } }
 
 fn replace(state: &mut Draft<'_, Address, Snapshot>, address: Address, next: Option<Snapshot>) -> Result<(), StateFailure> {
@@ -409,6 +413,17 @@ fn replace(state: &mut Draft<'_, Address, Snapshot>, address: Address, next: Opt
 }
 
 const fn revision(request: &Request<Address>) -> Revision { Revision { at: request.at, id: request.id } }
+
+// --- [SNAPSHOTS]
+
+fn workload_renames(held: &zirbana_state::Snapshot<Address, Snapshot>) -> Option<&WorkloadRenames> { held.get(&super::environment())?.workload_renames.as_ref() }
+
+fn projected(held: &zirbana_state::Snapshot<Address, Snapshot>, change: Option<&Relocation>) -> Snapshot {
+    let pending = workload_renames(held).map(|pending| &pending.renames);
+    let journal = pending.into_iter().chain(change.and_then(|change| change.journal.as_ref())).cloned().collect();
+    let moving = change.map_or_default(|change| change.moving.clone());
+    Snapshot { moving, journal, ..Snapshot::from(change.map_or(held, |change| &change.next)) }
+}
 
 impl From<&zirbana_state::Snapshot<Address, Self>> for Snapshot {
     fn from(state: &zirbana_state::Snapshot<Address, Self>) -> Self { joined(Self::default(), state, |_| true) }

@@ -2,5 +2,7 @@
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+#[cfg(feature = "transfers")]
+mod archives;
 mod multipart_uploads;
 mod reconciliation;

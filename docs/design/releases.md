@@ -15,6 +15,8 @@ zirbana apply --plan production.json
 
 Only named environments support saved deployments. The plan fixes the environment, selected apps, engine release, definition, assignments, relevant records and change graph. Plans saved for named [state readers](definition.md#05-stores) are sealed to them.
 
+`zirbana plan production app:shop --json` reports the scope by address in `selection`. If `shop` needs an app that is absent, the plan includes that app in the release. Saved plans keep both apps in scope on replay. If another dependency now needs deployment, review a new plan.
+
 Release identity combines the engine's package version and build revision. Binaries for different platforms from the same bundle can share a plan, even at version `0.0.0`. A build without a revision uses the executable digest alongside the version and needs the same binary to apply the plan.
 
 Definition fingerprints exclude `state` and the backend and environment settings for `secrets.state`. A plan can survive a [state move](definition.md#05-stores) when the destination holds the reviewed records and the runner can open them.
@@ -29,7 +31,9 @@ When a firewall excludes the runner, `apply` or `rollback --apply` can first ope
 
 ### [01.1]-[OBSERVATION]
 
-`zirbana drift production` compares declared, recorded and observed fields. An absent object differs from an unknown reading. Drift means a known observation differs from a known record. A declaration edit alone can appear in the report without drift.
+`zirbana drift production` compares declared, recorded and observed fields. Drift means a known observation differs from a known record. Editing the definition alone can change the report without changing the [applied host settings](machines.md#032-host_drift) used for comparison.
+
+In `differences`, `absent` counts as a known reading. Adding a memory limit by hand to a container that ran without one changes `HostConfig.Memory` from `absent` to a byte count. Readings of `unknown` establish neither a match nor a change.
 
 `zirbana inventory production --undeclared` lists objects without a matching declaration in the accounts and locations the environment uses. Omit `--undeclared` to include matches. Both commands report unread resources alongside results and fail on incomplete observations.
 
@@ -73,23 +77,31 @@ zirbana run resume <id> production
 
 `run follow` waits for success, failure or cancellation. Its report contains the first 128 events with `sequence` greater than `after`, or fewer if the run ended sooner. Omitting `after` starts at zero. Cancel and resume return the observed state without waiting for the run to end. They include a page of events only when given `after`.
 
-`cursor` is the last sequence in the report's `events` page. An empty page uses the supplied `after` or zero, up to the end of a finished run. While the run is `queued`, `running` or `cancelling`, `end` is `null`.
+`cursor` is the last sequence in the report's `events` page. An empty page uses the supplied `after` or zero, capped at `end` when known. While the run is `queued`, `running` or `cancelling`, `end` is `null`.
 
-When the run ends, `end` gives the final sequence, or zero for a run without events. If `after` exceeds `end`, the report returns an empty page with `cursor` set to `end`. For a completed run, pass `cursor` as `--after` until `cursor` equals `end`.
+When `end` is a number, it gives the final sequence, or zero for a run without events. Pass `cursor` as `--after` until `cursor` equals that number.
+
+Failed or cancelled runs can still have `end: null` if the worker could neither save progress nor read the final sequence. Use `status.state` to tell whether the run finished. Repeat `run follow` once the event pages are readable. If a page still has a claim and the final sequence is unknown, the follower tries to claim and release that page. This recovers an abandoned page after its lease expires. A live writer or insufficient write access leaves `end` unknown.
+
+Use `run resume` only when you intend to retry the work. It requires write access, can reclaim an abandoned event page and can start another attempt of the deployment.
 
 `--progress json` streams events to standard error. The original `apply` and `run follow` stream through the end, even past the report's page. Following a completed run replays every event after the supplied sequence. If you consume the stream, use the last sequence you processed to avoid replaying events past the page.
 
 Local workers run in separate sessions. Interrupting the CLI or closing a separate `run follow` or MCP `run-follow` call leaves the worker running. Closing the MCP connection while its original `apply` call still follows the worker requests cancellation. To keep that deployment running after disconnect, submit `apply` with `detach: true` or `handoff: true`.
 
-Use `run cancel` or the MCP tool `run-cancel` to request cancellation. Both return the observed state. Queued work can become cancelled immediately. Running work can show `cancelling` and finish before cancellation takes effect.
+Use `run cancel` or the MCP tool `run-cancel` to request cancellation. Queued work can become cancelled immediately. A run showing `cancelling` can still succeed if the worker finishes before cancellation takes effect.
+
+Workers claim the queue entry, run journal and event pages separately. Losing the queue claim alone leaves the worker in charge of the journal. After a worker stops, its last event page can remain claimed. Until that claim ends, takeover waits and `run resume` returns the recorded status without starting a new attempt.
+
+With no active worker, a busy queue entry or event page can prevent `run cancel` from recording the request. Retry cancellation after the claim ends. SDKs and MCP identify the run in `failure.run` and set `failure.class` to `retry`.
 
 On cancellation, timeout, `SIGINT` or `SIGTERM`, the worker stops starting changes. It allows outstanding steps ten seconds to finish, less on a further signal. A request sent to a host or supplier can take effect later.
 
-`run resume` can requeue an interrupted, failed or cancelled run once its worker releases the claim. Use it also when submission recorded the run but could not start a worker. Resuming clears cancellation and keeps the run ID and event sequence. A successful or actively held run returns its status. Resuming a handoff starts a local worker if no controller remains enrolled.
+`run resume` can requeue an interrupted, failed or cancelled run once its worker releases the claim. Use it also when submission recorded the run but could not start a worker. Resuming records the queue entry before replacing the previous outcome and clearing cancellation. It keeps the run ID and event sequence. A successful or actively held run returns its status. Resuming a handoff starts a local worker if no controller remains enrolled.
 
 Before resuming, inspect `state history production`. An `apply` without `--plan` plans again from its retained definition against current state. Resuming an older run can replace a newer release. A run submitted with `--plan` still has to satisfy the saved plan.
 
-On resumption or worker takeover, `RunReport.supersedes` can name the latest other release committed in scope since submission. For selected apps the engine reads the app and environment records. The run proceeds even when it reports that risk. Saved plans leave this field empty.
+On resumption or worker takeover, `RunReport.supersedes` can name the latest other release committed in scope since submission. For selected apps, queued and running reports consider releases of the whole environment and the chosen apps. When the worker returns a plan, the final report also considers dependencies the plan marks `included`. A dependency already running can stay outside that selection. The run proceeds even when it reports that risk. Saved plans leave this field empty.
 
 ### [03.1]-[RESULTS]
 
@@ -97,17 +109,19 @@ SDK operations and MCP tools return `OperationResult` with status `completed` an
 
 `ApplyReport` has `kind` and `value`. A detached or handed-off request returns `receipt` with `id` and `environment`. A deployment returns `applied` or can fail with a `partialPlan`. Saved removals and restores return `removed`, `archiveRemoved`, `restored`, `serviceRestored`, `resourceRestored` or `formerDataRemoved` according to the operation.
 
-Read `failure.run` for the `id` and `environment` when `apply` fails after the engine accepts the run. Read `failure.partial` for a partial report or receipt. Use `run follow` for a running worker or `run resume` if the worker failed to start. If the client loses the reply before decoding the result, use the identity from the first `run` progress event when available.
+Read `failure.run` for the `id` and `environment` when `apply` fails after retaining the inputs. A failed submission can leave recording of the run unconfirmed. Look up that ID before submitting again. Read `failure.partial` for a partial report or receipt. Use `run follow` for a running worker or `run resume` if the worker failed to start. If the client loses the reply before decoding the result, use the identity from the first `run` progress event when available.
 
 Requests `run follow`, `run cancel` and `run resume` take `id`, an `environment` that defaults to local and an optional `after` sequence. A successful request returns a `RunReport` even when the run failed. Read `status.state` for the outcome. A running attempt identifies its worker and attempt number. Success gives the apply result in `status.result`. Failure and cancellation can include a partial apply result in `status.failure.partial`.
 
 Live `runEvent` notifications and stored events share `attempt`, `sequence`, `at`, `address` and `phase`. The timestamp `at` records when the worker buffered the change and stays the same on replay. Each worker attempt increments `attempt` while `sequence` continues across attempts. Notifications identify the run by `environment` and `id`.
 
-For [MCP](../../crates/infrastructure/mcp/README.md), pass a progress token to receive `_meta["zirbana/progress"]`. The first `run` notification gives the run ID and environment. Use `runEvent.sequence` for replay. The MCP progress counter starts over on each call.
+For [MCP](../../crates/infrastructure/mcp/README.md), pass a progress token to receive `_meta["zirbana/progress"]`. The `run` notification gives the run ID and environment. Use `runEvent.sequence` for replay. The MCP progress counter starts over on each call. In run reports, events and notifications, [suggested calls](../../crates/infrastructure/mcp/README.md#03-failures) use the tool name and the directory of the current call.
 
 MCP queues up to 1,024 progress updates per call. If the queue fills or notification delivery fails, the server sets `_meta["zirbana/progressIncomplete"]` to `true` on the tool result. Give `run-follow` the same `id` and `environment`. Set `after` to the last sequence before the gap, or zero if you received none. Use `cursor` to page through stored events even if notifications fall behind again.
 
-`phase.status` distinguishes `waiting`, `started`, `submitted`, `completed`, `failed` and `withheld`. A start identifies the request and whether it resumed. A withheld change lists unmet dependencies in `needs`.
+`phase.status` distinguishes `waiting`, `started`, `submitted`, `completed`, `failed` and `withheld`. A start identifies the request and whether it resumed. Waiting and withheld changes list unmet dependencies in `needs`. A waiting change can also give a delay in `retryIn`.
+
+[Bucket restores](backup-and-movement.md#053-volumes_and_buckets) emit `bucketRestore` before the engine queues the run. Manual `telemetry alert` emits `slackRetry` before resending an [unconfirmed part](observability.md#046-receivers). Neither warning belongs to the numbered events that `run follow` replays.
 
 Workers buffer progress in a temporary file before appending events to state. If the worker dies, recent events can be missing even after an operation took effect. Recovery uses the recorded requests and receipts.
 
@@ -125,15 +139,19 @@ Resubmitting `apply` uses the current definition and recorded effects. `state re
 
 ## [04]-[CLAIMS_AND_STATE]
 
-Whole-environment deployments claim the environment. Selected-app runs claim addresses they change and protect dependencies they read. Independent apps can proceed on one database server. Adding a database, queue, stream or extension can require a shared server change and block the other run.
+Whole-environment deployments claim the environment. Selected-app runs also claim the whole environment when a lost machine leaves writers waiting for data. Otherwise they claim addresses they change and protect dependencies they read. Independent apps can proceed on one database server. Adding a database, queue, stream or extension can require a shared server change and block the other run.
 
 Unfinished [credential rotations](security.md#041-rotation) block ordinary deployment and controller repair even after the original process exits. Finish the rotation with `zirbana rotate production --id <rotation>` before deploying again.
 
-Local claims end with their process. Shared claims expire one minute after their last renewal. A former holder loses authority to start changes and record results. Use [state unlock](../../cli/README.md#042-another_run_holds_an_address) only after that process stops. Releasing a claim leaves dispatched requests outstanding.
+Local claims end with their process. Shared claims expire one minute after their last renewal. A former holder loses authority to start changes and record results. Releasing a claim leaves dispatched requests outstanding.
+
+Use [state unlock](../../cli/README.md#042-another_run_holds_an_address) only after the holder stops. The command targets conflicting claims from its first read and lists the holders whose claims it ended in `removed`. A later claim survives even when the same worker acquired it. Use `state inspect` to see who holds the address now.
 
 State holds generated credentials, ownership, receipts and rollback revisions. Workload archives omit deployment state. Preserve it separately to [recover access](definition.md#032-lost_state) to existing data and account for supplier objects.
 
-[State moves](definition.md#05-stores) include deployment and workload runs, controller records, monitoring and GitHub delivery history. The typed request takes a store object or `"local"` in `to`. For example, to move from S3 to PostgreSQL, pass `{"to":{"postgresStore":{"url":"postgresql://deploy@db.example.com/state"}}}`.
+[State moves](definition.md#05-stores) include deployment and workload runs, controller records, monitoring rehearsals and GitHub delivery history. To move to PostgreSQL, pass the typed request `{"to":{"postgresStore":{"url":"postgresql://deploy@db.example.com/state"}}}`.
+
+If the [heartbeat update](observability.md#044-heartbeats) fails after the transfer, the environment stays in `remaining`. Restore access to the monitor and repeat the move with the original definition.
 
 ### [04.1]-[CONTROLLERS]
 
@@ -143,7 +161,7 @@ Set limits independently on `controller install`. For example, `--memory 2GiB --
 
 One controller holds a renewable leadership claim. Install another for takeover. A handoff can wait while every controller is offline. A leader can also take over a named run in shared state once its worker loses the run claim. A queued run submitted without `--handoff` gets one lease interval to start locally.
 
-After a whole-environment release, the leader dispatches scheduled work, observes drift, evaluates queue and backup alerts, runs upkeep and attempts repair from recorded releases. Deployment, upkeep and repair take turns. Repair waits behind a different pending release. `destroy --workloads` suspends operation of that release.
+After a whole-environment release, the leader dispatches scheduled work, observes drift, evaluates queue and backup alerts, runs upkeep and attempts repair from recorded releases. Deploying selected apps does not activate these duties, even when every app runs. Deployment, upkeep and repair take turns. Repair skips a superseded whole release and waits behind a different pending release. `destroy --workloads` suspends operation of that release.
 
 For a whole-environment release, a named run or GitHub production promotion records the definition and source under the deployment claim before executing the change graph. A run reuses its captured source. GitHub delivery captures the production checkout. Applying a library `Proposal` directly can leave a release without these inputs.
 
@@ -153,7 +171,9 @@ Controller leaders need the last whole release's inputs for periodic duties. If 
 
 ## [05]-[ROLLBACK]
 
-`zirbana rollback production` proposes the previous release, or the last complete release when one is unfinished. An interrupted rollback takes precedence and resumes with its own apps. Use `--to <id>` with a retained environment or app revision from `state history production --json`. Add `--apply` to restore it or `--out` to save the plan.
+`zirbana rollback production` proposes the previous release with a different set of app revisions. After an interrupted deployment, rollback targets the last complete release. If the interrupted deployment covered the whole environment, rollback does too. An interrupted rollback resumes with its own target and apps unless you specify `--to`.
+
+Use `--to <id>` with a retained environment or app revision from `state history production --json`. Targeting an app's current revision can replace a missing container. Rollback refuses to deploy a missing app dependency outside its scope. Add `--apply` to restore the target or `--out` to save the plan.
 
 | [INDEX] | [SOURCE]              | [USED_FOR]                                                                            |
 | :-----: | :-------------------- | :------------------------------------------------------------------------------------ |
@@ -195,48 +215,52 @@ export default backend('shop', app('site', files('./public')), production, stagi
 });
 ```
 
-`engine.run` selects the [private installation bundle](../../cli/README.md#016-installation) named `install-<version>` from that GitHub Actions run. Without it, the workflow downloads assets from tag `v<version>`. The command accepts `--engine-repository`, `--engine-version` and `--engine-run`. Defaults come from the generating engine's repository and version. A development build needs a version or run. Set `DELIVERY_ENGINE_TOKEN` when the job token cannot read that release or artifact.
+`engine.run` selects the [private installation bundle](../../cli/README.md#016-installation) named `install-<version>` from that GitHub Actions run. Without it, the workflow downloads assets from tag `v<version>`. The command accepts `--engine-repository`, `--engine-version` and `--engine-run`. Defaults come from the generating engine's repository and version. A development build needs a version or run.
 
-Use a [supported runner](../../cli/README.md#016-installation) with Bash, `gh`, Git, `tar` and `git-lfs` for LFS files. Identity steps can use `curl` and `jq`. Deployment jobs install Node, Corepack, Bun, uv, Python 3.15, the engine and both definition SDKs. They expose Linux binaries and `SHA256SUMS` through `ZIRBANA_ENGINE_ASSETS`.
+Use Linux x64, Linux arm64 or an Apple silicon Mac with Bash, `gh`, [Git 2.49 or later](../../crates/infrastructure/code-hosts/README.md), `tar` and `git-lfs` for LFS files. Identity steps can use `curl` and `jq`. Each job installs Node, Corepack, Bun, uv, Python 3.15, the engine and both definition SDKs. Jobs expose Linux binaries and `SHA256SUMS` through `ZIRBANA_ENGINE_ASSETS`.
 
-Delivery uses `GITHUB_TOKEN` to fetch commits and submodules from the project repository. Package installation runs without that token. Private dependencies need a source the runner can read. The engine download credential applies only to that download.
+When the job token cannot read the engine repository, make the Actions secret `DELIVERY_ENGINE_TOKEN` available to every job. Give it read access to Actions for a run artifact or to contents for a release. Only the engine download uses it.
+
+Delivery uses `GITHUB_TOKEN` to fetch the project and [submodules on the same host](../../crates/infrastructure/code-hosts/README.md#03-checkouts). Private submodules outside the token's reach fail checkout. Package installation runs without that token. Private dependencies need a source the runner can read.
 
 For TypeScript, delivery installs dependencies from the root npm, pnpm, Yarn or Bun lockfile. For Python, it runs `uv sync --locked` when the commit includes `uv.lock`. Without a lockfile for the definition's language, delivery warns and uses the runner's installed packages, even when `pyproject.toml` is present.
 
-Configure GitHub environments for each job. The generator names environments and leaves required reviewers to GitHub settings. Without an approval rule, a successful plan can proceed automatically.
+For approval after planning, set required reviewers on the GitHub environments for promotion and preview. Without an approval rule, a successful plan can proceed automatically.
 
-| [INDEX] | [EVENT]                               | [GITHUB_ENVIRONMENT]                     | [OPERATION]                                           |
-| :-----: | :------------------------------------ | :--------------------------------------- | :---------------------------------------------------- |
-|  [01]   | Push or dispatch on production branch | `<production>-plan`, then `<production>` | Plan and promote                                      |
-|  [02]   | Same-repository pull request          | `<template>-plan`, then `<template>`     | Plan and reconcile preview                            |
-|  [03]   | Pull request closed                   | `<template>`                             | Retire preview without planning                       |
-|  [04]   | Schedule                              | `<production>-maintenance`               | Retry GitHub reporting and run configured maintenance |
+| [INDEX] | [EVENT]                               | [GITHUB_ENVIRONMENT]                     | [OPERATION]                               |
+| :-----: | :------------------------------------ | :--------------------------------------- | :---------------------------------------- |
+|  [01]   | Push or dispatch on production branch | `<production>-plan`, then `<production>` | Plan and promote                          |
+|  [02]   | Same-repository pull request          | `<template>-plan`, then `<template>`     | Plan and reconcile preview                |
+|  [03]   | Pull request closed                   | `<template>`                             | Retire preview without planning           |
+|  [04]   | Schedule                              | `<production>-maintenance`               | Run `delivery report` or `delivery drift` |
 
-Plan, deployment and maintenance jobs need access to the same [state](definition.md#05-stores) and to systems they read or change. In this example, supply `PGPASSWORD` and `ZIRBANA_ROOT_KEY` to each job. A separate S3 bucket can hold [backups](backup-and-movement.md).
+Plan, deployment and maintenance jobs need access to the same [state](definition.md#05-stores) and to systems they read or change. For the PostgreSQL example, supply `PGPASSWORD` and `ZIRBANA_ROOT_KEY` on each runner or as GitHub Actions secrets available to each job. Only the `delivery` step imports these secrets. An unset or empty secret leaves the runner's value in place. A separate S3 bucket can hold [backups](backup-and-movement.md).
 
 With shared state, jobs can run on different machines. The first plan seals its initial key to the state readers. Without `state`, every job and reporting retry needs the same persistent `~/.zirbana/store`. The first plan leaves its key there. The workflow output alone cannot carry a local deployment to a fresh runner.
 
-GitHub identity in the workflow uses variables for AWS (`AWS_ROLE_ARN`, `AWS_REGION`), Google Cloud (`GOOGLE_WORKLOAD_IDENTITY_PROVIDER`), Azure (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`), Doppler (`DOPPLER_SERVICE_IDENTITY_ID`) and OpenBao (`BAO_ADDR`, `BAO_JWT_ROLE`). Configure the corresponding supplier identity and other [credentials](security.md) separately.
+Each job requests `id-token: write` for GitHub OIDC. Configure the supplier to trust the GitHub environments that need access. Set Actions variables for AWS (`AWS_ROLE_ARN`, `AWS_REGION`), Google Cloud (`GOOGLE_WORKLOAD_IDENTITY_PROVIDER`), Azure (`AZURE_TENANT_ID`, `AZURE_CLIENT_ID`), Doppler (`DOPPLER_SERVICE_IDENTITY_ID`) or OpenBao (`BAO_ADDR`, `BAO_JWT_ROLE`). Supply other [credentials](security.md) separately.
 
-In Actions, `delivery plan` writes a job summary and comments on the pull request when identified. A complete plan records the commit and approval in production state and emits `basis`. Promotion and preview jobs require this output for a deployment. They plan again and compare the commit, definition, engine, selected apps, state, schemas, [build inputs or image digests](#01-plans), placements and executable change graph. Outside the workflow, comparison requires the plan job's `basis` output in `ZIRBANA_DELIVERY_PLAN_BASIS`.
+In Actions, `delivery plan` writes a job summary. It comments on the pull request for a preview or on the merged pull request when GitHub identifies one for the production commit. Delivery saves the comment in production state before posting it. Partial plans can leave a comment for retry but cannot authorize a deployment.
 
-Production delivery reads the branch head again after planning and just before applying. A changed fingerprint or a moved head detected there stops promotion with status 75. A later push can arrive while the reviewed commit is still deploying. That deployment can finish before the newer one starts.
+For a complete plan, delivery records the commit and plan fingerprint in production state and emits `basis` after publishing the summary and any comment. Promotion and preview jobs require this output for a deployment. They plan again and compare the commit, definition, engine, selected apps, state, schemas, [build inputs or image digests](#01-plans), placements and executable change graph. Outside the workflow, comparison requires the plan job's `basis` output in `ZIRBANA_DELIVERY_PLAN_BASIS`.
 
-Generated workflows queue production, maintenance and individual pull requests separately. Outside Actions, `delivery` and `delivery promote` use the production branch head. Running either command again can deploy a newer commit. Direct promotions and previews do not create an Actions delivery record or publish new deployment statuses.
+Production delivery reads the branch head again after planning and just before applying. A changed fingerprint or a moved head detected there stops promotion with status 75. A later push can arrive while the reviewed commit is still deploying. That deployment can finish before the newer one starts. A [rollback hold](#05-rollback) blocks new production plans and promotions until `zirbana release resume production`.
+
+Generated workflows queue production, maintenance and individual pull requests separately. Outside Actions, `delivery` and `delivery promote` use the production branch head. Running either command again can deploy a newer commit. Direct promotions and previews create no Actions delivery record or GitHub deployment. Retiring a preview still updates its recorded deployments.
 
 ### [06.1]-[PREVIEWS]
 
 `zirbana delivery preview <number>` reconciles a pull request. The generated workflow uses `pull_request_target` for same-repository requests to the production branch. It evaluates the production branch head's definition and uses the pull request head for app files and schemas. Edits to the definition take effect after merge.
 
-Preview comparison covers both revisions and earlier previews for that request. Delivery confirms both heads and the expiry before applying and again before recording readiness. A late change can leave deployed resources even when the job fails.
+Preview comparison covers both revisions and earlier previews for that request. Delivery confirms both heads and the expiry before applying and again before recording readiness. A partial deployment or a late change can leave resources in a preview listed as `preparing`. These previews qualify for the same manual and automatic removal as ready previews.
 
 Previews named `pr-<number>-<hash>` keep their identity across commits. Each shares template machines and has its own state, workloads, data and generated database passwords. New databases start empty and run their seeds. `preview.applicationSecrets` overrides the template's application source. Supply [preview-prefixed values](security.md#02-readers) for app and build secrets. Calls to payment and mail services have real effects.
 
 Use a separate template with existing SSH machines, self-hosted services and resources that each preview can create. Templates cannot include managed servers, provider assets, networks, backups, machine retirement or daemons. Each preview has a distinct hostname label and uses [shared ingress](routes.md#04-new_versions). Routes must be public. References to a template's public URL resolve to the preview hostname.
 
-`zirbana preview list production` shows the template, pull request, revision, expiry, phase and URLs. Closing a request, changing its base away from production or reaching `lifetime` from its creation makes it eligible for retirement. Later pushes do not extend that deadline.
+`zirbana preview list production --json` shows the template, pull request, revision, expiry, phase and URLs. Closing a request, changing its base away from production or reaching `lifetime` from its creation makes it eligible for retirement. Later pushes do not extend that deadline.
 
-`zirbana preview remove production <preview>` retires a preview early. Delivery marks superseded GitHub deployments inactive. Automatic and manual retirement do the same for any deployments still recorded. Status retries preserve that decision. To update deployments during manual removal, supply `GITHUB_TOKEN` with access to them in the recorded repository.
+`zirbana preview remove production <preview>` retires a preview early. Successful Actions deployments mark earlier deployments of that preview inactive. Automatic and manual retirement do the same for any deployments still recorded. Status retries preserve that decision. For manual removal with recorded deployments, give `GITHUB_TOKEN` write access to deployments in the recorded repository.
 
 Retirement clears protection within the preview and removes its workloads, data volumes, generated logins, DNS records and created tunnels. Shared machines, zones and registry artifacts stay. A renamed production environment can take over previews when their former environment leaves the definition.
 
@@ -244,7 +268,7 @@ Preview phase `removing` persists until cleanup and GitHub updates finish. A fai
 
 ### [06.2]-[MAINTENANCE]
 
-Generated workflows schedule maintenance every five minutes by default. With previews or a `drift` schedule, the job runs `delivery drift`, which includes status reporting with `GITHUB_TOKEN`. Otherwise it runs `delivery report` alone. Set `drift` to a five-field cron expression in UTC to choose another time.
+Generated workflows schedule maintenance every five minutes by default. With previews or a `drift` schedule, the job runs `delivery drift`, which retries comments and statuses with `GITHUB_TOKEN`. Otherwise it runs `delivery report` alone. Set `drift` to a five-field cron expression in UTC to choose another time. [Host updates](machines.md#031-upkeep) run separately through a controller or `zirbana maintain production`.
 
 `delivery drift` retires ended previews and observes production without changing it. It uses the last applied Git commit, or the branch head when the release names none. Keep a drift schedule or run `delivery drift` after removing preview settings until all previews end.
 
@@ -254,15 +278,17 @@ Generated workflows schedule maintenance every five minutes by default. With pre
 
 Generated workflows record deliveries by Actions run ID in production state. This works with local files and shared stores. The engine posts commit status under `delivery/<production>` or `preview/<production>/<pull>`. A recorded plan can show `pending` while it awaits deployment. Failures before that point can leave only the workflow log.
 
-Delivery attempts create a GitHub deployment, report progress and record their outcome before publishing the final status. A successful preview links to a ready URL when available.
+Delivery saves a unique ID in production state and uses it as the GitHub deployment's `task` across attempts. The engine reports progress and records the outcome before publishing the final status. A successful preview links to a ready URL when available.
 
-If reporting fails after deployment, run `zirbana delivery report` to publish outstanding statuses without deploying again. The maintenance job also retries. Reporting loads the production branch head's definition and needs access to production state. Give `GITHUB_TOKEN` read access to Actions and write access to deployments and commit statuses. Only the newest plan for a commit and pull request can update its commit status.
+Run `zirbana delivery report` to retry outstanding plan comments and statuses without deploying again. Reporting loads the production branch head's definition and needs access to production state. Give `GITHUB_TOKEN` read access to contents and Actions and write access to pull requests, deployments and commit statuses. Only the newest complete plan for a commit and status context can update that status.
 
-Rerunning the plan job with the same Actions run ID, commit and pull request reuses the recorded plan. While it is still pending, the job records the newer attempt under a claim. Maintenance then follows that attempt and ignores the earlier attempt's conclusion.
+After a lost reply, delivery [searches GitHub](../../crates/infrastructure/code-hosts/README.md#02-delivery) for the comment, deployment or status without posting again. Each search allows up to four lookups within 30 seconds. A later attempt repeats the search and posts only after four complete misses. A duplicate can appear if GitHub takes longer to show the original.
 
-Once deployment starts or reporting records an interruption, rerunning the workflow retrieves the outcome. Start a new workflow run for a fresh deployment attempt.
+Rerunning the plan job with the same Actions run ID, commit and pull request retries any pending comment. The job replaces a partial plan with a fresh one. It reuses a complete plan and shows the saved comment or a link to the original plan in the summary.
 
-For an unfinished record, `delivery report` skips attempts that GitHub still shows as active. A plan that ended before deployment gets status `error`. For an interrupted deployment, reporting looks for a matching whole release in production history or a matching ready preview. A match gives `success`. Otherwise it reports `error`, even if some changes took effect. A recorded deployment failure gives `failure`.
+While a complete plan awaits deployment or GitHub confirmation of its deployment ID, a rerun can continue it. Maintenance follows the newer recorded attempt. Once delivery enters the apply phase or records an interruption, a rerun retrieves the outcome without applying again. Start a new workflow run to deploy again.
+
+`delivery report` can retry comments and pending statuses while the recorded attempt is active. If the attempt ends before applying a complete plan, reporting sets its status to `error`. For an interrupted deployment, reporting looks for a whole production release or a ready preview with the same delivery ID and revision. A match gives `success`. Otherwise it reports `error`, even if some changes took effect. A recorded deployment failure gives `failure`.
 
 ## [07]-[REMOVAL]
 

@@ -125,17 +125,15 @@ pub(crate) struct Program<'schema> {
 impl<'schema> Program<'schema> {
     pub(crate) fn new(language: Runtime, schema: &'schema Value, mut document: Value) -> io::Result<Self> {
         let mut program = Self { language, schema, text: String::new(), document: Value::Null, calls: 0, lines: BTreeMap::new() };
+        let supplying_app = supply_program_values(&mut document);
+        let fields = document.as_object_mut().ok_or(io::ErrorKind::InvalidData)?;
+        let apps = fields.entry("apps").or_insert_with(|| json!([])).as_array_mut().ok_or(io::ErrorKind::InvalidData)?;
+        let builder = schema.pointer("/$defs/App").ok_or(io::ErrorKind::InvalidData)?;
+        let supplier = program.render_call(builder, &supplying_app, &format!("/apps/{}", apps.len()), "App");
+        apps.push(supplying_app);
         let (start, end) = match language {
-            Runtime::TypeScript => {
-                let supplying_app = supply_program_values(&mut document);
-                let fields = document.as_object_mut().ok_or(io::ErrorKind::InvalidData)?;
-                let apps = fields.entry("apps").or_insert_with(|| json!([])).as_array_mut().ok_or(io::ErrorKind::InvalidData)?;
-                let builder = schema.pointer("/$defs/App").ok_or(io::ErrorKind::InvalidData)?;
-                let supplier = program.render_call(builder, &supplying_app, &format!("/apps/{}", apps.len()), "App");
-                apps.push(supplying_app);
-                (format!("const supplier ={supplier}; export default "), ";")
-            }
-            Runtime::Python => ("import typing, zirbana; true, false = True, False; project = (".to_owned(), ")"),
+            Runtime::TypeScript => (format!("const supplier ={supplier}; export default "), ";"),
+            Runtime::Python => (format!("import typing, zirbana; true, false = True, False; supplier = ({supplier}); project = ("), ")"),
         };
         let source = document.clone();
         program.document = document;
@@ -146,14 +144,14 @@ impl<'schema> Program<'schema> {
     fn record_python_line(&mut self, place: &str) {
         match self.language {
             Runtime::TypeScript => (),
-            Runtime::Python => _ = self.lines.insert(place.to_owned(), self.calls + 1),
+            Runtime::Python => _ = self.lines.entry(place.to_owned()).or_insert(self.calls + 1),
         }
     }
 
     fn render_value(&mut self, node: &'schema Value, value: &Value, place: &str, name: &'schema str) -> String {
         let (name, target) = definition(self.schema, node).unwrap_or((name, node));
         match value {
-            _ if matches!(self.language, Runtime::TypeScript) && (value == SUPPLIER && place.ends_with("/app") || value.get("id").is_some_and(|id| id == SUPPLIER)) => "supplier".to_owned(),
+            _ if value == SUPPLIER && place.ends_with("/app") || value.get("id").is_some_and(|id| id == SUPPLIER) => "supplier".to_owned(),
             _ if ["reference", "kind"].iter().any(|word| role(node, word).or_else(|| role(target, word)).is_some()) => self.language.unchecked(value),
             _ if let Some((tag, builder)) = role(node, "copied").and_then(Value::as_str).and_then(|tag| Some((tag, self.find_tagged_variant(tag)?))) => {
                 let (calls, lines) = (self.calls, mem::take(&mut self.lines));

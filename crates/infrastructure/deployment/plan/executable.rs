@@ -16,7 +16,7 @@ use zirbana_provisioning::graph::{Action, Change, DataEffect, Graph, Reason};
 use zirbana_state::Scope;
 use zirbana_state::records::{Fingerprint, Revision};
 
-use super::{Apps, Review, environment, observe};
+use super::{Apps, Review};
 use crate::host::{Host, Run};
 use crate::release::{Contents, Running};
 use crate::rollout::{Applied, Promotion};
@@ -44,16 +44,6 @@ pub struct Executable {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) key: Option<SecretString>,
     graph: Graph<Address, Value>,
-}
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn definition(key: &SecretString, document: &Document) -> Result<Fingerprint, serde_json::Error> {
-    let mut intended = document.clone();
-    intended.state = None;
-    intended.secrets.state = None;
-    intended.environments.iter_mut().for_each(|environment| environment.secrets.state = None);
-    sealed(key, &intended)
 }
 
 impl Executable {
@@ -96,8 +86,7 @@ impl Executable {
         restored: Option<&BTreeMap<Name, (Contents, Running)>>,
         promotion: Option<Promotion>,
     ) -> Result<Applied, DeploymentError> {
-        let named = environment(document, &self.environment)?;
-        let observed = run.observing(async || Box::pin(observe(run, document, named, (&self.apps, restored), host, Review::Execute(self))).await).await?;
+        let observed = Review::Execute(self).proposal(run, document, &self.environment, (self.apps.clone(), restored), host).await?;
         Box::pin(observed.apply_resolved(run, promotion)).await
     }
 
@@ -130,7 +119,7 @@ impl Executable {
         }
         let progress = state.progress(self.revision);
         let review = self.review_basis()?;
-        if let Some(held) = state.release(self.revision) {
+        if let Some(held) = state.deployment(self.revision.id) {
             (!matches!(progress, Progress::Unstarted)).ok_or_else(|| self.stale("another release superseded this one"))?;
             (held.reviewed.as_ref() == Some(&review)).ok_or_else(|| self.stale("the saved plan changed since the release began"))?;
         }
@@ -215,6 +204,16 @@ impl Executable {
                 .transpose()
         })
     }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn definition(key: &SecretString, document: &Document) -> Result<Fingerprint, serde_json::Error> {
+    let mut intended = document.clone();
+    intended.state = None;
+    intended.secrets.state = None;
+    intended.environments.iter_mut().for_each(|environment| environment.secrets.state = None);
+    sealed(key, &intended)
 }
 
 fn by_address(graph: &Graph<Address, Value>) -> BTreeMap<&Address, &Change<Address, Value>> { graph.iter().map(|change| (&change.address, change)).collect() }

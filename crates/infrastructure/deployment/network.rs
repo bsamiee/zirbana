@@ -35,6 +35,8 @@ use crate::{accounts::Accounts, accounts::compute::provider, accounts::providers
 
 pub mod connectivity;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
 pub(crate) const INGRESS: &str = "ingress";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -61,7 +63,15 @@ pub struct InternetAccess {
 }
 
 impl InternetAccess {
-    pub(crate) fn admits_operators(&self) -> bool { self.operators.iter().all(|rule| self.ready && self.observed.admits(rule)) }
+    pub(crate) fn admits_operators(&self, port: NonZero<u16>) -> bool {
+        let login = Protocol::Tcp(port.get().into());
+        self.operators.iter().filter(|rule| rule.protocol.covers(login)).all(|rule| self.ready && self.observed.admits(rule))
+    }
+
+    pub(crate) fn effective(&self, recorded: Option<&BTreeSet<IngressRule>>) -> BTreeSet<IngressRule> {
+        let covered = recorded.unwrap_or(&self.desired).difference(&self.observed.ingress).filter(|rule| self.observed.admits(rule));
+        self.observed.ingress.iter().chain(covered).copied().collect()
+    }
 
     pub(crate) fn shuts_out(&self, caller: IpAddr, port: NonZero<u16>) -> bool {
         let login = IngressRule { protocol: Protocol::Tcp(port.get().into()), source: caller.into() };
@@ -105,7 +115,7 @@ pub(crate) struct Topology<'deployment> {
 impl<'deployment> Topology<'deployment> {
     // --- [DECLARATIONS]
 
-    fn owner(&self, network: &Name) -> Uuid { Uuid::new_v5(&ownership::owner(&ownership::project(self.backend, self.environment.id.name())), network.to_string().as_bytes()) }
+    fn owner(&self, network: &Name) -> Uuid { Uuid::new_v5(&ownership::owner(&ownership::project(self.backend, self.environment.id.name())), network.as_ref().as_bytes()) }
 
     pub(crate) fn owners(&self) -> impl Iterator<Item = Uuid> { self.provided().map(|network| self.owner(network.id.name())) }
 
@@ -142,15 +152,16 @@ impl<'deployment> Topology<'deployment> {
         subnet.routes.iter().map(|route| route.to).chain(peered).chain(translated).collect()
     }
 
-    fn operators(&self, network: &Vpc) -> BTreeSet<IngressRule> {
+    fn operators<'network>(&'network self, network: &'network Vpc) -> impl Iterator<Item = IngressRule> + use<'network> {
         let ports = self.environment.public_ssh(network).map(|(_, port)| port.get()).unique();
-        ports.cartesian_product(self.environment.operator_ranges(Some(network)).iter().map(IpNet::trunc)).map(|(port, source)| IngressRule { protocol: Protocol::Tcp(port.into()), source }).collect()
+        ports.cartesian_product(self.environment.operator_ranges(Some(network)).iter().map(IpNet::trunc)).map(|(port, source)| IngressRule { protocol: Protocol::Tcp(port.into()), source })
     }
 
-    fn ingress_rules(&self, network: &Vpc) -> BTreeSet<IngressRule> {
-        let public = self.environment.ingress_ports(network, self.ingress).cartesian_product(INTERNET);
-        let public = public.map(|(port, range)| IngressRule { protocol: Protocol::Tcp(port.into()), source: range });
-        self.operators(network).into_iter().chain(public).collect()
+    fn ingress_rules(&self, network: &Vpc) -> Option<BTreeSet<IngressRule>> {
+        (network.origin == Origin::Create).then(|| {
+            let public = self.environment.ingress_ports(network, self.ingress).cartesian_product(INTERNET);
+            self.operators(network).chain(public.map(|(port, source)| IngressRule { protocol: Protocol::Tcp(port.into()), source })).collect()
+        })
     }
 
     pub(crate) fn unattachable(&self) -> impl Iterator<Item = (Address, DeploymentError)> {
@@ -165,14 +176,14 @@ impl<'deployment> Topology<'deployment> {
         let networks = self.provided().flat_map(|network| {
             let whole = Address::from(&network.id);
             let held = (whole.clone(), Some(&network.origin), serde_json::to_value((&network.blocks, network.ipv6, &network.provider, &network.origin)));
-            let firewall = (network.origin == Origin::Create).then(|| (whole.child(Segment::Ingress), None, Ok(Value::Null)));
-            let subnets = network.subnets.iter().flat_map(|subnet| {
+            let firewall = self.ingress_rules(network).map(|rules| (whole.child(Segment::Ingress), None, serde_json::to_value(rules)));
+            let subnets = network.subnets.iter().flat_map(move |subnet| {
                 let address = whole.child(Segment::Subnet(subnet.cidr));
                 let table = (address.child(Segment::RouteTable), None, serde_json::to_value(self.destinations(network, subnet)));
                 let nat = subnet.nat.as_ref().map(|nat| (address.child(Segment::Gateway), Some(&nat.origin), serde_json::to_value(nat)));
                 [(address, Some(&subnet.origin), serde_json::to_value((&subnet.location, subnet.ipv6, &subnet.origin))), table].into_iter().chain(nat)
             });
-            iter::once(held).chain(firewall).chain(subnets).collect::<Vec<_>>()
+            iter::once(held).chain(firewall).chain(subnets)
         });
         let peerings = self.provided().array_combinations().filter(|[local, peer]| local.is_peered_with(peer)).map(|[local, peer]| Address::peering(local.id.name(), peer.id.name()));
         let forwarding = self.gateways().map(|(gateway, _)| gateway).unique().map(|gateway| machine_address(gateway, Some(Segment::Forwarding)));
@@ -247,7 +258,7 @@ impl<'deployment> Topology<'deployment> {
                 ipv6: network.ipv6,
                 subnets: subnets.collect::<Result<_, DeploymentError>>()?,
                 peers: network.peers.iter().filter(|peer| opened.iter().any(|(held, _)| held.id == **peer)).map(|peer| peer.name().to_string()).collect(),
-                ingress: (network.origin == Origin::Create).then(|| self.ingress_rules(network)),
+                ingress: self.ingress_rules(network),
             };
             Ok((network.id.name().to_string(), Arc::clone(client), spec))
         });
@@ -287,22 +298,27 @@ impl<'deployment> Topology<'deployment> {
         let observed = native.observe(native.keys().into_iter().filter(|key| key.network == name)).await?;
         let leaving = replaced.iter().flat_map(|address| self.keys(address)).map(|key| (key, Action::Remove));
         let changes = native.changes(&name, &observed)?.into_iter().chain(leaving).collect::<Vec<_>>();
-        let firewall = observed.get(&ResourceKey { part: Part::Firewall, network: name.clone() }).and_then(|found| found.observed.try_as_firewall_ref());
-        let internet_access = firewall.map(|firewall| InternetAccess {
-            operators: self.operators(network),
+        let firewall = observed.get(&ResourceKey { part: Part::Firewall, network: name.clone() }).and_then(|found| found.observed.try_as_firewall_ref().map(|firewall| (firewall, found.ready)));
+        let internet_access = firewall.map(|(firewall, ready)| InternetAccess {
+            operators: self.operators(network).collect(),
             desired: native.ingress(&name).unwrap_or_default(),
-            ready: changes.iter().all(|(key, _)| key.part != Part::Firewall),
+            ready: ready && firewall.covers(network.subnets.iter().map(|subnet| &subnet.cidr)),
             observed: firewall.clone(),
             guarded: self.environment.members(network).map(|member| (member.id.name().clone(), member.capacity.security_groups().to_vec())).filter(|(_, groups)| !groups.is_empty()).collect(),
         });
         Ok(Network { observed, changes, internet_access })
     }
 
-    pub(crate) fn standing(&self, networks: &BTreeMap<Name, Network>, state: &Snapshot) -> Result<Vec<Address>, serde_json::Error> {
+    pub(crate) fn standing(&self, networks: &BTreeMap<Name, Network>, state: &Snapshot) -> Result<Vec<Address>, DeploymentError> {
         let is_unchanged = |key: &ResourceKey| networks.get(&*key.network).is_some_and(|found| found.changes.iter().all(|(changed, _)| changed != key));
         let is_settled = |address: &Address| state.record(address).is_some_and(|record| record.standing.is_some() && record.open().is_none());
         let stands = |address: &Address| address.kind() != Kind::Forwarding && is_settled(address) && self.keys(address).iter().all(is_unchanged);
-        Ok(self.declared_parts()?.into_iter().map(|part| part.address).filter(stands).collect())
+        let current = |address: Address| {
+            let [Segment::Network(name), Segment::Ingress] = address.segments() else { return Some(Ok(address)) };
+            let desired = &networks.get(name)?.internet_access.as_ref()?.desired;
+            state.output::<BTreeSet<IngressRule>>(&address, INGRESS).map(|recorded| (recorded.as_ref() == Some(desired)).then_some(address)).transpose()
+        };
+        self.declared_parts()?.into_iter().map(|part| part.address).filter(stands).filter_map(current).collect()
     }
 
     pub(crate) async fn others(&self, state: &Snapshot, address: &Address, retiring: &[Retirement], failed: Option<&Recorded>) -> Result<BTreeSet<String>, DeploymentError> {
@@ -373,8 +389,9 @@ impl<'deployment> Topology<'deployment> {
         let acquired = state.acquired(address, stated, Some(supplier.provider()))?;
         let is_new = acquired.is_none() && origin == Some(&Origin::Create);
         let found = match (origin, &acquired) {
-            (Some(_), None) => supplier.read(if is_new { Lookup::Owner(request) } else { Lookup::Id("") }).await?,
-            _ => None,
+            (Some(Origin::Create), None) => supplier.read(Lookup::Owner(request)).await?,
+            (Some(Origin::Existing(_) | Origin::Adopt(_)), None) => supplier.read(Lookup::Id("")).await?,
+            (None, _) | (_, Some(_)) => None,
         };
         let found = found.map(|found| (found.identity, found.observed.is_default())).filter(|(_, is_default)| !is_new || step.request.receipt.is_none() || *is_default);
         let is_default = *stated == Origin::Create && found.as_ref().map_or_else(|| state.is_default(address), |(_, is_default)| Ok(*is_default))?;

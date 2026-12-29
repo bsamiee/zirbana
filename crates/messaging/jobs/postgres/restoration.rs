@@ -16,6 +16,7 @@ pub struct RelayProgress {
     pub pruned: BTreeMap<Uuid, BTreeMap<String, i64>>,
     pub receipts: BTreeMap<Uuid, BTreeMap<String, i64>>,
     pub outgoing: BTreeMap<String, Outgoing>,
+    retained: BTreeMap<Uuid, BTreeMap<String, Vec<[i64; 2]>>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -26,6 +27,8 @@ pub struct Outgoing {
     pub accepted: i64,
     pub pruned: i64,
     pub pruned_accepted: Option<i64>,
+    retained: Vec<[i64; 2]>,
+    acknowledged: Vec<[i64; 2]>,
 }
 
 impl RelayProgress {
@@ -33,6 +36,7 @@ impl RelayProgress {
     pub fn behind(&self, serving: &Self) -> bool {
         serving.incoming.iter().any(|(origin, position)| self.incoming.get(origin).copied().unwrap_or_default() < *position)
             || serving.receipts.iter().any(|(origin, queues)| queues.iter().any(|(queue, seen)| self.received(origin, queue) < *seen))
+            || serving.retained.iter().any(|(origin, queues)| queues.iter().any(|(queue, receipts)| omits(self.retained(origin, queue), receipts, self.pruned_through(origin, queue))))
             || serving.outgoing.iter().any(|(queue, held)| {
                 let previous = self.outgoing.get(queue).filter(|before| self.origin == serving.origin && before.destination == held.destination);
                 previous.map_or(0, |before| before.pruned) < held.pruned || previous.map_or(0, |before| before.accepted) < held.accepted
@@ -41,13 +45,23 @@ impl RelayProgress {
 
     fn received(&self, origin: &Uuid, queue: &str) -> i64 { self.receipts.get(origin).and_then(|queues| queues.get(queue)).copied().unwrap_or_default() }
 
+    fn retained(&self, origin: &Uuid, queue: &str) -> &[[i64; 2]] { self.retained.get(origin).and_then(|queues| queues.get(queue)).map_or(&[], Vec::as_slice) }
+
+    fn pruned_through(&self, origin: &Uuid, queue: &str) -> i64 { self.pruned.get(origin).and_then(|queues| queues.get(queue)).copied().unwrap_or_default() }
+
     #[must_use]
     pub fn crosses(&self, queue: &str, sent: &Outgoing, destination: Option<&Self>) -> bool {
         self.origin.zip(destination).map_or(sent.sent > 0 || sent.accepted > 0, |(origin, destination)| {
             let accepted = destination.incoming.get(&origin).copied().unwrap_or_default();
             let seen = destination.received(&origin, queue);
-            let pruned = destination.pruned.get(&origin).and_then(|queues| queues.get(queue));
-            accepted < sent.accepted || seen > sent.sent || seen < sent.pruned && sent.pruned_accepted.is_none() || sent.pending.zip(pruned).is_some_and(|(pending, through)| pending <= *through)
+            let retained = destination.retained(&origin, queue);
+            let pruned = destination.pruned_through(&origin, queue);
+            accepted < sent.accepted
+                || seen > sent.sent
+                || seen < sent.pruned && sent.pruned_accepted.is_none()
+                || sent.pending.is_some_and(|pending| pending <= pruned)
+                || omits(&sent.retained, retained, sent.pruned)
+                || omits(retained, &sent.acknowledged, pruned)
         })
     }
 
@@ -58,6 +72,13 @@ impl RelayProgress {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+fn omits(held: &[[i64; 2]], expected: &[[i64; 2]], pruned: i64) -> bool {
+    expected.iter().any(|&[first, last]| {
+        let index = held.partition_point(|&[_, end]| end < last);
+        last > pruned && held.get(index).is_none_or(|&[start, _]| start > first.max(pruned.saturating_add(1)))
+    })
+}
 
 impl Schema {
     pub async fn relay_progress(&self, connection: &mut PgConnection) -> Result<RelayProgress, JobsError> {

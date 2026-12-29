@@ -1,16 +1,15 @@
-use core::{assert_matches, time::Duration};
-use std::sync::Arc;
+use core::{assert_matches, slice, time::Duration};
 
 use nonempty_collections::nev;
 use rstest::rstest;
 use serde_json::json;
-use tempfile::TempDir;
-use tokio::time::timeout;
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::{ContainerSpec, DockerError, NotReady, containers::is_running, projects::Observation, projects::plan::Change};
-use zirbana_faults::{Fault, Line};
+use zirbana_docker::containers::instant;
+use zirbana_docker::projects::Observation;
+use zirbana_docker::projects::plan::{Change, Plan, Run, Step};
+use zirbana_docker::{ContainerSpec, DockerError, NotReady};
 
-use crate::{BOUND, ENDING, Outcome, PORT, check, cut, echoing, engine, planned, project, refusal, shell, shown, with_settings};
+use crate::{BOUND, ENDING, Outcome, PORT, check, echoing, engine, planned, project, refusal, shell, shown, with_settings};
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -53,23 +52,23 @@ async fn an_engine_health_check_takes_precedence_over_the_port_probe() -> Outcom
 
 #[tokio::test]
 async fn recorded_readiness_expires_on_restart() -> Outcome<()> {
-    let (engine, home, project) = (engine()?, TempDir::new_in("/tmp")?, project("health")?);
-    let script = format!("nc -lk -p {PORT} -e cat & until rm /tmp/end 2>/dev/null; do sleep 0.1; done");
+    let (engine, project) = (engine()?, project("health")?);
+    let script = format!("mkdir /tmp/ran && exit 37; exec nc -lk -p {PORT} -e cat");
     let restarting = with_settings(echoing(&project, "web"), json!({ "Entrypoint": ["sh", "-c", script], "HostConfig": { "RestartPolicy": { "Name": "always" } } }))?;
     let spec = ContainerSpec { probe: Probe { check: Some(Check::Tcp(PORT)), within: ENDING, .. }, ..restarting };
     let id = engine.converge(&spec).await.map_err(shown)?;
-    let again = async |ready: &[&String]| {
-        let (refusing, _wire) = cut(home.path(), &Arc::new(Line::new(Fault::Unsent, 0)))?;
-        let observed = Observation { ready: ready.iter().copied().cloned().collect(), ..engine.observe_project(&project, BOUND).await.map_err(shown)? };
-        Outcome::Ok(refusing.converge_from(&spec, &observed).await.is_ok())
-    };
-    assert_eq!((again(&[]).await?, again(&[&id]).await?), (false, true), "only a container nobody recorded needs a helper");
-    engine.output(&id, shell("touch /tmp/end")).await?;
-    let restarted = async {
-        while engine.container(&id).await?.is_none_or(|held| held.restart_count < Some(1) || !is_running(&held)) {}
+    let during_startup = async || {
+        let next = |snapshot: &Observation| Plan::new(&project, slice::from_ref(&spec), &[], snapshot);
+        let observed = engine.observe_project(&project, BOUND).await.map_err(shown)?;
+        let [held] = observed.containers.as_array().ok_or("expected one web container")?;
+        let started = instant(&spec.name, held.state.as_ref().and_then(|state| state.started_at.as_deref()))?.ok_or("missing container start time")?;
+        let starting = Observation { time: started.checked_add(spec.probe.within)?, ready: [id.clone()].into(), ..observed };
+        assert_matches!(next(&starting)?.steps.as_slice(), [Step { change: Change::Keep { run: Some(Run::Probe), .. }, .. }]);
+        let settled = Observation { time: starting.time.checked_add(Duration::from_nanos(1))?, ..starting };
+        assert_matches!(next(&settled)?.steps.as_slice(), [Step { change: Change::Keep { run: None, .. }, .. }]);
         Outcome::Ok(())
     };
-    timeout(ENDING, restarted).await??;
-    assert!(!again(&[&id]).await?, "a container that restarted could still be starting");
-    Ok(())
+    during_startup().await?;
+    engine.restart(&id).await?;
+    during_startup().await
 }

@@ -68,7 +68,8 @@ impl Routes {
     }
 
     pub fn new<'routes, T: Display + Ord + 'routes>(routes: impl IntoIterator<Item = Route<'routes, T>>) -> Result<Self, RouteError> {
-        routes.into_iter().try_fold(Self::default(), |mut configuration, Route { host, path, entry_point, terminates_tls, backends, response_timeout, health }| {
+        let mut configuration = Self::default();
+        routes.into_iter().try_for_each(|Route { host, path, entry_point, terminates_tls, backends, response_timeout, health }| {
             let (id, transport_id) = configuration.route(host, path, entry_point, terminates_tls, response_timeout)?;
             let upstreams = backends
                 .iter()
@@ -77,14 +78,14 @@ impl Routes {
                     Ok::<_, RouteError>((Server { url: format!("http://{endpoint}") }, probe))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let balancing = |servers, health_check| Service::LoadBalancer { servers, servers_transport: Some(transport_id.clone()), health_check };
+            let balancing = |servers, health_check, transport| Service::LoadBalancer { servers, servers_transport: Some(transport), health_check };
             let service = match upstreams.iter().map(|(_, check)| *check).all_equal_value() {
-                Ok(uniform) => balancing(upstreams.into_iter().map(|(server, _)| server).collect(), uniform.cloned()),
+                Ok(uniform) => balancing(upstreams.into_iter().map(|(server, _)| server).collect(), uniform.cloned(), transport_id),
                 Err(_) => {
                     let services = upstreams
                         .into_iter()
                         .map(|(server, check)| {
-                            let service = balancing(vec![server], check.cloned());
+                            let service = balancing(vec![server], check.cloned(), transport_id.clone());
                             let name = format!("{id}_{}", hex::encode(Sha256::digest(serde_json::to_vec(&service)?)));
                             drop(configuration.services.insert(name.clone(), service));
                             Ok::<_, RouteError>(WeightedServer { name, weight: 1 })
@@ -94,19 +95,24 @@ impl Routes {
                 }
             };
             configuration.services.insert(id, service);
-            Ok(configuration)
-        })
+            Ok::<_, RouteError>(())
+        })?;
+        Ok(configuration)
     }
 
+    // --- [HANDOVER]
+
     #[must_use]
-    pub fn with_additional_entry_points(mut self, next: &Self) -> Self {
+    pub fn with_additional_entry_points<'entry>(mut self, next: &Self, entries: impl IntoIterator<Item = &'entry str>) -> Self {
+        let entries = entries.into_iter().collect::<BTreeSet<_>>();
+        let eligible = |router: &Router| !router.entry_points.is_empty() && router.entry_points.iter().all(|entry| entries.contains(entry.as_str()));
         let additional = next
             .routers
             .iter()
-            .filter(|(id, _)| !self.routers.contains_key(*id))
+            .filter(|(id, router)| !self.routers.contains_key(*id) && eligible(router))
             .filter_map(|(id, router)| {
-                let previous = self.routers.values().find(|previous| previous.rule == router.rule)?;
-                Some((id.clone(), Router { service: previous.service.clone(), ..router.clone() }))
+                let previous = self.routers.values().find(|previous| previous.rule == router.rule && eligible(previous))?;
+                Some((id.clone(), Router { entry_points: router.entry_points.clone(), tls: router.tls.clone(), ..previous.clone() }))
             })
             .collect::<Vec<_>>();
         self.routers.extend(additional);
@@ -121,6 +127,8 @@ impl Routes {
         servers.flatten().try_for_each(|server| server.replace_address(addresses))?;
         Ok(self)
     }
+
+    // --- [BACKENDS]
 
     pub fn upstreams(&self) -> impl Iterator<Item = SocketAddr> + '_ { self.services.values().flat_map(Service::upstreams) }
 
@@ -142,6 +150,8 @@ impl Routes {
             Service::Weighted { services, .. } => services.iter().find_map(|child| self.services.get(&child.name)?.health(&url)),
         }
     }
+
+    // --- [FILES]
 
     pub fn read(file: &[u8]) -> Result<Self, RouteError> { Ok(decode::<Document<Self>>(file)?.http.unwrap_or_default()) }
 

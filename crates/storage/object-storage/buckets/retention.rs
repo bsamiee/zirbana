@@ -1,5 +1,6 @@
 use core::{future::ready, num::NonZero, time::Duration};
 
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::primitives::DateTime;
 use aws_sdk_s3::types::{DefaultRetention, ObjectLockConfiguration, ObjectLockEnabled, ObjectLockRetention, ObjectLockRetentionMode, ObjectLockRule, Tag, Tagging};
 use futures::TryStreamExt;
@@ -217,7 +218,7 @@ impl ObjectStorage {
             return Ok(());
         }
         match self.s3.put_object_retention().bucket(bucket).key(key).version_id(version).retention(stated).send().await {
-            Err(error) if is_missing_object(&error) => Err(self.provider.refuse(subject, Refusal::Absent)),
+            Err(error) if is_missing_object(error.code()) => Err(self.provider.refuse(subject, Refusal::Absent)),
             answer => answer.map(drop).map_err(|error| self.write_error("extend the retention of an object version")(with_subject(subject, error))),
         }
     }

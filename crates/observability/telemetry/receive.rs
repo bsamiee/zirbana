@@ -12,7 +12,7 @@ use axum::serve::Listener;
 use axum::{Router, body::Body};
 use flate2::bufread::MultiGzDecoder;
 use futures::future::{Either, join, join_all, select};
-use futures::{TryStreamExt, stream};
+use futures::{FutureExt, TryStreamExt, stream};
 use http_body_util::{BodyExt, Collected, LengthLimitError, Limited};
 use jiff::Timestamp;
 use prometheus_client::metrics::histogram::{Histogram, exponential_buckets};
@@ -21,8 +21,9 @@ use prometheus_client::{encoding::prometheus_text, metrics::counter::Counter, me
 use reqwest::Url;
 use serde_json::json;
 use strum::VariantArray;
-use tokio::time::{Instant, sleep, timeout};
-use tokio::{net::TcpListener, runtime::Handle, sync::Semaphore, task::spawn_blocking};
+use tokio::sync::{Semaphore, oneshot, watch};
+use tokio::time::{Instant, timeout};
+use tokio::{net::TcpListener, runtime::Handle, task::spawn_blocking};
 use tonic::codec::{CompressionEncoding, EncodeBody, SingleMessageCompressionOverride};
 use tonic::{Code, Status, service::Routes, transport::Server};
 use tonic_types::{BadRequest, StatusExt};
@@ -30,7 +31,7 @@ use uuid::Uuid;
 
 use self::messages::{decode_batch, encode_response};
 use crate::Protocol;
-use crate::export::{BATCH_ID, HISTORY_TIME, OtlpExporter, is_loopback};
+use crate::export::{BATCH_ID, BATCH_TIME, HISTORY_TIME, OtlpExporter, is_loopback};
 use crate::otlp::{GrpcBytesCodec, PartialSuccess, decode_grpc_message, read_json};
 use crate::signals::{Signal, excerpt, read};
 use crate::storage::{Query, QueryKind, QueryResult, Receipt, StoreError, TelemetryStore};
@@ -117,22 +118,28 @@ impl OtlpReceiver {
         });
         let server = Server::builder().accept_http1(true).max_concurrent_streams(requests).initial_connection_window_size(i32::MAX.cast_unsigned()).http2_keepalive_interval(Some(within));
         let serving = server.serve_with_incoming_shutdown(Routes::from(self.router()), connections, shutdown);
-        let Either::Left((ended, _)) = select(pin!(serving), pin!(receiver.forward())).await;
+        let (stop, stopped) = oneshot::channel::<()>();
+        let (ended, ()) = join(serving.inspect(move |_| drop(stop)), receiver.forward(stopped.map(drop))).await;
         ended.map_err(io::Error::other)?;
         receiver.0.ingestion_slots.acquire_many(requests).await.map(drop).map_err(io::Error::other)
     }
 
-    pub async fn forward(&self) -> ! {
-        let deliveries = join_all(self.0.destinations.iter().map(|(destination, exporter)| self.0.forward(destination, exporter)));
+    pub async fn forward(&self, shutdown: impl Future<Output = ()> + Send) {
+        let (running, mut stopped) = watch::channel(());
+        let deliveries = join_all(self.0.destinations.iter().map(|(destination, exporter)| self.0.forward(destination, exporter, stopped.clone())));
         let expiry = async {
-            loop {
+            let delay = self.0.limits.delivery_interval.max(Duration::from_secs(1));
+            while stopped.has_changed().is_ok() {
                 if let Err(error) = self.0.store.expire(Timestamp::now()).await {
                     tracing::error!(error = %Report::new(error), "Could not expire older telemetry");
                 }
-                sleep(self.0.limits.delivery_interval.max(Duration::from_secs(1))).await;
+                _ = timeout(delay, stopped.changed()).await;
             }
         };
-        join(deliveries, expiry).await.1
+        if let Either::Left(((), active)) = select(pin!(shutdown), pin!(join(deliveries, expiry))).await {
+            drop(running);
+            drop(timeout(self.0.limits.timeout, active).await);
+        }
     }
 
     pub fn router(self) -> Router {
@@ -149,9 +156,9 @@ impl OtlpReceiver {
 // --- [FORWARDING]
 
 impl ReceiverState {
-    async fn forward(&self, destination: &str, exporter: &OtlpExporter) -> ! {
-        loop {
-            match self.store.deliver(exporter, destination, Timestamp::now()).await {
+    async fn forward(&self, destination: &str, exporter: &OtlpExporter, mut stopped: watch::Receiver<()>) {
+        while stopped.has_changed().is_ok() {
+            match self.store.deliver_while(exporter, destination, Timestamp::now(), &|| stopped.has_changed().is_ok()).await {
                 Ok(export) => {
                     export.warnings.iter().for_each(|warning| tracing::warn!(destination, %warning, "Destination accepted OTLP telemetry with a warning"));
                     export.refused.iter().for_each(|lost| tracing::error!(destination, signal = %lost.signal, records = lost.records, reason = %lost.reason, "Destination refused OTLP telemetry"));
@@ -162,7 +169,7 @@ impl ReceiverState {
                 }
                 Err(error) => tracing::error!(destination, error = %Report::new(error), "Could not read the OTLP telemetry owed to a destination"),
             }
-            sleep(self.limits.delivery_interval).await;
+            _ = timeout(self.limits.delivery_interval, stopped.changed()).await;
         }
     }
 }
@@ -236,7 +243,9 @@ async fn receive(State(receiver): State<Arc<ReceiverState>>, signal: Signal, req
     let (started, (head, mut body)) = (Instant::now(), request.into_parts());
     let (limits, label) = (receiver.limits, ("signal", signal.into()));
     let identity = head.headers.get(BATCH_ID).and_then(|header| header.to_str().ok()?.parse::<Uuid>().ok());
-    let history = head.headers.get(HISTORY_TIME).and_then(|header| Timestamp::from_nanosecond(header.to_str().ok()?.parse().ok()?).ok());
+    let time = |name| Timestamp::from_nanosecond(head.headers.get(name)?.to_str().ok()?.parse().ok()?).ok();
+    let history = time(HISTORY_TIME);
+    let origin = identity.and_then(|_| time(BATCH_TIME));
     let is_grpc = head.uri.path() == signal.grpc_path();
     let protocol = Protocol::from_headers(&head.headers).filter(|stated| (*stated == Protocol::Grpc) == is_grpc);
     let coding = match head.headers.get(if is_grpc { "grpc-encoding" } else { "content-encoding" }).map(HeaderValue::as_bytes) {
@@ -273,7 +282,8 @@ async fn receive(State(receiver): State<Arc<ReceiverState>>, signal: Signal, req
             (plain.len() <= limit.get() as usize).ok_or_else(oversized)?;
             let (batch, message, partial) = decode_batch(signal, protocol, plain).map_err(Refusal::malformed)?;
             let owed = shared.destinations.keys().filter(|_| history.is_none()).map(String::as_str).collect::<Vec<_>>();
-            let record = async { timeout(limits.remaining(started), shared.store.record_encoded(&batch, message, Timestamp::now(), Receipt::Forwarded { identity, history }, &owed)).await };
+            let receipt = Receipt::Forwarded { identity, origin, history };
+            let record = async { timeout(limits.remaining(started), shared.store.record_encoded(&batch, message, Timestamp::now(), receipt, &owed)).await };
             Handle::current().block_on(record).map_err(late)?.map_err(|error| match error {
                 StoreError::Oversized { .. } => Refusal::new("size", Code::ResourceExhausted, error.to_string()),
                 error => Refusal::unstored(error),

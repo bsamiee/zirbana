@@ -20,7 +20,7 @@ async fn start(root: &Path) -> Result<(), LimaError> {
 }
 ```
 
-Run it again after a changed configuration or an interruption. To plan a tool update separately, call `Lima::is_installed(&release)` before `install`. It reads the release receipt and looks for the executable. While the machine starts or stops, `instance` returns `LimaError::Busy`.
+Run it again after a changed configuration or an interruption. To plan a tool update separately, call `Lima::is_installed(&release)` before `install`. It reads the release receipt and looks for the executable. While the machine starts or stops, or if its host agent changes during discovery, `instance` returns `LimaError::Busy`. A malformed status reply returns `LimaError::Listing`.
 
 When the host agent reports a degraded start, `instance` returns `Status::Degraded`. Forwarding or file sharing can be unavailable. `change` proposes a restart even with unchanged settings. A running guest can still be waiting for an application such as Docker to accept connections.
 
@@ -34,7 +34,7 @@ Lima runs the machine with Apple's virtualization framework, without `sudo`. Tha
 |  [02]   | Second argument of `Lima::new`  | Machines with their disks and SSH key, apart from those in `~/.lima`         |
 |  [03]   | `~/Library/Caches/lima`         | Downloaded images. `remove` leaves them                                      |
 
-Keep the path of the second folder short. macOS limits the paths of sockets in it, and `instance` refuses one that is too long, also before the machine exists.
+Keep the path of the second folder short. macOS limits the paths of sockets in it. Both discovery and creation refuse paths that exceed this limit.
 
 Without sizes, a machine gets up to 4 processors (`DEFAULT_CPUS`), up to 4 GiB of memory (`DEFAULT_MEMORY`) and a disk of 100 GiB that takes space as it fills. It sees no folder of the Mac. Ports that its programs open are forwarded to `127.0.0.1` of the Mac, and `forwards` adds sockets.
 
@@ -54,8 +54,14 @@ Neither Lima nor `apply` takes a lock, and concurrent first starts can replace t
 
 ## [03]-[INTERRUPTIONS]
 
-Lima waits 10 minutes for a machine to start and 6 for it to stop. Downloads of images have no limit. Drop the future to stop waiting. The machine goes on with its start or stop, and a restart can end after the stop. Call `instance`, `change` and `apply` again for the rest.
+Lima waits 10 minutes for a machine to start and 6 for it to stop. Downloads of images have no limit. Dropping the future ends the `limactl` command. Host agents can continue to start or stop the machine. Restarts can end after the stop. Call `instance`, `change` and `apply` again for the rest.
 
-- If `LimaError::Busy` stays, the machine hangs. `limactl stop --force` ends it without a shutdown of the guest
+- If creation left an empty machine directory, `apply` removes it and retries creation
+- If a nonempty directory lacks `lima.yaml`, `instance` returns the file error. Restore the template before trying again
+- Retry discovery when a socket accepts connections or a live agent contradicts a stopped or broken listing
+- Startup can resume after the agent exits and the socket disappears or refuses connections
+- When a process starts after the second recorded on `ha.pid`, discovery treats the PID as reused. A running listing returns `LimaError::Busy`
+- If both times fall in the same second, a stopped or broken listing stays busy while the process lives
+- For persistent `LimaError::Busy`, inspect the agent and its log. `limactl stop --force` interrupts writes and stops the guest without a shutdown
 - Call `limactl` yourself through `Lima::command`, which sets the folder of your machines and the search path
 - After `LimaError::Decode`, correct the damaged `lima.yaml`. `remove` would also delete the data

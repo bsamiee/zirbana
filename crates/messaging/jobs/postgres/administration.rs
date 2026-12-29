@@ -4,7 +4,11 @@ use std::collections::BTreeMap;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use sqlx::{PgExecutor, Transaction, postgres::PgBindIterExt, types::Json};
+use sqlx::{
+    PgExecutor, Transaction,
+    postgres::PgBindIterExt,
+    types::{Json, Text},
+};
 use uuid::Uuid;
 
 use super::schema::{Schema, StoredQueue};
@@ -204,7 +208,7 @@ impl Schema {
         let DeadLetterFilter { limit, cause, after, key, group } = filter.into();
         let (after_at, after_id) = after.map(|(at, id)| (jiff_sqlx::Timestamp::from(at), id)).unzip();
         let letters = sqlx::query_scalar(self.sql("SELECT * FROM jobs.dead_letters($1, $2, $3, $4, $5, $6, $7)")).bind(queue).bind(NonZero::<i32>::from(limit));
-        let letters = letters.bind(cause.map(|cause| cause.to_string())).bind(after_at).bind(after_id).bind(key).bind(group).fetch_all(executor).await?;
+        let letters = letters.bind(cause.map(Text)).bind(after_at).bind(after_id).bind(key).bind(group).fetch_all(executor).await?;
         Ok(letters.into_iter().map(|Json(letter)| letter).collect())
     }
 

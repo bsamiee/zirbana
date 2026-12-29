@@ -30,6 +30,8 @@ pub struct ObjectStorage {
     pub(crate) provider: Provider,
     pub(crate) location: Location,
     #[cfg(feature = "transfers")]
+    pub(crate) store: crate::BucketStore,
+    #[cfg(feature = "transfers")]
     pub(crate) transfers: Arc<tokio::sync::OnceCell<aws_s3_transfer::Client>>,
 }
 
@@ -44,6 +46,8 @@ impl ObjectStorage {
             s3,
             provider,
             location: Location { region, zone: None },
+            #[cfg(feature = "transfers")]
+            store: crate::BucketStore::for_provider(provider),
             #[cfg(feature = "transfers")]
             transfers: Arc::default(),
         }
@@ -77,14 +81,21 @@ impl ObjectStorage {
 
     #[must_use]
     pub fn configured(&self, change: impl FnOnce(Builder) -> Builder) -> Self {
-        let storage = Self::new(Client::from_conf(change(self.s3.config().to_builder()).build()), self.provider);
-        Self { location: self.location.clone(), ..storage }
+        Self {
+            s3: Client::from_conf(change(self.s3.config().to_builder()).build()),
+            provider: self.provider,
+            location: self.location.clone(),
+            #[cfg(feature = "transfers")]
+            store: self.store,
+            #[cfg(feature = "transfers")]
+            transfers: Arc::default(),
+        }
     }
 
     pub(crate) fn at(&self, region: Option<&str>) -> Self {
         match region {
             Some(region) if self.s3.config().region().is_none_or(|held| held.as_ref() != region) =>
-                Self::new(Client::from_conf(self.s3.config().to_builder().region(Region::new(region.to_owned())).build()), self.provider),
+                Self { location: Location { region: (region != AUTOMATIC).then(|| region.to_owned()), zone: None }, ..self.configured(|builder| builder.region(Region::new(region.to_owned()))) },
             _ => self.clone(),
         }
     }

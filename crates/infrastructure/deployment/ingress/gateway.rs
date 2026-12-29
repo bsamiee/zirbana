@@ -2,11 +2,12 @@ use core::fmt;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::num::NonZero;
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use async_trait::async_trait;
 use bollard::models::{ContainerCreateBody, ContainerInspectResponse, ExecConfig, HostConfig, Mount, MountType, NetworkConnectRequest, NetworkDisconnectRequest, VolumeCreateRequest};
 use futures::future::OptionFuture;
+use http::StatusCode;
 use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,9 +17,8 @@ use zirbana::{environment::Environment, errors::Subject};
 use zirbana_accounts::Observation;
 use zirbana_compute::machines::Machine;
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::containers::helpers::HelperContainer;
 use zirbana_docker::containers::ports::{PublishedPort, publish};
-use zirbana_docker::containers::{is_running, labels, name_of, ports};
+use zirbana_docker::containers::{is_running, labels, name_of, ports, temporary};
 use zirbana_docker::networks;
 use zirbana_docker::projects::plan::{Change, Plan};
 use zirbana_docker::projects::replacement::{Handover, Retention};
@@ -28,9 +28,9 @@ use zirbana_mesh_networks::peers::Peer;
 use zirbana_placement::{catalog::ServiceEngine, network::private_address, placement::Placement};
 use zirbana_provisioning::graph::{DataEffect, Interruption};
 use zirbana_reverse_proxy::traefik::configuration::Endpoint;
-use zirbana_reverse_proxy::traefik::runtime::LoadedConfiguration;
 use zirbana_reverse_proxy::traefik::startup::{EntryPoint, Resolver, Startup};
-use zirbana_reverse_proxy::traefik::{Host, Proxy};
+use zirbana_reverse_proxy::traefik::{Host, LoadedConfiguration, Proxy};
+use zirbana_terminal::process::line;
 
 use super::liveness;
 use super::{LOADS_WITHIN, refused};
@@ -93,8 +93,9 @@ impl Exposure {
         (server, connected): (Option<&Observation<Machine>>, &str),
         reserved: Option<BTreeSet<IpAddr>>,
     ) -> Option<Self> {
-        let (mut seen, _) = demand::evidence([(machine.name(), host)], peers);
-        let (active, mesh) = (seen.addresses.remove(machine.name())?, seen.overlay_addresses.remove(machine.name()).unwrap_or_default());
+        let addresses = BTreeMap::from([(machine.name().clone(), host.addresses()?)]);
+        let mesh = demand::overlay_addresses(&addresses, peers).remove(machine.name()).unwrap_or_default();
+        let active = addresses.into_values().next()?;
         let public = match environment.public_ingress(&placement.routes).map(|ingress| ingress.addresses.as_slice()) {
             None => BTreeSet::new(),
             Some([]) => {
@@ -178,7 +179,7 @@ impl Host for ProxyContainer<'_> {
         }
     }
 
-    async fn log(&self) -> Result<Vec<u8>, DeploymentError> { Ok(self.docker.tail_logs(&self.container, 1_000, Limits { within: LOADS_WITHIN, bytes: 1 << 20 }).await?.into_bytes()) }
+    async fn log(&self) -> Result<Vec<u8>, DeploymentError> { Ok(self.docker.tail_logs(&self.container, 1_000, Limits { within: LOADS_WITHIN, bytes: 1 << 20, .. }).await?.into_bytes()) }
 }
 
 pub(crate) struct Gateway<'deployment> {
@@ -222,7 +223,7 @@ impl<'deployment> Gateway<'deployment> {
             Some(running) => Ok(running),
             None => Box::pin(self.container(observed, exposure, public, bound)).await,
         };
-        let current = converged.as_ref().ok().or_else(|| held?.id.as_ref()).cloned();
+        let rollback = converged.as_ref().ok().or_else(|| held?.id.as_ref()).cloned();
         let answered = async {
             let proxy = serving(self.docker, converged?);
             if let Some(account) = account.filter(|_| !shared && public.is_some_and(|public| public.certificates.is_some()))
@@ -231,13 +232,11 @@ impl<'deployment> Gateway<'deployment> {
                 let (uid, gid) = USER;
                 self.docker.restart_with(&proxy.host.container, vec![Upload { path: account_file(), uid, gid, bytes: account.to_vec().into(), .. }]).await?;
             }
-            if shared {
-                let network = self.project.network();
-                let attached = held.filter(|held| held.id.as_ref() == Some(&proxy.host.container)).is_some_and(|held| bridges(held, &self.frontend).contains(network.name.as_str()));
-                if !attached {
-                    let id = self.docker.ensure_network(&self.project.namespace, network).await?;
-                    self.docker.api().connect_network(&id, NetworkConnectRequest { container: proxy.host.container.clone(), endpoint_config: None }).await?;
-                }
+            let current = held.filter(|held| held.id.as_ref() == Some(&proxy.host.container));
+            let network = shared.then(|| self.project.network()).filter(|network| current.is_none_or(|container| !bridges(container, &self.frontend).contains(network.name.as_str())));
+            if let Some(network) = network {
+                let id = self.docker.ensure_network(&self.project.namespace, network).await?;
+                self.docker.api().connect_network(&id, NetworkConnectRequest { container: proxy.host.container.clone(), endpoint_config: None }).await?;
             }
             let loaded = proxy.answering(LOADS_WITHIN).await?;
             Ok((proxy, loaded))
@@ -245,7 +244,7 @@ impl<'deployment> Gateway<'deployment> {
         match Box::pin(answered).await {
             Ok((proxy, loaded)) => Ok(self.docker.settle(&self.frontend, &proxy.host.container, Handover::Complete).await.map(|()| (proxy, loaded))?),
             Err(error) => {
-                let undone = OptionFuture::from(current.as_deref().map(|id| Box::pin(self.docker.settle(&self.frontend, id, Handover::RollBack)))).await.transpose();
+                let undone = OptionFuture::from(rollback.as_deref().map(|id| Box::pin(self.docker.settle(&self.frontend, id, Handover::RollBack)))).await.transpose();
                 DeploymentError::cleaned(Err(error), undone.map(drop).map_err(DeploymentError::from))
             }
         }
@@ -266,16 +265,19 @@ impl<'deployment> Gateway<'deployment> {
             self.docker.ensure_volume(&self.project.namespace, VolumeCreateRequest { name: Some(volume.clone()), labels: Some(labels), ..VolumeCreateRequest::default() }).await?;
         }
         let plan = self.plan(observed, exposure, public)?;
-        let mut installed = self.docker.apply_plan(&self.frontend, plan, bound).await?;
-        installed.remove(&projects::plan::Resource::Container(self.name.clone())).ok_or_else(|| refused(self.owner.name(), format!("proxy {} did not start", self.name)))
+        self.docker
+            .apply_plan(&self.frontend, plan, bound)
+            .await?
+            .remove(&projects::plan::Resource::Container(self.name.clone()))
+            .ok_or_else(|| refused(self.owner.name(), format!("proxy {} did not start", self.name)))
     }
 
     fn plan(&self, observed: &projects::Observation, exposure: &Exposure, public: Option<&Ingress>) -> Result<Plan, DeploymentError> {
         let plan = Plan::new(&self.frontend, &[self.spec(exposure, public)], &[], observed)?;
-        if self.has_peers(self.held(observed)) && plan.steps.iter().any(|step| matches!(step.change, Change::Install(_))) {
-            return Err(refused(self.owner.name(), "the active previews on this machine use a different ingress configuration. Keep the same ports and ACME account or retire them first"));
-        }
-        Ok(plan)
+        let conflicts = self.has_peers(self.held(observed)) && plan.steps.iter().any(|step| matches!(step.change, Change::Install(_)));
+        (!conflicts)
+            .then_some(plan)
+            .ok_or_else(|| refused(self.owner.name(), "the active previews on this machine use a different ingress configuration. Keep the same ports and ACME account or retire them first"))
     }
 
     pub(crate) async fn planned(&self, observed: &projects::Observation, exposure: &Exposure, public: Option<&Ingress>, bound: NonZero<usize>) -> Result<ResourceObservation, DeploymentError> {
@@ -357,18 +359,22 @@ impl<'deployment> Gateway<'deployment> {
     }
 }
 
-pub(super) async fn status(helper: &HelperContainer, backend: &Endpoint, host: &str, path: &str) -> Result<u16, DeploymentError> {
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [PROBES]
+
+pub(super) async fn status(helper: &temporary::Container, backend: &Endpoint, host: &str, path: &str) -> Result<StatusCode, DeploymentError> {
     let seconds = liveness::TIMEOUT.as_secs().to_string();
     let url = format!("http://{backend}{path}");
     let header = format!("Host: {host}");
     let command =
         ["curl", "--noproxy", "*", "--globoff", "--path-as-is", "--silent", "--show-error", "--output", "/dev/null", "--max-time", &seconds, "--write-out", "%{http_code}", "--header", &header, &url];
     let answer = helper.run(command.map(str::to_owned).into(), Limits { within: liveness::INTERVAL, .. }).await?;
-    let code = str::from_utf8(&answer.stdout).ok().and_then(|status| status.parse::<u16>().ok()).filter(|status| (200..600).contains(status));
-    code.ok_or_else(|| DeploymentError::Reported(format!("backend {backend} did not answer HTTP at {host}{path}: {}", String::from_utf8_lossy(&answer.stderr).trim_end())))
+    let code = answer.success(|| line(command)).map_err(DockerError::exited(helper.id()))?;
+    StatusCode::from_bytes(&code).map_err(|error| DeploymentError::Reported(format!("backend {backend} at {host}{path}: {error}")))
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [CERTIFICATES]
 
 fn account_file() -> String { format!("{DIRECTORY}/{}", Startup::CERTIFICATES) }
 
@@ -376,6 +382,8 @@ pub(crate) async fn account(docker: &Docker, project: &Project) -> Result<Option
     let Some((proxy, _)) = retained_proxy(docker, project).await? else { return Ok(None) };
     proxy.host.account().await
 }
+
+// --- [PROXIES]
 
 fn bridges<'held>(held: &'held ContainerInspectResponse, frontend: &Project) -> BTreeSet<&'held str> {
     let primary = frontend.network().name;

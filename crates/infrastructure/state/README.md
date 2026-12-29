@@ -42,22 +42,26 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let claim: Claim<String, Version> = production.claim(Scope::write(["web"]), &holder).await?;
     let web = "web".to_owned();
-    let is_deployed = matches!(claim.state().get(&web), Some(Version::Deployed(held)) if *held == version);
-    if !is_deployed {
-        claim.set(web.clone(), Some(Version::Deploying(version.clone()))).await?;
-        if Command::new("./deploy.sh").arg(&version).status().await?.success() {
-            claim.set(web, Some(Version::Deployed(version))).await?;
-        } else {
-            eprintln!("deploy.sh failed. Correct it and run this command again");
+    let deployed: Result<(), Box<dyn Error>> = async {
+        match claim.state().get(&web) {
+            Some(Version::Deployed(held)) if *held == version => return Ok(()),
+            Some(Version::Deploying(held)) => return Err(format!("inspect the unfinished deployment of {held}").into()),
+            Some(Version::Deployed(_)) | None => (),
         }
-    }
-    Ok(claim.release().await?)
+        claim.set(web.clone(), Some(Version::Deploying(version.clone()))).await?;
+        claim.require_current().await?;
+        let status = Command::new("./deploy.sh").arg(&version).status().await?;
+        status.success().ok_or_else(|| format!("deploy.sh returned {status}"))?;
+        claim.set(web, Some(Version::Deployed(version))).await?;
+        Ok(())
+    }.await;
+    deployed.and(claim.release().await.map_err(Into::into))
 }
 ```
 
 While it runs, a second copy stops at `claim` with `StateFailure::Held`, which names the holder and the address. `address` is `None` when both claim the whole environment. If it is killed inside the script, `Deploying` stays, and the next run knows that the script may have run. Write what you are about to do before you do it.
 
-Addresses can be any ordered type that prints and serializes, and values any type that serializes. A claim on `web` covers `web/port` and not `website`. Every claim reads the whole environment, so keep files and logs elsewhere. A stored value that no longer fits your type stops every claim, so give new fields `#[serde(default)]`.
+Use types that implement [`Address` and `Value`](records.rs) for the keys and values. A claim on `web` covers `web/port`. The address `website` stays independent. Every claim reads the whole environment, so keep files and logs elsewhere. A stored value that no longer fits your type stops every claim, so give new fields `#[serde(default)]`.
 
 ## [02]-[CLAIMS]
 
@@ -71,13 +75,15 @@ Addresses can be any ordered type that prints and serializes, and values any typ
 
 `lease` is 60 seconds by default, and a Tokio task renews it. Do not block the thread of a single-threaded runtime for that long, or another program takes the addresses while yours works.
 
-`take_over` ends the claims in a scope at once. Use it when you know that the holder has stopped. Nothing tells a holder that it lost its claim: it learns so from `StateFailure::Ended` at its next write.
+`take_over` ends conflicting claims that it saw when it first read the environment. It leaves later claims alone, even when the same program acquired them. Use it when you know the holder has stopped. A displaced holder gets `StateFailure::Ended` at its next write.
 
-Call `require_current` right before an effect you cannot repeat. `fence` serves clients that ask before each request, such as `Docker::fenced`. During a shared store outage, `fence` lets requests pass until the lease expires. Releasing the claim closes its fences immediately. After expiry the holder must acquire a new claim, even when the store still lists the old one. Requests already sent can finish after the lease ends.
+Call `require_current` right before an effect you cannot repeat. `fence` serves clients that ask before each request, such as `Docker::fenced`. Keep the claim alive while the client works. Releasing or dropping the claim closes its fences immediately, even during a store read. If release stops partway through, retry `release` or drop the claim to stop renewing its lease.
+
+`require_current` reports shared store read errors. A `fence` lets requests pass during a timeout or store error while the lease remains live. After expiry the holder must acquire a new claim. Requests already sent can finish after the lease ends.
 
 Calls of `update` that change nothing write nothing and fail once the claim ends. Object field order does not affect equality. Array order does. Repeated calls to `reading` add dependencies to the scope.
 
-After `StateFailure::Store`, the value may be stored or not. Repeat the call until it succeeds.
+After `StateFailure::Store`, the write may have reached the store. Repeating `set` with the same value is safe. Give an `update` that increments a counter or appends an item an operation ID and record it with the change so a retry can recognize it.
 
 Call `environment.partition(name)` for another dataset below an environment with its own claims and values. A new partition inherits readers from its nearest sealed ancestor. `stored()` lists direct datasets. Transfer or share each partition using the types of its values.
 

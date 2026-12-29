@@ -7,10 +7,10 @@ use nonempty_collections::NEBTreeSet;
 
 // --- [MODULES] -------------------------------------------------------------------------
 
-pub mod certificates;
+mod certificates;
 pub mod configuration;
-pub mod proxy;
-pub mod runtime;
+mod proxy;
+mod runtime;
 pub mod startup;
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -67,5 +67,6 @@ pub enum RouteError {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use self::configuration::Routes;
-pub use self::proxy::{Host, Proxy};
+pub use self::certificates::CertificateMetadata;
+pub use self::proxy::{Drain, HandOverError, Host, Proxy, Switch};
+pub use self::runtime::LoadedConfiguration;

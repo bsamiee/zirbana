@@ -13,6 +13,7 @@ use zirbana::values::SettingValue;
 
 pub(crate) trait Syntax: Lang<Item: Clone> {
     const NUMBER: &'static str;
+    const INTEGER: &'static str = Self::NUMBER;
     const NULL: &'static str;
 
     fn scalar(encoding: Encoding) -> &'static str;
@@ -45,18 +46,18 @@ impl<L: Lang> Field<'_, L> {
     pub(crate) fn is_identifier(&self) -> bool { self.key.starts_with(|first: char| first.is_ascii_alphabetic()) && self.key.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') }
 }
 
-pub(crate) struct Messages<L: Lang> {
+pub(crate) struct Messages<'app, L: Lang> {
     names: BTreeSet<String>,
-    defined: BTreeMap<Address, Tokens<L>>,
+    defined: BTreeMap<&'app Address, Tokens<L>>,
     pub(crate) definitions: Vec<Tokens<L>>,
 }
 
-impl<L: Lang> Default for Messages<L> {
+impl<L: Lang> Default for Messages<'_, L> {
     fn default() -> Self { Self { names: BTreeSet::new(), defined: BTreeMap::new(), definitions: Vec::new() } }
 }
 
-impl<L: Syntax> Messages<L> {
-    pub(crate) fn reference(&mut self, (address, message): &(Address, &Message)) -> Tokens<L> {
+impl<'app, L: Syntax> Messages<'app, L> {
+    pub(crate) fn reference(&mut self, (address, message): &'app (Address, &Message)) -> Tokens<L> {
         self.defined.get(address).cloned().unwrap_or_else(|| {
             let queue = address.segments().last().and_then(Segment::name).map_or_default(ToString::to_string);
             let owner = format!("{}Message", AsUpperCamelCase(queue));
@@ -74,7 +75,7 @@ impl<L: Syntax> Messages<L> {
                     }
                 }
             };
-            self.defined.insert(address.clone(), annotation.clone());
+            self.defined.insert(address, annotation.clone());
             annotation
         })
     }
@@ -83,7 +84,7 @@ impl<L: Syntax> Messages<L> {
         match &message.form {
             Form::String => quote!($(L::scalar(Encoding::Text))),
             Form::Number => quote!($(L::NUMBER)),
-            Form::Integer => quote!($(L::scalar(Encoding::Integer))),
+            Form::Integer => quote!($(L::INTEGER)),
             Form::Boolean => quote!($(L::scalar(Encoding::Flag))),
             Form::Null => quote!($(L::NULL)),
             Form::Constant { r#enum } => L::constant(r#enum.as_ref()),

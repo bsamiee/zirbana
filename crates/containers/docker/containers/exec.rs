@@ -2,11 +2,12 @@ use core::pin::{Pin, pin};
 use core::time::Duration;
 use core::{future::ready, num::NonZero};
 
+use bollard::container::{AttachContainerResults, LogOutput};
+use bollard::errors::Error;
 use bollard::exec::{CreateExecResults, StartExecOptions, StartExecResults};
-use bollard::models::{ContainerState, ExecConfig, ExecInspectResponse, HostConfig};
-use bollard::query_parameters::{LogsOptions, WaitContainerOptions};
-use bollard::{container::LogOutput, errors::Error};
-use futures::future::{self, Either, OptionFuture};
+use bollard::models::{ContainerCreateBody, ContainerCreateResponse, ContainerState, ExecConfig, ExecInspectResponse, HostConfig};
+use bollard::query_parameters::{AttachContainerOptions, CreateContainerOptions, LogsOptions, WaitContainerOptions};
+use futures::future::OptionFuture;
 use futures::{Stream, StreamExt, TryStreamExt};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
@@ -14,7 +15,9 @@ use zirbana_terminal::capture::Capture;
 use zirbana_terminal::process::{CommandOutput, ExitStatus, is_closed, line};
 
 use crate::client::{Docker, within};
-use crate::{containers::health::pauses, containers::is_active, errors::DockerError, projects::Namespace};
+use crate::containers::health::{pauses, unchecked};
+use crate::projects::{Namespace, warn};
+use crate::{containers::is_active, errors::DockerError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -22,6 +25,7 @@ use crate::{containers::health::pauses, containers::is_active, errors::DockerErr
 pub struct Limits {
     pub within: Duration = Duration::from_mins(2),
     pub bytes: usize = 16 * 1024 * 1024,
+    pub complete_stderr: bool = false,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +64,46 @@ pub struct Attached {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [ATTACHMENT]
+
+impl Docker {
+    pub(super) async fn attach(&self, id: &str, streams: AttachContainerOptions) -> Result<AttachContainerResults, DockerError> {
+        let options = AttachContainerOptions { stream: true, stdout: true, ..streams };
+        self.api().attach_container(id, Some(options)).await.map_err(DockerError::operation("attach to container", id))
+    }
+
+    pub(crate) async fn start_attached(&self, options: CreateContainerOptions, body: ContainerCreateBody) -> Result<Attached, DockerError> {
+        let host = HostConfig { auto_remove: Some(true), ..body.host_config.unwrap_or_default() };
+        let body =
+            ContainerCreateBody { attach_stdin: Some(true), open_stdin: Some(true), stdin_once: Some(true), stop_timeout: Some(0), healthcheck: Some(unchecked()), host_config: Some(host), ..body };
+        let (docker, cleanup) = (self.clone(), self.unfenced());
+        let starting = async move {
+            let image = body.image.as_deref().unwrap_or_default();
+            loop {
+                let creating = docker.api().create_container(Some(options.clone()), body.clone());
+                let ContainerCreateResponse { id, warnings } = creating.await.map_err(DockerError::operation("create a container from", image))?;
+                warn(&id, warnings);
+                let started = async {
+                    let attached = docker.attach(&id, AttachContainerOptions { stdin: true, ..AttachContainerOptions::default() }).await?;
+                    docker.launch(&id).await.map(|_| attached)
+                };
+                match started.await {
+                    Ok(AttachContainerResults { input, output }) => break Ok(Attached { id, input, output }),
+                    Err(failure) if was_removed(&id, &failure) => cleanup.remove_with(&id, true).await?,
+                    Err(failure) => break DockerError::cleaned(Err(failure), cleanup.remove_with(&id, true).await),
+                }
+            }
+        };
+        self.finishing(Box::pin(starting)).await
+    }
+}
+
+fn was_removed(id: &str, failure: &DockerError) -> bool {
+    matches!(failure, DockerError::Operation { source: Error::DockerResponseServerError { status_code: 404 | 409, message }, .. } if message.ends_with(id) || message.contains("is marked for removal"))
+}
+
+// --- [EXECUTION]
+
 impl Docker {
     pub async fn output(&self, container: &str, config: ExecConfig) -> Result<Vec<u8>, DockerError> {
         let command = line(config.cmd.iter().flatten());
@@ -84,24 +128,41 @@ impl Docker {
                 input.write_all(bytes).await?;
                 input.shutdown().await
             }));
-            let (mut stdout, mut stderr) = (Vec::new(), Capture::default());
-            let reading = output.map_err(DockerError::from).try_for_each(|frame| {
-                match frame {
-                    LogOutput::StdErr { message } => stderr.push(&message),
-                    frame => stdout.extend(frame.into_bytes()),
-                }
-                ready((stdout.len() <= limits.bytes).ok_or_else(|| DockerError::OutputLimit { container: container.to_owned(), limit: limits.bytes }))
-            });
-            let written = match future::select(pin!(reading), pin!(writing)).await {
-                Either::Left((read, writing)) => {
-                    read?;
-                    writing.await
-                }
-                Either::Right((written, reading)) => reading.await.map(|()| written)?,
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let mut diagnostics = (!limits.complete_stderr).then(Capture::default);
+            let append = |stream: &mut Vec<u8>, bytes: &[u8]| {
+                (bytes.len() <= limits.bytes - stream.len()).ok_or_else(|| DockerError::OutputLimit { container: container.to_owned(), limit: limits.bytes })?;
+                stream.extend_from_slice(bytes);
+                Ok(())
             };
+            let reading = output.map_err(DockerError::from).try_for_each(|frame| {
+                ready(match (frame, &mut diagnostics) {
+                    (LogOutput::StdErr { message }, Some(capture)) => {
+                        capture.push(&message);
+                        Ok(())
+                    }
+                    (LogOutput::StdErr { message }, None) => append(&mut stderr, &message),
+                    (frame, _) => append(&mut stdout, frame.as_ref()),
+                })
+            });
+            let written = {
+                let mut reading = pin!(reading);
+                let mut writing = pin!(writing);
+                tokio::select! {
+                    read = &mut reading => {
+                        read?;
+                        writing.await
+                    }
+                    written = &mut writing => {
+                        reading.await?;
+                        written
+                    }
+                }
+            };
+            let stderr = diagnostics.map_or(stderr, |capture| capture.finish().into());
             match (self.exit_status(&id).await?, written) {
                 (0, Some(Err(failure))) if !is_closed(&failure) => Err(DockerError::from(failure)),
-                (status, _) => Ok(CommandOutput { status: ExitStatus::Exited(status), stdout, stderr: stderr.finish().into() }),
+                (status, _) => Ok(CommandOutput { status: ExitStatus::Exited(status), stdout, stderr }),
             }
         };
         within(limits.within, container, Box::pin(capturing)).await
@@ -144,23 +205,32 @@ impl Docker {
             None => ended_by("KILL").await?.ok_or_else(|| DockerError::missing(format!("exit status of command {id}"))),
         }
     }
+}
 
+// --- [EXIT_AND_LOGS]
+
+impl Docker {
     pub async fn wait_exit(&self, container: &str, options: Option<WaitContainerOptions>) -> Result<Exit, DockerError> {
         loop {
-            let (status, error) = match pin!(self.api().wait_container(container, options.clone())).try_next().await {
-                Ok(Some(ended)) => (exit_code(ended.status_code), ended.error.and_then(|error| error.message)),
-                Err(Error::DockerContainerWaitError { error, code: status }) => (exit_code(status), Some(error)),
-                Ok(None) => return Err(DockerError::missing(container)),
-                Err(source) => return Err(source.into()),
-            };
+            let exit = self.wait_once(container, options.clone()).await?;
             match self.container(container).await? {
                 Some(held) if is_active(&held) => (),
                 held => {
-                    let recorded = held.and_then(|held| held.state).filter(|_| status != 0).and_then(|state| Exit::from(&state).cause);
-                    break Ok(Exit { status, cause: ExitCause::engine(error).or(recorded) });
+                    let recorded = held.and_then(|held| held.state).filter(|_| exit.status != 0).and_then(|state| Exit::from(&state).cause);
+                    break Ok(Exit { cause: exit.cause.or(recorded), ..exit });
                 }
             }
         }
+    }
+
+    pub(super) async fn wait_once(&self, container: &str, options: Option<WaitContainerOptions>) -> Result<Exit, DockerError> {
+        let (status, error) = match pin!(self.api().wait_container(container, options)).try_next().await {
+            Ok(Some(ended)) => (ended.status_code, ended.error.and_then(|error| error.message)),
+            Err(Error::DockerContainerWaitError { error, code }) => (code, Some(error)),
+            Ok(None) => return Err(DockerError::missing(container)),
+            Err(source) => return Err(source.into()),
+        };
+        Ok(Exit { status: exit_code(status), cause: ExitCause::engine(error) })
     }
 
     pub async fn tail_logs(&self, container: &str, lines: usize, limits: Limits) -> Result<String, DockerError> {
@@ -171,11 +241,20 @@ impl Docker {
 
 pub(super) async fn collect_logs(output: impl Stream<Item = Result<LogOutput, Error>>, bytes: usize) -> Result<String, DockerError> {
     let each_end = NonZero::new(bytes / 2).unwrap_or(NonZero::<usize>::MIN);
-    let held = output.try_fold(Capture::new(each_end), |mut held, frame| {
-        held.push(frame.as_ref());
-        ready(Ok(held))
-    });
-    Ok(String::from_utf8_lossy(&Vec::from(held.await?.finish())).trim_end().to_owned())
+    let mut text = capture_logs(output, each_end).await?;
+    text.truncate(text.trim_end().len());
+    Ok(text)
+}
+
+pub(super) async fn capture_logs(output: impl Stream<Item = Result<LogOutput, Error>>, each_end: NonZero<usize>) -> Result<String, DockerError> {
+    let mut held = Capture::new(each_end);
+    output
+        .try_for_each(|frame| {
+            held.push(frame.as_ref());
+            ready(Ok(()))
+        })
+        .await?;
+    Ok(String::from_utf8_lossy_owned(held.finish().into()))
 }
 
 pub(super) fn exit_code(status: i64) -> u32 { u32::try_from(status).unwrap_or(u32::MAX) }

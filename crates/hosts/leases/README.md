@@ -75,13 +75,17 @@ One key can have many holders, and its resource goes after the last one. Create 
 |  [02]   | `hold` with a time    | Time is over, also while its caller still works | Cleanup at once               |
 |  [03]   | Both on one key       | Later of both                                   | Cleanup                       |
 
-`renew` lengthens a timed hold before it ends. During the grace, a new holder can take over the resource. `ReleaseMode::Immediate` skips it.
+Timed holds on one key share the latest deadline. `renew` can extend it before it expires. `ReleaseMode::Timed` ends that hold and preserves any grace period left by a connection.
+
+During the grace period, a new holder can take over the resource. `ReleaseMode::Immediate` releases the caller's connection hold without waiting for grace. Other holders keep the resource.
+
+Once the last hold and its grace period expire, a new `hold` waits for cleanup, even when other keys occupy every cleanup slot. If cleanup fails, the waiting callers receive the failure. The next `hold` retries cleanup.
 
 One cleanup runs at a time unless you raise `Policy::cleanup_concurrency`. If it hangs, it holds back all others, so give your function a time limit. The server ends after `Policy::idle` without a lease. State a `connection_timeout` too, or a silent connection keeps it running. Without that setting, it runs until its `shutdown` future completes.
 
 ## [03]-[WHAT_CAN_STAY_BEHIND]
 
-- Failed cleanups are not repeated by themselves. `status` shows the reason, and the next `hold` of the key tries again
+- `status` shows which cleanups failed and why
 - After a `shutdown`, resources that are still held stay, unless you set `Policy::clean_on_shutdown`. `Outcome` lists them and the failed ones
 - Killed servers forget their leases and clean nothing. `Client::closed` returns to each holder then, and the next caller starts a new server
 

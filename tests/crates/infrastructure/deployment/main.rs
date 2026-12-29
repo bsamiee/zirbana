@@ -17,18 +17,22 @@ use proptest::{option, property_test};
 use rand::{SeedableRng, rngs::StdRng};
 use rstest::rstest;
 use secrecy::{ExposeSecret, SecretString};
-use serde_json::{Value, json};
+use serde_json::json;
+use zirbana::diagnostics::SourcePosition;
+use zirbana::errors::{InvalidValue, Site};
 use zirbana::reference::{Address, Segment};
-use zirbana::{decoding::read, errors::InvalidValue, literal, names::Name, project::Document};
+use zirbana::{decoding::read, literal, names::Name, project::Document};
 use zirbana_accounts::{Provider, ProviderError};
-use zirbana_deployment::continuity::{Database, Recovery, Rehearsal};
+use zirbana_deployment::accounts::{AccountError, credentials::Secret};
 use zirbana_deployment::record::{CredentialKind, CredentialRequest, Instance, Loss, Record, Retained, ShareCredentials, assign_ports, draw_credentials, draw_secrets};
-use zirbana_deployment::{Cancel, DeploymentError, FailureClass, RecordError, site_configuration};
-use zirbana_docker::containers::ports;
+use zirbana_deployment::requests::{self, SuggestedCall, releases::Destroy};
+use zirbana_deployment::retirement::{Difference, RemovalError, Selection};
+use zirbana_deployment::runs::RunHandle;
+use zirbana_deployment::{Cancel, DefinitionError, DeploymentError, FailureClass, RecordError, site_configuration};
+use zirbana_docker::{DockerError, containers::ports};
 use zirbana_placement::catalog::Generated;
-use zirbana_postgres::backup::{InventoryDifference, Snapshot, VerifiedRestore};
 use zirbana_provisioning::execution::{ChangeError, Fault, Pending};
-use zirbana_state::StateFailure;
+use zirbana_state::{KeyFault, StateFailure};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -114,27 +118,6 @@ fn volume(created: Option<Timestamp>) -> Volume { Volume { created_at: created.m
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
-// --- [RECOVERY]
-
-#[test]
-fn a_tested_backup_names_each_object_that_came_back_different() {
-    let difference = |object: &str, expected: Value, actual: Value| InventoryDifference { object: object.to_owned(), expected, actual };
-    let changed = vec![difference("extension postgis", json!(["3.5", null]), json!(["3.6", null])), difference("subscription orders", json!("orders"), Value::Null)];
-    let recovery = Recovery {
-        database: Database { instance: literal!(Name, "main"), name: "shop_db".to_owned() },
-        archive: None,
-        version: None,
-        machine: None,
-        rehearsal: Rehearsal::Postgres {
-            source: Snapshot { database: "shop_db".to_owned(), captured: CREATED, system: 7, image: "postgres".to_owned(), settings: BTreeMap::new() },
-            restored: VerifiedRestore { relations: 1, rows: 2, large_objects: 0, changed },
-        },
-    };
-    let printed = recovery.to_string();
-    let named = printed.lines().skip(1).collect::<Vec<_>>();
-    assert_eq!(named, [r#"restored extension postgis holds ["3.6",null], and its source ["3.5",null]"#, r#"restored subscription orders holds nothing, and its source "orders""#]);
-}
-
 // --- [SECRETS]
 
 #[property_test]
@@ -200,8 +183,10 @@ fn a_file_server_publishes_no_password_and_refuses_a_secret_setting() -> Result<
     let published = read::<BTreeMap<String, String>>(&site_configuration(&declared(r#""title":"public website""#)?, None, values()?)?)?;
     assert_eq!(published, BTreeMap::from([("ZIRBANA_DB_HOST".to_owned(), "db.internal".to_owned()), ("ZIRBANA_TITLE".to_owned(), "public website".to_owned())]));
 
-    let refused = site_configuration(&declared(r#""privateKey":{"secret":{}}"#)?, None, values()?);
-    assert_matches!(refused, Err(DeploymentError::Refused { refusals, .. }) if refusals.iter().all(|refusal| refusal.at.to_string() == "`app:docs` settings.privateKey"), "a secret setting");
+    let private = declared(r#""privateKey":{"secret":{}}"#)?;
+    let setting = Site::from(&private.id).keys(&["settings", "privateKey"]);
+    let refused = site_configuration(&private, None, values()?);
+    assert_matches!(refused, Err(DeploymentError::Refused { refusals, .. }) if refusals.iter().all(|refusal| refusal.at == setting));
     Ok(())
 }
 
@@ -259,6 +244,21 @@ fn a_wanted_port_moves_only_when_docker_a_stranger_or_a_neighbor_has_it(
 
 // --- [FAILURES]
 
+#[test]
+fn a_failed_reply_keeps_the_run_and_definition_position() -> Result<(), Failure> {
+    let id = uuid::Uuid::from_u128(1);
+    let line = NonZero::<u32>::MIN;
+    let source = read::<Document>(b"null").err().ok_or(Failure::Missing("malformed definition error"))?;
+    let malformed = DefinitionError::Malformed { source, position: Some(SourcePosition("backend.ts".into(), line)) };
+    let retained = requests::Failure { run: Some(RunHandle { environment: literal!(Name, "production"), id }), ..requests::Failure::new(&malformed.into(), None, None) };
+    let worker = DeploymentError::RunFailed { id, failure: Box::new(retained) };
+    let error = DeploymentError::all([worker, io::Error::from(io::ErrorKind::BrokenPipe).into()]).err().ok_or(Failure::Missing("reply error"))?;
+    let failure = requests::Failure::from_error(&error, None, None);
+    assert_matches!(failure.diagnostics.as_slice(), [diagnostic] if diagnostic.position.as_ref().is_some_and(|position| position.line == line));
+    assert_eq!(failure.run.map(|run| run.id), Some(id));
+    Ok(())
+}
+
 #[rstest]
 #[case::its_time_passed(Fault::Unfinished(Pending::Expired), FailureClass::Retry)]
 #[case::its_supplier_waits_for_someone(Fault::Unfinished(Pending::Awaiting("the owner confirms the order".to_owned())), FailureClass::Retry)]
@@ -267,32 +267,77 @@ fn a_wanted_port_moves_only_when_docker_a_stranger_or_a_neighbor_has_it(
 #[case::the_supplier_refused(Fault::Rejected("no such size".to_owned()), FailureClass::Refused)]
 #[case::the_engine_lost_an_input(Fault::Unusable { name: "disk".to_owned(), source: None }, FailureClass::Defect)]
 #[case::nobody_knows_its_outcome(Fault::Unresolved("the supplier gave no answer".to_owned()), FailureClass::Refused)]
-fn what_stopped_a_change_decides_whether_a_later_run_continues_it(#[case] fault: Fault, #[case] want: FailureClass) -> Result<(), Failure> {
-    let machine = Address::from(Segment::Machine(Name::try_new("web")?));
+fn what_stopped_a_change_decides_whether_a_later_run_continues_it(#[case] fault: Fault, #[case] want: FailureClass) {
+    let machine = Address::from(Segment::Machine(literal!(Name, "web")));
     let stopped = DeploymentError::from(ChangeError { address: machine, request: None, fault });
-    assert_eq!(stopped.at(Segment::Environment(Name::try_new("production")?)).class(), want);
+    assert_eq!(stopped.at(Segment::Environment(literal!(Name, "production"))).class(), want);
+}
+
+#[test]
+fn removal_advice_cannot_redirect_workloads_to_obsolete_resources() {
+    let call = json!({"name": "destroy", "arguments": {"environment": "production", "workloads": false}});
+    assert_matches!(serde_path_to_error::deserialize::<_, SuggestedCall>(call), Err(error) if error.inner().is_data());
+}
+
+#[rstest]
+#[case::workloads(Selection::Workloads)]
+#[case::selected_data(Selection::Obsolete { data: BTreeSet::from(["volume:ledger".to_owned(), "volume:media".to_owned()]) })]
+fn a_stale_removal_suggests_reviewing_the_same_selection(#[case] selection: Selection) -> Result<(), Box<dyn Error>> {
+    let target = literal!(Name, "production");
+    let stale = RemovalError::Stale { difference: Difference::Observed, selection: selection.clone() };
+    let failure = DeploymentError::from(stale).at(Segment::Environment(target.clone()));
+    let Some(SuggestedCall::Destroy { arguments, .. }) = failure.advice() else { return Err(Box::new(failure)) };
+    let Destroy { environment, workloads, delete, review } = serde_path_to_error::deserialize(serde_json::to_value(arguments)?)?;
+    let selected = match selection {
+        Selection::Obsolete { data } => (false, data),
+        Selection::Workloads => (true, BTreeSet::new()),
+    };
+    assert_eq!((environment, review.apply, (workloads, delete.into_iter().collect::<BTreeSet<_>>())), (target, false, selected));
     Ok(())
 }
 
 #[test]
-fn a_docker_group_nobody_joined_yet_is_known_wherever_it_stopped_the_run() -> Result<(), Failure> {
-    let machine = Segment::Machine(Name::try_new("local")?);
+fn only_an_active_run_can_restart_to_join_the_docker_group() {
+    let machine = Segment::Machine(literal!(Name, "local"));
     let neighbor = || DeploymentError::Unresolved("a neighbor");
-    let stopped = DeploymentError::Ended { command: "up", cancel: Cancel::Requested };
+    let stopped = || DeploymentError::Ended { command: "up", cancel: Cancel::Requested };
     let beside = |other, failure: DeploymentError| DeploymentError::all([other, failure.at(machine.clone()).during("start the services")]).is_err_and(|failed| failed.needs_group());
-    assert_eq!(
-        [beside(neighbor(), DeploymentError::Regroup), beside(neighbor(), neighbor()), beside(stopped, DeploymentError::Regroup)],
-        [true, false, false],
-        "a run somebody stopped starts no other"
-    );
-    Ok(())
+    assert!(beside(neighbor(), DeploymentError::Regroup));
+    assert!(!beside(neighbor(), neighbor()));
+    assert!(!beside(stopped(), DeploymentError::Regroup));
+    assert!(!beside(DeploymentError::Regroup, stopped()));
+    let failure = Box::new(requests::Failure::from_error(&stopped(), None, None));
+    assert!(!beside(DeploymentError::Regroup, DeploymentError::RunFailed { id: uuid::Uuid::nil(), failure }));
+}
+
+#[rstest]
+#[case::excluded_reader(StateFailure::Key(KeyFault::Excluded).into())]
+#[case::unreadable_identity(io::Error::from(io::ErrorKind::PermissionDenied).into())]
+fn denied_access_to_a_sealed_source_is_distinct_from_malformed_input(#[case] source: Box<dyn Error + Send + Sync>) {
+    let error = AccountError::Unusable { target: "sealed file".to_owned(), source };
+    assert_eq!(DeploymentError::from(error).class(), FailureClass::Forbidden);
+}
+
+#[test]
+fn a_docker_fence_cannot_retry_with_an_excluded_reader() {
+    let fence = DockerError::Fenced(StateFailure::Key(KeyFault::Excluded).into());
+    let error = bollard::errors::Error::IOError { err: io::Error::other(fence) };
+    assert_eq!(DeploymentError::from(error).class(), FailureClass::Forbidden);
 }
 
 #[rstest]
 #[case::its_token_was_refused(ProviderError::sdk(Provider::Aws, "issue credentials")(CredentialsError::not_loaded("the login ended")).into(), FailureClass::Forbidden)]
 #[case::its_connection_was_lost("connection reset by peer".into(), FailureClass::Unavailable)]
-fn an_unread_state_says_whether_a_credential_or_time_helps(#[case] source: Box<dyn Error + Send + Sync>, #[case] class: FailureClass) {
-    let failure = DeploymentError::from(StateFailure::from(object_store::Error::Generic { store: "account", source }));
+fn an_unread_state_says_whether_a_credential_or_time_helps(
+    #[case] cause: Box<dyn Error + Send + Sync>,
+    #[case] class: FailureClass,
+    #[values(
+        |source| StateFailure::from(object_store::Error::Generic { store: "account", source }).into(),
+        |source| AccountError::Unissued { target: "state".to_owned(), credential: Secret::Named(literal!(VariableName, "LOGIN")), source }.into()
+    )]
+    failed: fn(Box<dyn Error + Send + Sync>) -> DeploymentError,
+) {
+    let failure = failed(cause);
     assert_eq!(failure.class(), class, "{failure}");
 }
 
@@ -306,6 +351,6 @@ fn an_unread_state_says_whether_a_credential_or_time_helps(#[case] source: Box<d
 #[case::none_before_it_was_made(None, None, None)]
 #[case::one_seen_for_the_first_time(None, Some(volume(Some(CREATED))), None)]
 fn a_volume_is_the_recorded_one_by_its_creation(#[case] created: Option<Timestamp>, #[case] found: Option<Volume>, #[case] want: Option<Loss>) {
-    let kept = Retained { volume: "studio.postgres".to_owned(), created, backing: None };
+    let kept = Retained { volume: "studio.postgres".to_owned(), created, .. };
     assert_eq!(kept.loss(found.as_ref()), want, "recorded {created:?}, found {found:?}");
 }

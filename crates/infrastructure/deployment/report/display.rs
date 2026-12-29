@@ -2,17 +2,23 @@ use core::fmt;
 use std::error::Report;
 
 use itertools::Itertools;
+use serde::Serialize;
 use shlex::Quoter;
+use zirbana::app::process::Trigger;
 use zirbana::container::Container;
 use zirbana::daemon::Daemon;
+use zirbana::quantities::{Duration, Size};
+use zirbana::schedule::Schedule;
 use zirbana_placement::resources::Run;
-use zirbana_placement::services::{Hosting, Instance, InstancePlacement};
+use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ServicePlacement};
 use zirbana_service_manager::supervision::Limits;
 
 use super::{Application, Archiving, ObservedContainer, Plan, Process, Scope, Service};
 use crate::continuity::Coverage;
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [PLAN]
 
 impl fmt::Display for Plan {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -22,12 +28,11 @@ impl fmt::Display for Plan {
             None => writeln!(out, "No change is planned until what follows is settled")?,
         }
         self.awaiting_restore.iter().try_for_each(|(address, needs)| writeln!(out, "{address} waits for data restoration of {}", needs.iter().format(", ")))?;
-        if let Scope::Named { selection, .. } = &self.scope {
-            let mut affected = selection.affected().peekable();
-            if affected.peek().is_some() {
-                writeln!(out, "Outside this change")?;
-                affected.try_for_each(|(address, reasons)| writeln!(out, "affected {address}: {}", reasons.iter().format(", ")))?;
-            }
+        if let Scope::Named { selection, .. } = &self.scope
+            && !selection.is_empty()
+        {
+            self.selected_apps().try_for_each(|(app, _)| writeln!(out, "Included app {app}"))?;
+            selection.affected().try_for_each(|(address, reasons)| writeln!(out, "affected {address} outside this change: {}", reasons.iter().format(", ")))?;
         }
         self.unsettled(out)?;
         self.drift.iter().filter(|report| !report.differences.is_empty() || !report.unread.is_empty()).try_for_each(|report| write!(out, "{report}"))?;
@@ -53,24 +58,28 @@ impl fmt::Display for Plan {
             writeln!(out)
         })?;
         self.containers.iter().try_for_each(|container| {
-            let Container { id, image, on, port, keep, env, memory, cpus, mounts, .. } = &**container;
+            let Container { id, image, on, port, keep, env, memory, cpus, mounts, run, timeout, .. } = &**container;
             write!(out, "{id} from {image}")?;
             on.iter().try_for_each(|on| write!(out, " on {}", on.name()))?;
             port.iter().try_for_each(|port| write!(out, " at port {port}"))?;
-            let limits = [("memory", memory.map(|size| bytesize::ByteSize(size.0.get()).to_string())), ("cpus", cpus.map(|count| count.to_string()))];
-            writeln!(out, "{} ({keep})", stated(limits))?;
+            let trigger = match run {
+                zirbana::container::Run::Continuous => Trigger::Continuous,
+                zirbana::container::Run::Manual => Trigger::Manual,
+            };
+            writeln!(out, " runs {trigger}{}{} ({keep})", timing(None, *timeout), limits(*memory, *cpus))?;
             mounts.iter().try_for_each(|(path, volume)| writeln!(out, "  mounts {volume} at {path}"))?;
             env.iter().try_for_each(|(name, source)| writeln!(out, "  environment {name} from {source}"))
         })?;
         self.daemons.iter().try_for_each(|daemon| {
-            let Daemon { id, scope, on, after, limits: Limits { memory, cpus, files }, keep, env, .. } = &**daemon;
+            let Daemon { id, scope, on, after, limits: Limits { memory, cpus, files }, keep, env, schedule, timeout, .. } = &**daemon;
             write!(out, "{id} in {scope} scope")?;
             on.iter().try_for_each(|on| write!(out, " on {}", on.name()))?;
             if !after.is_empty() {
                 write!(out, " after {}", after.iter().format(", "))?;
             }
-            let limits = [("memory", memory.map(|size| bytesize::ByteSize(size.0.get()).to_string())), ("cpus", cpus.map(|count| count.to_string())), ("files", files.map(|count| count.to_string()))];
-            writeln!(out, "{} ({keep})", stated(limits))?;
+            write!(out, "{}{}", timing(schedule.as_ref(), *timeout), limits(*memory, *cpus))?;
+            files.iter().try_for_each(|count| write!(out, ", files {count}"))?;
+            writeln!(out, " ({keep})")?;
             env.iter().try_for_each(|(name, source)| writeln!(out, "  environment {name} from {source}"))
         })?;
         if let Scope::Named { choices, routes, images, inventory, basis, ingress, private_paths, archiving, .. } = &self.scope {
@@ -90,18 +99,15 @@ impl fmt::Display for Plan {
 
 impl Plan {
     fn unsettled(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let named = self.inventory();
-        let unread = match &self.scope {
-            Scope::Local { failures, .. } => failures,
-            Scope::Named { inventory, .. } => &inventory.failures,
-        };
-        named.into_iter().flat_map(|inventory| &inventory.unscheduled).chain(unread).try_for_each(|error| writeln!(out, "unresolved: {}", Report::new(error)))?;
+        self.failures().try_for_each(|error| writeln!(out, "unresolved: {}", Report::new(error)))?;
         self.unconnected().try_for_each(|error| writeln!(out, "unresolved: {}", Report::new(error)))?;
         if self.backup_unavailable() {
             writeln!(out, "unresolved: scheduled backups need durable data on a machine of this environment")?;
         }
-        named.into_iter().flat_map(|inventory| &inventory.missing).try_for_each(|item| writeln!(out, "missing: {item}"))?;
-        named.into_iter().flat_map(|inventory| &inventory.notes).try_for_each(|note| writeln!(out, "note: {note}"))
+        self.inventory().into_iter().try_for_each(|inventory| {
+            inventory.missing.iter().try_for_each(|item| writeln!(out, "missing: {item}"))?;
+            inventory.notes.iter().try_for_each(|note| writeln!(out, "note: {note}"))
+        })
     }
 }
 
@@ -119,6 +125,27 @@ impl fmt::Display for Archiving {
         backup.lock.iter().try_for_each(|period| writeln!(out, "  Lock each archive for {period}"))?;
         excluded.iter().try_for_each(|share| writeln!(out, "  Outside archive coverage, {share}"))
     }
+}
+
+// --- [WORKLOADS]
+
+fn limits(memory: Option<Size>, cpus: Option<impl fmt::Display>) -> impl fmt::Display {
+    fmt::from_fn(move |out| {
+        memory.iter().try_for_each(|size| write!(out, ", memory {}", bytesize::ByteSize(size.0.get())))?;
+        cpus.iter().try_for_each(|count| write!(out, ", cpus {count}"))
+    })
+}
+
+fn timing(schedule: Option<&Schedule>, timeout: Option<Duration>) -> impl fmt::Display {
+    fmt::from_fn(move |out| {
+        schedule.iter().try_for_each(|Schedule { cron, missed, overlap }| {
+            write!(out, " on schedule {cron}, missed ")?;
+            missed.serialize(&mut *out)?;
+            out.write_str(", overlap ")?;
+            overlap.serialize(&mut *out)
+        })?;
+        timeout.iter().try_for_each(|duration| write!(out, ", timeout {duration}"))
+    })
 }
 
 impl fmt::Display for ObservedContainer {
@@ -151,23 +178,27 @@ impl fmt::Display for Application {
 
 impl fmt::Display for Process {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Run { entry, trigger, on, port, published, memory, cpus, gpus, keep, .. } = &self.run;
-        if let Some(reason) = &self.unavailable {
-            return write!(out, "cannot start ({reason})");
+        let Run { entry, trigger, timeout, on, port, published, memory, cpus, gpus, keep, .. } = &self.run;
+        match (&self.unavailable, entry) {
+            (Some(reason), _) => write!(out, "cannot start ({reason})")?,
+            (None, Some(words)) => {
+                let command = Quoter::new().allow_nul(true).join(words.iter().map(String::as_str)).map_err(|_| fmt::Error)?;
+                write!(out, "runs {command}")?;
+            }
+            (None, None) => out.write_str("runs its image entry")?,
         }
-        let command = entry.as_ref().map(|words| Quoter::new().allow_nul(true).join(words.iter().map(String::as_str))).transpose().map_err(|_| fmt::Error)?;
-        write!(out, "runs {} {trigger}", command.as_deref().unwrap_or("its image entry"))?;
+        match trigger {
+            Trigger::Schedule(schedule) => write!(out, "{}", timing(Some(schedule), *timeout))?,
+            Trigger::Continuous | Trigger::Manual | Trigger::Release | Trigger::Seed(_) => write!(out, " {trigger}{}", timing(None, *timeout))?,
+        }
         if !on.is_empty() {
             write!(out, " on {}", on.iter().format_with(", ", |(machine, copies), line| line(&format_args!("{} ({copies})", machine.name()))))?;
         }
-        let limits = [
-            ("memory", memory.map(|size| bytesize::ByteSize(size.0.get()).to_string())),
-            ("cpus", cpus.map(|count| count.to_string())),
-            ("gpus", gpus.map(|count| count.to_string())),
-            ("port", port.map(|inside| inside.to_string())),
-            ("loopback port", published.map(|bound| bound.to_string())),
-        ];
-        write!(out, "{} ({keep})", stated(limits))
+        write!(out, "{}", limits(*memory, *cpus))?;
+        gpus.iter().try_for_each(|count| write!(out, ", gpus {count}"))?;
+        port.iter().try_for_each(|inside| write!(out, ", port {inside}"))?;
+        published.iter().try_for_each(|bound| write!(out, ", loopback port {bound}"))?;
+        write!(out, " ({keep})")
     }
 }
 
@@ -175,9 +206,7 @@ impl fmt::Display for Service {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { instance: Instance { category, shares, placed: InstancePlacement { hosting, major }, memory, cpus, volume, .. }, bridge, proxy, ready, roles } = self;
         write!(out, "({category})")?;
-        if let Hosting::Machine { engine, .. } | Hosting::Unserved(engine) = hosting {
-            write!(out, " {engine}")?;
-        }
+        self.instance.placed.engine().iter().try_for_each(|engine| write!(out, " {engine}"))?;
         major.iter().try_for_each(|major| write!(out, " {major}"))?;
         match hosting {
             Hosting::Machine { on, .. } => on.iter().try_for_each(|on| write!(out, " on {}", on.name()))?,
@@ -188,8 +217,7 @@ impl fmt::Display for Service {
             write!(out, ", bridge {}", bridge.iter().format_with(", ", |(port, host), line| line(&format_args!("{host}:{port}"))))?;
         }
         proxy.iter().try_for_each(|proxy| write!(out, ", bridge through {proxy}"))?;
-        let limits = [("memory", memory.map(|size| bytesize::ByteSize(size.0.get()).to_string())), ("cpus", cpus.map(|count| count.to_string()))];
-        write!(out, "{}", stated(limits))?;
+        write!(out, "{}", limits(*memory, *cpus))?;
         volume.iter().try_for_each(|volume| write!(out, ", stores data on {volume}"))?;
         writeln!(out)?;
         ready.iter().try_for_each(|(port, ready)| writeln!(out, "  readiness on {port}: {ready}"))?;
@@ -202,9 +230,4 @@ impl fmt::Display for Service {
             write!(out, "\n{}", share.kind)
         })
     }
-}
-
-fn stated<const N: usize>(limits: [(&str, Option<String>); N]) -> String {
-    let limits = limits.into_iter().filter_map(|(name, value)| Some(format!("{name} {}", value?))).join(", ");
-    if limits.is_empty() { limits } else { format!(" with {limits}") }
 }

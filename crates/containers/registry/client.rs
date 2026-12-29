@@ -266,12 +266,12 @@ impl Client {
                     let service = self.discover_token_service(&host).await.ok_or(refused)?;
                     self.registries.lock().entry(host.clone()).or_default().token_service = Some(service);
                 }
-                Err(refused) if (refused.is_unauthorized() || (refused.is_rate_limited() && !waits)) && sign_ins.next().is_some() => match self.credential(&host, credential.as_ref()).await {
-                    Ok(Some(other)) if credential.as_ref() != Some(&other) => (credential, waits) = (Some(other), true),
-                    Err(unread) if refused.is_unauthorized() => return Err(unread.into()),
-                    _ if refused.is_rate_limited() => waits = true,
-                    _ => return Err(refused),
-                },
+                Err(refused) if refused.can_retry_with_credentials() && !(waits && refused.is_rate_limited()) && sign_ins.next().is_some() =>
+                    match self.credential(&host, credential.as_ref()).await? {
+                        Some(other) if credential.as_ref() != Some(&other) => (credential, waits) = (Some(other), true),
+                        _ if refused.is_rate_limited() => waits = true,
+                        _ => return Err(refused),
+                    },
                 settled => return settled,
             }
         }
@@ -281,7 +281,7 @@ impl Client {
         let cached = {
             let mut registries = self.registries.lock();
             let registry = registries.entry(host.clone()).or_default();
-            if registry.credential.get().is_some_and(|known| known.as_ref() == refused) {
+            if registry.credential.get().is_some_and(|known| known.is_none() || known.as_ref() == refused) {
                 registry.transports.retain(|((_, credential, _), _)| credential.is_none() || credential.as_ref() != refused);
                 registry.credential = Arc::default();
             }
@@ -291,23 +291,30 @@ impl Client {
     }
 
     async fn repository(&self, access: Access, reference: &Reference, credential: Option<Credential>, waits: bool) -> Result<Repository<'_>, RegistryError> {
-        let client = self.transport(access, &Host::from(reference), credential.clone())?;
+        let client = self.transport(access, &Host::from(reference), credential.as_ref())?;
         client.store_auth_if_needed(reference.resolve_registry(), &credential.as_ref().map_or(RegistryAuth::Anonymous, Into::into)).await;
-        let requests = if access == Access::Reading { &self.reads } else { &self.writes };
+        let requests = match access {
+            Access::Reading => &self.reads,
+            Access::Writing => &self.writes,
+        };
         Ok(Repository { reference: reference.clone(), credential, client, requests, uploads: &self.uploads, waits })
     }
 
-    fn transport(&self, access: Access, host: &Host, credential: Option<Credential>) -> Result<oci_client::Client, RegistryError> {
+    fn transport(&self, access: Access, host: &Host, credential: Option<&Credential>) -> Result<oci_client::Client, RegistryError> {
         let mut registries = self.registries.lock();
         let registry = registries.entry(host.clone()).or_default();
-        let key = (access, credential, registry.token_service.clone());
-        if let Some((_, client)) = registry.transports.iter().find(|(known, _)| *known == key) {
+        let key = (access, credential, registry.token_service.as_ref());
+        if let Some((_, client)) = registry.transports.iter().find(|((mode, login, service), _)| (*mode, login.as_ref(), service.as_ref()) == key) {
             return Ok(client.clone());
         }
-        let is_plain = self.connections.get(host).map_or_else(|| host.is_loopback(), |stated| *stated == Connection::Http);
+        let protocol = match self.connections.get(host) {
+            Some(Connection::Http) => ClientProtocol::Http,
+            None if host.is_loopback() => ClientProtocol::Http,
+            Some(Connection::Authority(_)) | None => ClientProtocol::Https,
+        };
         let config = ClientConfig {
             platform_resolver: None,
-            protocol: if is_plain { ClientProtocol::Http } else { ClientProtocol::Https },
+            protocol,
             extra_root_certificates: self.authority(host).into_iter().collect(),
             trusted_token_origins: HashMap::from([(host.to_string(), registry.token_service.iter().cloned().collect())]),
             use_monolithic_push: true,
@@ -316,7 +323,7 @@ impl Client {
             ..ClientConfig::default()
         };
         let client = oci_client::Client::try_from(config).map_err(|source| RegistryError::Client { source: Box::new(source) })?;
-        registry.transports.push((key, client.clone()));
+        registry.transports.push(((access, credential.cloned(), registry.token_service.clone()), client.clone()));
         Ok(client)
     }
 

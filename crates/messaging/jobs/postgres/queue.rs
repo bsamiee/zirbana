@@ -1,10 +1,15 @@
 use core::{num::NonZero, time::Duration};
+use std::borrow::Cow;
 
 use futures::future::OptionFuture;
 use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::value::{RawValue, to_raw_value};
-use sqlx::{FromRow, PgExecutor, Row, ValueRef, postgres::PgBindIterExt, types::Json};
+use sqlx::{
+    FromRow, PgExecutor, Row, ValueRef,
+    postgres::PgBindIterExt,
+    types::{Json, Text},
+};
 use tokio::{
     sync::watch,
     time::{Instant, sleep},
@@ -30,19 +35,25 @@ pub(super) struct Consumer {
 }
 
 impl Store for Consumer {
-    async fn lease(&self, LeaseRequest { deliveries, is_repeated }: &LeaseRequest, config: &WorkerConfig) -> Result<Leased, JobsError> {
+    async fn lease(&self, request: &LeaseRequest, config: &WorkerConfig) -> Result<Leased, JobsError> {
         let (lease, version) = (config.lease.get(), config.version.as_deref());
         let (group, from) = self.group.as_ref().map_or(("", None), |(group, from)| (group.as_str(), Some(*from)));
-        let query = |text| sqlx::query(self.postgres.schema().sql(text)).bind(&self.name).bind(deliveries).bind(lease).bind(group);
-        let leasing = if *is_repeated {
-            query("SELECT l.*, CASE WHEN l.id IS NULL THEN 0::bigint END AS due FROM (SELECT) asked LEFT JOIN jobs.recover_lease($1, $2, $3, $4) l ON true")
-        } else {
-            let attempts = i32::try_from(config.retry.attempts.get()).unwrap_or(i32::MAX);
-            let (from_start, position) = from.map(InitialPosition::parameters).unzip();
-            let leasing = query("SELECT l.*, CASE WHEN l.id IS NULL THEN jobs.next_visible($1, $6, $4) END AS due FROM (SELECT) asked LEFT JOIN jobs.lease($1, $2, $5, $3, $6, $4, $7, $8) l ON true");
-            leasing.bind(attempts).bind(version).bind(from_start).bind(position.flatten())
-        };
-        let asking = with_connection(self.postgres.leases(), lease_request_timeout(config), async |connection| Ok::<_, sqlx::Error>((Instant::now() + lease, leasing.fetch_all(connection).await?)));
+        let asking = with_connection(self.postgres.leases(), lease_request_timeout(config), async |connection| {
+            let query = |text, deliveries| sqlx::query(self.postgres.schema().sql(text)).bind(&self.name).bind(deliveries).bind(lease).bind(group);
+            let leasing = match request.submitted() {
+                Some(deliveries) => query("SELECT l.*, CASE WHEN l.id IS NULL THEN 0::bigint END AS due FROM (SELECT) asked LEFT JOIN jobs.recover_lease($1, $2, $3, $4) l ON true", deliveries),
+                None => {
+                    let attempts = i32::try_from(config.retry.attempts.get()).unwrap_or(i32::MAX);
+                    let (from_start, position) = from.map(InitialPosition::parameters).unzip();
+                    let leasing = query(
+                        "SELECT l.*, CASE WHEN l.id IS NULL THEN jobs.next_visible($1, $6, $4) END AS due FROM (SELECT) asked LEFT JOIN jobs.lease($1, $2, $5, $3, $6, $4, $7, $8) l ON true",
+                        request.submit(),
+                    );
+                    leasing.bind(attempts).bind(version).bind(from_start).bind(position.flatten())
+                }
+            };
+            Ok::<_, sqlx::Error>((Instant::now() + lease, leasing.fetch_all(connection).await?))
+        });
         let (deadline, rows) = asking.await?;
         let (envelopes, due) = match rows.as_slice() {
             [row] if row.try_get_raw("id")?.is_null() => (Vec::new(), row.try_get::<Option<i64>, _>("due")?),
@@ -63,16 +74,19 @@ impl Store for Consumer {
             DeliveryChange::Retry { delay, .. } => Some(*delay),
             DeliveryChange::Dead { .. } | DeliveryChange::Done | DeliveryChange::Release => None,
         };
-        let reason = |change: &DeliveryChange| match change {
-            DeliveryChange::Retry { reason, .. } | DeliveryChange::Dead { reason, .. } => reason.as_ref().map(|reason| reason.replace('\0', "\u{FFFD}")),
+        let reasons = changes.iter().map(|(_, change)| match change {
+            DeliveryChange::Retry { reason, .. } | DeliveryChange::Dead { reason, .. } => reason.as_deref().map(|text| match text {
+                text if text.contains('\0') => Cow::Owned(text.replace('\0', "\u{FFFD}")),
+                text => Cow::Borrowed(text),
+            }),
             DeliveryChange::Renew | DeliveryChange::Done | DeliveryChange::Release => None,
-        };
+        });
         let updating = sqlx::query_scalar::<_, LeaseStatus>(self.postgres.schema().sql("SELECT jobs.update_deliveries($1, $2, $3, $4, $5)::text"))
             .bind(changes.iter().map(|(lease, _)| lease.id).bind_iter())
             .bind(changes.iter().map(|(lease, _)| lease.delivery).bind_iter())
-            .bind(changes.iter().map(|(_, change)| change.to_string()).bind_iter())
+            .bind(changes.iter().map(|(_, change)| Text(change)).bind_iter())
             .bind(changes.iter().map(|(_, change)| delay(change)).bind_iter())
-            .bind(changes.iter().map(|(_, change)| reason(change)).bind_iter());
+            .bind(reasons.bind_iter());
         with_connection(self.postgres.leases(), lease_request_timeout(config), async |connection| updating.fetch_all(connection).await).await
     }
 

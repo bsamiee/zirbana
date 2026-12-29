@@ -6,10 +6,15 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_untagged::UntaggedEnumVisitor;
 
+use crate::errors::{self, Site};
 use crate::names::{Domain, Host, Key, Name, VariableName};
 use crate::reference::{Address, Id, Kind, Segment};
 use crate::resource::connection::{Interface, Property};
 use crate::schema::{Annotation, builder, record};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+pub type ProgramEnvironment = BTreeMap<VariableName, ProgramValue>;
 
 #[record(PartialOrd, Ord, strum::IntoStaticStr, derive_more::Display, derive_more::From)]
 #[schemars(description = "Text, a whole number or a boolean.")]
@@ -88,33 +93,47 @@ program_value! {
 }
 
 impl ProgramValue {
-    pub fn connections(&self) -> impl Iterator<Item = (Option<&Id<{ Kind::App }>>, &Key, Property)> {
-        self.parts().filter_map(|part| match part {
+    pub fn connections(&self) -> impl Iterator<Item = (Option<&Id<{ Kind::App }>>, &Key, Property)> { self.parts().filter_map(Self::connection) }
+
+    pub(crate) const fn connection(&self) -> Option<(Option<&Id<{ Kind::App }>>, &Key, Property)> {
+        match self {
             Self::ConnectionField { app, key, field } => Some((app.as_ref(), key, *field)),
             _ => None,
-        })
+        }
     }
 
-    pub fn parts(&self) -> impl Iterator<Item = &Self> {
-        let mut pending = vec![self];
+    pub fn parts(&self) -> impl Iterator<Item = &Self> { self.leaves(|part, _| part) }
+
+    pub(crate) fn located<'value, T>(&'value self, root: impl Fn() -> Site, select: impl Fn(&'value Self) -> Option<T>) -> impl Iterator<Item = (Site, T)> {
+        self.leaves(move |part, path| {
+            let selected = select(part)?;
+            let mut site = root();
+            site.field.0.extend(path.iter().flat_map(|&(index, _)| [errors::Segment::Key("join".into()), errors::Segment::Key("parts".into()), errors::Segment::Index(index)]));
+            Some((site, selected))
+        })
+        .flatten()
+    }
+
+    fn leaves<'value, T>(&'value self, project: impl Fn(&'value Self, &[(usize, &'value [Self])]) -> T) -> impl Iterator<Item = T> {
+        let mut path = Vec::new();
+        let mut next = Some(self);
         core::iter::from_fn(move || {
-            while let Some(value) = pending.pop() {
-                match value {
-                    Self::Join { parts } => pending.extend(parts.iter().rev()),
-                    value => return Some(value),
-                }
+            loop {
+                let (index, parts) = match next.take() {
+                    Some(Self::Join { parts }) => (0, parts.as_slice()),
+                    Some(part) => return Some(project(part, &path)),
+                    None => {
+                        let (index, rest) = path.pop()?;
+                        (index + 1, rest)
+                    }
+                };
+                next = parts.split_first().map(|(part, rest)| {
+                    path.push((index, rest));
+                    part
+                });
             }
-            None
         })
     }
-}
-
-#[must_use]
-pub fn app_name<'owner>(owner: &'owner Address, app: Option<&'owner Id<{ Kind::App }>>) -> Option<&'owner Name> {
-    app.map(Id::name).or_else(|| match owner.root() {
-        Segment::App(name) => Some(name),
-        _ => None,
-    })
 }
 
 impl fmt::Display for ProgramValue {
@@ -133,4 +152,12 @@ impl fmt::Display for ProgramValue {
     }
 }
 
-pub type ProgramEnvironment = BTreeMap<VariableName, ProgramValue>;
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+#[must_use]
+pub fn app_name<'owner>(owner: &'owner Address, app: Option<&'owner Id<{ Kind::App }>>) -> Option<&'owner Name> {
+    app.map(Id::name).or_else(|| match owner.root() {
+        Segment::App(name) => Some(name),
+        _ => None,
+    })
+}

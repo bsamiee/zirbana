@@ -1,23 +1,24 @@
 use core::num::NonZero;
-use core::pin::pin;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
 use std::path::{Path, PathBuf};
 
 use futures::{StreamExt, future::OptionFuture, stream};
+use itertools::Itertools;
 use jiff::Timestamp;
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use serde_with::serde_as;
 use tokio::net::TcpListener;
 use tokio::time::{Instant, MissedTickBehavior, interval};
-use zirbana::daemon::COLLECTOR;
+use tokio_util::sync::CancellationToken;
+use zirbana::daemon::{COLLECTOR, MONITOR};
 use zirbana::environment::Environment;
 use zirbana::names::{Endpoint, Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Id, Kind};
 use zirbana::telemetry::{Collection, SignalLimit, Telemetry};
-use zirbana_docker::{Label, Project};
+use zirbana_docker::Project;
 use zirbana_machine::{Machine, commands::Privilege};
 use zirbana_placement::connection::HostedEndpoint;
 use zirbana_placement::placement::Placement;
@@ -27,22 +28,30 @@ use zirbana_service_manager::{Service, ServiceId};
 use zirbana_telemetry::export::{Destination, Destinations};
 use zirbana_telemetry::receive::{Limits, OtlpReceiver};
 use zirbana_telemetry::storage::{Query, QueryKind, QueryResult, Retention, StoreError};
-use zirbana_telemetry::{Batch, OtlpExporter, ServiceIdentity, Signal, TelemetryStore};
+use zirbana_telemetry::{OtlpExporter, ServiceIdentity, Signal, TelemetryStore};
 
 use crate::DeploymentError;
 use crate::host::Run;
 use crate::host::paths::{EngineHome, Location};
-use crate::machines::daemons::service_prefix;
+use crate::machines::daemons::{manager, service_prefix};
 use crate::metrics::{HostSources, machine_service};
 use crate::operator::Operator;
-use crate::ownership::{self, WorkloadLabel};
+use crate::ownership;
 use crate::record::Record;
 use crate::state::Snapshot;
-use crate::worker::{Duty, VARIABLE, settings_path, write_settings};
+use crate::worker::{Duty, VARIABLE, settings_path, settings_revision, write_settings};
+
+// --- [MODULES] -------------------------------------------------------------------------
 
 mod journal;
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+pub(crate) enum Replacement {
+    Missing,
+    Unrelated,
+    Updated(String),
+}
 
 #[derive(Deserialize, Serialize)]
 struct Settings {
@@ -63,7 +72,13 @@ struct Hosted {
     secrets: BTreeMap<VariableName, SecretString>,
 }
 
+impl Hosted {
+    fn destinations(&self) -> Result<Destinations, DeploymentError> { super::resolve(&self.telemetry, |name| self.secrets.get(name).map(|value| value.expose_secret().to_owned())) }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [CONFIGURATION]
 
 pub(crate) const fn requested(environment: &Environment) -> bool {
     environment.collection.is_some() || environment.monitoring.is_some() || !environment.alerts.is_empty() || !environment.receivers.is_empty()
@@ -73,8 +88,7 @@ pub(crate) fn configured(environment: &Environment) -> Option<Collection> { requ
 
 pub(crate) fn project(document: &Document, environment: &Environment) -> Project {
     let project = ownership::project(&document.backend, environment.id.name());
-    let namespace = &project.namespace;
-    let journal = requested(environment).then(|| [namespace.key(Label::Name), namespace.key(WorkloadLabel::Application), namespace.key(WorkloadLabel::Release)].into());
+    let journal = requested(environment).then(|| journal::labels(&project).into());
     Project { journal, ..project }
 }
 
@@ -89,12 +103,15 @@ pub(crate) fn path(project: &Project) -> PathBuf { settings_path(project, COLLEC
 
 pub(crate) fn store(project: &Project) -> TelemetryStore { TelemetryStore::new(&path(project)) }
 
-pub(crate) async fn replace_credentials(machine: &Machine, project: &Project, instances: &BTreeSet<&Name>, record: &Record) -> Result<Option<String>, DeploymentError> {
+pub(crate) async fn replace_credentials(machine: &Machine, project: &Project, instances: &BTreeSet<&Name>, record: &Record) -> Result<Replacement, DeploymentError> {
     let path = settings_path(project, COLLECTOR);
-    let Some(contents) = machine.read(&path, Privilege::Root).await? else { return Ok(None) };
-    let mut settings: Settings = zirbana::decoding::read(&contents)?;
-    let replacing = settings.sources.replace_credentials(instances, record).then(async || write_settings(machine, &path, &serde_json::to_vec(&settings)?).await);
-    OptionFuture::from(replacing).await.transpose()
+    let Some(contents) = machine.read(&path, Privilege::Root).await? else { return Ok(Replacement::Missing) };
+    let settings: Settings = zirbana::decoding::read(&contents)?;
+    let Some(sources) = settings.sources.replace_credentials(instances, record) else { return Ok(Replacement::Unrelated) };
+    let updated = serde_json::to_vec(&Settings { sources, ..settings })?;
+    let replacing = (updated != contents).then(|| write_settings(machine, &path, &updated));
+    let revision = OptionFuture::from(replacing).await.transpose()?.unwrap_or_else(|| settings_revision(&contents));
+    Ok(Replacement::Updated(revision))
 }
 
 pub(crate) async fn search(environment: &Environment, kind: QueryKind, query: &Query) -> Result<QueryResult, DeploymentError> {
@@ -104,6 +121,8 @@ pub(crate) async fn search(environment: &Environment, kind: QueryKind, query: &Q
         .await
         .map_err(|source| DeploymentError::from(source).during(format!("query {} observations", environment.id)))
 }
+
+// --- [INSTALLATION]
 
 pub(crate) async fn persistent_journal(machine: &Machine) -> Result<(), DeploymentError> {
     let folder = "/var/log/journal";
@@ -129,7 +148,7 @@ pub(crate) fn unit(project: &Project, version: &str, revision: String) -> Result
 pub(crate) async fn install(
     (operator, environment, placement, snapshot, serving): (&Operator<'_>, &Environment, &Placement, &Snapshot, &BTreeMap<&Name, &HostedEndpoint>),
     (host, machine, home, version): (&Id<{ Kind::Machine }>, &Machine, &Path, &str),
-    services: &[Service],
+    (services, complete): (&[Service], bool),
     parallel: NonZero<usize>,
 ) -> Result<Option<Service>, DeploymentError> {
     let Some(collection) = configured(environment) else { return Ok(None) };
@@ -137,19 +156,37 @@ pub(crate) async fn install(
     let hosted = super::settings(operator.document, Some(environment))
         .filter(|_| listens || collection.store.is_none())
         .map(|stated| {
-            let secrets = stated.headers.values().filter_map(|name| Some((name.clone(), operator.held.names.get(name.as_ref())?.clone()))).collect::<BTreeMap<_, _>>();
-            super::resolve(stated, |name| secrets.get(name).map(|value| value.expose_secret().to_owned()))?;
-            Ok::<_, DeploymentError>(Hosted { telemetry: stated.clone(), secrets })
+            let secrets = stated.headers.values().filter_map(|name| Some((name.clone(), operator.held.names.get(name.as_ref())?.clone()))).collect();
+            let configured = Hosted { telemetry: stated.clone(), secrets };
+            configured.destinations()?;
+            Ok::<_, DeploymentError>(configured)
         })
         .transpose()?;
     let scrape_host = collection.store.as_ref().map(|collector| &collector.on).or_else(|| crate::monitoring::machines(environment).next());
-    let user = OptionFuture::from(services.iter().any(|service| service.id.scope == Scope::User).then(|| machine.user())).await.transpose()?;
-    let sources = HostSources::placed(operator, placement, (snapshot, serving), host, services, (home, scrape_host, parallel, user)).await;
-    let journal = journal::services(machine, &operator.project, services).await?;
+    let prefix = service_prefix(&operator.project);
+    let path = settings_path(&operator.project, COLLECTOR);
+    let installed = (!complete).then(async || {
+        let supervisor = manager(machine.clone(), home);
+        let units = Scope::ALL.map(|scope| supervisor.installed(&prefix, scope));
+        let (found, failures): (Vec<_>, Vec<_>) = futures::future::join_all(units).await.into_iter().partition_result();
+        DeploymentError::all(failures.into_iter().map(DeploymentError::from)).map(|()| found)
+    });
+    let installed = OptionFuture::from(installed).await.transpose()?.unwrap_or_default();
+    let retained = installed
+        .into_iter()
+        .flatten()
+        .map(|unit| unit.service)
+        .filter(|id| !matches!(id.name.strip_prefix(&prefix), Some(COLLECTOR | MONITOR)) && services.iter().all(|current| current.id.name != id.name));
+    let daemons = retained.chain(services.iter().map(|service| service.id.clone())).collect::<BTreeSet<_>>();
+    let user = OptionFuture::from(daemons.iter().any(|service| service.scope == Scope::User).then(|| machine.user())).await.transpose()?;
+    let journal = journal::services(machine, &prefix, &daemons).await?;
+    let sources = HostSources::placed(operator, placement, (snapshot, serving), host, daemons, (home, scrape_host, parallel, user)).await;
     let settings = Settings { backend: operator.document.backend.clone(), environment: environment.id.name().clone(), host: host.name().clone(), collection, hosted, sources, journal };
-    let revision = write_settings(machine, &settings_path(&operator.project, COLLECTOR), &serde_json::to_vec(&settings)?).await?;
+    let revision = write_settings(machine, &path, &serde_json::to_vec(&settings)?).await?;
     unit(&operator.project, version, revision).map(Some)
 }
+
+// --- [COLLECTION]
 
 pub(crate) async fn run(run: &Run, path: &Path) -> Result<(), DeploymentError> {
     let Settings { backend, environment, host, collection, hosted, sources, journal } = zirbana::decoding::read(&fs_err::tokio::read(path).await?)?;
@@ -161,58 +198,56 @@ pub(crate) async fn run(run: &Run, path: &Path) -> Result<(), DeploymentError> {
     store.apply_retention(retention, Timestamp::now()).await?;
     let replica = collection.store.as_ref().filter(|collector| collector.on.name() != &host);
     store.replicate(&project.name, replica.map(|collector| collector.on.name().as_ref()), Timestamp::now()).await?;
-    if replica.is_none() && hosted.is_none() {
-        store.abandon(&project.name, Timestamp::now()).await?;
-    }
-    let options = match replica {
-        Some(collector) => Some(receiver(&collector.endpoint)),
-        _ => hosted.map(|Hosted { telemetry, secrets }| super::resolve(&telemetry, |name| secrets.get(name).map(|value| value.expose_secret().to_owned()))).transpose()?,
+    let options = match (replica, hosted) {
+        (Some(collector), _) => Some(receiver(&collector.endpoint)),
+        (None, Some(hosted)) => Some(hosted.destinations()?),
+        (None, None) => {
+            store.abandon(&project.name, Timestamp::now()).await?;
+            None
+        }
     };
     let exporter = options.map(|options| OtlpExporter::new(&options, std::env::vars_os())).transpose()?;
     let destination = exporter.as_ref().map(|_| project.name.as_str());
     let receiver = OtlpReceiver::new(store.clone(), Limits::default(), exporter.map(|exporter| (project.name.clone(), exporter)));
     let address = collection.store.filter(|collector| collector.on.name() == &host).map(|collector| collector.listen);
-    let receiving = Box::pin(async {
+    let identity = machine_service(&backend, &environment, Some(&host));
+    let stop = CancellationToken::new();
+    let sampling = measure((&project, &identity, &sources), run.parallel, collection.every.into(), &store, destination.as_slice(), &stop);
+    let logs = journal::collect(&project, &identity, &store, (destination.as_slice(), &journal, policy.logs.age), &stop);
+    let lifetime = run.unlimited();
+    let intake = stop.clone().drop_guard();
+    let shutdown = async move {
+        _ = lifetime.interrupted().await;
+        drop(intake);
+    };
+    let receiving = async {
         match address {
-            Some(address) => {
-                let lifetime = run.clone();
-                receiver
-                    .serve(TcpListener::bind(address).await?, async move {
-                        _ = lifetime.interrupted().await;
-                    })
-                    .await?;
-            }
-            None => receiver.forward().await,
+            Some(address) => receiver.serve(TcpListener::bind(address).await?, shutdown).await?,
+            None => receiver.forward(shutdown).await,
         }
         Ok::<_, DeploymentError>(())
-    });
-    let identity = machine_service(&backend, &environment, Some(&host));
-    let lifetime = run.unlimited();
-    let sampling = Box::pin(measure((&project, &identity, &sources), &lifetime, collection.every.into(), &store, destination.as_slice()));
-    let logs = Box::pin(journal::collect(&project, &identity, &store, (destination.as_slice(), &journal, policy.logs.age)));
-    run.held(async || {
-        tokio::select! {
-            result = receiving => result,
-            () = sampling => Ok(()),
-            () = logs => Ok(()),
-        }
-    })
-    .await
+    };
+    let (result, (), ()) = tokio::join!(Box::pin(receiving), Box::pin(sampling), Box::pin(logs));
+    result
 }
 
-async fn measure((project, identity, sources): (&Project, &ServiceIdentity, &HostSources), run: &Run, period: core::time::Duration, store: &TelemetryStore, destinations: &[&str]) {
+async fn measure(
+    (project, identity, sources): (&Project, &ServiceIdentity, &HostSources),
+    parallel: NonZero<usize>,
+    period: core::time::Duration,
+    store: &TelemetryStore,
+    destinations: &[&str],
+    stop: &CancellationToken,
+) {
     let mut clock = interval(period);
     clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut ticks = pin!(stream::poll_fn(|context| clock.poll_tick(context).map(Some)).take_until(run.interrupted()));
-    while ticks.next().await.is_some() {
-        if let Err(error) = sources.collect(project, identity, run.parallel, Instant::now() + period, store, destinations).await {
-            tracing::warn!(error = %Report::new(error), "Could not retain telemetry sample");
-        }
-    }
-}
-
-async fn sample(store: &TelemetryStore, batch: &Batch, received: Timestamp, destinations: &[&str]) {
-    if let Err(error) = store.record(batch, received, None, destinations).await {
-        tracing::warn!(signal = %batch.signal(), %received, error = %Report::new(error), "Could not retain telemetry sample");
-    }
+    let ticks = stream::poll_fn(|context| clock.poll_tick(context).map(Some));
+    ticks
+        .take_until(stop.cancelled())
+        .for_each(async |_| {
+            if let Err(error) = sources.collect(project, identity, (parallel, Instant::now() + period), store, destinations, stop).await {
+                tracing::warn!(error = %Report::new(error), "Could not retain telemetry sample");
+            }
+        })
+        .await;
 }

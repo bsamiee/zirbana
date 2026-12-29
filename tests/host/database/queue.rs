@@ -14,7 +14,7 @@ use tokio::runtime::Builder;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 use zirbana_jobs::postgres::schema::{QueueDefinition, QueueLocation, Schema, StreamStorage};
-use zirbana_jobs::postgres::{OutboxRelay, RunningRelay};
+use zirbana_jobs::postgres::{GroupStatistics, OutboxRelay, RunningRelay};
 use zirbana_jobs::{DeadLetter, GroupChange, InitialPosition, JobStatus, JobsError, Lease, NewJob, Operation, OperationKind, PositiveDuration, Postgres, Replay, Worker, WorkerConfig};
 use zirbana_jobs_tests::{Command, Counts, Leased, Store, commands, follows};
 
@@ -32,6 +32,12 @@ pub(super) fn local(name: &str) -> QueueDefinition {
 }
 
 pub(super) fn remote(name: &str) -> QueueDefinition { QueueDefinition { location: QueueLocation::Remote { app: "mail".to_owned(), database: None, is_stream: false }, ..local(name) } }
+
+pub(super) async fn destination(source: &PgPool, receiver: &PgPool, name: &str) -> Result<String, Box<dyn Error>> {
+    let queue = Schema::default().queue(source, name).await?.ok_or("missing sender queue")?;
+    let route = sqlx::query_scalar("SELECT jobs.local_queues(ARRAY[$1], ARRAY[$2::uuid], $3)::text").bind(name).bind(queue.route).bind(queue.destination());
+    Ok(route.fetch_one(receiver).await?)
+}
 
 pub(super) fn stream(name: &str, storage: StreamStorage) -> QueueDefinition {
     QueueDefinition { location: QueueLocation::Local { retention: PositiveDuration::week(), stream: Some(storage) }, ..local(name) }
@@ -225,6 +231,8 @@ fn modelled<S: Store>(cases: u32, commands: &impl Strategy<Value = Vec<Command>>
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+// --- [DELIVERY]
+
 #[test]
 fn a_queue_in_postgresql_follows_the_model() -> Result<(), Box<dyn Error>> {
     modelled(64, &commands(), &async |_, held| {
@@ -267,4 +275,82 @@ fn a_queue_behind_a_relay_follows_the_model() -> Result<(), Box<dyn Error>> {
         let relaying = OutboxRelay::new(from, Schema::default()).with_destination("mail".to_owned(), to, Schema::default()).spawn();
         Ok(Relayed { source, target: held, _relaying: relaying })
     })
+}
+
+#[tokio::test]
+async fn a_batch_settles_only_the_current_attempt_of_the_same_job() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let pool = installed(&server, "attempts", &[local("orders")]).await?;
+    let id = schema.send(&pool, "orders", &NewJob::new(&1)?).await?;
+    let lease = || sqlx::query_scalar::<_, Uuid>("SELECT delivery FROM jobs.lease('orders', ARRAY[uuidv7()], 5, '1 min', NULL)").fetch_one(&pool);
+    let expired = lease().await?;
+    sqlx::query("UPDATE jobs.installation SET clock_offset = clock_offset + interval '1 minute'").execute(&pool).await?;
+    let current = lease().await?;
+    let accepted = sqlx::query_scalar::<_, Uuid>(
+        "SELECT d.delivery FROM unnest($2::uuid[]) WITH ORDINALITY d(delivery, turn)
+         JOIN jobs.update_deliveries(ARRAY[$1::uuid, $1], $2, '{done,done}', NULL, NULL) WITH ORDINALITY a(status, turn) USING (turn)
+         WHERE a.status = 'applied'",
+    )
+    .bind(id)
+    .bind([expired, current].as_slice())
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(accepted, [current], "two deliveries of job {id}");
+    Ok(server.dropped(&pool).await?)
+}
+
+// --- [RETENTION]
+
+#[tokio::test]
+async fn forgetting_a_destination_clears_its_last_acknowledgement() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let source = installed(&server, "sender", &[remote("orders")]).await?;
+    let receiver = installed(&server, "receiver", &[local("orders")]).await?;
+    schema.send(&source, "orders", &NewJob::new(&1)?).await?;
+    let route = destination(&source, &receiver, "orders").await?;
+    let batch = sqlx::query_scalar::<_, String>("SELECT batch::text FROM jobs.next_batch($1::json, NULL)").bind(&route).fetch_one(&source).await?;
+    let reply = sqlx::query_scalar::<_, String>("SELECT jobs.accept_messages($1::json)::text").bind(batch).fetch_one(&receiver).await?;
+    let mut relay = source.begin().await?;
+    let pid = sqlx::query_scalar::<_, i32>("SELECT pg_backend_pid() FROM jobs.next_batch($1::json, $2::json)").bind(route).bind(reply).fetch_one(&mut *relay).await?;
+    let mut forgetting = core::pin::pin!(schema.forget_destination(&source, "orders"));
+    tokio::select! {
+        early = &mut forgetting => return Err(format!("destination changed with its acknowledgement still pending: {early:?}").into()),
+        waiting = until(&source, format!("EXISTS (SELECT FROM pg_stat_activity WHERE {pid} = ANY(pg_blocking_pids(pid)))")) => waiting?,
+    }
+    relay.commit().await?;
+    forgetting.await?;
+    let replacement = local("orders");
+    schema.define(&source, &replacement).await?;
+    assert_eq!(schema.queue(&source, &replacement.name).await?.map(|queue| queue.definition), Some(replacement));
+    server.dropped(&receiver).await?;
+    Ok(server.dropped(&source).await?)
+}
+
+#[tokio::test]
+async fn an_unfinished_record_holds_the_reader_across_a_retention_gap() -> Result<(), Box<dyn Error>> {
+    let (server, schema) = (shared::postgres().await?, Schema::default());
+    let storage = StreamStorage { partition_size: const { NonZero::new(2).unwrap() }, max_bytes: Some(NonZero::<u64>::MIN) };
+    let events = stream("events", storage);
+    let pool = installed(&server, "gap", &[events]).await?;
+    let lease = || sqlx::query_as::<_, (Uuid, i64)>("SELECT id, position FROM jobs.lease('events', ARRAY[uuidv7()], 5, '1 min', NULL, $1, true)").bind(GROUP);
+    let reader = async || -> Result<GroupStatistics, Box<dyn Error>> {
+        let groups = schema.statistics(&pool).await?.consumer_groups;
+        let [group] = <[GroupStatistics; 1]>::try_from(groups).map_err(|groups| format!("expected one group, got {groups:?}"))?;
+        Ok(group)
+    };
+    let job = NewJob::new(&1)?;
+    schema.send(&pool, "events", &job).await?;
+    let (first, position) = lease().fetch_one(&pool).await?;
+    schema.send_batch(&pool, core::iter::repeat_n(("events", &job), 4)).await?;
+    schema.maintain(&pool).await?;
+    schema.maintain(&pool).await?;
+    let early = lease().fetch_optional(&pool).await?;
+    let stalled = reader().await?;
+    let limit = position + i64::from(storage.partition_size.get());
+    assert_eq!((early, stalled.position, stalled.dropped, stalled.blocked, stalled.lag), (None, limit, 1, true, 4), "loss beyond the stalled reader's window is still unread");
+    schema.cancel(&pool, "events", first).await?;
+    let resumed = lease().fetch_optional(&pool).await?;
+    let group = reader().await?;
+    assert_eq!((resumed.map(|(_, at)| at), group.dropped, group.lag), (Some(position + 4), 3, 1), "the reader resumes at the surviving record and counts each loss once");
+    Ok(server.dropped(&pool).await?)
 }

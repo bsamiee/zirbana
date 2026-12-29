@@ -26,7 +26,7 @@ use zirbana_postgres::installation::{POOLER_PORT, PORT};
 use zirbana_state::Files;
 
 use super::endpoint::local_docker;
-use super::{own_project, unique};
+use super::{ENGINE, own_project, unique};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -46,8 +46,8 @@ impl LocalServices {
         [&root, &home].into_iter().try_for_each(fs_err::create_dir)?;
         let root = fs_err::canonicalize(root)?;
         let project = checkout(&backend, &root);
-        own_project(&docker, &project.to_string())?;
-        let engine = Engine::read(env!("CARGO_BIN_EXE_zirbana").into())?;
+        own_project(&docker, &project.name)?;
+        let engine = Engine::read(ENGINE.into())?;
         let host = Host { root, secret_root: None, sql: None, home, path: std::env::var_os("PATH").unwrap_or_default(), engine, started: Timestamp::now() };
         Ok(Self { docker, backend, project, host, _folder: folder })
     }

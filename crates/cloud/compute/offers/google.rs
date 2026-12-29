@@ -192,8 +192,6 @@ fn meter(description: &str) -> String {
     words.filter(|word| !matches!(*word, "amd" | "arm" | "gpu" | "nvidia" | "running" | "tesla")).map(|word| if word == "plus" { "mega" } else { word }).collect()
 }
 
-// --- [SPECIFICATIONS]
-
 pub(crate) async fn machine_type(project: &Project, zone: &str, name: &str) -> Result<Option<MachineType>, ProviderError> {
     Ok(listed(project, zone, name).await?.or_else(|| custom_machine_type(name)))
 }

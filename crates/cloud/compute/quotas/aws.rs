@@ -130,8 +130,6 @@ async fn counted_quota(
     Ok(Quota { observed: Some(observed), ..counted })
 }
 
-// --- [HOLDINGS]
-
 fn family(size: &str) -> &str { size.split(|letter: char| !letter.is_ascii_lowercase()).next().unwrap_or_default() }
 
 fn vcpus(spec: &InstanceTypeInfo) -> Option<u64> { spec.v_cpu_info()?.default_v_cpus()?.try_into().ok() }

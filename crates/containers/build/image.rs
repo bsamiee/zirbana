@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use gix::ObjectId;
-use nonempty_collections::{IntoNonEmptyIterator, NEVec, NonEmptyIterator};
+use nonempty_collections::NEVec;
 use oci_spec::distribution::Reference;
 use oci_spec::image::{Digest, Platform};
 use serde::{Deserialize, Serialize};
@@ -70,17 +70,27 @@ impl ImageDefinition {
     #[must_use]
     pub fn digest(&self) -> Digest { identity(self) }
 
-    pub(crate) fn normalized(self) -> Self {
-        let canonical_platform = |platform: Platform| match platforms::new(platform.os().clone(), platform.architecture().clone(), None) {
-            general if platforms::compare(&general, &platform) == Some(Ordering::Equal) => general,
-            _ => platform,
-        };
-        let mut platforms = self.platforms.into_nonempty_iter().map(canonical_platform).sorted_by_key(|platform| platforms::display(platform).to_string()).collect::<NEVec<_>>();
-        platforms.dedup();
-        Self { platforms, ..self }
+    pub(crate) fn normalized(mut self) -> Self {
+        self.platforms
+            .iter_mut()
+            .filter(|platform| platform.variant().is_some())
+            .filter(|platform| platforms::compare(&platforms::new(platform.os().clone(), platform.architecture().clone(), None), platform) == Some(Ordering::Equal))
+            .for_each(|platform| {
+                platform.set_variant(None);
+            });
+        self.platforms.sort_by(|left, right| {
+            platforms::display(left)
+                .to_string()
+                .cmp(&platforms::display(right).to_string())
+                .then_with(|| left.os_version().cmp(right.os_version()))
+                .then_with(|| left.os_features().cmp(right.os_features()))
+                .then_with(|| left.features().cmp(right.features()))
+        });
+        self.platforms.dedup();
+        self
     }
 
-    pub(crate) fn each(&self) -> impl Iterator<Item = Self> { self.platforms.iter().map(|platform| Self { platforms: NEVec::new(platform.clone()), ..self.clone() }.normalized()) }
+    pub(crate) fn each(&self) -> impl Iterator<Item = Self> { self.platforms.iter().map(|platform| Self { platforms: NEVec::new(platform.clone()), ..self.clone() }) }
 
     #[must_use]
     pub fn published_in(&self, repository: &Reference) -> Reference { tagged(repository, self.digest().digest()) }

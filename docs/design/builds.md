@@ -34,13 +34,17 @@ Node reads `engines.node` or `devEngines.runtime` from the app and falls back to
 
 Node builds run available `build` scripts in the app and local dependencies. For a pnpm member, set `includeWorkspaceRoot: true` when a build uses tools declared at the root, such as `tsc`. This installs root dependencies and builds their local packages before the app. An app at the root already includes them. npm, Bun and Yarn install root dependencies by default.
 
-Keep the app and local dependencies in the workspace lockfile. A missing or malformed member manifest blocks discovery for apps that need it. Other members can still build if the root manifest is usable.
+Keep the app and local dependencies in the workspace lockfile. Node follows local links and workspace references from the app and any root dependencies it installs. Relative paths such as `../ui` start at the folder of the declaring `package.json`. An `npm:` alias can select a registry package even when a workspace member has the same name. Missing or malformed member manifests block discovery for apps that need them. Other members can still build if the root manifest is usable.
 
 Python recipes use uv to select and install an interpreter. State the version in `.python-version` or a project requirement in `pyproject.toml`. A `pylock.toml` can also supply `requires-python`. In each folder, discovery considers `requirements.txt` only when no recognized Python lockfile is there. Supply hashes for those requirements.
 
-`uv.lock` selects the app and its local dependencies for `uv sync`. Poetry syncs the main group. pip installs from `pylock.toml` or hashed requirements, then installs the app itself if `pyproject.toml` declares `[build-system]`. Poetry and pip capture the lockfile's folder and local paths in their lockfiles.
+`uv.lock` selects the app and its local dependencies for `uv sync`. Capture includes their local wheels and the contents of local `find-links` directories. At the workspace root, the engine reads `find-links` from `uv.toml`. Without `uv.toml`, it reads `[tool.uv]` in `pyproject.toml`.
 
-.NET reads `sdk.version` and `rollForward` from `global.json`. A version without a policy allows patches in its feature band. Without `global.json`, the build runs from the definition's folder. MSBuild identifies referenced projects, imports, linked files and Native AOT builds. Use `packages.lock.json` to record NuGet dependency versions.
+Poetry syncs the main group. pip installs from `pylock.toml` or hashed requirements, then installs the app itself if `pyproject.toml` declares `[build-system]`. Both recipes capture the folder that contains the lockfile or requirements. Capture also follows local paths in `poetry.lock` and `pylock.toml`. Keep local packages named in `requirements.txt` inside that file's folder.
+
+.NET reads `sdk.version` and `rollForward` from `global.json`. A version without a policy allows patches in its feature band. Without `global.json`, the build runs from the definition's folder. MSBuild evaluates the project graph in `Release` to identify referenced projects, imports, linked files and Native AOT builds.
+
+Keep local NuGet feeds inside the definition's tree. MSBuild evaluation receives the working tree's `.nupkg` files before the engine selects packages for the default recipe. For each project in the graph, the engine includes packages from its local restore sources and applies `packageSourceMapping` by package ID when enabled. Capture also keeps `.nupkg` files that the project declares as MSBuild items or copies to the build or publish output, even outside those feeds. Use `packages.lock.json` to record dependency versions. Capture can include other versions and unused packages from the same feed.
 
 Rust uses the builder's toolchain unless `rust-toolchain.toml` or `rust-toolchain` selects one. Cargo metadata and the lockfile identify workspace members and local dependencies. Set `bin` to install a single executable. Omit it to install all binaries and state an `entry` for each process.
 
@@ -76,13 +80,15 @@ Use `images: { builder, runtime }` to replace both base images with images pinne
 
 ## [02]-[CAPTURE]
 
-Capture reads the project working tree once. Edits during `apply` wait for another capture. In Git, capture leaves the branch and index alone and includes staged changes, unstaged changes and untracked files allowed by ignore rules. An unignored `.env` can reach both capture and image. Jujutsu checkouts use `jj` and its Git store. Folders outside version control work too.
+Capture selects build inputs from a snapshot of the working tree. In Git, the snapshot includes staged changes, unstaged changes and untracked files allowed by ignore rules. Capture leaves the branch and index alone. Tracked or unignored `.env` files can enter both the capture and the image. Jujutsu checkouts use `jj` and its Git store. Folders outside version control work too.
 
-Generated recipes take project files, reachable workspace sources, manifests and build configuration. Changing code in a Rust crate used only by tests leaves the app capture unchanged. A custom `build` captures the whole project so a script can read shared assets outside inferred inputs. Every change in that tree can then cause a rebuild. The engine adds [generated readers](definition.md#06-app_access) even when Git ignores them.
+[Named runs](releases.md#03-interruption) archive the readable working tree in state at submission. Selecting one app or excluding files with `.dockerignore` leaves the archive scope unchanged. Archive metadata records unavailable paths and the reason for each refusal. Workers use that archive even after you edit the checkout. After fixing a missing input, submit a new run.
 
-Dockerfile builds take the recipe and filtered context. An adjacent `<Dockerfile>.dockerignore` replaces `.dockerignore` in the context root. These rules can remove files from the working tree selection before hashing and publication. They cannot restore files absent from it.
+Generated recipes take project files, reachable workspace sources, manifests and build configuration. Node, uv and Cargo can omit source files of unrelated members even when the app occupies the workspace root. Member manifests can still affect the build. A custom `build` captures the whole project so a script can read shared assets outside inferred inputs. Every change in that tree can then cause a rebuild. The engine adds [generated readers](definition.md#06-app_access) even when Git ignores them.
 
-Resolve conflicts, fetch Git LFS contents and initialize submodules the capture needs. Uncommitted edits inside a selected submodule can prevent capture. Capture reports an input read failure for the app that owns the inputs. Failure to open the shared working tree can affect more than one app.
+Dockerfile builds read the recipe and any applicable ignore file. An adjacent `<Dockerfile>.dockerignore` replaces `.dockerignore` in the context root. Capture applies these rules before hashing and publication. Unreadable files excluded from the context do not block capture. Ignore rules cannot restore files absent from the working tree selection.
+
+Resolve conflicts, fetch Git LFS contents and initialize submodules the capture needs. Uncommitted edits inside a selected submodule can prevent capture. Unreadable inputs block capture for each app that selects them. Failure to open the working tree can block all captures.
 
 ### [02.1]-[IDENTITY]
 
@@ -92,13 +98,17 @@ One capture can produce different image digests when a build downloads unpinned 
 
 ### [02.2]-[PLANNING]
 
+For Node apps with a TypeScript or JavaScript project configuration, install TypeScript 7.1 or later in the app or its workspace on the runner. [Reader discovery](../typescript/TypeScript.md#053-app_discovery) runs before the image installs dependencies.
+
+For archived runs, the worker can link its installed `node_modules` into the temporary discovery folder. From the app folder up to the definition folder, each link requires a byte-for-byte match between that folder's local and archived `package.json`. These links stay outside the build context.
+
 Cargo and MSBuild read projects in temporary containers during planning. The engine chooses an available Docker on an environment machine or uses local Docker. It warns after 30 seconds and allows 10 minutes by default. If Docker is stopped or a target platform is unknown, a plan can bind an app to the whole working tree. Another runner then needs those same files, and an unrelated edit can invalidate that plan.
 
 ## [03]-[BUILD]
 
 Deployment uses BuildKit in Docker on machines that run the app. Builds share CPU and memory with serving processes. For each target platform, the engine prefers a builder that offers it. Plain static files and .NET builds without Native AOT also allow a builder on another platform. Use `-v` to follow build output.
 
-`env` in a generated recipe supplies public arguments to its build command after dependency installation. Use app settings for values that vary by environment. The build receives no other variables from your shell unless you declare them.
+`env` in a generated recipe supplies public arguments from the build command onward. Any earlier dependency steps run without them. Use app settings for values that vary by environment. The build receives no other variables from your shell unless you declare them.
 
 Name private inputs in `secrets`. The engine reads their values from the [application secret source](security.md#01-secrets). Generated recipes mount them as environment variables for dependency and build steps. A Dockerfile can use `RUN --mount=type=secret,id=NPM_TOKEN` to read `/run/secrets/NPM_TOKEN`.
 
@@ -109,9 +119,11 @@ In the example, `web` receives `NPM_TOKEN`. The pnpm recipe designates the works
 //npm.acme.dev/:_authToken=${NPM_TOKEN}
 ```
 
-.NET evaluation also receives the named secrets so MSBuild can obtain a project SDK from a private feed. The evaluator skips its persistent cache for that reading. `generate` and [`exec`](development.md#04-commands) read build secrets only for MSBuild project discovery.
+MSBuild receives the named secrets during C# reader discovery and .NET project graph evaluation so it can obtain a project SDK from a private feed. The graph evaluator skips its persistent cache when the app declares secrets. `generate` and [`exec`](development.md#04-commands) read build secrets only for MSBuild project discovery.
 
-Capture stores secret names. Changing a value alone triggers no rebuild. A command can still print a value or copy it into an output. Literal values in `.npmrc` or `NuGet.Config` travel as source. Keep `env` and `secrets` names distinct. The engine reserves `BUILDPLATFORM`, `TARGETARCH`, `TARGETPLATFORM` and `SOURCE_DATE_EPOCH`.
+Capture refuses a name used in both `env` and `secrets`. The digest includes the names of secret mounts and excludes their values. Changing a value alone leaves an existing image eligible for reuse when the selected inputs stay the same. The engine reserves `BUILDPLATFORM`, `TARGETARCH`, `TARGETPLATFORM` and `SOURCE_DATE_EPOCH`.
+
+Keep credentials out of command output, cached files and image contents. In BuildKit logs, the engine masks literal values of declared build secrets but can miss encoded values. Capture preserves literal values in source files such as `.npmrc` and `NuGet.Config`.
 
 `cache` names folders relative to the definition, such as `apps/web/.next/cache`. On one Docker engine, matching builds of the same backend can share them across checkouts and environments. One build writes each folder at a time. Contents stay outside the image, so keep outputs elsewhere. Docker controls eviction.
 

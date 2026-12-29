@@ -1,4 +1,6 @@
-use std::{collections::BTreeSet, io::Write, os::unix::ffi::OsStrExt, panic, path::Path, sync::Arc, thread};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufReader, Write};
+use std::{os::unix::ffi::OsStrExt, panic, path::Path, sync::Arc, thread};
 
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::index::entry::{Flags, Mode, Stage};
@@ -20,7 +22,11 @@ use tempfile::TempDir;
 use tokio::sync::OnceCell;
 use zirbana_filesystem::existing;
 
-use crate::source::{Refusal, Snapshot, SourceError, WorkingTree, bare, entries, options, path_bytes, path_from_bytes};
+use crate::source::{Descendant, Refusal, Snapshot, SourceError, Unavailable, WorkingTree, bare, entries, options, path_bytes, path_from_bytes};
+
+// --- [VALUES] --------------------------------------------------------------------------
+
+const LFS_POINTER_LIMIT: u64 = 1024;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -33,7 +39,7 @@ pub(super) struct Checkout {
 }
 
 impl Checkout {
-    pub(super) fn capture(self, folder: &Path) -> Result<WorkingTree, SourceError> {
+    pub(super) fn capture(self, folder: &Path, archived: Vec<(Vec<u8>, Unavailable)>) -> Result<WorkingTree, SourceError> {
         let Self { mut repository, storage, index, tree: staged_tree, mut conflicts } = self;
         let root = repository.workdir().map(fs_err::canonicalize).transpose()?.unwrap_or_default();
         let prefix = folder.strip_prefix(&root).unwrap_or_else(|_| Path::new(""));
@@ -58,8 +64,6 @@ impl Checkout {
         };
         let files = repository.index_from_tree(&own)?;
         let (fetched, pointers): (Vec<_>, Vec<_>) = resolve_lfs(&repository, &index, &files, prefix)?.into_iter().partition_result();
-        let tree = edit_tree(&repository, own, [], fetched)?;
-        let files = if tree == own { files } else { repository.index_from_tree(&tree)? };
         let unread = files.entries().iter().filter_map(|entry| {
             let reason = match entry.mode {
                 mode if mode.is_submodule() => Refusal::Uninitialized,
@@ -68,9 +72,15 @@ impl Checkout {
             };
             Some((entry.path(&files).to_owned(), reason))
         });
-        let within = conflicts.into_iter().chain(dirty).chain(unreadable).filter_map(|(path, reason)| Some((path_bytes(path_from_bytes(&path).strip_prefix(prefix).ok()?), reason)));
-        let refusals = within.chain(pointers).chain(unread).unique().collect();
-        Ok(WorkingTree { source: Snapshot { tree, git, storage: Arc::new(storage) }, files: Arc::new(files), refusals, manifests: OnceCell::new() })
+        let inherited = archived.into_iter().map(|(path, failure)| (BString::from(path), failure));
+        let problems = conflicts.into_iter().chain(unreadable).map(|(path, reason)| (path, reason.into()));
+        let within = problems.chain(dirty).chain(inherited).filter_map(|(path, failure)| Some((path_bytes(path_from_bytes(&path).strip_prefix(prefix).ok()?), failure)));
+        let refusals = unread.chain(pointers).map(|(path, reason)| (path, reason.into())).chain(within).collect::<BTreeMap<_, _>>();
+        let tree = (!fetched.is_empty()).then(|| edit_tree(&repository, own, [], fetched)).transpose()?.unwrap_or(own);
+        let tree = readable_tree(&repository, tree, &refusals)?;
+        let files = (tree != own).then(|| repository.index_from_tree(&tree)).transpose()?.unwrap_or(files);
+        let source = Snapshot { tree, git, storage: Arc::new(storage) };
+        Ok(WorkingTree { source, files: Arc::new(files), refusals: Arc::new(refusals), manifests: OnceCell::new() })
     }
 }
 
@@ -140,8 +150,9 @@ fn changes(repository: &Repository, index: &IndexPersistedOrInMemory, root: &Pat
         refused.push((path_bytes(prefix), Refusal::Unreadable));
         return Ok(Vec::new());
     };
-    let tracked = index.entries().iter().filter_map(|entry| path_from_bytes(entry.path(index)).strip_prefix(prefix).ok()?.iter().next().map(ToOwned::to_owned));
-    children.extend(tracked);
+    let tracked = index.prefixed_entries(prefix.as_os_str().as_bytes().as_bstr()).unwrap_or_default();
+    let names = tracked.iter().filter_map(|entry| path_from_bytes(entry.path(index)).strip_prefix(prefix).ok()?.iter().next());
+    children.extend(names.dedup().map(ToOwned::to_owned));
     children.remove(std::ffi::OsStr::new(".git"));
     children.into_iter().map(|name| changes(repository, index, root, &prefix.join(name), refused)).flatten_ok().collect()
 }
@@ -157,13 +168,17 @@ fn index_tree(repository: &Repository, index: &State) -> Result<ObjectId, Source
 
 fn edit_tree<'held>(repository: &Repository, tree: ObjectId, removed: impl IntoIterator<Item = &'held BStr>, placed: impl IntoIterator<Item = Entry>) -> Result<ObjectId, SourceError> {
     let mut editor = repository.edit_tree(tree)?.detach();
-    for path in removed {
-        editor.remove(path.split_str("/"))?;
-    }
-    for Entry { mode, filename, oid } in placed {
-        editor.upsert(filename.split_str("/"), mode.kind(), oid)?;
-    }
+    removed.into_iter().try_for_each(|path| editor.remove(path.split_str("/")).map(drop))?;
+    placed.into_iter().try_for_each(|Entry { mode, filename, oid }| editor.upsert(filename.split_str("/"), mode.kind(), oid).map(drop))?;
     Ok(editor.write(|written| repository.write_object(written).map(gix::Id::detach))?)
+}
+
+pub(super) fn readable_tree(repository: &Repository, tree: ObjectId, refusals: &BTreeMap<BString, Unavailable>) -> Result<ObjectId, SourceError> {
+    match refusals.first_key_value() {
+        None => Ok(tree),
+        Some((root, _)) if root.is_empty() => Ok(ObjectId::empty_tree(repository.object_hash())),
+        Some(_) => edit_tree(repository, tree, refusals.keys().map(|path| path.as_bstr()), []),
+    }
 }
 
 fn worktree_entries(repository: &Repository, index: &State, changed: &[Item]) -> Result<Vec<Result<Entry, (BString, Refusal)>>, SourceError> {
@@ -205,7 +220,7 @@ fn worktree_entries(repository: &Repository, index: &State, changed: &[Item]) ->
 
 // --- [SUBMODULES]
 
-fn submodule_entries(repository: &Repository, storage: &TempDir, index: &State, changed: &[Item], prefix: &Path) -> Result<(Vec<Entry>, Vec<(BString, Refusal)>), SourceError> {
+fn submodule_entries(repository: &Repository, storage: &TempDir, index: &State, changed: &[Item], prefix: &Path) -> Result<(Vec<Entry>, BTreeMap<BString, Unavailable>), SourceError> {
     let modules = repository.submodules()?.into_iter().flatten().collect::<Vec<_>>();
     let is_kept = |path: &BStr| modules.iter().any(|module| matches!(module.ignore(), Ok(Some(Ignore::All))) && module.path().is_ok_and(|held| held == path));
     let recorded = index.entries().iter().filter(|entry| entry.mode.is_submodule()).map(|entry| (entry.path(index).to_owned(), is_kept(entry.path(index)).then_some(entry.id)));
@@ -214,41 +229,70 @@ fn submodule_entries(repository: &Repository, storage: &TempDir, index: &State, 
         _ => None,
     });
     let mut pending = recorded.chain(added).filter(|(path, _)| path_from_bytes(path).starts_with(prefix)).collect::<Vec<_>>();
-    let (mut placed, mut refused) = (Vec::new(), Vec::new());
-    let read = |path: &BStr, kept: Option<ObjectId>| {
+    let (mut placed, mut refused) = (Vec::new(), BTreeMap::<BString, Unavailable>::new());
+    let unlisted = |reason, nested: Option<&Path>| {
+        let folder = nested.map_or_else(Vec::new, |name| name.as_os_str().as_bytes().to_vec());
+        (Err(Unavailable { reason, descendants: BTreeSet::from([Descendant::Unlisted(folder)]) }), Vec::new())
+    };
+    let read = |path: &BStr, kept: Option<ObjectId>, nested: Option<&Path>| {
         let checkout = repository.workdir_path(path).unwrap_or_default();
         if !fs_err::exists(checkout.join(".git"))? {
-            return Ok::<_, SourceError>(Err(Refusal::Uninitialized));
+            return Ok::<_, SourceError>(unlisted(Refusal::Uninitialized, nested));
         }
         let inner = gix::open(checkout)?.with_object_memory();
         let tree_of = |commit: ObjectId| Ok::<_, SourceError>(inner.find_object(commit)?.peel_to_tree()?.id);
         let head = inner.head()?.try_peel_to_id()?.map(|commit| tree_of(commit.detach())).transpose()?;
-        let Some(tree) = kept.map(tree_of).transpose()?.or(head) else { return Ok(Err(Refusal::DirtySubmodule)) };
+        let tree = kept.map(tree_of).transpose()?.or(head).unwrap_or_else(|| ObjectId::empty_tree(inner.object_hash()));
         let indexed = inner.index_or_empty()?;
-        let edits = inner.status(Discard)?.untracked_files(UntrackedFiles::Collapsed).index_worktree_submodules(Submodule::Given { ignore: Ignore::Dirty, check_dirty: false });
-        let dirty = edits
+        let edits = inner.status(Discard)?.untracked_files(UntrackedFiles::Files).index_worktree_submodules(Submodule::Given { ignore: Ignore::Dirty, check_dirty: false });
+        let edits = edits
+            .index_worktree_rewrites(None)
             .into_index_worktree_iter(None)?
             .map(|item| {
                 let item = item?;
-                Ok::<_, SourceError>(item.summary().is_some() && !matches_lfs_content(&inner, &indexed, &item)?)
+                let differs = item.summary().is_some() && !matches_lfs_content(&inner, &indexed, &item)?;
+                Ok::<_, SourceError>(differs.then_some(item))
             })
-            .process_results(|mut edits| edits.any(core::convert::identity))?;
-        let dirty = dirty || head != Some(index_tree(&inner, &indexed)?);
-        let links = entries(&inner, tree)?.into_iter().filter(|entry| entry.mode.is_commit());
-        add_alternate(storage, &inner)?;
-        Ok(Ok((tree, dirty, links)))
+            .flatten_ok()
+            .collect::<Result<Vec<_>, _>>()?;
+        let files = entries(&inner, tree)?;
+        let link = |name: &BStr| BString::from([path.as_bytes(), b"/", name.as_bytes()].concat());
+        let links = files.iter().filter(|entry| entry.mode.is_commit()).map(|entry| link(entry.filepath.as_bstr()));
+        let dirty = nested.is_some() || !edits.is_empty() || head != Some(index_tree(&inner, &indexed)?);
+        if !dirty {
+            add_alternate(storage, &inner)?;
+            return Ok((Ok(tree), links.collect()));
+        }
+        let staged = indexed.entries().iter().filter(|entry| !entry.mode.is_sparse()).map(|entry| (entry.path(&indexed), entry.mode.is_submodule()));
+        let untracked = edits.iter().filter_map(|item| match item {
+            Item::DirectoryContents { entry, .. } => Some((entry.rela_path.as_bstr(), entry.disk_kind == Some(Kind::Repository))),
+            _ => None,
+        });
+        let names = staged.chain(untracked);
+        let links = links.chain(names.clone().filter(|(_, module)| *module).map(|(name, _)| link(name))).sorted_unstable().dedup().collect();
+        let committed = files.iter().filter(|entry| entry.mode.is_blob_or_symlink()).map(|entry| entry.filepath.as_bstr());
+        let descendants = committed
+            .chain(names.filter(|(_, module)| !*module).map(|(name, _)| name))
+            .sorted_unstable()
+            .dedup()
+            .map(|name| Descendant::File(nested.map_or_else(|| name.to_vec(), |root| root.join(path_from_bytes(name)).into_os_string().into_encoded_bytes())))
+            .collect();
+        Ok((Err(Unavailable { reason: Refusal::DirtySubmodule, descendants }), links))
     };
     while let Some((path, kept)) = pending.pop() {
-        match read(path.as_bstr(), kept) {
-            Ok(Ok((tree, dirty, links))) => {
-                refused.extend(dirty.then(|| (path.clone(), Refusal::DirtySubmodule)));
-                pending.extend(links.map(|entry| (BString::from([path.as_slice(), b"/", entry.filepath.as_slice()].concat()), None)));
-                placed.push(Entry { mode: EntryKind::Tree.into(), filename: path, oid: tree });
-            }
-            Ok(Err(reason)) => refused.push((path, reason)),
-            Err(error) => {
-                tracing::warn!(%path, %error, "could not read submodule");
-                refused.push((path, Refusal::Unreadable));
+        let folder = path_from_bytes(&path);
+        let ancestor = folder.ancestors().skip(1).find(|at| refused.contains_key(at.as_os_str().as_bytes()));
+        let nested = ancestor.and_then(|root| folder.strip_prefix(root).ok());
+        let (source, links) = read(path.as_bstr(), kept, nested).unwrap_or_else(|error| {
+            tracing::warn!(%path, %error, "could not read submodule");
+            unlisted(Refusal::Unreadable, nested)
+        });
+        pending.extend(links.into_iter().map(|name| (name, None)));
+        match (source, ancestor.and_then(|root| refused.get_mut(root.as_os_str().as_bytes()))) {
+            (Ok(tree), _) => placed.push(Entry { mode: EntryKind::Tree.into(), filename: path, oid: tree }),
+            (Err(failure), Some(root)) => root.descendants.extend(failure.descendants),
+            (Err(failure), None) => {
+                refused.insert(path, failure);
             }
         }
     }
@@ -257,11 +301,14 @@ fn submodule_entries(repository: &Repository, storage: &TempDir, index: &State, 
 
 // --- [GIT_LFS]
 
-const LFS_POINTER_LIMIT: u64 = 1024;
-
-fn lfs_pointer(repository: &Repository, id: ObjectId) -> Result<Option<gix::Object<'_>>, SourceError> {
-    let object = (repository.find_header(id)?.size() < LFS_POINTER_LIMIT).then(|| repository.find_object(id)).transpose()?;
-    Ok(object.filter(|object| is_lfs_pointer(&object.data)))
+fn lfs_pointers<'repo>(repository: &'repo Repository, index: &State) -> Result<impl FnMut(&Path, ObjectId) -> Result<Option<gix::Object<'repo>>, SourceError> + use<'repo>, SourceError> {
+    let mut attributes = repository.attributes_only(index, Source::WorktreeThenIdMapping)?;
+    let mut filter = attributes.selected_attribute_matches(["filter"]);
+    Ok(move |path: &Path, id: ObjectId| {
+        let marked = attributes.at_path(path, None)?.matching_attributes(&mut filter) && filter.iter_selected().any(|matched| matched.assignment.state == gix::attrs::StateRef::Value("lfs".into()));
+        let candidate = marked && repository.try_find_header(id)?.is_some_and(|header| header.size() < LFS_POINTER_LIMIT);
+        Ok(candidate.then(|| repository.find_object(id)).transpose()?.filter(|object| is_lfs_pointer(&object.data)))
+    })
 }
 
 fn matches_lfs_content(repository: &Repository, index: &State, item: &Item) -> Result<bool, SourceError> {
@@ -271,11 +318,7 @@ fn matches_lfs_content(repository: &Repository, index: &State, item: &Item) -> R
             (entry, rela_path),
         _ => return Ok(false),
     };
-    let mut attributes = repository.attributes_only(index, Source::WorktreeThenIdMapping)?;
-    let mut filter = attributes.selected_attribute_matches(["filter"]);
-    let is_lfs = attributes.at_path(path_from_bytes(path), None)?.matching_attributes(&mut filter)
-        && filter.iter_selected().any(|matched| matched.assignment.state == gix::attrs::StateRef::Value("lfs".into()));
-    let pointer = is_lfs.then(|| lfs_pointer(repository, entry.id)).transpose()?.flatten();
+    let pointer = lfs_pointers(repository, index)?(path_from_bytes(path), entry.id)?;
     let expected = pointer.as_ref().and_then(|held| held.data.lines().find_map(|line| line.strip_prefix(b"oid sha256:"))).and_then(|oid| ObjectId::from_hex(oid).ok());
     let matching = match (expected, repository.workdir_path(path)) {
         (Some(oid), Some(path)) => existing(fs_err::File::open(path))?.map(|file| zirbana_filesystem::digest(file).map(|digest| oid.as_bytes() == digest.as_slice())).transpose()?.unwrap_or(false),
@@ -286,24 +329,16 @@ fn matches_lfs_content(repository: &Repository, index: &State, item: &Item) -> R
 
 fn resolve_lfs(repository: &Repository, index: &State, files: &State, prefix: &Path) -> Result<Vec<Result<Entry, (BString, Refusal)>>, SourceError> {
     map_chunks(repository, files.entries(), |repository, entries| {
-        let mut attributes = repository.attributes_only(index, Source::WorktreeThenIdMapping)?;
-        let mut filter = attributes.selected_attribute_matches(["filter"]);
+        let mut pointer = lfs_pointers(repository, index)?;
         let mut resolve = |path: &Path, id| -> Result<Option<Result<ObjectId, Refusal>>, SourceError> {
-            let marked =
-                attributes.at_path(path, None)?.matching_attributes(&mut filter) && filter.iter_selected().any(|matched| matched.assignment.state == gix::attrs::StateRef::Value("lfs".into()));
-            if !marked || lfs_pointer(repository, id)?.is_none() {
-                return Ok(None);
-            }
+            let Some(_) = pointer(path, id)? else { return Ok(None) };
             let file = repository.workdir().map(|root| existing(fs_err::File::open(root.join(path)))).transpose()?.flatten();
             let Some(file) = file else { return Ok(Some(Err(Refusal::LfsPointer))) };
             let size = file.metadata()?.len();
-            let mut input = std::io::BufReader::new(file);
-            let resolved = if size < LFS_POINTER_LIMIT && is_lfs_pointer(std::io::BufRead::fill_buf(&mut input)?) {
-                Err(Refusal::LfsPointer)
-            } else {
-                Ok(gix::objs::Write::write_stream(&repository.objects, gix::objs::Kind::Blob, size, &mut input)?)
-            };
-            Ok(Some(resolved))
+            let mut input = BufReader::new(file);
+            let available = size >= LFS_POINTER_LIMIT || !is_lfs_pointer(std::io::BufRead::fill_buf(&mut input)?);
+            let resolved = available.then(|| gix::objs::Write::write_stream(&repository.objects, gix::objs::Kind::Blob, size, &mut input)).transpose()?;
+            Ok(Some(resolved.ok_or(Refusal::LfsPointer)))
         };
         Ok(entries
             .iter()

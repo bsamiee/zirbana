@@ -35,10 +35,10 @@ const SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy)]
+#[derive(derive_more::Debug, Clone, Copy)]
 pub enum Credential<'credential> {
-    ServiceAccount(&'credential str),
-    ExternalAccount(&'credential str),
+    ServiceAccount(#[debug(skip)] &'credential str),
+    ExternalAccount(#[debug(skip)] &'credential str),
     ApplicationDefault,
 }
 

@@ -13,8 +13,8 @@ use self::containers::{CONFIG, DATA, LIMITS, READY, settings, upload};
 use self::programs::Session;
 use crate::configuration::{self, SettingChanges};
 use crate::installation::{POOLER, is_reserved};
+use crate::statistics::Sample;
 use crate::{connection::Server, errors::PostgresError};
-use crate::{pgbouncer::PoolerLimits, statistics::Sample};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -96,8 +96,13 @@ impl Container<'_> {
         PostgresError::cleaned(self.docker.stop(&self.primary_name()).await.map_err(PostgresError::from), pooler.map_err(PostgresError::from))
     }
 
-    pub(crate) async fn write_limits(&self, limits: &PoolerLimits) -> Result<(), PostgresError> {
-        Ok(self.docker.replace_file(&self.project.namespace, &self.pooler_name(), upload(LIMITS, limits.to_string())).await?)
+    pub(crate) async fn write_limits(&self, contents: String) -> Result<(), PostgresError> {
+        let unit = self.pooler_name();
+        let held = self.docker.read_file(&self.project.namespace, &unit, LIMITS, Limits { .. }).await?;
+        if held.as_deref() == Some(contents.as_bytes()) {
+            return Ok(());
+        }
+        Ok(self.docker.replace_file(&self.project.namespace, &unit, upload(LIMITS, contents)).await?)
     }
 
     pub(crate) async fn free_bytes(&self) -> Result<Option<u64>, PostgresError> {
@@ -198,8 +203,11 @@ impl<'server> Server<'server> {
         checked?;
         let previous = held?.ok_or_else(|| DockerError::Missing { subject: format!("{CONFIG} of container {unit}") })?;
         let load = async |content: &[u8]| {
-            docker.replace_file(&container.project.namespace, &unit, upload(CONFIG, content)).await?;
-            self.endpoints.with_session(self.endpoints.database, async |connection| configuration::reload(connection, READY).await).await
+            self.with_cluster(self.endpoints.database, None, async |connection| {
+                docker.replace_file(&container.project.namespace, &unit, upload(CONFIG, content)).await?;
+                configuration::reload(connection, READY).await
+            })
+            .await
         };
         match load(wanted).await {
             Err(source) if previous != wanted => PostgresError::cleaned(Err(source), load(&previous).await.map(drop)),

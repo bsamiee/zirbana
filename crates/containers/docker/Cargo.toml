@@ -66,7 +66,7 @@ url.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 validated.workspace = true
 zirbana-filesystem.workspace = true
-zirbana-machine = { workspace = true, default-features = false }
+zirbana-machine.workspace = true
 zirbana-registry = { workspace = true, features = ["layout"] }
 zirbana-service-manager.workspace = true
 zirbana-ssh = { workspace = true, optional = true }
@@ -78,6 +78,7 @@ axum = { workspace = true, features = ["http1", "json", "tokio"] }
 proptest.workspace = true
 rstest.workspace = true
 serde_path_to_error.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 zirbana-docker-tests.workspace = true
 zirbana-faults.workspace = true
 

@@ -17,7 +17,7 @@ use zirbana_managed_databases::servers::{self, Engine};
 use zirbana_mesh_networks::{netbird, peers::Peer, tailscale};
 use zirbana_virtual_networks::Networks;
 
-use super::credentials::{AWS, AZURE, CredentialSets, DIGITALOCEAN, GOOGLE, HOSTINGER, INCUS, NETBIRD, TAILSCALE};
+use super::credentials::{AWS, AZURE, CredentialSets, DIGITALOCEAN, GOOGLE, HOSTINGER, INCUS, Login, NETBIRD, TAILSCALE};
 use super::{AccountError, Accounts};
 use crate::DeploymentError;
 
@@ -191,8 +191,11 @@ impl Accounts {
     }
 
     pub(crate) async fn database_offer(&self, offering: &HostedService, major: Option<NonZero<u16>>, at: Timestamp) -> Result<Option<Offer>, AccountError> {
-        let Some(size) = offering.terms().size else { return Ok(None) };
-        let tier = if let HostedService::AzurePostgres(spec) = offering { Some(spec.tier.as_ref()) } else { None };
+        let (size, tier) = match (offering, offering.terms().size) {
+            (_, None) => return Ok(None),
+            (HostedService::AzurePostgres(spec), Some(size)) => (size, Some(spec.tier.as_ref())),
+            (_, Some(size)) => (size, None),
+        };
         let catalog: Arc<dyn Catalog> = self.database_account(offering, offering).await?;
         Ok(Some(catalog.offer(&Terms { engine: Engine::Postgres, size, tier, major, at }).await?))
     }
@@ -207,13 +210,13 @@ impl Accounts {
         let account = self.scope(mesh.credential_scope());
         let peers: Arc<dyn Supplier<Peer>> = match mesh {
             network::Mesh::Netbird(network::Netbird { endpoint, .. }) => {
-                let [token] = account.keys(NETBIRD, mesh)?;
+                let token = account.login(NETBIRD, mesh, Login::secret)?;
                 Arc::new(netbird::Client::connect(endpoint.as_ref().clone(), token)?)
             }
             network::Mesh::Tailscale(network::Tailnet { tailnet, .. }) => {
-                let client = account.client(&account.clients().tailscale, TAILSCALE, mesh, |_, values| match *values {
-                    [token] => Some(tailscale::Client::connect(tailscale::Credential::AccessToken(token))),
-                    [id, secret] => Some(tailscale::Client::connect(tailscale::Credential::OauthClient { id, secret })),
+                let client = account.client(&account.clients().tailscale, TAILSCALE, mesh, |login| match login {
+                    Login::Secret([token]) => Some(tailscale::Client::connect(tailscale::Credential::AccessToken(token))),
+                    Login::OauthClient([id, secret]) => Some(tailscale::Client::connect(tailscale::Credential::OauthClient { id, secret })),
                     _ => None,
                 });
                 Arc::new(client?.tailnet(tailnet))

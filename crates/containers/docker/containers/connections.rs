@@ -18,9 +18,8 @@ use crate::client::Docker;
 #[cfg(feature = "ssh")]
 use crate::client::Host;
 use crate::containers::exec::Limits;
-use crate::containers::helpers::{HelperContainer, IMAGES};
 use crate::containers::ports::served;
-use crate::containers::{is_running, labels};
+use crate::containers::{is_running, labels, temporary};
 #[cfg(feature = "ssh")]
 use crate::errors::ConnectionError;
 use crate::errors::{DockerError, decode};
@@ -35,7 +34,7 @@ impl Docker {
         if endpoints.is_empty() {
             return Ok(BTreeMap::new());
         }
-        let started = HelperContainer::in_network(self, &project.namespace, project.network().name).await?;
+        let started = temporary::Container::in_network(self, &project.namespace, project.network().name).await?;
         started.scoped(async |helper| self.unreachable_from(helper.id(), endpoints, window).await).await
     }
 
@@ -136,7 +135,7 @@ impl Docker {
             return Ok(());
         }
         let watching = async {
-            let started = HelperContainer::in_network(self, namespace, format!("container:{container}")).await?;
+            let started = temporary::Container::in_network(self, namespace, format!("container:{container}")).await?;
             let command = ["sh", "-c", UNTIL_IDLE].map(str::to_owned).into();
             let watched = started.scoped(async |helper| helper.run(command, Limits { within, .. }).await?.success(|| "awk".to_owned()).map_err(DockerError::exited(container)));
             watched.await.map(drop)
@@ -172,14 +171,15 @@ impl Docker {
 } | nft --json --file -"#;
         let networks = held.network_settings.and_then(|settings| settings.networks).unwrap_or_default();
         let rules = rules(id, &networks)?;
-        let image = self.acquire(&IMAGES.kube_proxy, None).await?;
+        let image = self.acquire(&temporary::IMAGES.kube_proxy, None).await?;
         let host = HostConfig { network_mode: Some(format!("container:{id}")), cap_add: Some(vec!["NET_ADMIN".to_owned()]), ..HostConfig::default() };
         let body = ContainerCreateBody { image: Some(image.id.to_string()), env: Some(vec![format!("RULES={rules}")]), host_config: Some(host), ..ContainerCreateBody::default() };
-        let started = HelperContainer::start(self, namespace, body, None).await?;
+        let started = temporary::Container::start(self, namespace, body, None).await?;
         let command = ["sh", "-c", COUNT].map(str::to_owned).into();
         let listing = started.scoped(async |helper| helper.run(command, Limits { .. }).await?.success(|| "nft --json --file -".to_owned()).map_err(DockerError::exited(id))).await?;
         let subject = format!("connection counter of container {id}");
-        let counted = decode::<Value>(&subject, &listing)?.pointer("/nftables/1/counter/packets").and_then(Value::as_u64);
+        let table = decode::<Value>(&subject, &listing)?;
+        let counted = table.get("nftables").and_then(Value::as_array).and_then(|entries| entries.iter().find_map(|entry| entry.pointer("/counter/packets")?.as_u64()));
         counted.ok_or_else(|| DockerError::missing(subject))
     }
 }

@@ -21,7 +21,7 @@ export default backend('orders', shop, mail);
 - Named queues have one receiving app and any number of senders. With `queue()` one app does both
 - Jobs live in the receiver's PostgreSQL database. A receiver without one gets a database for its queue
 - Apps with more than one PostgreSQL request select one for each send or receive, as in `receive(receipts, { database: 'db' })`
-- Senders without a database connect directly to the receiver's database to send and signal
+- Senders without a database get a [producer login](postgresql.md#01-database_and_connections) on the receiver's database to send and signal
 - `message` declares a shared JSON Schema for generated TypeScript, Python and C# readers. SQL accepts JSON without enforcing that schema
 
 ## [02]-[SENDING]
@@ -48,16 +48,16 @@ For separate databases, deployment places both on one machine. Its `outbox-relay
 
 Destination outages delay messages to the affected destination while others continue. Connection retries back off up to 30 seconds for temporary failures and an hour for persistent refusals. After fixing a login, use `zirbana daemon restart daemon:outbox-relay production` to retry immediately.
 
-When a receiver refuses one message or remembers different content for its ID, later messages can pass it. Read the original payload and any refusal at the sender.
+Relays set aside a message when the receiver refuses it, remembers different content for its ID or already pruned its receipt position. Later messages can pass it. Read the original payload and any refusal at the sender.
 
 ```sh
 zirbana queue conflicts queue:receipts production
 zirbana queue resolve queue:receipts production --message "$MESSAGE" --resolution requeue
 ```
 
-`conflicts` returns up to 100 messages per sending database unless you set `--limit`. To page through one sender, select it with `--instance` and `--database`. Continue with `--after TIME/UUID` using its last row's RFC 3339 `conflicted_at` and `id`.
+`conflicts` returns up to 100 messages per sending database unless you set `--limit`. A cursor requires one sender. If more than one matches, select a sender with `--instance` and `--database`. Continue with `--after TIME/UUID` using that sender's last RFC 3339 `conflicted_at` and `id`.
 
-Select that same sender for `resolve`. Use `requeue` after fixing the destination. It assigns a new ID, so an earlier effect can repeat. Use `discard` after replacing an invalid message from the app. Both return `false` once that ID leaves the conflict list.
+Select that same sender for `resolve`. Before choosing `requeue`, find out whether the receiver already acted on the message. A new ID and position can repeat an earlier effect. Use `discard` after replacing an invalid message from the app. Both return `false` once that ID leaves the conflict list.
 
 ## [03]-[HANDLING]
 
@@ -78,11 +78,11 @@ Commit app writes and any new sends with a [step or completion](#05-workflows) i
 
 - Each worker runs up to `slots` handlers, one by default. Parallel slots, replicas or retries can change completion order
 - Workers renew leases, 30 seconds by default. Set `timeout` per attempt or a hung handler can keep its lease and slot indefinitely
-- Timeout signals cancellation and allows `grace` to finish, eight seconds by default. A timeout counts toward attempts
+- Timeout signals cancellation. The worker accepts an outcome during `grace` (eight seconds by default), then retries an unfinished attempt
 - Database outages can delay completion or renewal. After lease expiry another worker can take over, counting a new attempt
-- Draining stops new leases and schedules. After `grace`, a confirmed release restores the attempt unless its handler timed out
+- Draining stops new leases and schedules. A timeout during the drain cannot extend its deadline
 
-On SIGTERM let the worker drain. Allow `grace` plus one lease for settlement in [`keep.stop.within`](processes.md#03-handover). Default worker settings can need 38 seconds. A worker that cannot confirm settlement by then reports outstanding deliveries. They can run again.
+On SIGTERM let the worker drain. After `grace`, a confirmed release restores the attempt. An attempt that timed out by the drain deadline counts toward the retry limit even when the drain cuts its grace short. Allow another lease for settlement in [`keep.stop.within`](processes.md#03-handover). Default worker settings can need 38 seconds. The worker reports any deliveries still awaiting confirmation. They can run again.
 
 ## [04]-[RETRIES_AND_DEAD_LETTERS]
 
@@ -107,7 +107,7 @@ Filter `dead` by `--key`, `--group` or `--cause`. Set `--limit` to change the pa
 
 When present, `pending_effects` lists [external steps](#05-workflows) without a recorded result. Each has a step `name`, its own `key`, a `parent` for nested steps and any saved `receipt`. A supplier can finish a request before the worker saves a receipt. Replay a failed job with the same steps to look up those calls.
 
-Cancellation with a pending effect leaves a dead letter under `dead --cause cancelled`. Its status remains `cancelled`. Release keeps the evidence and replay returns `unavailable`. Look up each request with its supplier by step key and any receipt. Reconcile the outcome before discarding that evidence or issuing a replacement.
+Cancelling a job with a pending effect leaves a dead letter under `dead --cause cancelled` with any previous failure reason. Its status remains `cancelled`. Release keeps the evidence and replay returns `unavailable`. Look up each request with its supplier by step key and any receipt. Reconcile the outcome before discarding that evidence or issuing a replacement.
 
 From one row, pass `id` as `--job` and the full `finished` timestamp as `--finished`. A replayed job can fail again with the same ID and a new finish time. Actions for its earlier failure leave that later one alone.
 
@@ -140,9 +140,11 @@ Return `{ result, receipt }` for a confirmed charge or `{ unknown: true, receipt
 
 You can call `stepExternal` inside `step` or `stepInTransaction`. Rolling back a transaction cannot undo a supplier request. Neither lookup nor dispatch can start another step. A successful lookup can skip dispatch entirely, so put any follow-up work in the parent.
 
-Use a supplier that can find a charge by key or suppress a repeated call. A new job for the same order gets a new step key. To cover resubmissions, record one charge per order in app data and reconcile with the supplier before issuing another.
+During a drain, `stepExternal` can record a result but skips new dispatches. A request already sent can still succeed after cancellation. Use a supplier that can find a charge by key or suppress a repeated call. A new job for the same order gets a new step key. To cover resubmissions, record one charge per order in app data and reconcile with the supplier before issuing another.
 
-Step identity includes job, parent step, operation kind, name and occurrence among siblings of that kind and name. Independent steps can run concurrently. Reading a recorded parent skips its children. A failed step preserves finished siblings and blocks later siblings, its parent's result and successful completion even when caught. Return expected failures as values.
+Step identity includes job, parent step, operation kind, name and occurrence among siblings of that kind and name. Independent steps can run concurrently. Reading a recorded parent skips its children.
+
+Each worker waits for the SDK to decode each recorded result, including a replayed result or one read after a transaction commits. A failed read, effect, write or decode leaves that operation unfinished for the attempt. Catching the error cannot make the worker accept a new sibling, record the parent's result, suspend or complete successfully. Siblings already running can still finish. Return expected failures as values.
 
 Call `sleep` and `wait` outside steps. Both wait for earlier steps to finish, then suspend without using an attempt or holding a slot. The first `signal(transaction, queue, name, payload)` for a name can answer more than one wait, whether those waits start before or after the signal. Use a distinct name per order. A forwarded signal returns zero and must arrive before the deadline. Streams refuse signals.
 
@@ -191,7 +193,7 @@ Unfinished records block later records of the same key. A dead letter lets them 
 
 ### [07.1]-[READERS_BEHIND]
 
-`zirbana queue status app:shop/stream:events production` reports lag, next position, oldest unfinished delivery, blockage and dropped records. A group skips gaps in retained history and counts lost records. Handlers receive positions without a separate gap event. Keep records long enough for outages and catch-up. Expiry continues even while a group is blocked.
+`zirbana queue status app:shop/stream:events production` reports lag, next position, oldest unfinished delivery, blockage and dropped records. A group counts expired positions as it skips them. Gaps count toward the limit from the oldest unfinished delivery, so a group can stall before it reaches the next retained record. Handlers receive positions without a separate gap event. Keep records long enough for outages and catch-up. Expiry continues even while a group is blocked.
 
 Pause the stream and let handlers finish before moving one group. Copy its full name from `status`. SDKs prefix group names with the app.
 
@@ -201,7 +203,7 @@ zirbana queue seek app:shop/stream:events production --group shop/thumbnails --p
 
 Seek accepts `start`, `end` or a position. It deletes all unfinished deliveries of that group and replaces history from that position onward, including steps and released dead letters. Seeking forward can skip work. Seeking back can repeat effects.
 
-Active leases or pending external steps on unfinished deliveries return `busy`. In the range being replaced, an unreleased dead letter or one with a pending effect returns `held_dead_letters`. [Resolve cancelled requests](#04-retries_and_dead_letters) with the supplier before discarding those dead letters. For failed jobs with pending calls, replay and resume delivery with `queue pause --resume`. Let compatible workers finish, then pause again before seeking.
+Moving the group returns `busy` while any delivery holds a lease or lock or awaits an external result. In the range being replaced, an unreleased dead letter or one with a pending effect returns `held_dead_letters`. [Resolve cancelled requests](#04-retries_and_dead_letters) with the supplier before discarding those dead letters. For failed jobs with pending calls, replay and resume delivery with `queue pause --resume`. Let compatible workers finish, then pause again before seeking.
 
 ## [08]-[RETENTION_AND_REMOVAL]
 
@@ -211,14 +213,18 @@ Workers clean up in batches. Queue and stream `retention` default to seven days.
 | :-----: | :------------------------- | :-------------------------------------------------------------------- |
 |  [01]   | Completed or cancelled job | With no pending effects, after `retention` or one minute for streams  |
 |  [02]   | Dead letter and steps      | After `retention` from finish, once released with no pending effects  |
-|  [03]   | Signal                     | After `retention`, longer for earlier unfinished or failed jobs       |
+|  [03]   | Signal                     | After `retention` unless unfinished or failed jobs still need it      |
 |  [04]   | Stream record, even unread | After `retention` from send or earlier in full partitions over `size` |
 |  [05]   | Accepted outbox message    | After destination `retention` from acknowledgment                     |
-|  [06]   | Receipt at receiver        | Once the sender reports pruning past that message                     |
+|  [06]   | Receipt at receiver        | Once the sender reports pruning through that position                 |
 
-Unfinished jobs persist. Pending outbox messages wait for delivery and [conflicts](#021-messages_set_aside) for resolution. Shortening `retention` or imposing a smaller stream `size` can delete stored data. Plans mark those changes `data: deleted`.
+Unfinished jobs persist. Signal cleanup extends retention when any unfinished or failed job on the queue arrived by the signal's expiry, even when that job never waited for the signal.
 
-Restoring a receiver can rerun jobs completed after capture. When its receipt position goes backwards, the relay reopens retained acknowledgments. Pruned messages cannot follow. Restoring a sender can lose app rows while jobs survive elsewhere. Receiver receipts suppress repeats of surviving submissions with matching IDs and content. See [recovery](backup-and-movement.md#05-recovery) for the comparison before cutover.
+Stream cleanup trims expired records from the start of the open partition. It drops a full partition once every record expires or the partition and all newer ones together exceed `size`. Shortening `retention` or imposing a smaller stream `size` can delete stored data. Plans mark those changes `data: deleted`.
+
+Pending outbox messages wait for delivery and [conflicts](#021-messages_set_aside) for resolution. Each acknowledgment keeps the destination's retention at acceptance. An open send transaction can delay pruning for its queue. Receipts suppress repeats with matching IDs and content. After pruning, a replay without a matching receipt at or below the reported position becomes a conflict.
+
+Before cutover, [recovery](backup-and-movement.md#05-recovery) compares each proposed database with the serving one and each affected sender with its receiver. Beyond the positions already pruned, receipts need matching outbox positions and acknowledged sends need receipts. A missing position can block recovery even when the latest positions agree. Matching positions cannot establish that message contents, app rows or supplier effects agree. Restoring a sender can lose app rows while jobs survive elsewhere. Restoring a receiver can rerun jobs completed after capture.
 
 Withdraw senders first. Keep receivers running until pending jobs finish. Retired queues refuse new sends and keep stored work. Declaring the same name resumes what remains. A retired schedule can advance without creating a job.
 

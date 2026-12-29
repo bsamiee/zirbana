@@ -68,7 +68,8 @@ pub struct Archive {
 impl Archive {
     pub(crate) const fn capture_order(&self) -> (Timestamp, Uuid) { (self.captured, self.id) }
 
-    pub(crate) fn same_capture(&self, other: &Self) -> bool {
+    #[must_use]
+    pub fn same_capture(&self, other: &Self) -> bool {
         self.subject == other.subject
             && self.id == other.id
             && self.captured == other.captured

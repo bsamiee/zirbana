@@ -46,9 +46,11 @@ pub(crate) async fn lease(docker: &Docker, host: &Host, owner: &Owner, asked: Le
         Request::Postgres(postgres) => {
             let home = EngineHome::User(&host.home);
             let schema = schema(postgres, async |folder| Ok(Arc::new(read(&source_root(&host.root, home).await?.join(folder)).await?))).await?;
-            let fixture = database(docker, home, owner, postgres, schema.as_ref(), asked.instance).await?;
-            let values = values(&fixture)?;
-            Ok((fixture, values))
+            let mut fixture = database(docker, home, owner, postgres, schema.as_ref(), asked.instance).await?;
+            match values(&fixture) {
+                Ok(values) => Ok((fixture, values)),
+                Err(failure) => DeploymentError::cleaned(Err(failure), fixture.release().await.map_err(DeploymentError::from)),
+            }
         }
         other => Err(DeploymentError::Unsupported { target: instance(other.into()), reason: format!("this engine makes no fixture of a {} yet", ServiceKind::from(other)) }),
     }
@@ -97,11 +99,9 @@ fn values(fixture: &Fixture) -> Result<BTreeMap<String, String>, DeploymentError
 
 async fn source_root(directory: &Path, home: EngineHome<'_>) -> Result<PathBuf, DeploymentError> {
     let (working, definition) = Language::project_at(directory).await?;
-    if definition.is_some() {
-        return Ok(working);
-    }
+    let None = definition else { return Ok(working) };
     let listed = records(home).await?;
-    let projects = listed.iter().filter_map(|records| records.file_name()?.to_str());
+    let projects = listed.iter().filter_map(|records| records.file_name()?.to_str()).filter(|project| !project.starts_with('.'));
     let candidates = working.ancestors().flat_map(|ancestor| {
         let digest = path_digest(ancestor);
         projects.clone().filter(move |project| project.ends_with(&digest)).map(move |project| (ancestor, project))

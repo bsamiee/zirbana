@@ -1,6 +1,7 @@
 use core::{net::IpAddr, num::NonZero};
 
 use futures::future::{OptionFuture, join};
+use futures::{TryStreamExt, stream};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -123,18 +124,16 @@ impl<'definition> AssetWork<'definition> {
         let source = asset.dependency().map(|origin| identities.held(&origin)).transpose()?.flatten();
         let holder = target(asset).map(|machine| identities.held(&machine.into())).transpose()?.flatten();
         let held = identities.acquired(address, asset.origin(), provider(&scope.capacity))?;
-        if let Asset::Disk(disk) = asset
-            && held.is_none()
-            && disk.origin == Origin::Create
-        {
-            let missing = match providers::Place::of_capacity(&scope.capacity, scope.origin.id()) {
+        let missing = match (asset, &held) {
+            (Asset::Disk(disk), None) if disk.origin == Origin::Create => match providers::Place::of_capacity(&scope.capacity, scope.origin.id()) {
                 Some(providers::Place::Incus { pool: None, .. }) if disk.placement.is_none() => Some("a new Incus disk needs a storage pool on the machine or disk"),
                 Some(providers::Place::Digitalocean { region: None }) if disk.detached => Some("a detached DigitalOcean disk needs a region on its machine"),
                 Some(providers::Place::Aws { zone: None, .. }) if disk.detached => Some("a detached AWS disk needs a zone on its machine"),
                 _ => None,
-            };
-            missing.map_or(Ok(()), |reason| Err(refused(address, reason)))?;
-        }
+            },
+            _ => None,
+        };
+        missing.map_or(Ok(()), |reason| Err(refused(address, reason)))?;
         let locate = holder.as_ref().filter(|_| held.is_none() && follows_server(asset, scope));
         let location = OptionFuture::from(locate.map(async |machine| {
             let account = accounts.compute(&scope.capacity, Some(&machine.identity.id)).await?;
@@ -174,35 +173,34 @@ impl<'definition> AssetWork<'definition> {
     }
 
     fn admit(&self, found: &Observation<AssetDetails>) -> Result<(), DeploymentError> {
-        let provider = self.provider.machines().provider();
-        if let (Asset::Disk(disk), AssetDetails::Disk(observed)) = (self.asset, &found.observed) {
-            let available_zone = found.location.zone.as_deref();
-            let wanted_zone = self.scope.capacity.provider_scope().and_then(|scope| scope.location.zone());
-            let suitable = available_zone.zip(wanted_zone).is_none_or(|(available, wanted)| is_same(provider, available, wanted));
-            (disk.detached || suitable).ok_or_else(|| self.refuse("the disk and its declared machine are in different zones"))?;
-            let moving = self.previous.as_ref().filter(|previous| self.asset.attachment() != Some(&previous.machine));
-            match observed.attached.as_slice() {
-                [] => (),
-                [held] if moving.is_some_and(|previous| held.is_at(provider, &previous.object.identity.id, previous.interface.as_deref())) =>
-                    (!matches!(disk.origin, Origin::Existing(_))).ok_or_else(|| self.refuse("`existing` leaves this attachment in place. Use `adopt` to move it"))?,
-                [held] if !disk.detached && self.destination().is_some_and(|id| held.is_at(provider, id, interface(self.asset).as_deref())) => (),
-                [_] if disk.detached && moving.is_none() && matches!(disk.origin, Origin::Existing(_)) => (),
-                [_] => return Err(self.refuse("the disk is attached to another machine or interface. Restore its recorded attachment or detach it first")),
-                _ => return Err(self.refuse("the disk is attached to several machines")),
-            }
-            let growth = disk.size.filter(|_| !matches!(disk.origin, Origin::Existing(_))).map(|Size(bytes)| observed.growth(bytes, provider));
-            if let Some(Standing::Refused(reason)) = growth {
-                return Err(self.refuse(reason.to_string()));
-            }
+        let existing = matches!(self.asset.origin(), Origin::Existing(_));
+        let ready = || existing.then(|| self.usable(found)).transpose().map(drop);
+        let Asset::Disk(disk) = self.asset else { return ready() };
+        let AssetDetails::Disk(observed) = &found.observed else { return Err(self.refuse("the supplier did not report a disk")) };
+        let provider = self.provider();
+        let available_zone = found.location.zone.as_deref();
+        let wanted_zone = self.scope.capacity.provider_scope().and_then(|scope| scope.location.zone());
+        let suitable = available_zone.zip(wanted_zone).is_none_or(|(available, wanted)| is_same(provider, available, wanted));
+        (disk.detached || suitable).ok_or_else(|| self.refuse("the disk and its declared machine are in different zones"))?;
+        let moving = self.previous.as_ref().filter(|previous| self.asset.attachment() != Some(&previous.machine));
+        match observed.attached.as_slice() {
+            [] => (),
+            [held] if moving.is_some_and(|previous| held.is_at(provider, &previous.object.identity.id, previous.interface.as_deref())) =>
+                (!existing).ok_or_else(|| self.refuse("`existing` leaves this attachment in place. Use `adopt` to move it"))?,
+            [held] if !disk.detached && self.destination().is_some_and(|id| held.is_at(provider, id, interface(self.asset).as_deref())) => (),
+            [_] if disk.detached && moving.is_none() && existing => (),
+            [_] => return Err(self.refuse("the disk is attached to another machine or interface. Restore its recorded attachment or detach it first")),
+            _ => return Err(self.refuse("the disk is attached to several machines")),
         }
-        let is_of_kind = match (self.asset, &found.observed) {
-            (Asset::Disk(disk), AssetDetails::Disk(Disk { kind: Some(held), .. })) => disk.kind.as_ref().map(kind).is_none_or(|stated| {
-                self.is_same(&stated.name, &held.name) && [(stated.iops, held.iops), (stated.throughput, held.throughput)].into_iter().all(|(stated, held)| stated.is_none() || stated == held)
-            }),
-            _ => true,
-        };
+        match disk.size.filter(|_| !existing).map(|Size(bytes)| observed.growth(bytes, provider)) {
+            Some(Standing::Refused(reason)) => return Err(self.refuse(reason.to_string())),
+            Some(Standing::Settled | Standing::Differs | Standing::Underway) | None => (),
+        }
+        let is_of_kind = disk.kind.as_ref().map(kind).zip(observed.kind.as_ref()).is_none_or(|(stated, held)| {
+            self.is_same(&stated.name, &held.name) && [(stated.iops, held.iops), (stated.throughput, held.throughput)].into_iter().all(|(stated, held)| stated.is_none() || stated == held)
+        });
         is_of_kind.ok_or_else(|| self.refuse("has another `kind`, which stays as it was ordered. Restore the former one, or declare another disk from a snapshot"))?;
-        matches!(self.asset.origin(), Origin::Existing(_)).then(|| self.usable(found)).transpose().map(drop)
+        ready()
     }
 
     pub(crate) async fn recorded(&self, held: &Recorded) -> Result<Option<Observation<AssetDetails>>, DeploymentError> {
@@ -350,9 +348,7 @@ impl<'definition> AssetWork<'definition> {
     async fn leave(&self, step: &mut Step<'_, reference::Address, DeploymentError>, previous: Option<&Attached>) -> Result<(), DeploymentError> {
         let Some(Attached { machine, object, interface }) = previous else { return Ok(()) };
         let held = self.object()?;
-        if held.owner.is_none() {
-            return Ok(());
-        }
+        let Some(_) = held.owner else { return Ok(()) };
         let location = self.environment.machines.iter().find(|declared| declared.id == *machine).unwrap_or(self.scope);
         let holder = self.machine(location, object).await?;
         let place = Placement { machine: &holder, interface: interface.as_deref() };
@@ -373,11 +369,12 @@ impl<'definition> AssetWork<'definition> {
             _ => return Err(self.refuse("the disk no longer has its recorded attachment")),
         }
         held.owner.is_some().ok_or_else(|| self.refuse("`existing` leaves this attachment in place. Use `adopt` to move it"))?;
-        if self.asset.attachment().is_some() {
+        let destination = self.asset.attachment().map(async |_| {
             let target = self.holder.as_ref().ok_or_else(|| self.refuse("the replacement machine has no verified provider allocation"))?;
             let destination = self.machine(self.scope, target).await?;
-            Placement { machine: &destination, interface: interface(self.asset).as_deref() }.accepts(provider, &disk.identity, &disk.location).map_err(|reason| self.refuse(reason.to_string()))?;
-        }
+            Placement { machine: &destination, interface: interface(self.asset).as_deref() }.accepts(provider, &disk.identity, &disk.location).map_err(|reason| self.refuse(reason.to_string()))
+        });
+        OptionFuture::from(destination).await.transpose()?;
         let declared = self.environment.machines.iter().chain(state.declared.iter().flat_map(|recorded| &recorded.machines)).find(|declared| declared.id == machine);
         let declared = declared.ok_or_else(|| self.refuse("the recorded attachment has no source machine declaration"))?;
         let account = self.accounts.compute(&declared.capacity, Some(&object.identity.id)).await?;
@@ -387,15 +384,19 @@ impl<'definition> AssetWork<'definition> {
         source.accepts(provider, &disk.identity, &current.location).map_err(|reason| self.refuse(reason.to_string()))?;
         (!stops_machine || !current.observed.ephemeral_data || current.observed.power == PowerState::Stopped)
             .ok_or_else(|| self.refuse("stopping the source machine can discard its local storage. Stop it after preserving that data"))?;
-        if stops_machine && current.observed.power != PowerState::Stopped {
-            connections.exclusive(state, machine.name(), &declared.capacity, &object).await?;
-        }
-        if stops_machine && current.observed.power == PowerState::Running {
-            let mount = filesystems::boot_mount(state, &self.asset.address(), &object)?.ok_or_else(|| self.refuse("the disk has no recorded mount on its source machine"))?;
-            let connection = Box::pin(step.bounded(connections.open_instance(declared, &current, state.into()))).await??;
-            step.bounded(mount.disable(&connection.into())).await??;
-        }
-        let holder = if stops_machine { step.change(machines, &object, machines::Change::Power(Power::Off), None).await? } else { current };
+        let shutdown = stops_machine.then(async || {
+            let active = current.observed.power;
+            OptionFuture::from((active != PowerState::Stopped).then(|| connections.exclusive(state, machine.name(), &declared.capacity, &object))).await.transpose()?;
+            let disable = (active == PowerState::Running).then(async || {
+                let mount = filesystems::boot_mount(state, &self.asset.address(), &object)?.ok_or_else(|| self.refuse("the disk has no recorded mount on its source machine"))?;
+                let connection = Box::pin(step.bounded(connections.open_instance(declared, &current, state.into()))).await??;
+                step.bounded(mount.disable(&connection.into())).await??;
+                Ok::<_, DeploymentError>(())
+            });
+            OptionFuture::from(disable).await.transpose()?;
+            Ok::<_, DeploymentError>(step.change(machines, &object, machines::Change::Power(Power::Off), None).await?)
+        });
+        let holder = OptionFuture::from(shutdown).await.transpose()?.unwrap_or(current);
         self.check_stopped(&holder, "the source machine must be stopped before detaching its disk")?;
         step.change(supplier, held, disks::Change::Detach(Placement { machine: &holder, interface: slot.as_deref() }), None).await?;
         Ok(Outputs::default())
@@ -421,13 +422,20 @@ impl<'definition> AssetWork<'definition> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [PLACEMENT]
+
 pub(crate) fn attached(address: &reference::Address, state: &state::Snapshot) -> Result<Option<Attached>, DeploymentError> { state.output(&address.child(Segment::Attachment), ATTACHMENT) }
 
 pub(crate) fn attached_machine(address: &reference::Address, state: &state::Snapshot) -> Result<Option<Id<{ Kind::Machine }>>, DeploymentError> {
     attached(address, state).map(|held| held.map(|held| held.machine))
 }
 
-fn target(asset: Asset<'_>) -> Option<&Id<{ Kind::Machine }>> { if let Asset::Image(_) = asset { asset.machine() } else { asset.attachment() } }
+fn target(asset: Asset<'_>) -> Option<&Id<{ Kind::Machine }>> {
+    match asset {
+        Asset::Image(image) => Some(&image.machine),
+        Asset::Address(_) | Asset::Disk(_) | Asset::Snapshot(_) => asset.attachment(),
+    }
+}
 
 pub(crate) fn reserved<'stated>(environment: &'stated Environment, machine: &'stated Id<{ Kind::Machine }>) -> impl Iterator<Item = reference::Address> + 'stated {
     environment.assets().filter(move |asset| matches!(asset, Asset::Address(_)) && asset.attachment() == Some(machine)).map(Asset::address)
@@ -452,6 +460,8 @@ pub(crate) fn order(asset: Asset<'_>, environment: &Environment, state: &state::
     Ok(purchase.needing(server.filter(|server| previous.is_none_or(|order| order.dependencies.contains(server)))))
 }
 
+// --- [DEPARTURES]
+
 pub(crate) fn departure(asset: Asset<'_>, state: &state::Snapshot) -> Result<Option<DesiredChange>, DeploymentError> {
     let address = asset.address();
     let Some(departure) = departure_from(asset, state)? else { return Ok(None) };
@@ -471,17 +481,20 @@ pub(crate) async fn stopped_source(
     let address = asset.address();
     let Some(provider) = environment.machines.iter().find(|machine| machine.id == disk.on).and_then(|machine| provider(&machine.capacity)) else { return Ok(None) };
     let server = |name: &Name| inventory.machines.get(name)?.server.as_ref();
-    if let Some(machine) = asset.attachment().and_then(|machine| server(machine.name())) {
-        Placement { machine, interface: interface(asset).as_deref() }.accepts(provider, &observed.identity, &observed.location).map_err(|reason| refused(&address, reason.to_string()))?;
-    }
+    let destination = asset.attachment().and_then(|machine| server(machine.name()));
+    destination
+        .map(|machine| Placement { machine, interface: interface(asset).as_deref() }.accepts(provider, &observed.identity, &observed.location))
+        .transpose()
+        .map_err(|reason| refused(&address, reason.to_string()))?;
     let Some(Departure { attachment, stops_machine }) = departure_from(asset, state)? else { return Ok(None) };
     let source = attachment.machine.name();
     let attached = observed.observed.attachments().iter().any(|held| held.is_at(provider, &attachment.object.identity.id, None));
-    if attached && stops_machine {
+    let exclusive = (attached && stops_machine).then(async || {
         let declared = environment.machines.iter().chain(state.declared.iter().flat_map(|named| &named.machines)).find(|machine| machine.id == attachment.machine);
         let declared = declared.ok_or_else(|| refused(&address, "the recorded attachment has no source machine declaration"))?;
-        connections.exclusive(state, source, &declared.capacity, &attachment.object).await?;
-    }
+        connections.exclusive(state, source, &declared.capacity, &attachment.object).await
+    });
+    OptionFuture::from(exclusive).await.transpose()?;
     let Some(machine) = server(source).filter(|machine| attached && machine.identity == attachment.object.identity) else { return Ok(None) };
     Placement { machine, interface: attachment.interface.as_deref() }.accepts(provider, &observed.identity, &machine.location).map_err(|reason| refused(&address, reason.to_string()))?;
     let stopped = machine.observed.power == PowerState::Stopped;
@@ -505,30 +518,34 @@ fn departure_from(asset: Asset<'_>, state: &state::Snapshot) -> Result<Option<De
     .transpose()
 }
 
-pub(crate) async fn clean_departed(environment: &Environment, state: &state::Snapshot, host: &Id<{ Kind::Machine }>, machine: &zirbana_machine::Machine) -> Result<(), DeploymentError> {
-    for asset in environment.assets() {
-        let source = departure_from(asset, state)?.filter(|departure| departure.attachment.machine == *host);
-        if let Some(source) = source
-            && state.held(&host.into())?.is_some_and(|held| held == source.attachment.object)
-            && let Some(mount) = filesystems::boot_mount(state, &asset.address(), &source.attachment.object)?
-        {
-            mount.release(machine).await?;
-        }
-    }
-    Ok(())
+pub(crate) async fn clean_departed(environment: &Environment, state: &state::Snapshot, host: &Id<{ Kind::Machine }>, connection: &zirbana_machine::Machine) -> Result<(), DeploymentError> {
+    let Some(held) = state.held(&host.into())? else { return Ok(()) };
+    let mounts = environment.assets().filter_map(|asset| {
+        let departure = departure_from(asset, state).transpose()?;
+        departure
+            .and_then(|source| match source.attachment {
+                Attached { machine, object, .. } if machine == *host && object == held => filesystems::boot_mount(state, &asset.address(), &held),
+                _ => Ok(None),
+            })
+            .transpose()
+    });
+    stream::iter(mounts).try_for_each(async |mount| Ok(mount.release(connection).await?)).await
 }
+
+// --- [OBSERVATION]
 
 pub(crate) async fn observe(environment: &Environment, accounts: &Accounts, state: &state::Snapshot, bound: NonZero<usize>) -> Vec<(reference::Address, Result<Observed, DeploymentError>)> {
     each(environment.assets(), bound, async |asset| {
         let address = asset.address();
         let read = async {
-            if matches!(asset, Asset::Disk(disk) if disk.filesystem.is_none() && !disk.detached)
-                && let Some(previous) = attached(&address, state)?
-                && filesystems::boot_mount(state, &address, &previous.object)?.is_some()
-            {
-                return Err(refused(&address, "a recorded filesystem stays mounted until its disk is detached"));
-            }
             let work = AssetWork::open(&address, environment, accounts, state.into()).await?;
+            let previous_mount = work.previous.as_ref().filter(|_| matches!(asset, Asset::Disk(disk) if disk.filesystem.is_none() && !disk.detached));
+            previous_mount
+                .map(|previous| filesystems::boot_mount(state, &address, &previous.object))
+                .transpose()?
+                .flatten()
+                .is_none()
+                .ok_or_else(|| refused(&address, "a recorded filesystem stays mounted until its disk is detached"))?;
             let (found, quotas) = join(work.look(), OptionFuture::from(work.is_ordered().then(|| work.quotas()))).await;
             let found = found?;
             let refused = found.as_ref().map(|found| work.admit(found)).transpose().err();
@@ -561,7 +578,3 @@ pub(crate) fn interface(asset: Asset<'_>) -> Option<String> {
 }
 
 pub(crate) fn refused(address: &reference::Address, reason: impl Into<String>) -> DeploymentError { DeploymentError::Resource { address: Box::new(address.clone()), reason: reason.into() } }
-
-// --- [EXPORTS] -------------------------------------------------------------------------
-
-pub(crate) use filesystems::{volume_directory, volume_path};

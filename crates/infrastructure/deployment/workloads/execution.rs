@@ -2,40 +2,45 @@ use core::num::NonZero;
 use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Report;
+use std::io;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use bollard::models::{ContainerState, ContainerStateStatusEnum};
+use backon::{BackoffBuilder, ExponentialBuilder, Retryable};
+use bollard::models::ContainerStateStatusEnum;
+use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
+use itertools::Itertools;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::signal::unix::SignalKind;
-use tokio::time::{Instant, sleep, sleep_until, timeout_at};
+use tokio::time::sleep;
 use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::reference::{Address, LOCAL, Segment};
 use zirbana::{daemon::WORKLOADS, literal};
-use zirbana_docker::containers::exec::{Exit, Limits};
-use zirbana_docker::{Docker, DockerError, Project};
-use zirbana_filesystem::locks::{Access, Lock};
+use zirbana_docker::containers::{id_of, labels};
+use zirbana_docker::{Docker, Project};
+use zirbana_filesystem::replacement::{Content, Placement};
 use zirbana_machine::{Machine, commands::Privilege};
-use zirbana_service_manager::supervision::{Restart, Scope, Start};
+use zirbana_service_manager::supervision::{Manager, Restart, Scope, Start};
 use zirbana_service_manager::{Control, LogStart, ProcessState, Service, ServiceId, ServiceManager};
 use zirbana_state::{Environment, StateFailure};
 use zirbana_terminal::{capture::Capture, process::ExitStatus};
 
-use super::journal::{self, Active, Entry};
+use super::command::Attempt;
+use super::journal::{self, Active, Entry, Timeline};
 use super::{Executable, OUTPUT_BYTES, OUTPUT_LINES, Registration, Skip, Status, WorkloadRun, registrations};
 use crate::DeploymentError;
 use crate::continuity::replacement;
 use crate::development::guest;
-use crate::host::paths::{EngineHome, Location, RESOURCE_PREFIX};
+use crate::host::paths::{EngineHome, RESOURCE_PREFIX};
 use crate::host::{Engine, Host, Run};
 use crate::machines::bootstrap::engine_path;
-use crate::machines::daemons::{manager, planned, service_prefix};
+use crate::machines::daemons::{manager, service_prefix};
 use crate::operator::Operator;
 use crate::ownership::checkout;
 use crate::plan;
@@ -43,89 +48,61 @@ use crate::state::{Claim, ClaimStore, Snapshot};
 use crate::storage::refused;
 use crate::worker::{Duty, VARIABLE};
 
-struct Dispatch<'run> {
-    operator: Option<&'run Operator<'run>>,
-    host: &'run Host,
-    project: &'run Project,
-    state: &'run Snapshot,
-    ledger: &'run Environment,
-    bound: NonZero<usize>,
-    include_apps: bool,
-    root: Option<&'run Claim>,
-}
+// --- [VALUES] --------------------------------------------------------------------------
+
+const POLL: Duration = Duration::from_secs(1);
+
+// --- [TYPES] ---------------------------------------------------------------------------
 
 enum Observed {
-    Unstarted(Docker, String),
+    Awaiting,
     Running(Option<Timestamp>),
-    Completed(Status, bool),
+    Completed(Status),
 }
 
 enum Launch {
-    Direct(Docker, String),
-    Service(ServiceManager, ServiceId),
+    Service(ServiceManager, ServiceId, Option<(PathBuf, [u8; 32])>),
     Local(Command),
 }
 
 impl Launch {
+    async fn install(machine: Machine, mut service: Service, digest: Option<[u8; 32]>) -> Result<Self, DeploymentError> {
+        let home = machine.home().await?;
+        let manager = manager(machine, &home);
+        let pinned = digest.map(|expected| (program_path(&manager, service.id.scope, &service.id.name), expected));
+        if let Some((path, _)) = &pinned {
+            let invalid = || io::Error::new(io::ErrorKind::InvalidData, format!("program path for {} is not UTF-8 text", service.id));
+            path.to_str().ok_or_else(invalid)?.clone_into(&mut service.program);
+        }
+        manager.reconcile(&service.id.name, core::slice::from_ref(&service), NonZero::<usize>::MIN).await?;
+        Ok(Self::Service(manager, service.id, pinned))
+    }
+
     async fn start(self, sending: impl AsyncFnOnce() -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
         match self {
-            Self::Service(manager, id) => manager.control_with(&id, Control::Start, sending).await,
-            Self::Direct(docker, id) => {
-                sending().await?;
-                docker.launch(&id).await?;
-                Ok(())
-            }
+            Self::Service(manager, id, pinned) =>
+                manager
+                    .control_with(&id, Control::Start, async || {
+                        sending().await?;
+                        if let Some((path, expected)) = &pinned {
+                            let found = manager.machine.digests([path.as_path()], false, id.scope.into()).await?;
+                            (found.get(path) == Some(expected)).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("queued program for {id} is missing or changed")))?;
+                        }
+                        Ok(())
+                    })
+                    .await,
             Self::Local(mut command) => {
                 sending().await?;
-                command.spawn()?;
+                let mut child = command.spawn()?;
+                let worker = child.id();
+                drop(tokio::spawn(async move {
+                    match child.wait().await {
+                        Ok(status) if status.success() => (),
+                        Ok(status) => tracing::warn!(?worker, %status, "local workload worker exited unsuccessfully"),
+                        Err(error) => tracing::warn!(?worker, %error, "could not reap the local workload worker"),
+                    }
+                }));
                 Ok(())
-            }
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-pub(crate) struct TimedContainer {
-    id: String,
-    socket: PathBuf,
-    within: Duration,
-    lock: Option<PathBuf>,
-}
-
-impl TimedContainer {
-    pub(crate) async fn run(self) -> Result<(), DeploymentError> {
-        let Self { id, socket, within, lock } = self;
-        let _owner = match lock {
-            Some(path) => {
-                let Some(held) = Lock::try_acquire(&path, Access::Exclusive)? else { return Ok(()) };
-                Some(held)
-            }
-            None => None,
-        };
-        let docker = zirbana_docker::Host::socket(&socket).answer().await?;
-        let state = docker.container(&id).await?.and_then(|container| container.state);
-        let startup = Instant::now() + within;
-        let started = async {
-            if matches!(state, Some(ContainerState { status: Some(ContainerStateStatusEnum::CREATED), .. })) {
-                docker.launch(&id).await?;
-                return docker.container(&id).await.map(|held| held.and_then(|container| container.state));
-            }
-            Ok(state)
-        };
-        let until = match timeout_at(startup, started).await {
-            Ok(Ok(Some(observed))) if observed.running == Some(true) => {
-                let since = observed.started_at.and_then(|at| at.parse().ok()).unwrap_or_else(Timestamp::now);
-                let elapsed = Timestamp::now().duration_since(since).max(jiff::SignedDuration::ZERO).unsigned_abs();
-                Instant::now() + within.saturating_sub(elapsed)
-            }
-            Ok(Ok(_)) => return Ok(()),
-            Ok(Err(_)) | Err(_) => startup,
-        };
-        match timeout_at(until, docker.wait_exit(&id, None)).await {
-            Ok(Ok(_)) => Ok(()),
-            _ => {
-                sleep_until(until).await;
-                Ok(docker.kill(&id).await?)
             }
         }
     }
@@ -154,28 +131,504 @@ impl Local {
     }
 }
 
+struct Dispatch<'run> {
+    operator: Option<&'run Operator<'run>>,
+    host: &'run Host,
+    project: &'run Project,
+    state: &'run Snapshot,
+    ledger: &'run Environment,
+    bound: NonZero<usize>,
+    include_apps: bool,
+    root: Option<&'run Claim>,
+}
+
+impl<'run> Dispatch<'run> {
+    const fn new(operator: &'run Operator<'run>, state: &'run Snapshot, ledger: &'run Environment, root: Option<&'run Claim>) -> Self {
+        Self { operator: Some(operator), host: operator.host, project: &operator.project, state, ledger, bound: operator.parallel, include_apps: true, root }
+    }
+
+    fn lost(&self, registration: &Registration) -> bool { registration.machine.as_ref().is_some_and(|machine| !self.state.hosts.contains_key(machine)) }
+
+    fn in_maintenance(&self, registration: &Registration) -> bool { registration.machine.as_ref().is_some_and(|machine| Some(machine) == crate::upkeep::unavailable(self.state)) }
+
+    async fn admit(&self, claim: &zirbana_state::Claim<journal::Key, Entry>) -> Result<(), DeploymentError> {
+        OptionFuture::from(self.root.map(Claim::require_current)).await.transpose()?;
+        claim.require_current().await.map_err(DeploymentError::from)
+    }
+
+    // --- [SCHEDULING]
+
+    async fn drain(&self, held: &zirbana_state::Claim<journal::Key, Entry>, affects: impl Fn(&Address) -> bool, reason: Skip) -> Result<(), DeploymentError> {
+        let found = held.state();
+        let workloads = found.iter().filter_map(|(key, entry)| match entry {
+            Entry::Active(timeline) if affects(&key.workload) => Some((key, timeline)),
+            Entry::Active(_) | Entry::Archived(_) | Entry::Completed(_) => None,
+        });
+        let draining = stream::iter(workloads).map(async |(key, recorded)| {
+            let mut timeline = recorded.clone();
+            for (&id, active) in &recorded.active {
+                held.require_current().await?;
+                let absent = self.lost(&active.configuration);
+                let result = match active.run.status {
+                    Status::Queued => Status::Skipped { reason },
+                    _ if absent => Status::Unknown { reason: "its machine is no longer recorded".to_owned(), output: None },
+                    _ => self.withdraw(active, reason, held).await?,
+                };
+                let ended = timeline.complete(id, result, !absent).into_iter().collect();
+                journal::save(held, key, &timeline, ended).await?;
+            }
+            match reason {
+                Skip::Removed => timeline.retire(),
+                Skip::Recovery | Skip::Missed | Skip::Overlap => (),
+            }
+            for removing in timeline.removing.values().filter(|active| !self.lost(&active.configuration)) {
+                held.require_current().await?;
+                self.remove(removing).await?;
+            }
+            timeline.removing.clear();
+            journal::save(held, key, &timeline, Vec::new()).await.map_err(DeploymentError::from)
+        });
+        DeploymentError::all(draining.buffer_unordered(self.bound.get()).filter_map(async |done| done.err()).collect::<Vec<_>>().await)
+    }
+
+    fn schedules(&self, address: &Address) -> bool { self.include_apps || !matches!(address.root(), Segment::App(_)) }
+
+    async fn schedule(&self, run: &Run, store: &ClaimStore, environment: &Name) -> Result<(), DeploymentError> {
+        let named = self.operator.is_some();
+        let registered = registrations(self.state, named)?;
+        let now = Timestamp::now();
+        let mut workloads = journal::ready(self.ledger, &self.state.journal, &registered, now, |address| self.schedules(address)).await?;
+        if workloads.is_empty() {
+            return Ok(());
+        }
+        let advancing = store
+            .claimed(run, environment, dispatch_scope(&workloads), &self.host.claimant("dispatch workloads"), async |claim| {
+                let state = claim.state();
+                if let Some(operator) = self.operator {
+                    let waiting = replacement::waiting(operator, &state)?;
+                    workloads.retain(|address| replacement::writer(address).is_none_or(|owner| !waiting.contains(&owner)));
+                }
+                let dispatch = Dispatch { state: &state, root: Some(claim), ..*self };
+                Box::pin(dispatch.advance(&registrations(&state, named)?, workloads, now)).await
+            })
+            .await;
+        match advancing {
+            Err(DeploymentError::Store(StateFailure::Held { .. })) => Ok(()),
+            answer => answer,
+        }
+    }
+
+    async fn advance(&self, registered: &BTreeMap<Address, Registration>, workloads: BTreeSet<Address>, now: Timestamp) -> Result<(), DeploymentError> {
+        let advancing = stream::iter(workloads).map(async |address| match self.converge(&address, registered.get(&address), self.schedules(&address).then_some(now)).await {
+            Err(DeploymentError::Store(StateFailure::Held { .. })) => Ok(()),
+            answer => answer.map_err(|error| error.at(address)),
+        });
+        DeploymentError::all(advancing.buffer_unordered(self.bound.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await)
+    }
+
+    async fn converge(&self, address: &Address, current: Option<&Registration>, through: Option<Timestamp>) -> Result<(), DeploymentError> {
+        journal::work(self.ledger, self.host, address, async |claim, key, recorded| {
+            let mut timeline = recorded.clone();
+            let mut failures = Vec::new();
+            let mut finished = Vec::new();
+            let calendar = current.filter(|held| held.schedule.is_some());
+            let admit = async || self.admit(claim).await;
+            for (&id, active) in &recorded.active {
+                let changed = active.run.due.is_some() && Some(active.configuration.registered) != calendar.map(|held| held.registered);
+                match active.run.status {
+                    Status::Queued if current.is_none() || changed => finished.extend(timeline.complete(id, Status::Skipped { reason: Skip::Removed }, !self.lost(&active.configuration))),
+                    Status::Queued | Status::Starting { .. } | Status::Running { .. } if self.lost(&active.configuration) => {
+                        let status = Status::Unknown { reason: "its machine is no longer recorded".to_owned(), output: None };
+                        finished.extend(timeline.complete(id, status, false));
+                    }
+                    Status::Queued | Status::Exited { .. } | Status::Skipped { .. } | Status::Unknown { .. } => (),
+                    Status::Starting { .. } | Status::Running { .. } if self.in_maintenance(&active.configuration) => (),
+                    Status::Starting { sent: began } | Status::Running { began, .. } => match self.poll(active, claim, None).await {
+                        Ok(Observed::Completed(status)) => finished.extend(timeline.complete(id, status, true)),
+                        Ok(Observed::Awaiting) => (),
+                        Ok(Observed::Running(since)) => {
+                            let began = since.unwrap_or(began);
+                            let stopping = matches!(active.configuration.executable, Executable::Daemon(_))
+                                && (matches!(active.run.status, Status::Running { stopping: true, .. }) || expired(active, began, Timestamp::now()));
+                            timeline.active.get_mut(&id).ok_or_else(|| refused(address, "lost its active run"))?.run.status = Status::Running { began, stopping };
+                            if stopping {
+                                admit().await?;
+                                journal::save(claim, key, &timeline, core::mem::take(&mut finished)).await?;
+                                admit().await?;
+                                failures.extend(self.stop(active).await.err());
+                            }
+                        }
+                        Err(error @ DeploymentError::Store(_)) => return Err(error),
+                        Err(error) => failures.push(error),
+                    },
+                }
+            }
+            match (calendar, through) {
+                (Some(stated), Some(now)) if !self.in_maintenance(stated) && !self.lost(stated) => {
+                    admit().await?;
+                    let due = timeline.due(address, stated, now);
+                    let mut uploads = timeline
+                        .active
+                        .iter_mut()
+                        .filter_map(|(id, active)| match &mut active.configuration.executable {
+                            Executable::Daemon(daemon) if daemon.uploaded && !recorded.active.contains_key(id) => Some(daemon),
+                            Executable::Daemon(_) | Executable::Container(_) => None,
+                        })
+                        .peekable();
+                    if let Some(first) = uploads.peek() {
+                        let source = Path::new(&first.program);
+                        let machine = self.machine(stated.machine.as_ref()).await?;
+                        let digest = machine.digests([source], false, first.scope.into()).await?.remove(source).ok_or_else(|| refused(address, "its uploaded program is missing"))?;
+                        uploads.for_each(|daemon| daemon.digest = Some(digest));
+                    }
+                    finished.extend(due.into_iter().filter(|run| !run.pending()));
+                }
+                (Some(_), _) => (),
+                (None, _) => timeline.retire(),
+            }
+            admit().await?;
+            journal::save(claim, key, &timeline, finished).await?;
+            self.pin(claim, key, &mut timeline, recorded).await?;
+            failures.extend(DeploymentError::contained(self.cleanup(claim, key, &mut timeline, None).await)?.err());
+            for id in timeline.dispatchable() {
+                let launched = async {
+                    let Some(launch) = self.prepare(claim, key, &mut timeline, id).await? else { return Ok(()) };
+                    launch
+                        .start(async || {
+                            admit().await?;
+                            let active = timeline.active.get_mut(&id).ok_or_else(|| refused(address, "lost its queued run"))?;
+                            active.run.status = Status::Starting { sent: Timestamp::now() };
+                            journal::save(claim, key, &timeline, Vec::new()).await?;
+                            admit().await
+                        })
+                        .await
+                };
+                match launched.await {
+                    Err(error @ DeploymentError::Store(_)) => return Err(error),
+                    Err(error) => failures.push(error),
+                    Ok(()) => (),
+                }
+            }
+            DeploymentError::all(failures)
+        })
+        .await
+    }
+
+    // --- [MACHINES]
+
+    async fn machine(&self, machine: Option<&Name>) -> Result<Machine, DeploymentError> {
+        let Some(machine) = machine else { return Ok(Machine::Local) };
+        let absent = || DeploymentError::Unplanned { name: machine.clone() };
+        let operator = self.operator.ok_or_else(absent)?;
+        let named = operator.environment.ok_or_else(absent)?;
+        let held = named.machines.iter().chain(self.state.declared.iter().flat_map(|recorded| &recorded.machines)).find(|held| held.id.name() == machine).ok_or_else(absent)?;
+        Ok(Machine::from(operator.connections(named).client(held, self.state).await?))
+    }
+
+    async fn docker(&self, machine: &Machine) -> Result<Docker, DeploymentError> {
+        match machine {
+            Machine::Ssh(connection) => Ok(Docker::connect(zirbana_docker::Host::from(connection))?),
+            Machine::Local => match self.state.checkout.as_ref().and_then(|checkout| checkout.docker.as_ref()) {
+                Some(held) => Ok(zirbana_docker::Host::socket(&held.socket).answer().await?),
+                None => guest::reached(EngineHome::User(&self.host.home)).await?.map_err(|(error, _)| error.into()),
+            },
+        }
+    }
+
+    async fn services(&self, machine: Option<&Name>) -> Result<ServiceManager, DeploymentError> {
+        let machine = self.machine(machine).await?;
+        let home = machine.home().await?;
+        Ok(manager(machine, &home))
+    }
+
+    // --- [STARTUP]
+
+    async fn pin(&self, claim: &zirbana_state::Claim<journal::Key, Entry>, key: &journal::Key, timeline: &mut Timeline, recorded: &Timeline) -> Result<(), DeploymentError> {
+        let links = timeline.active.iter().filter(|(_, active)| matches!(active.run.status, Status::Queued) && !self.in_maintenance(&active.configuration)).filter_map(|(&id, active)| {
+            let Executable::Daemon(daemon) = &active.configuration.executable else { return None };
+            Some((id, &active.run, active.attempt, daemon.digest?, daemon))
+        });
+        let mut missing = Vec::new();
+        for (id, run, attempt, expected, daemon) in links {
+            let manager = self.services(run.machine.as_ref()).await?;
+            let path = program_path(&manager, daemon.scope, &native_name(attempt));
+            let privilege = daemon.scope.into();
+            let digest = || manager.machine.digests([path.as_path()], false, privilege);
+            let existing = OptionFuture::from(recorded.active.contains_key(&id).then(digest)).await.transpose()?.and_then(|mut files| files.remove(&path));
+            let found = match existing {
+                Some(found) => Some(found),
+                None => {
+                    self.admit(claim).await?;
+                    let link = Placement { path: path.clone(), content: Content::Copy(PathBuf::from(&daemon.program)) };
+                    manager.machine.place(vec![link], privilege).await?;
+                    digest().await?.remove(&path)
+                }
+            };
+            if found != Some(expected) {
+                missing.push(id);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let lost = missing.into_iter().filter_map(|id| timeline.complete(id, Status::Unknown { reason: "its queued program is no longer available".to_owned(), output: None }, true)).collect();
+        self.admit(claim).await?;
+        journal::save(claim, key, timeline, lost).await.map_err(DeploymentError::from)
+    }
+
+    fn attempt(&self, machine: Option<&Name>, attempt: Uuid) -> Attempt { Attempt::new(machine.map_or(EngineHome::User(&self.host.home), |_| EngineHome::System), attempt) }
+
+    async fn prepare(&self, claim: &zirbana_state::Claim<journal::Key, Entry>, key: &journal::Key, timeline: &mut Timeline, run: Uuid) -> Result<Option<Launch>, DeploymentError> {
+        let Some(active) = timeline.active.get(&run).filter(|active| !self.in_maintenance(&active.configuration)) else { return Ok(None) };
+        let Registration { machine, executable, timeout, .. } = &active.configuration;
+        let host = self.machine(machine.as_ref()).await?;
+        let name = native_name(active.attempt);
+        self.admit(claim).await?;
+        match executable {
+            Executable::Container(container) => {
+                let docker = self.docker(&host).await?;
+                let attempt = self.attempt(machine.as_ref(), active.attempt);
+                let timeout = timeout.map(Into::into);
+                let spec = container.spec(self.project, &key.workload, name.clone());
+                let recorded = active.container.as_deref();
+                let id = match docker.container(recorded.unwrap_or(&name)).await? {
+                    Some(held) => {
+                        let marks = labels(&held);
+                        let expected = spec.labels()?;
+                        let created = held.state.as_ref().and_then(|state| state.status) == Some(ContainerStateStatusEnum::CREATED);
+                        (created && self.project.owns_invocation(marks, &name) && marks.is_some_and(|marks| expected.iter().all(|(label, value)| marks.get(label) == Some(value))))
+                            .ok_or_else(|| refused(&active.run.workload, "its command name is occupied by another or previously started container"))?;
+                        let id = id_of(&held)?;
+                        recorded.is_none_or(|recorded| recorded == id).ok_or_else(|| refused(&key.workload, "its command container was replaced"))?;
+                        id.to_owned()
+                    }
+                    None if recorded.is_some() => {
+                        self.admit(claim).await?;
+                        let lost = Status::Unknown { reason: "its prepared command container is no longer present".to_owned(), output: None };
+                        let ended = timeline.complete(run, lost, true).into_iter().collect();
+                        journal::save(claim, key, timeline, ended).await?;
+                        return Ok(None);
+                    }
+                    None => {
+                        let network = self.project.network();
+                        self.admit(claim).await?;
+                        OptionFuture::from(docker.network(&network.name).await?.is_none().then(|| docker.ensure_network(&self.project.namespace, network))).await.transpose()?;
+                        self.admit(claim).await?;
+                        docker.create(&spec).await?
+                    }
+                };
+                self.admit(claim).await?;
+                if recorded.is_none() {
+                    timeline.active.get_mut(&run).ok_or_else(|| refused(&key.workload, "lost its queued run"))?.container = Some(id.clone());
+                    journal::save(claim, key, timeline, Vec::new()).await?;
+                }
+                docker.upload(&id, &spec.uploads).await?;
+                self.admit(claim).await?;
+                attempt.prepare(&host, &id).await?;
+                self.worker(host, name, attempt, &docker, id, timeout).await.map(Some)
+            }
+            Executable::Daemon(daemon) => {
+                let digest = daemon.uploaded.then(|| daemon.digest.ok_or_else(|| refused(&key.workload, "its queued program has no recorded digest"))).transpose()?;
+                Launch::install(host, daemon.service(name, *timeout), digest).await.map(Some)
+            }
+        }
+    }
+
+    async fn worker(&self, host: Machine, name: String, attempt: Attempt, docker: &Docker, id: String, timeout: Option<Duration>) -> Result<Launch, DeploymentError> {
+        let socket = docker.host().local_socket().unwrap_or_else(|| docker.host().engine_socket()).to_owned();
+        let settings = serde_json::to_string(&Duty::Command(attempt.command(id, socket, timeout)))?;
+        match host {
+            Machine::Local => {
+                let mut worker = Command::new(&self.host.engine.path);
+                worker.as_std_mut().setsid(true);
+                worker.args(Duty::command()).env(VARIABLE, settings).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                Ok(Launch::Local(worker))
+            }
+            Machine::Ssh(_) => {
+                let service = Service {
+                    id: ServiceId::new(name, Scope::System),
+                    program: engine_path(EngineHome::System).display().to_string(),
+                    arguments: Duty::command(),
+                    environment: [(VARIABLE.to_owned(), settings)].into(),
+                    start: Start::Manual,
+                    restart: Restart::OnFailure,
+                    ..
+                };
+                Launch::install(host, service, None).await
+            }
+        }
+    }
+
+    // --- [OBSERVATION]
+
+    async fn poll(&self, active: &Active, claim: &zirbana_state::Claim<journal::Key, Entry>, withdrawal: Option<Skip>) -> Result<Observed, DeploymentError> {
+        let Registration { machine, executable, timeout, .. } = &active.configuration;
+        let name = native_name(active.attempt);
+        match executable {
+            Executable::Container(_) => {
+                let id = active.container.as_deref().ok_or_else(|| refused(&active.run.workload, "has no recorded command container"))?;
+                let attempt = self.attempt(machine.as_ref(), active.attempt);
+                let host = self.machine(machine.as_ref()).await?;
+                let outcome = match withdrawal {
+                    Some(reason) => {
+                        self.admit(claim).await?;
+                        attempt.cancel(&host, id, reason).await?
+                    }
+                    None => attempt.read(&host, id).await?,
+                };
+                if let Some(status) = outcome {
+                    return Ok(Observed::Completed(status));
+                }
+                let held = match &host {
+                    Machine::Local => attempt.is_held().await?,
+                    Machine::Ssh(_) => {
+                        let manager = manager(host.clone(), &host.home().await?);
+                        let status = manager.status(Scope::System, &name).await?.ok_or_else(|| refused(&active.run.workload, "its service manager is offline"))?;
+                        status.needs_stop()
+                    }
+                };
+                if held {
+                    let docker = self.docker(&host).await?;
+                    return match docker.container(id).await?.and_then(|container| container.state) {
+                        Some(state) if state.running == Some(true) => Ok(Observed::Running(state.started_at.and_then(|at| at.parse().ok()))),
+                        _ => Ok(Observed::Awaiting),
+                    };
+                }
+                self.admit(claim).await?;
+                match attempt.recover(&host, id).await? {
+                    Some(status) => Ok(Observed::Completed(status)),
+                    None => {
+                        let docker = self.docker(&host).await?;
+                        let launch = self.worker(host, name, attempt, &docker, id.to_owned(), timeout.map(Into::into)).await?;
+                        launch.start(async || self.admit(claim).await).await?;
+                        Ok(Observed::Awaiting)
+                    }
+                }
+            }
+            Executable::Daemon(daemon) => {
+                let manager = self.services(machine.as_ref()).await?;
+                let id = ServiceId::new(name, daemon.scope);
+                let status = manager.status(id.scope, &id.name).await?.ok_or_else(|| refused(&active.run.workload, "its service manager is offline"))?;
+                match status.process {
+                    ProcessState::NotLoaded if status.is_active() => Ok(Observed::Running(status.since)),
+                    ProcessState::NotLoaded => {
+                        let lost = || match active.run.status {
+                            Status::Starting { .. } => "the machine could not confirm whether the command started".to_owned(),
+                            _ => "the machine no longer holds its exit status".to_owned(),
+                        };
+                        let (output, reason) = captured_output(native_output(&manager, &id).await, Some(lost()));
+                        Ok(Observed::Completed(Status::Unknown { reason: reason.unwrap_or_else(lost), output }))
+                    }
+                    ProcessState::Running { .. } => Ok(Observed::Running(status.since)),
+                    ProcessState::Ended(exit) => {
+                        let (code, signal) = match exit {
+                            ExitStatus::Exited(code) => (Some(code), None),
+                            ExitStatus::Signalled(signal) => (None, Some(signal)),
+                        };
+                        let timed_out = matches!(active.run.status, Status::Running { stopping: true, .. })
+                            || status.result.as_deref() == Some("timeout")
+                            || manager.manager == Manager::Launchd && timeout.is_some() && signal == Some(SignalKind::alarm().as_raw_value());
+                        let (output, reason) = captured_output(native_output(&manager, &id).await, status.result.filter(|result| result != "success"));
+                        Ok(Observed::Completed(Status::Exited { ended: status.exited_at.unwrap_or_else(Timestamp::now), code, signal, timed_out, output, reason }))
+                    }
+                }
+            }
+        }
+    }
+
+    // --- [WITHDRAWAL]
+
+    async fn stop(&self, active: &Active) -> Result<(), DeploymentError> {
+        let Registration { machine, executable, .. } = &active.configuration;
+        match executable {
+            Executable::Container(_) => {
+                let id = active.container.as_deref().ok_or_else(|| refused(&active.run.workload, "has no recorded command container"))?;
+                Ok(self.docker(&self.machine(machine.as_ref()).await?).await?.stop(id).await?)
+            }
+            Executable::Daemon(daemon) => Ok(self.services(machine.as_ref()).await?.control(&ServiceId::new(native_name(active.attempt), daemon.scope), Control::Stop).await?),
+        }
+    }
+
+    async fn withdraw(&self, active: &Active, reason: Skip, held: &zirbana_state::Claim<journal::Key, Entry>) -> Result<Status, DeploymentError> {
+        let mut delays = ExponentialBuilder::default().with_jitter().build();
+        loop {
+            match self.poll(active, held, Some(reason)).await? {
+                Observed::Completed(status) => return Ok(status),
+                Observed::Awaiting => (),
+                Observed::Running(_) => {
+                    held.require_current().await?;
+                    self.stop(active).await?;
+                }
+            }
+            let delay = delays.next().ok_or_else(|| refused(&active.run.workload, "is still stopping"))?;
+            sleep(delay).await;
+        }
+    }
+
+    // --- [CLEANUP]
+
+    async fn cleanup(&self, claim: &zirbana_state::Claim<journal::Key, Entry>, key: &journal::Key, timeline: &mut Timeline, only: Option<Uuid>) -> Result<(), DeploymentError> {
+        let pending = timeline.removing.iter().filter(|(id, active)| only.is_none_or(|selected| selected == **id) && !self.in_maintenance(&active.configuration));
+        let removing = stream::iter(pending).then(async |(&id, active)| {
+            self.admit(claim).await?;
+            OptionFuture::from((!self.lost(&active.configuration)).then(|| self.remove(active))).await.transpose()?;
+            Ok::<_, DeploymentError>(id)
+        });
+        let (removed, errors): (Vec<_>, Vec<_>) = removing.collect::<Vec<_>>().await.into_iter().partition_result();
+        if !removed.is_empty() {
+            removed.into_iter().for_each(|id| drop(timeline.removing.remove(&id)));
+            journal::save(claim, key, timeline, Vec::new()).await?;
+        }
+        DeploymentError::all(errors)
+    }
+
+    async fn remove(&self, active: &Active) -> Result<(), DeploymentError> {
+        let Registration { machine, executable, .. } = &active.configuration;
+        let name = native_name(active.attempt);
+        let uninstall = async |scope: Scope| {
+            let manager = self.services(machine.as_ref()).await?;
+            manager.reconcile(&name, &[], NonZero::<usize>::MIN).await?;
+            manager.machine.remove(&manager.log_path(&ServiceId::new(name.clone(), scope)), Privilege::from(scope)).await?;
+            Ok::<_, DeploymentError>(manager)
+        };
+        match executable {
+            Executable::Daemon(daemon) => {
+                let manager = uninstall(daemon.scope).await?;
+                let pinned = daemon.uploaded.then(|| program_path(&manager, daemon.scope, &name));
+                OptionFuture::from(pinned.as_deref().map(|path| manager.machine.remove(path, daemon.scope.into()))).await.transpose()?;
+            }
+            Executable::Container(_) => {
+                let host = match machine {
+                    Some(_) => uninstall(Scope::System).await?.machine,
+                    None => Machine::Local,
+                };
+                let docker = self.docker(&host).await?;
+                match active.container.as_deref() {
+                    Some(id) => docker.remove_stopped(id).await?,
+                    None => {
+                        let found = docker.container(&name).await?;
+                        let owned = found.as_ref().filter(|held| self.project.owns_invocation(labels(held), &name));
+                        OptionFuture::from(owned.map(id_of).transpose()?.map(|id| docker.remove_stopped(id))).await.transpose()?;
+                    }
+                }
+                self.attempt(machine.as_ref(), active.attempt).remove(&host).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [SCHEDULING]
+
 pub(crate) async fn tick(run: &Run, document: &Document, environment: &Name, host: &Host) -> Result<(), DeploymentError> {
     let named = plan::environment(document, environment)?;
     let operator = Operator::connecting(run, document, Some(named), host);
-    let (store, observed) = (operator.store().await?, operator.state().await?);
+    let store = operator.store().await?;
+    let observed = store.read(environment).await?;
     let ledger = journal::environment(store, environment);
-    let recorded = registrations(&observed, true)?;
-    let workloads = journal::ready(&ledger, &observed.journal, &recorded, Timestamp::now(), |_| true).await?;
-    if workloads.is_empty() {
-        return Ok(());
-    }
-    let advancing = operator.claimed(run, dispatch_scope(&workloads), "dispatch workloads", async |claim| {
-        let state = claim.state();
-        let waiting = replacement::waiting(&operator, &state)?;
-        let workloads = workloads.into_iter().filter(|address| replacement::writer(address).is_none_or(|owner| !waiting.contains(&owner))).collect();
-        let registered = registrations(&state, true)?;
-        let dispatch = Dispatch { operator: Some(&operator), host, project: &operator.project, state: &state, ledger: &ledger, bound: run.parallel, include_apps: true, root: Some(claim) };
-        Box::pin(dispatch.advance(&registered, workloads)).await
-    });
-    match advancing.await {
-        Err(DeploymentError::Store(StateFailure::Held { .. })) => Ok(()),
-        answer => answer,
-    }
+    Dispatch::new(&operator, &observed, &ledger, None).schedule(run, store, environment).await
 }
 
 pub(crate) async fn drive_local(run: &Run, backend: &Name, host: &Host, include_apps: bool) {
@@ -187,27 +640,13 @@ pub(crate) async fn drive_local(run: &Run, backend: &Name, host: &Host, include_
     let driving = async {
         loop {
             let next = async {
-                let observed = store.read(&local).await?;
-                let registered = registrations(&observed, false)?;
-                let workloads = journal::ready(&ledger, &observed.journal, &registered, Timestamp::now(), |address| include_apps || !matches!(address.root(), Segment::App(_))).await?;
-                if workloads.is_empty() {
-                    return Ok(());
-                }
-                let next = store
-                    .claimed(run, &local, dispatch_scope(&workloads), &host.claimant("dispatch workloads"), async |claim| {
-                        let state = claim.state();
-                        let dispatch = Dispatch { operator: None, host, project: &project, state: &state, ledger: &ledger, bound: run.parallel, include_apps, root: Some(claim) };
-                        Box::pin(dispatch.advance(&registrations(&state, false)?, workloads)).await
-                    })
-                    .await;
-                match next {
-                    Err(DeploymentError::Store(StateFailure::Held { .. })) => Ok(()),
-                    answer => answer,
-                }
+                let state = store.read(&local).await?;
+                let dispatch = Dispatch { operator: None, host, project: &project, state: &state, ledger: &ledger, bound: run.parallel, include_apps, root: None };
+                dispatch.schedule(run, &store, &local).await
             };
             let next = Box::pin(next).await;
             next.unwrap_or_else(|error| tracing::warn!(error = %Report::new(error), "could not advance local workloads"));
-            sleep(Duration::from_secs(1)).await;
+            sleep(POLL).await;
         }
     };
     tokio::select! {
@@ -216,21 +655,55 @@ pub(crate) async fn drive_local(run: &Run, backend: &Name, host: &Host, include_
     }
 }
 
+// --- [REQUESTS]
+
+pub(crate) async fn history(run: &Run, operator: &Operator<'_>, address: &Address, limit: NonZero<usize>) -> Result<Vec<WorkloadRun>, DeploymentError> {
+    let (state, ledger, runs) = run
+        .bounded(async || {
+            let state = operator.state().await?;
+            let ledger = journal::environment(operator.store().await?, &operator.name());
+            let runs = journal::history(&ledger, &state.journal, address, limit).await?;
+            Ok::<_, DeploymentError>((state, ledger, runs))
+        })
+        .await?;
+    let dispatch = Dispatch::new(operator, &state, &ledger, None);
+    let observed = stream::iter(runs).map(async |(recorded, identity)| {
+        let Some((attempt, id)) = identity else { return Ok(recorded) };
+        let machine = recorded.machine.as_ref();
+        let outcome = run.bounded(async || dispatch.attempt(machine, attempt).read(&dispatch.machine(machine).await?, &id).await).await;
+        match outcome {
+            Ok(Some(status)) => Ok(WorkloadRun { status, ..recorded }),
+            Ok(None) => Ok(recorded),
+            Err(error @ DeploymentError::Ended { .. }) => Err(error),
+            Err(error) => {
+                tracing::warn!(workload = %address, run = %recorded.id, error = %Report::new(error), "could not read the host outcome, showing the journal entry");
+                Ok(recorded)
+            }
+        }
+    });
+    observed.buffered(run.parallel.get()).try_collect().await
+}
+
 pub(crate) async fn start(run: &Run, operator: &Operator<'_>, address: &Address, id: Uuid) -> Result<WorkloadRun, DeploymentError> {
     matches!(address.segments(), [Segment::App(_), Segment::Process(_)] | [Segment::Container(_)]).ok_or_else(|| refused(address, "cannot run on request"))?;
-    let ledger = journal::environment(operator.store().await?, &operator.name());
+    let ledger = journal::environment(run.bounded(async || operator.store().await).await?, &operator.name());
     let enqueue = async || {
         operator
             .claimed(run, dispatch_scope([address]), format_args!("request {address} {id}"), async |root| {
                 let state = root.state();
                 journal::work(&ledger, operator.host, address, async |claim, key, recorded| {
                     if let Some(previous) = journal::previous(claim.found(), address, id) {
+                        if recorded.removing.contains_key(&id) {
+                            let dispatch = Dispatch::new(operator, &state, &ledger, Some(root));
+                            let cleanup = dispatch.cleanup(claim, key, &mut recorded.clone(), Some(id)).await;
+                            cleanup.unwrap_or_else(|error| tracing::warn!(workload = %address, run = %id, error = %Report::new(error), "could not remove the completed workload's runtime yet"));
+                        }
                         return Ok(previous);
                     }
                     let configuration = registrations(&state, operator.environment.is_some())?.remove(address).ok_or_else(|| refused(address, "has no deployed on-demand command"))?;
                     available(operator, &state, address)?.ok_or_else(|| refused(address, "is paused for data recovery"))?;
                     let mut timeline = recorded.clone();
-                    let queued = timeline.request(id, address, &configuration, Timestamp::now(), None, false);
+                    let queued = timeline.request(id, address, &configuration, Timestamp::now());
                     let completed = matches!(queued.status, Status::Skipped { .. }).then(|| queued.clone()).into_iter().collect();
                     root.require_current().await?;
                     journal::save(claim, key, &timeline, completed).await?;
@@ -240,30 +713,22 @@ pub(crate) async fn start(run: &Run, operator: &Operator<'_>, address: &Address,
             })
             .await
     };
-    let accepted = run
-        .bounded(async || {
-            loop {
-                match enqueue().await {
-                    Err(DeploymentError::Store(StateFailure::Held { .. })) => sleep(Duration::from_millis(100)).await,
-                    answer => break answer,
-                }
-            }
-        })
-        .await;
+    let contention = ExponentialBuilder::default().with_max_delay(POLL).without_max_times().with_jitter();
+    let accepted = run.bounded(async || enqueue.retry(contention).when(|error| matches!(error, DeploymentError::Store(StateFailure::Held { .. }))).await).await;
+    let recorded = async || run.bounded(async || journal::find(&ledger, address, id).await.map_err(DeploymentError::from)).await.ok().flatten();
     let receipt = match accepted {
+        Ok(held) if !held.pending() => return Ok(held),
         Ok(queued) => queued,
-        Err(error) => return journal::find(&ledger, address, id).await.ok().flatten().ok_or_else(|| error.during(format!("request {address} with ID {id}. Retry using --id {id}"))),
+        Err(error) => return recorded().await.ok_or_else(|| error.during(format!("request {address} with ID {id}. Retry using --id {id}"))),
     };
-    if !receipt.pending() {
-        return Ok(receipt);
-    }
     let result = run.bounded(async || follow(run, operator, &ledger, address, id).await).await;
-    Ok(result
-        .unwrap_or_else(|error| {
+    match result {
+        Ok(followed) => Ok(followed.unwrap_or(receipt)),
+        Err(error) => {
             tracing::warn!(workload = %address, run = %id, error = %Report::new(error), "workload accepted, unable to follow it");
-            None
-        })
-        .unwrap_or(receipt))
+            Ok(recorded().await.unwrap_or(receipt))
+        }
+    }
 }
 
 async fn follow(run: &Run, operator: &Operator<'_>, ledger: &Environment, address: &Address, id: Uuid) -> Result<Option<WorkloadRun>, DeploymentError> {
@@ -273,13 +738,12 @@ async fn follow(run: &Run, operator: &Operator<'_>, ledger: &Environment, addres
                 let state = root.state();
                 let registered = registrations(&state, operator.environment.is_some())?;
                 let current = registered.get(address);
-                let paused = current.and_then(|held| held.machine.as_ref()).is_some_and(|machine| Some(machine) == crate::upkeep::unavailable(&state));
-                if paused || !available(operator, &state, address)? {
-                    return Ok(false);
+                let dispatch = Dispatch::new(operator, &state, ledger, Some(root));
+                if current.is_some_and(|held| dispatch.in_maintenance(held)) || !available(operator, &state, address)? {
+                    return Ok(None);
                 }
-                let dispatch =
-                    Dispatch { operator: Some(operator), host: operator.host, project: &operator.project, state: &state, ledger, bound: run.parallel, include_apps: false, root: Some(root) };
-                Box::pin(dispatch.converge(address, current, false)).await.map(|()| true)
+                Box::pin(dispatch.converge(address, current, None)).await?;
+                journal::find(ledger, address, id).await.map_err(DeploymentError::from)
             })
             .await
     };
@@ -294,20 +758,13 @@ async fn follow(run: &Run, operator: &Operator<'_>, ledger: &Environment, addres
     loop {
         match dispatch().await {
             Err(DeploymentError::Store(StateFailure::Held { .. })) if !background => (),
-            Err(error) => return Err(error),
-            Ok(false) => return Ok(None),
-            Ok(true) if background => return Ok(None),
-            Ok(true) => {
-                let Some(ended) = journal::find(ledger, address, id).await? else { return Ok(None) };
-                if !ended.pending() {
-                    drop(dispatch().await.inspect_err(|error| tracing::warn!(workload = %address, run = %id, error = %Report::new(error), "could not remove the completed workload's runtime yet")));
-                    return Ok(Some(ended));
-                }
-            }
+            Ok(Some(held)) if !background && held.pending() => (),
+            result => return result,
         }
-        sleep(Duration::from_secs(1)).await;
+        sleep(POLL).await;
     }
 }
+
 fn dispatch_scope<'work>(workloads: impl IntoIterator<Item = &'work Address>) -> zirbana_state::Scope {
     zirbana_state::Scope::default().reading(workloads.into_iter().map(|address| address.root().clone()).chain([Segment::Backup]))
 }
@@ -317,12 +774,14 @@ fn available(operator: &Operator<'_>, state: &Snapshot, address: &Address) -> Re
     Ok(replacement::writer(address).is_none_or(|owner| !waiting.contains(&owner)))
 }
 
+// --- [WITHDRAWAL]
+
 pub(crate) async fn pause(operator: &Operator<'_>, state: &Snapshot, owners: &BTreeSet<Address>, bound: NonZero<usize>) -> Result<(), DeploymentError> {
     let ledger = journal::environment(operator.store().await?, &operator.name());
     if owners.is_empty() || !ledger.is_initialized().await? {
         return Ok(());
     }
-    let dispatch = Dispatch { operator: Some(operator), host: operator.host, project: &operator.project, state, ledger: &ledger, bound, include_apps: true, root: None };
+    let dispatch = Dispatch { bound, ..Dispatch::new(operator, state, &ledger, None) };
     let held = ledger.claim(journal::scope(owners), &operator.host.claimant("pause workloads for data recovery")).await?;
     let stopped = Box::pin(dispatch.drain(&held, |address| replacement::writer(address).is_some_and(|owner| owners.contains(&owner)), Skip::Recovery)).await;
     DeploymentError::cleaned(stopped, held.release().await.map_err(DeploymentError::from))
@@ -339,7 +798,7 @@ pub(crate) async fn retire<T>(
     if !ledger.is_initialized().await? {
         return removing().await;
     }
-    let dispatch = Dispatch { operator: Some(operator), host: operator.host, project: &operator.project, state, ledger: &ledger, bound: run.parallel, include_apps: true, root: None };
+    let dispatch = Dispatch { bound: run.parallel, ..Dispatch::new(operator, state, &ledger, None) };
     let held = ledger.claim(zirbana_state::Scope::everything(), &operator.host.claimant("destroy workloads")).await?;
     let drained = async {
         Box::pin(dispatch.drain(&held, |address| !keeps(address), Skip::Removed)).await?;
@@ -349,384 +808,41 @@ pub(crate) async fn retire<T>(
     .await;
     DeploymentError::cleaned(drained, held.release().await.map_err(DeploymentError::from))
 }
-impl Dispatch<'_> {
-    async fn drain(&self, held: &zirbana_state::Claim<journal::Key, Entry>, affects: impl Fn(&Address) -> bool, reason: Skip) -> Result<(), DeploymentError> {
-        let found = held.state();
-        let workloads = found.iter().filter_map(|(key, entry)| match entry {
-            Entry::Active(timeline) if affects(&key.workload) => Some((key, timeline)),
-            Entry::Completed(_) | Entry::Active(_) => None,
-        });
-        let draining = stream::iter(workloads).map(async |(key, recorded)| {
-            let mut timeline = recorded.clone();
-            let lost = |active: &Active| active.run.machine.as_ref().is_some_and(|machine| !self.state.hosts.contains_key(machine));
-            for (&id, active) in &recorded.active {
-                held.require_current().await?;
-                let absent = lost(active);
-                let result = match active.run.status {
-                    Status::Queued => Status::Skipped { reason },
-                    _ if absent => Status::Unknown { reason: "its machine is no longer recorded".to_owned(), output: None },
-                    _ => self.withdraw(active, reason).await?,
-                };
-                let ended = timeline.complete(id, result, !absent).into_iter().collect();
-                journal::save(held, key, &timeline, ended).await?;
-            }
-            if matches!(reason, Skip::Removed) {
-                timeline.retire();
-            }
-            for removing in timeline.removing.values() {
-                if !lost(removing) {
-                    held.require_current().await?;
-                    self.remove(removing).await?;
-                }
-            }
-            timeline.removing.clear();
-            journal::save(held, key, &timeline, Vec::new()).await.map_err(DeploymentError::from)
-        });
-        DeploymentError::all(draining.buffer_unordered(self.bound.get()).filter_map(async |done| done.err()).collect::<Vec<_>>().await)
-    }
-    async fn advance(&self, registered: &BTreeMap<Address, Registration>, workloads: BTreeSet<Address>) -> Result<(), DeploymentError> {
-        let advancing = stream::iter(workloads).map(async |address| {
-            let current = registered.get(&address);
-            match self.converge(&address, current, true).await {
-                Err(DeploymentError::Store(StateFailure::Held { .. })) => Ok(()),
-                answer => answer.map_err(|error| error.at(address)),
-            }
-        });
-        DeploymentError::all(advancing.buffer_unordered(self.bound.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await)
-    }
 
-    async fn converge(&self, address: &Address, current: Option<&Registration>, is_tick: bool) -> Result<(), DeploymentError> {
-        journal::work(self.ledger, self.host, address, async |claim, key, recorded| {
-            let mut timeline = recorded.clone();
-            let mut failures = Vec::new();
-            let mut finished = Vec::new();
-            let calendar = current.filter(|held| held.schedule.is_some());
-            let available = |active: &Active| active.run.machine.as_ref().is_none_or(|machine| Some(machine) != crate::upkeep::unavailable(self.state));
-            let admit = async || {
-                if let Some(root) = self.root {
-                    root.require_current().await?;
-                }
-                claim.require_current().await.map_err(DeploymentError::from)
-            };
-            for (id, removing) in &recorded.removing {
-                if available(removing) {
-                    admit().await?;
-                    match self.remove(removing).await {
-                        Ok(()) => drop(timeline.removing.remove(id)),
-                        Err(error) => failures.push(error),
-                    }
-                }
-            }
-            for (&id, active) in &recorded.active {
-                let changed = active.run.due.is_some() && Some(active.configuration.registered) != calendar.map(|held| held.registered);
-                match active.run.status {
-                    Status::Queued if current.is_none() || changed => finished.extend(timeline.complete(id, Status::Skipped { reason: Skip::Removed }, true)),
-                    Status::Queued | Status::Exited { .. } | Status::Skipped { .. } | Status::Unknown { .. } => (),
-                    Status::Starting { .. } | Status::Running { .. } if !available(active) => (),
-                    Status::Starting { sent: began } | Status::Running { began, .. } => match self.observe(active).await {
-                        Ok(Observed::Completed(status, remove)) => finished.extend(timeline.complete(id, status, remove)),
-                        Ok(Observed::Unstarted(..)) if active.run.machine.is_none() && active.configuration.timeout.is_some() && Lock::is_held(&self.local_lock(&native_name(active.attempt)))? => (),
-                        Ok(Observed::Unstarted(docker, container)) => {
-                            let launch = self.prepare(active, Some((docker, container))).await?;
-                            failures.extend(launch.start(&admit).await.err());
-                        }
-                        Ok(Observed::Running(since)) => {
-                            let began = since.unwrap_or(began);
-                            let stopping = matches!(active.run.status, Status::Running { stopping: true, .. }) || expired(active, began, Timestamp::now());
-                            timeline.active.get_mut(&id).ok_or_else(|| refused(address, "lost its active run"))?.run.status = Status::Running { began, stopping };
-                            if stopping {
-                                journal::save(claim, key, &timeline, core::mem::take(&mut finished)).await?;
-                                admit().await?;
-                                let timed_out = timeline.active.get(&id).ok_or_else(|| refused(address, "lost its stopping run"))?;
-                                failures.extend(self.stop(timed_out).await.err());
-                            }
-                        }
-                        Err(DeploymentError::Unplanned { .. }) => {
-                            let status = Status::Unknown { reason: "its machine is no longer recorded".to_owned(), output: None };
-                            finished.extend(timeline.complete(id, status, false));
-                        }
-                        Err(error) => failures.push(error),
-                    },
-                }
-            }
-            if calendar.is_none() {
-                timeline.retire();
-            }
-            if is_tick
-                && (self.include_apps || !matches!(address.root(), Segment::App(_)))
-                && let Some(stated) = calendar
-            {
-                for run in timeline.due(address, stated, Timestamp::now()) {
-                    match timeline.active.get_mut(&run.id) {
-                        Some(active) => self.pin(active).await?,
-                        None => finished.push(run),
-                    }
-                }
-            }
-            journal::save(claim, key, &timeline, finished).await?;
-            for id in timeline.dispatchable() {
-                let active = timeline.active.get(&id).ok_or_else(|| refused(address, "lost its queued run"))?;
-                if available(active) {
-                    admit().await?;
-                    let launch = match self.prepare(active, None).await {
-                        Ok(launch) => launch,
-                        Err(error) => {
-                            failures.push(error);
-                            continue;
-                        }
-                    };
-                    let launched = launch
-                        .start(async || {
-                            timeline.active.get_mut(&id).ok_or_else(|| refused(address, "lost its queued run"))?.run.status = Status::Starting { sent: Timestamp::now() };
-                            journal::save(claim, key, &timeline, Vec::new()).await?;
-                            admit().await
-                        })
-                        .await;
-                    failures.extend(launched.err());
-                }
-            }
-            DeploymentError::all(failures)
-        })
-        .await
-    }
-    async fn machine(&self, machine: Option<&Name>) -> Result<Machine, DeploymentError> {
-        let Some(machine) = machine else { return Ok(Machine::Local) };
-        let operator = self.operator.ok_or_else(|| DeploymentError::Unplanned { name: machine.clone() })?;
-        let named = operator.environment.ok_or_else(|| DeploymentError::Unplanned { name: machine.clone() })?;
-        let held = named
-            .machines
-            .iter()
-            .chain(self.state.declared.iter().flat_map(|recorded| &recorded.machines))
-            .find(|held| held.id.name() == machine)
-            .ok_or_else(|| DeploymentError::Unplanned { name: machine.clone() })?;
-        Ok(Machine::from(operator.connections(named).client(held, self.state).await?))
-    }
-
-    async fn docker(&self, machine: Option<&Name>) -> Result<Docker, DeploymentError> {
-        match machine {
-            Some(_) => {
-                let Machine::Ssh(connection) = self.machine(machine).await? else { return Err(DeploymentError::Unresolved("the workload's Docker engine")) };
-                Ok(Docker::connect(zirbana_docker::Host::from(&connection))?)
-            }
-            None => match self.state.checkout.as_ref().and_then(|checkout| checkout.docker.as_ref()) {
-                Some(held) => Ok(zirbana_docker::Host::socket(&held.socket).answer().await?),
-                None => guest::reached(EngineHome::User(&self.host.home)).await?.map_err(|(error, _)| error.into()),
-            },
-        }
-    }
-
-    async fn services(&self, machine: Option<&Name>) -> Result<ServiceManager, DeploymentError> {
-        let machine = self.machine(machine).await?;
-        let home = machine.home().await?;
-        Ok(manager(machine, &home))
-    }
-
-    async fn pin(&self, active: &mut Active) -> Result<(), DeploymentError> {
-        if let Executable::Daemon(daemon) = &mut active.configuration.executable
-            && daemon.uploaded
-        {
-            let manager = self.services(active.run.machine.as_ref()).await?;
-            let path = manager.folders(daemon.scope).programs.join(format!("{}.bin", native_name(active.attempt)));
-            let pinned = path.to_str().ok_or_else(|| refused(&active.run.workload, "its program path is not UTF-8 text"))?;
-            manager.machine.exec(["ln", "-f", &daemon.program, pinned], &[], daemon.scope.into()).await?;
-            pinned.clone_into(&mut daemon.program);
-        }
-        Ok(())
-    }
-
-    fn local_lock(&self, name: &str) -> PathBuf { EngineHome::User(&self.host.home).path(Location::Deadline { id: WORKLOADS }).join(name) }
-
-    async fn prepare(&self, active: &Active, existing: Option<(Docker, String)>) -> Result<Launch, DeploymentError> {
-        let Registration { machine, executable, timeout, .. } = &active.configuration;
-        let name = native_name(active.attempt);
-        let service = match executable {
-            Executable::Container(container) => {
-                let (docker, id) = match existing {
-                    Some(existing) => existing,
-                    None => {
-                        let docker = self.docker(machine.as_ref()).await?;
-                        let network = self.project.network();
-                        if docker.network(&network.name).await?.is_none() {
-                            docker.ensure_network(&self.project.namespace, network).await?;
-                        }
-                        let spec = container.spec(self.project, name.clone());
-                        let id = docker.create(&spec).await?;
-                        docker.upload(&id, &spec.uploads).await?;
-                        (docker, id)
-                    }
-                };
-                let Some(within) = timeout else { return Ok(Launch::Direct(docker, id)) };
-                let socket = match docker.host() {
-                    zirbana_docker::Host::Socket(socket) | zirbana_docker::Host::VirtualMachine(socket) => socket.to_path_buf(),
-                    _ => docker.host().engine_socket().to_owned(),
-                };
-                let lock = machine.is_none().then(|| self.local_lock(&name));
-                let command = Duty::Command(TimedContainer { id, socket, within: (*within).into(), lock });
-                let settings = serde_json::to_string(&command)?;
-                if machine.is_none() {
-                    let mut worker = Command::new(&self.host.engine.path);
-                    worker.as_std_mut().setsid(true);
-                    worker.args(Duty::command()).env(VARIABLE, settings).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-                    return Ok(Launch::Local(worker));
-                }
-                Service {
-                    id: ServiceId::new(name.clone(), Scope::System),
-                    program: engine_path(EngineHome::System).display().to_string(),
-                    arguments: Duty::command(),
-                    environment: [(VARIABLE.to_owned(), settings)].into(),
-                    start: Start::Manual,
-                    restart: Restart::OnFailure,
-                    ..
-                }
-            }
-            Executable::Daemon(daemon) => daemon.service(name.clone(), *timeout),
-        };
-        let manager = self.services(machine.as_ref()).await?;
-        manager.recover(&name, NonZero::<usize>::MIN).await?;
-        let plan = planned(&manager, &name, core::slice::from_ref(&service)).await?.1;
-        manager.apply(&plan, NonZero::<usize>::MIN).await?;
-        Ok(Launch::Service(manager, service.id))
-    }
-    async fn stop(&self, active: &Active) -> Result<(), DeploymentError> {
-        let name = native_name(active.attempt);
-        let Registration { machine, executable, .. } = &active.configuration;
-        match executable {
-            Executable::Container(_) if matches!(active.run.status, Status::Running { stopping: true, .. }) => Ok(self.docker(machine.as_ref()).await?.kill(&name).await?),
-            Executable::Container(_) => Ok(self.docker(machine.as_ref()).await?.stop(&name).await?),
-            Executable::Daemon(daemon) => Ok(self.services(machine.as_ref()).await?.control(&ServiceId::new(name, daemon.scope), Control::Stop).await?),
-        }
-    }
-
-    async fn withdraw(&self, active: &Active, reason: Skip) -> Result<Status, DeploymentError> {
-        let observed = self.observe(active).await?;
-        let observed = match observed {
-            Observed::Running(_) => {
-                self.stop(active).await?;
-                self.observe(active).await?
-            }
-            observed => observed,
-        };
-        match observed {
-            Observed::Completed(status, _) => Ok(status),
-            Observed::Unstarted(..) => Ok(Status::Skipped { reason }),
-            Observed::Running(_) => Err(refused(&active.run.workload, "is still stopping")),
-        }
-    }
-
-    async fn observe(&self, active: &Active) -> Result<Observed, DeploymentError> {
-        let Registration { machine, executable, timeout, .. } = &active.configuration;
-        let name = native_name(active.attempt);
-        let now = Timestamp::now();
-        let lost = || match active.run.status {
-            Status::Starting { .. } => "the machine could not confirm whether the command started".to_owned(),
-            _ => "the machine no longer holds its exit status".to_owned(),
-        };
-        match executable {
-            Executable::Container(_) => {
-                let docker = self.docker(machine.as_ref()).await?;
-                let stopping = matches!(active.run.status, Status::Running { stopping: true, .. });
-                let container = docker.container(&name).await?;
-                let state = container.as_ref().and_then(|held| held.state.as_ref());
-                match state {
-                    None => Ok(Observed::Completed(Status::Unknown { reason: lost(), output: None }, timeout.is_some())),
-                    Some(state @ ContainerState { status: Some(ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::DEAD), .. }) => {
-                        let Exit { status, cause } = Exit::from(state);
-                        let captured = docker.tail_logs(&name, OUTPUT_LINES, Limits { bytes: OUTPUT_BYTES.get() * 2, .. }).await.map_err(DeploymentError::from);
-                        let (output, reason) = captured_output(captured, cause.map(|cause| cause.to_string()));
-                        let ended = state.finished_at.as_ref().and_then(|at| at.parse().ok()).filter(|at| *at >= active.run.requested).unwrap_or(now);
-                        let timed_out = stopping || state.started_at.as_ref().and_then(|at| at.parse().ok()).is_some_and(|began| expired(active, began, ended));
-                        Ok(Observed::Completed(Status::Exited { ended, code: Some(status), signal: None, timed_out, output, reason }, true))
-                    }
-                    Some(ContainerState { status: Some(ContainerStateStatusEnum::CREATED), error: Some(error), .. }) if !error.is_empty() => {
-                        let failed = Status::Exited { ended: now, code: None, signal: None, timed_out: false, output: None, reason: Some(error.clone()) };
-                        Ok(Observed::Completed(failed, true))
-                    }
-                    Some(ContainerState { status: Some(ContainerStateStatusEnum::CREATED), .. }) => {
-                        let id = container.and_then(|held| held.id).ok_or_else(|| DockerError::Missing { subject: name })?;
-                        Ok(Observed::Unstarted(docker, id))
-                    }
-                    Some(state) => Ok(Observed::Running(state.started_at.as_ref().and_then(|at| at.parse().ok()).filter(|at| *at >= active.run.requested))),
-                }
-            }
-            Executable::Daemon(daemon) => {
-                let manager = self.services(machine.as_ref()).await?;
-                let id = ServiceId::new(name, daemon.scope);
-                let status = manager.status(id.scope, &id.name).await?.ok_or_else(|| refused(&active.run.workload, "its service manager is offline"))?;
-                match status.process {
-                    ProcessState::NotLoaded if status.is_active() => Ok(Observed::Running(status.since)),
-                    ProcessState::NotLoaded => {
-                        let (output, reason) = captured_output(native_output(&manager, &id).await, Some(lost()));
-                        Ok(Observed::Completed(Status::Unknown { reason: reason.unwrap_or_else(lost), output }, true))
-                    }
-                    ProcessState::Running { .. } => Ok(Observed::Running(status.since)),
-                    ProcessState::Ended(exit) => {
-                        let (code, signal) = match exit {
-                            ExitStatus::Exited(code) => (Some(code), None),
-                            ExitStatus::Signalled(signal) => (None, Some(signal)),
-                        };
-                        let timed_out = matches!(active.run.status, Status::Running { stopping: true, .. })
-                            || status.result.as_deref() == Some("timeout")
-                            || timeout.is_some() && signal == Some(SignalKind::alarm().as_raw_value());
-                        let (output, reason) = captured_output(native_output(&manager, &id).await, status.result.filter(|result| result != "success"));
-                        Ok(Observed::Completed(Status::Exited { ended: status.exited_at.unwrap_or(now), code, signal, timed_out, output, reason }, true))
-                    }
-                }
-            }
-        }
-    }
-
-    async fn remove(&self, active: &Active) -> Result<(), DeploymentError> {
-        let Registration { machine, executable, timeout, .. } = &active.configuration;
-        let name = native_name(active.attempt);
-        let scope = match executable {
-            Executable::Container(_) => (machine.is_some() && timeout.is_some()).then_some(Scope::System),
-            Executable::Daemon(daemon) => Some(daemon.scope),
-        };
-        if let Some(scope) = scope {
-            let manager = self.services(machine.as_ref()).await?;
-            manager.recover(&name, NonZero::<usize>::MIN).await?;
-            let plan = planned(&manager, &name, &[]).await?.1;
-            manager.apply(&plan, NonZero::<usize>::MIN).await?;
-            manager.machine.remove(&manager.log_path(&ServiceId::new(name.clone(), scope)), Privilege::from(scope)).await?;
-            if let Executable::Daemon(daemon) = executable
-                && daemon.uploaded
-            {
-                manager.machine.remove(&manager.folders(scope).programs.join(format!("{name}.bin")), scope.into()).await?;
-            }
-        }
-        if matches!(executable, Executable::Container(_)) {
-            self.docker(machine.as_ref()).await?.stop_and_remove(&name).await?;
-            if machine.is_none() && timeout.is_some() {
-                zirbana_filesystem::existing(fs_err::tokio::remove_file(self.local_lock(&name)).await).map(drop)?;
-            }
-        }
-        Ok(())
-    }
-}
+// --- [OUTCOMES]
 
 fn native_name(id: Uuid) -> String { format!("{RESOURCE_PREFIX}run.{}", id.simple()) }
+
+fn program_path(manager: &ServiceManager, scope: Scope, name: &str) -> PathBuf { manager.folders(scope).programs.join(format!("{name}.bin")) }
 
 fn expired(active: &Active, began: Timestamp, now: Timestamp) -> bool { active.configuration.timeout.is_some_and(|limit| now.duration_since(began) >= *limit.as_ref()) }
 
 async fn native_output(manager: &ServiceManager, id: &ServiceId) -> Result<String, DeploymentError> {
-    let output = manager
+    let mut output = Capture::new(OUTPUT_BYTES);
+    manager
         .logs(id, &LogStart::Last(OUTPUT_LINES), false)
         .await?
-        .try_fold(Capture::new(OUTPUT_BYTES), async |mut held, entry| {
-            held.push(entry.message.as_bytes());
-            held.push(b"\n");
-            Ok(held)
+        .try_for_each(|entry| {
+            output.push(entry.message.as_bytes());
+            output.push(b"\n");
+            core::future::ready(Ok(()))
         })
         .await?;
     Ok(String::from_utf8_lossy_owned(output.finish().into()))
 }
 
-fn captured_output(captured: Result<String, DeploymentError>, reason: Option<String>) -> (Option<String>, Option<String>) {
+pub(super) fn captured_output(captured: Result<String, DeploymentError>, reason: Option<String>) -> (Option<String>, Option<String>) {
     match captured {
         Ok(output) => (Some(output), reason),
         Err(error) => {
             let output = format!("output unavailable ({})", Report::new(error));
-            (None, Some(reason.map_or_else(|| output.clone(), |reason| format!("{reason}. {output}"))))
+            (
+                None,
+                Some(match reason {
+                    Some(reason) => format!("{reason}. {output}"),
+                    None => output,
+                }),
+            )
         }
     }
 }

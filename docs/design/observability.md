@@ -52,7 +52,9 @@ Use `zirbana state history production` for release IDs. Compare `--deployment` w
 - `routes` groups ingress histograms by host, path and method
 - `services` uses retained application spans. Sampling by the app can make these counts smaller than the proxy's
 
-For ingress histograms, the proxy service name identifies the release when it includes a revision. Set `--route` to select the exact path. Percentiles are estimates from the buckets. A cumulative series already running at the start needs at least 2 samples in the range to measure growth. Use `batches --metric route.request.duration --json` for the buckets.
+For ingress histograms, the proxy service name identifies the release when it includes a revision. Set `--route` to an exact path or a host and path such as `shop.example.com/`. Percentiles are estimates from the buckets. Use `batches --metric route.request.duration --json` for the buckets.
+
+When samples of the same series share a timestamp, `routes` uses the latest receipt time, then the highest batch sequence. For a cumulative histogram already running at the start of the range, include at least 2 readings to measure growth. `routes` treats a new start time between readings or a decrease in any bucket count as a reset. Correcting the start time to an instant before both readings preserves the increase.
 
 Metrics, logs and traces default to seven days from receipt. Probe results default to 90 days from their start. Change the limits in the selected file with `telemetry retention logs --age 30d` or `telemetry retention --checks 180d`. Expiry removes batches even when export is pending.
 
@@ -142,11 +144,17 @@ Each collector samples its machine and workloads every minute by default and wri
 
 Collectors read project container output and supervised service logs from the system journal. They start at the log retention horizon, commit the cursor with the records and resume after it on restart. Entries lost from the journal before collection leave gaps.
 
-Set `collection.retention` per signal on each machine, including the shared receiver. `size` limits compressed payload bytes, including pending batches. SQLite indexes and other overhead take additional space. A single batch larger than the limit is refused. The oldest batches expire first when the total exceeds it.
+Set `collection.retention` per signal on each machine, including the shared receiver. `size` limits compressed payload bytes, including pending batches. SQLite indexes and other overhead take additional space. Stores refuse individual batches larger than the limit. After removing expired batches, each store enforces `size` by dropping batches in order of receipt. Lower batch sequences expire first on a tie.
 
-`backlog` caps compressed bytes awaiting export for each signal and destination at 256 MiB by default. When full, the queue drops its oldest deliveries. Their batches remain queryable until history limits remove them. An outage can therefore leave gaps downstream.
+`backlog` caps compressed bytes awaiting export for each signal and destination at 256 MiB by default. When the queue exceeds that limit, it drops deliveries in the order they entered the queue. Dropped batches remain queryable until history limits remove them. Outages can leave gaps downstream.
 
-When you add a shared receiver or change `collection.store.on`, the other collectors queue their retained history for that host. This includes the former receiver if it still runs as a collector. Historical copies keep their original receipt time and skip onward export. The backlog limit still applies. Changing only the URL on the same host leaves completed deliveries alone.
+When you add a shared receiver or change `collection.store.on`, collectors keep pending deliveries and fill the remaining backlog with their newest retained history. Changing only the URL on the same host leaves completed deliveries alone.
+
+For batches with the same signal and ID, the receiver compares receipt times at the source. Copies with an earlier source time cannot replace a correction, even when both times are ahead of the receiver's clock. Live batches age from first receipt at the receiver. Historical copies skip onward export and age from the earlier of the sending store's receipt and arrival at the new receiver. Repeating the same payload leaves its retention deadline unchanged.
+
+Keep the former receiver running as a collector so it can send its history and pending batches to the new receiver. With `telemetry` configured, the new receiver can finish an export the former receiver still owes, even when the new host already holds the batch. Each collector keeps receipts for completed external exports while it retains the batch.
+
+On the former host, use `telemetry query exports --history <path>` with the project's `observations.sqlite3` to see batches still waiting there. The new receiver's `--shared` report covers its own queues.
 
 Restarting a collector without a destination abandons outstanding deliveries. To stop all collection and monitoring, remove the declarations that enable them and apply the whole environment. The SQLite files remain on each machine.
 
@@ -225,25 +233,45 @@ With a shared receiver, only the monitor on `collection.store.on` evaluates metr
 
 Incomplete collection can open a metric alert but leaves recovery undetermined. The evaluator needs a successful latest `collection.success` for every expected machine and scrape target within 3 collection periods.
 
-`monitoring.heartbeat.every` sets the interval between POST requests to the external service. The environment monitor sends only while all required workers report fresh successes in `monitoring.success`. A heartbeat across machines requires a private `collection.store`.
+### [04.4]-[HEARTBEATS]
+
+`monitoring.heartbeat.every` sets the interval between POST requests to the external service. Have the service report missed pings. Monitors on separate machines need a private `collection.store` to combine their reports. Controller leaders report directly to the environment monitor over SSH.
+
+Before sending a ping, the environment monitor needs a fresh `monitoring.success` value of 1 from each required worker. Only the latest value counts. After a restart the environment monitor needs a new successful evaluation.
 
 - Environment monitors, metric evaluators and public route probe machines must report within 2 collection periods
 - Each objective must report within twice its interval plus its timeout
-- Controller leaders must report within the lease period if a controller was enrolled at the current state store at apply time
+- While the current state store has enrolled controllers, the leader must report within one lease period
 
-Apply again after enrolling the first controller or removing the last.
+Installing the first controller or removing the last updates the deployed monitor over SSH without another `apply`. Before each ping, the monitor reads the current requirement and skips the ping when that read fails.
 
-Controller leaders report health every ten seconds by default and combine the latest results of the queue, backup and drift reviews. A failed review can stop the heartbeat. A review that detects a problem can succeed, so the heartbeat can continue while an alert fires or delivery is pending. Have the external service report missed pings.
+`controller install` tells the monitor to require a leader before enrolling the first controller. After an interruption, pings can wait for a leader even when `controller status` lists none. Restore access and repeat the command or run `controller remove` for that machine to abandon installation.
 
-Elected [controllers](releases.md#041-controllers) review queues, backups and drift once per leadership lease, one minute by default. Drift review runs before repair and can wait behind deployment or [machine upkeep](machines.md#031-upkeep). The controller sends `drift`, `backup-late`, `rehearsal-late` and `dead-job` observations to the environment monitor over SSH.
+`controller remove` withdraws the last controller before clearing the requirement. If the monitor update fails, restore access and repeat removal even if `controller status` no longer lists the machine.
 
-Controllers judge backup age from the last scheduled archive and allow the time limit after one schedule interval. An incomplete archive listing can leave lateness undetermined.
+When [moving deployment state](definition.md#05-stores) with controller records, `state move` updates the monitor from the destination. SSH failures can leave the environment in `remaining` after its records moved. Restore access to the monitor and repeat the move with the original definition. Rehearsal records move with state. Telemetry and alert history stay on their machines.
+
+Controllers from the previous store do not count toward the heartbeat. Until you [reinstall](releases.md#041-controllers) at the new shared store, pings can resume without a leader. Installing the first controller there starts a new enrollment and requires fresh health reports. Local state does not support controllers.
+
+Controller leaders schedule queue, backup and drift reviews once per leadership lease. With the default one-minute lease, the leader reports health every ten seconds. Each review must succeed for the active whole-environment release within the last 2 lease periods. New leaders start without those results. Failed reviews clear their previous success. Missing or stale results for even one review prevent a healthy report. Heartbeats can continue while an alert fires or delivery is pending.
+
+Without the [retained release inputs](releases.md#041-controllers), the leader can dispatch a new deployment but cannot refresh its health report.
+
+### [04.5]-[CONTROLLER_ALERTS]
+
+Controller leaders send `drift`, `backup-late`, `rehearsal-late` and `dead-job` observations to the environment monitor. Drift review runs before automatic repair and can wait behind deployment or [machine upkeep](machines.md#031-upkeep). If the review fails or the monitor cannot receive it, the leader skips repair for that cycle. Repair proceeds only while the whole-environment release under review remains current.
+
+Partial reports can open drift alerts for known differences and still allow repair. While the default `drift` rule is enabled, unread resources prevent the leader from reporting a successful review. Omitting a subject from a partial report leaves its existing drift alert open.
+
+Controllers track each source from the first scheduled start at or after enrollment. Once a run's `within` expires, a missing scheduled copy can trigger `backup-late` even when the next run already produced a fresh copy. The alert names the missed start. A later complete review with a newer copy clears it. On-demand copies do not count.
+
+If the listing is incomplete, the controller waits for a complete reading before judging the affected source. The controller skips intervals that pruning could have emptied. Changing the schedule starts a new review period. Deployment state carries the last reviewed interval and any missed run awaiting a reply from the monitor.
 
 Set `monitoring.rehearsals` to restore the newest available archive into a disposable instance on the environment monitor or `rehearsals.on`. The attempt interval `every` also sets the default time limit `within`. Deployment state records the archive, attempt and last successful restore separately. `freshFor` measures age since the last success or, before the first success, since enrollment. A failed attempt leaves that timestamp intact.
 
 Controllers track each [dead letter](jobs-and-streams.md#04-retries_and_dead_letters) by database, queue, job and finish time. Once a receiver accepts its firing notification, the controller releases that occurrence for ordinary expiry. An operator can use `queue release` explicitly. Acknowledging or silencing an alert leaves an undelivered job retained.
 
-### [04.4]-[RECEIVERS]
+### [04.6]-[RECEIVERS]
 
 Declare an `alertReceiver` with a stable name and transport. Its `minimum` defaults to `info`, followed by `warning`, `error` and `critical`. Metric and burn-rate rules default to `warning`. Set `timeout` to limit each delivery attempt. Webhook headers, the Slack URL, PagerDuty routing key and SMTP relay URL come from named application secrets. The last declaration for a name wins.
 
@@ -260,7 +288,15 @@ PagerDuty uses the occurrence ID as its deduplication key for trigger and resolv
 
 Temporary failures retry with the same delivery ID after a delay. A lost response can cause duplicates. HTTP 4xx responses other than 408, 409, 425 and 429, and permanent SMTP failures, end retries.
 
-### [04.5]-[INCIDENTS]
+Slack notifications split into parts of up to 4,000 characters. Each part includes the occurrence ID. Before sending a part, the monitor records its number and how many earlier parts Slack confirmed. After restart it skips those confirmed parts. Delivery requires confirmation of every part.
+
+After a lost reply or interruption, `zirbana alert list production` identifies the unconfirmed part and warns that a retry may duplicate it. Part numbers start at 1. In `--json` output, `"completedParts": 2` and `"uncertainPart": 3` mean Slack confirmed parts 1 and 2 and may have posted part 3. Confirmation clears the uncertainty. Refusal on retry leaves the earlier outcome unknown, even when retries end.
+
+When an alert ends, the monitor sends recovery if Slack confirmed any part of the firing notification or may have posted one. For example, if Slack never replied to part 1 and refused the retry, the monitor still sends recovery.
+
+Before resending an unconfirmed part, the deployed monitor logs a warning with the receiver, delivery ID, occurrence ID and part number. For a manual evaluation, use `telemetry alert production --progress text` to see the warning on standard error.
+
+### [04.7]-[INCIDENTS]
 
 ```sh
 zirbana alert list production --active
@@ -270,7 +306,9 @@ zirbana alert silence production --for 30m --rule restart-loop --subject host.na
 
 These commands reach deployed monitors over SSH. Each machine keeps its own `monitoring.sqlite3` with probe results, occurrences, silences and deliveries. They survive restart and stay on that machine when a monitor moves. Manual evaluations use the caller's history.
 
-`alert list` shows active silences, up to 100 occurrences per machine by default and each receiver's delivery status. Use `--since` and `--limit` to narrow the list. Use `--machine` to read one host, including a former monitor still in the environment. Add `--json` for the evidence, attempt counts and provider receipts. A partial response names unread machines.
+`alert list` shows active silences, up to 100 occurrences per machine by default and the evidence for each occurrence. Drift alerts show recorded, observed and declared values. Omit `--active` to include alerts that recovered after repair. Use `--since` and `--limit` to narrow the list. Use `--machine` to read one host, including a former monitor still in the environment. A partial response names unread machines.
+
+For each receiver, the report lists firing and recovery deliveries separately as accepted, pending, refused or suppressed. Add `--json` for attempt counts, provider receipts and the next retry time in `retryAt`. A pending delivery can wait past that time for an earlier notification, a silence or the receiver's rate limit.
 
 Acknowledgement suppresses further firing notifications for that occurrence. A silence delays matching notifications while evaluation continues. If the alert recovers during the silence, receivers that saw or may have seen the firing still get recovery. Set `monitoring.retain` to change the default 90 days of recovered occurrences. Pending deliveries can keep them longer.
 

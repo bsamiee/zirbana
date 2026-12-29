@@ -13,15 +13,15 @@ bench   = false
 
 [dependencies]
 aws-smithy-runtime-api = { workspace = true, features = ["client"] }
-axum = { workspace = true, features = ["http1", "tokio"] }
+axum.workspace = true
 derive_more = { workspace = true, features = ["display", "error"] }
 futures = { workspace = true, features = ["alloc"] }
-hyper = { workspace = true, features = ["client", "http1", "server"] }
-hyper-util = { workspace = true, features = ["tokio"] }
+hyper = { workspace = true, features = ["client", "http1", "http2", "server"] }
+hyper-util = { workspace = true, features = ["server-auto", "service", "tokio"] }
 proptest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "test-util", "time"] }
-tokio-util = { workspace = true, features = ["net", "rt"] }
+tokio-util = { workspace = true, features = ["codec", "net", "rt"] }
 
 [lints]
 workspace = true

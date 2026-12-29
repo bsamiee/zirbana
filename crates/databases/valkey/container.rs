@@ -9,7 +9,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use tokio::fs::File;
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::{ContainerSpec, Docker, DockerError, Project, containers::helpers::HelperContainer, projects::Namespace};
+use zirbana_docker::{ContainerSpec, Docker, DockerError, Project, containers::temporary, projects::Namespace};
 use zirbana_docker::{
     containers::exec::Limits,
     containers::files::{Upload, UploadChange},
@@ -24,10 +24,9 @@ use crate::{PORT, ServerSample};
 pub const DATA: &str = "/data";
 pub const SNAPSHOT: &str = "/data/appendonly.aof";
 
-const USERS: &str = "/tmp/users.acl";
-
 const LOGIN: &str = "/tmp/administrator";
 const UNLIMITED: Limits = Limits { within: Duration::MAX, .. };
+const USERS: &str = "/tmp/users.acl";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -46,12 +45,9 @@ impl Engine {
     pub fn ready(self) -> NEVec<String> { self.administrative(&["-e", "ping"]) }
 
     fn administrative(self, arguments: &[&str]) -> NEVec<String> {
-        const OPEN: &str = r#"login=$1; user=$2; shift 2
-if [ -r "$login" ]; then
-    { IFS= read -r user; IFS= read -r REDISCLI_AUTH; } < "$login"
-    export REDISCLI_AUTH
-fi
-client=$1; shift
+        const OPEN: &str = r#"user=$2; client=$3
+[ ! -r "$1" ] || { IFS= read -r user && IFS= read -r REDISCLI_AUTH && export REDISCLI_AUTH; } < "$1"
+shift 3
 exec "$client" --user "$user" "$@""#;
         once("sh".to_owned()).chain(["-ec", OPEN, "sh", LOGIN, ADMINISTRATOR].map(str::to_owned)).chain([format!("{self}-cli")]).chain(arguments.iter().copied().map(str::to_owned)).collect()
     }
@@ -69,46 +65,49 @@ exec "$client" --user "$user" "$@""#;
 
     pub async fn stage_restore(self, docker: &Docker, namespace: &Namespace, container: &str, id: &str, copy: File) -> Result<(), DockerError> {
         let label = restoration(id)?;
-        let upload = async |helper: &HelperContainer| {
+        let upload = async |volume: &temporary::Container| {
             let path = format!("{DATA}/{label}");
-            if docker.file_status(helper.id(), &format!("{path}/incoming")).await?.is_none() && docker.file_status(helper.id(), &format!("{path}/former")).await?.is_none() {
-                shell(helper, "mkdir -p -- \"$1\"", &label).await?;
-                docker.upload_file(helper.id(), &format!("{path}/incoming.next"), copy).await?;
-                shell(helper, r#"mv -- "$1/incoming.next" "$1/incoming""#, &label).await?;
+            match docker.file_status(volume.id(), &format!("{path}/incoming")).await? {
+                Some(_) => Ok(()),
+                None if docker.file_status(volume.id(), &format!("{path}/former")).await?.is_some() => Ok(()),
+                None => {
+                    shell(volume, "mkdir -p -- \"$1\"", &label).await?;
+                    docker.upload_file(volume.id(), &format!("{path}/incoming.next"), copy).await?;
+                    shell(volume, r#"mv -- "$1/incoming.next" "$1/incoming""#, &label).await
+                }
             }
-            Ok(())
         };
-        volume_helper(docker, namespace, container).await?.scoped(upload).await
+        mounted(docker, namespace, container).await?.scoped(upload).await
     }
 
     pub async fn install_restore(self, docker: &Docker, namespace: &Namespace, container: &str, id: &str) -> Result<(), DockerError> {
         let label = restoration(id)?;
-        let replace = async |helper: &HelperContainer| {
-            match docker.file_status(helper.id(), &format!("{DATA}/{label}/incoming")).await? {
+        let replace = async |volume: &temporary::Container| {
+            match docker.file_status(volume.id(), &format!("{DATA}/{label}/incoming")).await? {
                 Some(_) => {
                     docker.stop(container).await?;
-                    shell(helper, include_str!("container/restore.sh"), &label).await?;
+                    shell(volume, include_str!("container/restore.sh"), &label).await?;
                 }
-                None => shell(helper, r#"[ -d "$1/former" ]"#, &label).await?,
+                None => shell(volume, r#"[ -d "$1/former" ]"#, &label).await?,
             }
             docker.launch(container).await?;
             self.wait_ready(docker, container).await
         };
-        volume_helper(docker, namespace, container).await?.scoped(replace).await
+        mounted(docker, namespace, container).await?.scoped(replace).await
     }
 
     pub async fn forget(self, docker: &Docker, namespace: &Namespace, container: &str, id: &str) -> Result<(), DockerError> {
         let label = restoration(id)?;
-        let remove = async |helper: &HelperContainer| {
+        let remove = async |volume: &temporary::Container| {
             shell(
-                helper,
+                volume,
                 r#"[ ! -d "$1/former" ] || [ ! -e "$1/incoming" ] || exit 1
 rm -rf -- "$1""#,
                 &label,
             )
             .await
         };
-        volume_helper(docker, namespace, container).await?.scoped(remove).await
+        mounted(docker, namespace, container).await?.scoped(remove).await
     }
 
     async fn wait_ready(self, docker: &Docker, container: &str) -> Result<(), DockerError> {
@@ -117,24 +116,6 @@ rm -rf -- "$1""#,
         let config = ExecConfig { cmd: Some(command), ..ExecConfig::default() };
         docker.capture(container, config, None, Limits { .. }).await?.success(|| format!("{self}-cli")).map_err(DockerError::exited(container)).map(drop)
     }
-}
-
-fn restoration(id: &str) -> Result<String, DockerError> {
-    (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-'))
-        .then(|| format!("restore-{id}"))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected a hexadecimal restoration identity").into())
-}
-
-async fn volume_helper(docker: &Docker, namespace: &Namespace, container: &str) -> Result<HelperContainer, DockerError> {
-    let image = docker.image_of(container).await?.id.to_string();
-    let host = HostConfig { network_mode: Some("none".to_owned()), volumes_from: Some(vec![container.to_owned()]), ..HostConfig::default() };
-    let body = ContainerCreateBody { image: Some(image), user: Some("0".to_owned()), working_dir: Some(DATA.to_owned()), host_config: Some(host), ..ContainerCreateBody::default() };
-    HelperContainer::start(docker, namespace, body, None).await
-}
-
-async fn shell(helper: &HelperContainer, source: &str, label: &str) -> Result<(), DockerError> {
-    let command = ["sh", "-ec", source, "sh", label].map(str::to_owned).into();
-    helper.run(command, Limits { .. }).await?.success(|| format!("restore {label}")).map_err(DockerError::exited(helper.id())).map(drop)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,17 +139,27 @@ impl ServerConfig<'_> {
 for former in restore-*/former; do
     [ ! -d "$former" ] || [ ! -e "${former%/*}/incoming" ] || exit 1
 done
-kept=${3%-server}.acl
+kept=${4%-server}.acl
 users=$kept; [ -s "$users" ] || users=/dev/null
-awk 'NR == FNR { seeded[$2] = 1 } NR == FNR || !($2 in seeded)' "$2" "$users" > "$kept.next"
+[ -z "$3" ] || {
+    rm -f -- "$3"
+    set -- "$@" --dbfilename "$3"
+    [ -f "$2.started" ] || [ ! -f cache.engine ] || [ "$(cat cache.engine)" = "$kept" ] || users=/dev/null
+}
+awk 'NR == FNR { seeded[$1,$2] = 1 } NR == FNR || !(($1,$2) in seeded)' "$2" "$users" > "$kept.next"
 mv "$kept.next" "$kept"
-shift 2; chown -R "${1%-server}" .
+[ -z "$3" ] || {
+    : > "$2.started"
+    printf '%s\n' "$kept" > cache.engine.next
+    mv cache.engine.next cache.engine
+}
+shift 3; chown -R "${1%-server}" .
 exec docker-entrypoint.sh "$@""#;
-        let storage = match self.storage {
-            Storage::Cache => ["--maxmemory-policy", "allkeys-lru"],
-            Storage::Durable => ["--appendonly", "yes"],
+        let (storage, disposable) = match self.storage {
+            Storage::Cache => (["--maxmemory-policy", "allkeys-lru"], "cache.rdb"),
+            Storage::Durable => (["--appendonly", "yes"], ""),
         };
-        let shell = once("sh").chain(["-ec", START, "sh", DATA, USERS]).map(str::to_owned);
+        let shell = once("sh").chain(["-ec", START, "sh", DATA, USERS, disposable]).map(str::to_owned);
         let server = [format!("{}-server", self.engine), "--aclfile".to_owned(), format!("{DATA}/{}.acl", self.engine)];
         let settings = ["--save", "", "--databases", "1", "--repl-diskless-sync-delay", "0", "--shutdown-timeout", "0"];
         let memory = self.max_memory.map(|limit| ["--maxmemory".to_owned(), limit.to_string()]);
@@ -190,6 +181,42 @@ exec docker-entrypoint.sh "$@""#;
         ContainerSpec { probe, uploads: vec![self.users()], ..ContainerSpec::service(project, name, image, &[(PORT, published)], body) }
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct Dataset {
+    pub engine: Engine,
+    #[schemars(with = "String", extend("format" = "date-time"))]
+    pub captured: Timestamp,
+    pub image: String,
+}
+
+impl Dataset {
+    pub async fn rehearse(&self, docker: &Docker, namespace: &Namespace, image: &str, copy: File) -> Result<u64, DockerError> {
+        let (engine, administrator) = (self.engine, SecretString::from(image));
+        let config = ServerConfig { engine, storage: Storage::Durable, max_memory: None, administrator: &administrator };
+        let env = vec![format!("{}={image}", Engine::PASSWORD_VARIABLE)];
+        let host = HostConfig { network_mode: Some("none".to_owned()), ..HostConfig::default() };
+        let body = ContainerCreateBody { image: Some(image.to_owned()), env: Some(env), host_config: Some(host), ..ContainerCreateBody::default() };
+        let load = async |server: &temporary::Container| {
+            docker.upload(server.id(), &[config.users()]).await?;
+            docker.upload_file(server.id(), SNAPSHOT, copy).await?;
+            let serving = async {
+                server.run(config.command([]).into(), UNLIMITED).await?.success(|| format!("{engine}-server")).map_err(DockerError::exited(server.id()))?;
+                Err(DockerError::Missing { subject: format!("the {engine} server that loads the copy") })
+            };
+            let count_keys = async {
+                engine.wait_ready(docker, server.id()).await?;
+                Ok(engine.sample(docker, server.id()).await?.databases.values().filter_map(|database| database.get("keys")).sum())
+            };
+            select(pin!(serving), pin!(count_keys)).await.factor_first().0
+        };
+        temporary::Container::start(docker, namespace, body, None).await?.scoped(load).await
+    }
+}
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [ADMINISTRATORS]
 
 #[must_use]
 pub fn administration((user, password): (&str, &SecretString), former: Option<(&str, &SecretString)>) -> [Upload; 2] {
@@ -217,34 +244,22 @@ fn acl_seed((active, password): (&str, &SecretString), former: Option<(&str, &Se
 
 fn administration_file(path: &str, contents: String) -> Upload { Upload { path: path.to_owned(), uid: 999, bytes: contents.into_bytes().into(), on_change: UploadChange::Keep, .. } }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct Dataset {
-    pub engine: Engine,
-    #[schemars(with = "String", extend("format" = "date-time"))]
-    pub captured: Timestamp,
-    pub image: String,
+// --- [RESTORATION]
+
+fn restoration(id: &str) -> Result<String, DockerError> {
+    (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-'))
+        .then(|| format!("restore-{id}"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected a hexadecimal restoration identity").into())
 }
 
-impl Dataset {
-    pub async fn rehearse(&self, docker: &Docker, namespace: &Namespace, image: &str, copy: File) -> Result<u64, DockerError> {
-        let (engine, administrator) = (self.engine, SecretString::from(image));
-        let config = ServerConfig { engine, storage: Storage::Durable, max_memory: None, administrator: &administrator };
-        let env = vec![format!("{}={image}", Engine::PASSWORD_VARIABLE)];
-        let host = HostConfig { network_mode: Some("none".to_owned()), ..HostConfig::default() };
-        let body = ContainerCreateBody { image: Some(image.to_owned()), env: Some(env), host_config: Some(host), ..ContainerCreateBody::default() };
-        let load = async |server: &HelperContainer| {
-            docker.upload(server.id(), &[config.users()]).await?;
-            docker.upload_file(server.id(), SNAPSHOT, copy).await?;
-            let serving = async {
-                server.run(config.command([]).into(), UNLIMITED).await?.success(|| format!("{engine}-server")).map_err(DockerError::exited(server.id()))?;
-                Err(DockerError::Missing { subject: format!("the {engine} server that loads the copy") })
-            };
-            let count_keys = async {
-                engine.wait_ready(docker, server.id()).await?;
-                Ok(engine.sample(docker, server.id()).await?.databases.values().filter_map(|database| database.get("keys")).sum())
-            };
-            select(pin!(serving), pin!(count_keys)).await.factor_first().0
-        };
-        HelperContainer::start(docker, namespace, body, None).await?.scoped(load).await
-    }
+async fn mounted(docker: &Docker, namespace: &Namespace, container: &str) -> Result<temporary::Container, DockerError> {
+    let image = docker.image_of(container).await?.id.to_string();
+    let host = HostConfig { network_mode: Some("none".to_owned()), volumes_from: Some(vec![container.to_owned()]), ..HostConfig::default() };
+    let body = ContainerCreateBody { image: Some(image), user: Some("0".to_owned()), working_dir: Some(DATA.to_owned()), host_config: Some(host), ..ContainerCreateBody::default() };
+    temporary::Container::start(docker, namespace, body, None).await
+}
+
+async fn shell(volume: &temporary::Container, source: &str, label: &str) -> Result<(), DockerError> {
+    let command = ["sh", "-ec", source, "sh", label].map(str::to_owned).into();
+    volume.run(command, Limits { .. }).await?.success(|| format!("restore {label}")).map_err(DockerError::exited(volume.id())).map(drop)
 }

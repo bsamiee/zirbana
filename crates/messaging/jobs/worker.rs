@@ -1,24 +1,25 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::time::Duration;
 use core::{any::Any, mem, num::NonZero, panic::AssertUnwindSafe, pin::pin};
-use std::{collections::BTreeMap, error::Report, sync::Arc};
+use std::sync::{Arc, Weak, nonpoison::Mutex};
+use std::{collections::BTreeMap, error::Report};
 
 use futures::future::{BoxFuture, FutureExt, Shared, TryFutureExt};
 use futures::stream::{FuturesUnordered, StreamExt};
 use jiff::fmt::friendly::SpanPrinter;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
-use tokio::sync::{Mutex, oneshot, watch};
+use tokio::sync::{self, oneshot, watch};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 use uuid::Uuid;
 
-use self::state_machine::Input;
+use self::state_machine::{Input, WorkerState};
 use crate::errors::JobsError;
 use crate::job::{Cancellation, CancellationReason, Completion, Envelope, Outcome};
 use crate::schedule::{PositiveDuration, Schedule};
-use crate::workflow::{Answer, Call, Delivery, Settlement};
+use crate::workflow::{Answer, Call, Delivery, Question, Settlement};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -34,7 +35,8 @@ pub struct Worker {
     inputs: UnboundedSender<Input>,
     request_sequence: AtomicU32,
     slots: watch::Sender<Option<u16>>,
-    events: Mutex<Receiver<Result<WorkerEvent, JobsError>>>,
+    state: Weak<Mutex<WorkerState>>,
+    readiness: sync::Mutex<Receiver<()>>,
     pub(crate) stopping: CancellationToken,
     config: Arc<WorkerConfig>,
     stopped: Shared<BoxFuture<'static, Result<(), JobsError>>>,
@@ -106,25 +108,29 @@ impl Worker {
     pub fn draining(&self) -> watch::Receiver<Option<Draining>> { self.draining.clone() }
 
     pub async fn poll(&self, slots: u16) -> Result<WorkerEvent, JobsError> {
-        let mut events = self.events.lock().await;
-        let _asking = match events.try_recv() {
-            Ok(event) => return event,
-            Err(_) => mem::DropGuard::new(&self.slots, |asked| _ = asked.send_replace(None)),
-        };
+        let mut readiness = self.readiness.lock().await;
+        let asking = mem::DropGuard::new(&self.slots, |asked| _ = asked.send_replace(None));
         self.slots.send_replace(Some(slots));
-        match events.recv().await {
-            Some(event) => event,
-            None => self.stopped.clone().await.map(|()| WorkerEvent::Shutdown),
+        while readiness.recv().await.is_some() {
+            let Some(shared) = self.state.upgrade() else { break };
+            let mut state = shared.lock();
+            let available = NonZero::new(slots).filter(|_| !self.stopping.is_cancelled());
+            let Some(event) = state.next_event(time::Instant::now(), available) else { continue };
+            drop(asking);
+            return event;
         }
+        self.stopped.clone().await.map(|()| WorkerEvent::Shutdown)
     }
 
-    pub async fn complete(&self, Completion { id, delivery, outcome }: Completion) -> Result<(), JobsError> { self.call((id, delivery), Call::Complete(outcome)).await.map(drop) }
+    pub async fn complete(&self, Completion { id, delivery, outcome }: Completion) -> Result<(), JobsError> { self.call((id, delivery), Question::Complete(outcome)).await.map(drop) }
 
     pub(crate) fn next_request_id(&self) -> u32 { self.request_sequence.fetch_add(1, Ordering::Relaxed) }
 
-    pub(crate) fn call(&self, (id, delivery): (Uuid, Uuid), call: Call) -> impl Future<Output = Result<Answer, JobsError>> {
+    pub(crate) fn tell(&self, (id, delivery): (Uuid, Uuid), call: Call) { drop(self.inputs.send(Input::Called { id, delivery, call })); }
+
+    pub(crate) fn call(&self, (id, delivery): (Uuid, Uuid), question: Question) -> impl Future<Output = Result<Answer, JobsError>> {
         let (reply, answer) = oneshot::channel();
-        drop(self.inputs.send(Input::Called { id, delivery, call, reply }));
+        self.tell((id, delivery), Call::Query(question, reply));
         async move {
             match answer.await {
                 Ok(answered) => answered,
@@ -137,6 +143,7 @@ impl Worker {
     pub fn shutdown(&self) { self.stopping.cancel(); }
 
     pub async fn close(self) -> Result<(), JobsError> {
+        self.shutdown();
         let stopped = self.stopped.clone();
         drop(self);
         stopped.await
@@ -183,7 +190,7 @@ impl Worker {
     }
 
     async fn handle<R: Into<Outcome>>(&self, envelope: Envelope, cancelled: watch::Receiver<Option<CancellationReason>>, process: &impl AsyncFn(&Delivery<'_>) -> R) -> Option<Completion> {
-        let delivery = Delivery { worker: self, envelope, cancelled, settlement: std::sync::nonpoison::Mutex::default(), cooperative: AtomicBool::default() };
+        let delivery = Delivery { worker: self, envelope, cancelled, settlement: Mutex::default(), cooperative: AtomicBool::default() };
         let lease = delivery.envelope.lease;
         let span = tracing::info_span!(
             "process work",
@@ -194,17 +201,21 @@ impl Worker {
             delivery = %lease.delivery,
             position = delivery.envelope.position,
         );
-        if let Err(error) = delivery.envelope.continue_trace(&span) {
-            tracing::trace!(error = %Report::new(&error), "Could not attach the sender's trace to the handler span");
-        }
+        delivery.envelope.continue_trace(&span).unwrap_or_else(|error| tracing::trace!(error = %Report::new(&error), "Could not attach the sender's trace to the handler span"));
         let handling = AssertUnwindSafe(async { Into::<Outcome>::into(process(&delivery).await) }).catch_unwind().map_err(|payload| panic_message(&*payload)).instrument(span);
         let expiring = async {
-            delivery.cancellation_reason().await;
+            let reason = delivery.cancellation_reason().await;
+            let until = match reason {
+                _ if !delivery.cooperative.load(Ordering::Relaxed) => None,
+                CancellationReason::Timeout => self.state.upgrade().and_then(|state| state.lock().cancellation_deadline(lease.delivery)),
+                CancellationReason::Lost => Some(time::Instant::now() + self.config.grace_period.get()),
+                CancellationReason::Shutdown | CancellationReason::Suspended => None,
+            };
+            let Some(until) = until.filter(|at| *at > time::Instant::now()) else { return };
             let mut latest = delivery.cancelled.clone();
-            let grace = if delivery.cooperative.load(Ordering::Relaxed) { self.config.grace_period.get() } else { Duration::ZERO };
             tokio::select! {
-                Ok(_) = latest.wait_for(|stated| *stated == Some(CancellationReason::Shutdown)) => {}
-                () = time::sleep(grace) => {}
+                _ = latest.wait_for(|stated| *stated == Some(CancellationReason::Shutdown)) => {}
+                () = time::sleep_until(until) => {}
             }
         };
         let ended = tokio::select! {

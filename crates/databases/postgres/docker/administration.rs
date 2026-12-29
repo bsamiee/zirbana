@@ -10,6 +10,8 @@ use crate::installation::{ADMINISTRATOR, MAX_IDENTIFIER_LENGTH};
 use crate::ownership::{ClusterCatalog, unowned};
 use crate::roles::login;
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
 pub(super) fn bootstrap(active: (&str, &SecretString), former: Option<(&str, &SecretString)>, owner: &str) -> [Upload; 3] {
     let initial = former.filter(|(role, _)| *role == ADMINISTRATOR).unwrap_or(active);
     let logins = core::iter::once(active).chain(former).filter(|(role, _)| *role != ADMINISTRATOR);
@@ -30,43 +32,39 @@ impl Server<'_> {
         let representable = role.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') && !password.expose_secret().contains(['\n', '\r', '\0']);
         let distinct = role != prior.administrator && !role.is_empty() && role.len() <= MAX_IDENTIFIER_LENGTH;
         (distinct && (prior.pooler.is_none() || representable)).ok_or_else(|| PostgresError::refused(role, "must be a different login representable by the service configuration"))?;
-        prior
-            .with_session(prior.database, async |connection| {
-                self.recorded_cluster(connection).await?;
-                let cluster = ClusterCatalog::read(connection, true, (&[], &[role])).await?;
-                let verb = match cluster.roles.get(role) {
-                    None => "CREATE",
-                    Some(held) if held.claim(self.owner) == Claim::Own => "ALTER",
-                    Some(_) => return Err(unowned("role", role)),
-                };
-                Ok(execute(connection, administrator(verb, role, password, self.owner)).await?)
-            })
-            .await?;
+        self.with_cluster(prior.database, None, async |connection| {
+            let cluster = ClusterCatalog::read(connection, true, (&[], &[role])).await?;
+            let verb = match cluster.roles.get(role) {
+                None => "CREATE",
+                Some(held) if held.claim(self.owner) == Claim::Own => "ALTER",
+                Some(_) => return Err(unowned("role", role)),
+            };
+            Ok(execute(connection, administrator(verb, role, password, self.owner)).await?)
+        })
+        .await?;
         let next = Endpoints { administrator: role, password, ..prior };
-        next.with_session(next.database, async |_| Ok(())).await?;
+        Server { endpoints: next, ..*self }.with_cluster(next.database, None, async |_| Ok(())).await?;
         self.pooler_administration(next, Some(prior)).await
     }
 
     pub async fn retire_administrator(&self, former: &str) -> Result<(), PostgresError> {
         let active = self.endpoints;
         (former != active.administrator).ok_or_else(|| PostgresError::refused(former, "is the current administrator"))?;
-        active
-            .with_session(active.database, async |connection| {
-                self.recorded_cluster(connection).await?;
-                let cluster = ClusterCatalog::read(connection, true, (&[], &[former])).await?;
-                match cluster.roles.get(former) {
-                    Some(held) if former != ADMINISTRATOR && held.claim(self.owner) != Claim::Own => Err(unowned("role", former)),
-                    Some(_) => {
-                        let change = if former == ADMINISTRATOR { "PASSWORD NULL" } else { "NOLOGIN NOSUPERUSER PASSWORD NULL" };
-                        Ok(execute(connection, format!("ALTER ROLE {} {change}", identifier(former))).await?)
-                    }
-                    None => Ok(()),
+        self.with_cluster(active.database, None, async |connection| {
+            let cluster = ClusterCatalog::read(connection, true, (&[], &[former])).await?;
+            match cluster.roles.get(former) {
+                Some(held) if former != ADMINISTRATOR && held.claim(self.owner) != Claim::Own => Err(unowned("role", former)),
+                Some(_) => {
+                    let change = if former == ADMINISTRATOR { "PASSWORD NULL" } else { "NOLOGIN NOSUPERUSER PASSWORD NULL" };
+                    Ok(execute(connection, format!("ALTER ROLE {} {change}", identifier(former))).await?)
                 }
-            })
-            .await?;
+                None => Ok(()),
+            }
+        })
+        .await?;
         self.pooler_administration(active, None).await?;
         match former {
-            ADMINISTRATOR => active.with_session(active.database, async |connection| self.disconnect_role(connection, former).await).await?,
+            ADMINISTRATOR => self.with_cluster(active.database, None, async |connection| self.disconnect_role(connection, former).await).await?,
             _ => self.remove_login(former).await?,
         }
         if let Some(container) = active.container {

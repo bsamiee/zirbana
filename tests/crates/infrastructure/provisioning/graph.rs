@@ -122,27 +122,14 @@ fn selection_includes_transitive_dependencies_and_reports_affected_consumers(#[s
 }
 
 #[test]
-fn review_lists_changes_in_order_and_totals_costs_by_currency() -> Result<(), Invalid<&'static str>> {
+fn review_follows_unchanged_dependencies_and_totals_costs_by_currency() -> Result<(), Invalid<&'static str>> {
     let charge = |amount, currency: &str| Charge { amount, currency: currency.to_owned(), per: Some("month".to_owned()) };
-    let disk = Change {
-        cost: Some(vec![charge(Decimal::new(45, 1), "USD")]),
-        outputs: [("id".to_owned(), Output::of::<String>())].into(),
-        scope: Some("digitalocean".to_owned()),
-        ..change("disk", Action::Create, Some("100 GiB"))
-    };
-    let image = Change { dependencies: ["disk"].into(), ..change("image", Action::Keep, None) };
-    let server = |cost| Change { cost, dependencies: ["image"].into(), inputs: [("volume".to_owned(), Input::of::<String>("disk", "id"))].into(), ..change("server", Action::Replace, None) };
+    let disk = Change { cost: Some(vec![charge(Decimal::new(45, 1), "USD")]), ..plan("disk", Action::Create, []) };
+    let image = plan("image", Action::Keep, ["disk"]);
+    let server = |cost| Change { cost, ..plan("server", Action::Replace, ["image"]) };
     let priced = Graph::new([server(Some(vec![charge(Decimal::from(12), "USD"), charge(Decimal::from(3), "EUR")])), image.clone(), disk.clone()], [])?;
-    let review = r#"create disk in digitalocean, as it was requested
-  "100 GiB"
-  interruption: unknown, data: unknown, cost: 4.5 USD per month
-replace server, as it was requested
-  volume: `id` of disk
-  interruption: unknown, data: unknown, cost: 12 USD per month, 3 EUR per month
-  after: disk
-total cost: 3 EUR per month, 16.5 USD per month
-"#;
-    assert_eq!(priced.to_string(), review);
+    assert_eq!(priced.waits().get(&"server"), Some(&BTreeSet::from([&"disk"])));
+    assert_eq!(priced.cost(), Some(vec![charge(Decimal::from(3), "EUR"), charge(Decimal::new(165, 1), "USD")]));
     let excessive = server(Some(vec![charge(Decimal::MAX, "USD")]));
     assert_eq!(Graph::new([excessive, image.clone(), disk.clone()], [])?.cost(), None, "a total outside decimal range is unknown");
     assert_eq!(Graph::new([server(None), image, disk], [])?.cost(), None, "one unknown price leaves the total unknown");

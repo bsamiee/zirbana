@@ -1,17 +1,21 @@
 use core::error::Error;
+use core::net::IpAddr;
 use core::num::NonZero;
 use core::time::Duration;
 use std::io;
 use std::path::PathBuf;
 use std::sync::nonpoison::Mutex;
 
-use bollard::models::{ContainerCreateBody, EndpointSettings, ExecConfig, HostConfig, NetworkingConfig, PortBinding};
+use bollard::models::{ContainerCreateBody, ExecConfig};
 use nonempty_collections::NonEmptyArrayExt;
-use secrecy::SecretString;
+use redis::aio::MultiplexedConnection;
+use redis::{AsyncConnectionConfig, Cmd, FromRedisValue, IntoConnectionInfo, RedisConnectionInfo, RedisResult, ToRedisArgs};
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use tokio::net::UnixStream;
+use zirbana::app::process::Ready;
 use zirbana_accounts::aws_sdk::AccessKey;
 use zirbana_deployment::development::sessions::Broker;
 use zirbana_deployment::host::Engine;
@@ -19,8 +23,9 @@ use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::files::Upload;
 use zirbana_docker::containers::health::{Check, Probe};
-use zirbana_docker::containers::ports::published;
+use zirbana_docker::containers::ports::endpoint;
 use zirbana_docker::{ContainerSpec, Docker, Project};
+use zirbana_filesystem::locks::{Access, Lock};
 use zirbana_leases::{Client, LeaseKey};
 use zirbana_object_storage::ObjectStorage;
 use zirbana_object_storage::tenants::{self, Tenancy, TenantChange, UserChange};
@@ -53,21 +58,22 @@ impl Shared {
         let folder = PathBuf::from(format!("/tmp/zirbana-host-{}", rustix::process::getuid().as_raw()));
         let broker = Broker::connect(&folder, &engine, &docker).await?;
         let held = broker.hold(&key).await?;
-        HELD.lock().push(held);
-
         let owner = broker.owner(name)?;
-        let starting = fs_err::File::create(folder.join(format!("{name}.{}.lock", owner.engine)))?;
+        let lock = folder.join(format!("{name}.{}.lock", owner.engine));
         let project = Project::new(NAMESPACE, format!("host-{name}-{}", owner.engine)).owned_by(owner);
-        let binding = PortBinding { host_ip: Some("127.0.0.1".to_owned()), host_port: Some(String::new()) };
-        let host_config = Some(HostConfig { port_bindings: Some([(format!("{port}/tcp"), Some(vec![binding]))].into()), ..HostConfig::default() });
-        let networking_config = Some(NetworkingConfig { endpoints_config: Some([(project.network().name, EndpointSettings::default())].into()) });
-        let body = ContainerCreateBody { host_config, networking_config, ..body };
-        let spec = ContainerSpec { identity: name.to_owned(), name: project.container_name(name), project: project.clone(), image, body, probe: Probe { check: Some(check), .. }, uploads, .. };
-        starting.lock()?;
+        let service = ContainerSpec::service(&project, name, image, &[(port, None)], body);
+        let spec = ContainerSpec { probe: Probe { check: Some(check), ..service.probe }, uploads, ..service };
+        let starting = Lock::acquire_async(lock, Access::Exclusive).await?;
         let id = Box::pin(docker.converge(&spec)).await.map_err(|failures| format!("{failures:?}"))?;
         drop(starting);
-        let bound = published(docker.container(&id).await?.as_slice()).into_iter().next();
-        Ok(Self { port: bound.ok_or_else(|| io::Error::other(format!("Docker published no port of {}", spec.name)))?, docker, project })
+        let port = docker
+            .container(&id)
+            .await?
+            .and_then(|container| endpoint(&container, port, IpAddr::is_loopback))
+            .and_then(|address| NonZero::new(address.port()))
+            .ok_or_else(|| io::Error::other(format!("Docker published no loopback port for {port} of {}", spec.name)))?;
+        HELD.lock().push(held);
+        Ok(Self { port, docker, project })
     }
 
     pub(crate) fn login(&self, database: &str) -> PgConnectOptions {
@@ -115,8 +121,10 @@ impl Shared {
     pub(crate) async fn with_database<T, E: From<sqlx::Error>>(&self, purpose: &str, run: impl AsyncFnOnce(&str) -> Result<T, E>) -> Result<T, E> {
         let name = self.created(purpose).await?;
         let outcome = run(&name).await;
-        self.administered(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).await?;
-        outcome
+        let cleanup = self.administered(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)")).await;
+        let value = outcome?;
+        cleanup?;
+        Ok(value)
     }
 }
 
@@ -155,6 +163,15 @@ pub(crate) async fn archive_store(bucket: &str, lock: bool) -> Result<(ObjectSto
     let removing = [("ARCHIVE_DELETE_S3_ACCESS_KEY_ID", deletion.id), ("ARCHIVE_DELETE_S3_SECRET_ACCESS_KEY", deletion.secret)];
     Ok((server.storage().clone(), endpoint, [writing, removing]))
 }
+
+pub(crate) async fn login(port: NonZero<u16>, user: &str, password: &SecretString) -> RedisResult<MultiplexedConnection> {
+    let credentials = RedisConnectionInfo::default().set_username(user).set_password(password.expose_secret());
+    let address = ("127.0.0.1", port.get()).into_connection_info()?.set_redis_settings(credentials);
+    let timeout = Some(Ready::within().into());
+    redis::Client::open(address)?.get_multiplexed_async_connection_with_config(&AsyncConnectionConfig::new().set_connection_timeout(timeout).set_response_timeout(timeout)).await
+}
+
+pub(crate) async fn call<T: FromRedisValue>(session: &MultiplexedConnection, words: impl ToRedisArgs) -> RedisResult<T> { Cmd::new().arg(words).query_async(&mut session.clone()).await }
 
 pub(crate) fn cache_image(engine: container::Engine) -> PinnedImage {
     let image = match engine {

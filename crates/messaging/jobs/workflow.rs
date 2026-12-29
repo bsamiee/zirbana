@@ -6,6 +6,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, nonpoison::Mutex};
 
+use futures::future::OptionFuture;
 use md5::{Digest, Md5};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::{RawValue, to_raw_value};
@@ -24,6 +25,8 @@ use crate::worker::state_machine::{Command, Reply};
 tokio::task_local! { static CURRENT_STEP: (Uuid, u32); }
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+// --- [DELIVERIES]
 
 #[derive(Debug, Default)]
 pub(crate) enum Settlement {
@@ -59,7 +62,10 @@ impl Delivery<'_> {
     }
 
     #[must_use]
-    pub fn idempotency_key(&self, name: &str) -> Uuid { Uuid::from_bytes(Md5::digest(format!("{}/key:{name}", self.envelope.lease.id)).into()) }
+    pub fn idempotency_key(&self, name: &str) -> Uuid {
+        let id = self.envelope.lease.id.hyphenated();
+        Uuid::from_bytes(Md5::new().chain_update(id.encode_lower(&mut Uuid::encode_buffer()).as_bytes()).chain_update(b"/key:").chain_update(name).finalize().into())
+    }
 
     pub async fn step<R: Serialize + DeserializeOwned, E>(&self, name: &str, effect: impl AsyncFnOnce() -> Result<R, E>) -> Result<R, StepError<E>> {
         self.run_step(name, false, async |ask, _, _| {
@@ -79,8 +85,9 @@ impl Delivery<'_> {
             let effect = opened.ok_or_else(|| self.envelope.lease.lost())?;
             let key = effect.key;
             let supplier = |source| StepError::Supplier { key, receipt: effect.receipt.clone(), source };
-            let found = if effect.unknown { lookup(key, effect.receipt.as_deref()).await.map_err(supplier)? } else { EffectOutcome::Absent };
-            let outcome = match found {
+            let recover = effect.unknown.then(|| lookup(key, effect.receipt.as_deref()));
+            let found = OptionFuture::from(recover).await.transpose().map_err(supplier)?;
+            let outcome = match found.unwrap_or(EffectOutcome::Absent) {
                 EffectOutcome::Absent if self.cancelled.borrow().is_some() || self.worker.stopping.is_cancelled() => return Err(self.envelope.lease.lost().into()),
                 EffectOutcome::Absent => dispatch(key).await.map_err(supplier)?,
                 known => known,
@@ -90,19 +97,18 @@ impl Delivery<'_> {
                 EffectOutcome::Unknown { receipt } => (Ok(None), receipt),
                 EffectOutcome::Absent => return Err(JobsError::ExternalAbsent { key }.into()),
             };
-            let changed = received.is_some() && received != effect.receipt;
-            let uncertain = |source: Option<JobsError>| JobsError::ExternalUnknown { key, receipt: received.clone().or_else(|| effect.receipt.clone()), source: source.map(Arc::new) };
+            let receipt = received.filter(|receipt| Some(receipt) != effect.receipt.as_ref());
             let (result, cause) = match encoded {
                 Ok(result) => (result, None),
                 Err(cause) => (None, Some(JobsError::from(cause))),
             };
-            if result.is_some() || changed {
-                let answer = self.ask(Ask { result, receipt: received.clone(), ..ask }).await.map_err(|error| uncertain(Some(error)))?;
-                if matches!(answer, Answer::Recorded(_)) {
-                    return Ok(answer);
-                }
-            }
-            Err(uncertain(cause).into())
+            let record = (result.is_some() || receipt.is_some()).then(|| self.ask(Ask { result, receipt: receipt.clone(), ..ask }));
+            let source = match OptionFuture::from(record).await {
+                Some(Ok(answer @ Answer::Recorded(_))) => return Ok(answer),
+                Some(Err(error)) => Some(error),
+                Some(Ok(Answer::Opened { .. } | Answer::Ready | Answer::Settled)) | None => cause,
+            };
+            Err(JobsError::ExternalUnknown { key, receipt: receipt.or(effect.receipt), source: source.map(Arc::new) }.into())
         })
         .await
     }
@@ -115,17 +121,17 @@ impl Delivery<'_> {
     ) -> Result<R, StepError<E>> {
         let lease = &self.envelope.lease;
         let ask = Ask { external, ..self.worker.operation(lease, OperationKind::Step, name, None) };
-        let performing = self.worker.cancel_unfinished_step_on_drop(lease, ask.request);
-        let answer = match self.ask(ask.clone()).await? {
-            Answer::Opened { step, effect } => CURRENT_STEP.scope((lease.delivery, ask.request), perform(ask, step, effect)).await?,
-            recorded => recorded,
+        let request = ask.request;
+        let answer = async {
+            match self.ask(ask.clone()).await? {
+                Answer::Opened { step, effect } => CURRENT_STEP.scope((lease.delivery, request), perform(ask, step, effect)).await,
+                recorded => Ok(recorded),
+            }
         };
-        let result = answer.recorded().ok_or_else(|| lease.lost())?;
-        DropGuard::dismiss(performing);
-        Ok(serde_path_to_error::deserialize(result.as_ref()).map_err(JobsError::from)?)
+        self.worker.read(lease, request, answer).await?.ok_or_else(|| lease.lost().into())
     }
 
-    pub(crate) fn ask(&self, ask: Ask) -> impl Future<Output = Result<Answer, JobsError>> { self.worker.call((self.envelope.lease.id, ask.delivery), Call::Ask(ask, None)) }
+    pub(crate) fn ask(&self, ask: Ask) -> impl Future<Output = Result<Answer, JobsError>> { self.worker.call((self.envelope.lease.id, ask.delivery), Question::Ask(ask, RequestMode::Typed)) }
 
     pub async fn sleep(&self, duration: Duration) -> Result<bool, JobsError> {
         let woke = self.worker.sleep(&self.envelope.lease, duration).await?;
@@ -143,6 +149,8 @@ impl Delivery<'_> {
         Ok(received)
     }
 }
+
+// --- [WORKFLOW_RECORDS]
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, derive_more::Display)]
 #[cfg_attr(feature = "bindings", derive(schemars::JsonSchema))]
@@ -214,9 +222,21 @@ pub enum SignalResult {
 }
 
 #[derive(Debug)]
+pub(crate) enum RequestMode {
+    Numbered(NonZero<u32>),
+    Typed,
+}
+
+#[derive(Debug)]
 pub(crate) enum Call {
-    Ask(Ask, Option<NonZero<u32>>),
+    Query(Question, Reply),
+    Decoded(u32),
     Fail { request: u32, reason: Option<String> },
+}
+
+#[derive(Debug)]
+pub(crate) enum Question {
+    Ask(Ask, RequestMode),
     Check { within: Option<u32> },
     Complete(Outcome),
 }
@@ -256,10 +276,13 @@ impl Answer {
     }
 }
 
+// --- [ATTEMPTS]
+
 #[derive(Debug, Default)]
 pub(crate) struct AttemptSteps {
     pending: Vec<OpenStep>,
     issued: BTreeSet<u32>,
+    failures: BTreeMap<Option<u32>, JobsError>,
     occurrences: BTreeMap<(Option<u32>, Operation), NonZero<u32>>,
     pub(crate) completing: bool,
     pub(crate) diverged: bool,
@@ -269,6 +292,7 @@ pub(crate) struct AttemptSteps {
 struct OpenStep {
     request: u32,
     within: Option<u32>,
+    mode: RequestMode,
     step: StepRequest,
     progress: StepProgress,
 }
@@ -280,30 +304,19 @@ enum StepProgress {
     Running,
     Committing,
     Completed(Reply),
-    Failed(Option<String>),
-}
-
-impl OpenStep {
-    const fn is_failed(&self) -> bool { matches!(self.progress, StepProgress::Failed(_)) }
-
-    fn is_suspension(&self) -> bool { self.step.operation.kind != OperationKind::Step }
-
-    fn unfinished_error(&self) -> JobsError {
-        let reason = match &self.progress {
-            StepProgress::Failed(reason) => reason.clone(),
-            _ => None,
-        };
-        JobsError::UnfinishedStep { step: self.step.operation.name.clone(), reason }
-    }
+    Decoding,
 }
 
 impl AttemptSteps {
-    pub(crate) fn request(&mut self, lease: Lease, Ask { request, within, operation, delay, result, external, receipt, .. }: Ask, stated: Option<NonZero<u32>>, reply: Reply) -> Option<Command> {
+    pub(crate) fn request(&mut self, lease: Lease, Ask { request, within, operation, delay, result, external, receipt, .. }: Ask, mode: RequestMode, reply: Reply) -> Option<Command> {
         let invalid = |channel| Some(Command::Answer(channel, Err(JobsError::InvalidStep { request })));
-        let explicit = stated.map(|number| StepRequest::identify(&lease, None, &operation, number));
+        let explicit = match mode {
+            RequestMode::Numbered(number) => Some(StepRequest::identify(&lease, None, &operation, number)),
+            RequestMode::Typed => None,
+        };
         if let Some(open) = self.pending.iter_mut().find(|open| explicit.map_or(open.request == request, |id| open.step.id == id)) {
             let can_record = match open.progress {
-                StepProgress::Running => stated.is_some() || result.is_some() || receipt.is_some(),
+                StepProgress::Running => explicit.is_some() || result.is_some() || receipt.is_some(),
                 StepProgress::Committing => result.is_none(),
                 _ => false,
             };
@@ -314,7 +327,7 @@ impl AttemptSteps {
             return None;
         }
         let suspension = operation.kind != OperationKind::Step;
-        if self.completing || suspension != delay.is_some() || suspension && external || receipt.is_some() || stated.is_none() && (result.is_some() || !self.issued.insert(request)) {
+        if self.completing || suspension != delay.is_some() || suspension && external || receipt.is_some() || explicit.is_none() && (result.is_some() || !self.issued.insert(request)) {
             return invalid(reply);
         }
         let parent = match within {
@@ -339,7 +352,7 @@ impl AttemptSteps {
             StepRequest::identify(&lease, parent, &operation, *number)
         });
         let step = StepRequest { lease, id, operation, parent, result, delay, external, receipt };
-        self.pending.push(OpenStep { request, within, step, progress: StepProgress::Requested(reply) });
+        self.pending.push(OpenStep { request, within, mode, step, progress: StepProgress::Requested(reply) });
         None
     }
 
@@ -359,27 +372,34 @@ impl AttemptSteps {
     }
 
     pub(crate) fn fail(&mut self, request: u32, reason: Option<String>) {
-        let Some(step) = self.pending.iter_mut().find(|open| open.request == request && !open.is_failed()) else { return };
-        step.progress = StepProgress::Failed(reason);
+        let Some(open) = self.pending.extract_if(.., |open| open.request == request).next() else { return };
+        self.failures.entry(open.within).or_insert(JobsError::UnfinishedStep { step: open.step.operation.name, reason });
     }
+
+    pub(crate) fn decoded(&mut self, request: u32) { self.pending.retain(|open| open.request != request || !matches!(open.progress, StepProgress::Decoding)); }
 
     pub(crate) fn record(&mut self, id: Uuid, recorded: &Result<Answer, JobsError>) -> impl Iterator<Item = Command> {
         self.diverged |= recorded.as_ref().is_err_and(|failure| failure.code() == Some(ErrorCode::NonDeterministic));
-        self.pending.retain_mut(|open| {
-            if open.step.id != id || open.is_failed() {
-                return true;
+        if let Some((index, open)) = self.pending.iter_mut().enumerate().find(|(_, open)| open.step.id == id) {
+            match (recorded, &open.mode) {
+                (Ok(Answer::Opened { .. }), _) => open.progress = StepProgress::Running,
+                (Ok(Answer::Recorded(_)), RequestMode::Typed) => open.progress = StepProgress::Decoding,
+                (Ok(Answer::Recorded(_)), RequestMode::Numbered(_)) | (Ok(Answer::Ready | Answer::Settled), _) => drop(self.pending.try_remove(index)),
+                (Err(failure), _) => {
+                    let request = open.request;
+                    self.fail(request, Some(failure.to_string()));
+                }
             }
-            open.progress = match recorded {
-                Ok(Answer::Opened { .. }) => StepProgress::Running,
-                Ok(_) => return false,
-                Err(failure) => StepProgress::Failed(Some(failure.to_string())),
-            };
-            true
-        });
+        }
         self.advance()
     }
 
-    pub(crate) fn unfinished(&self, within: Option<u32>) -> Option<JobsError> { self.blocking_step(within, usize::MAX, true).map(OpenStep::unfinished_error) }
+    pub(crate) fn unfinished(&self, within: Option<u32>) -> Option<JobsError> {
+        self.failures.get(&within).cloned().or_else(|| {
+            let open = self.pending.iter().find(|open| open.within == within)?;
+            Some(JobsError::UnfinishedStep { step: open.step.operation.name.clone(), reason: None })
+        })
+    }
 
     pub(crate) fn advance(&mut self) -> impl Iterator<Item = Command> {
         iter::from_fn(move || {
@@ -389,7 +409,8 @@ impl AttemptSteps {
             Some(match ready {
                 Ok(()) => Command::RecordStep(StepRequest { result: open.step.result.take(), receipt: open.step.receipt.take(), ..open.step.clone() }, reply),
                 Err(refusal) => {
-                    open.progress = StepProgress::Failed(None);
+                    let request = open.request;
+                    self.fail(request, None);
                     Command::Answer(reply, Err(refusal))
                 }
             })
@@ -397,17 +418,15 @@ impl AttemptSteps {
     }
 
     fn readiness(&self, index: usize, open: &OpenStep) -> Option<Result<(), JobsError>> {
-        let blocked_by = match open.progress {
-            StepProgress::Requested(_) => self.blocking_step(open.within, index, open.is_suspension()),
-            StepProgress::Completed(_) => self.blocking_step(Some(open.request), usize::MAX, true),
+        let (within, before, wait_for_all) = match open.progress {
+            StepProgress::Requested(_) => (open.within, index, open.step.operation.kind != OperationKind::Step),
+            StepProgress::Completed(_) => (Some(open.request), usize::MAX, true),
             _ => return None,
         };
-        blocked_by.map_or(Some(Ok(())), |other| other.is_failed().then(|| Err(other.unfinished_error())))
-    }
-
-    fn blocking_step(&self, within: Option<u32>, before: usize, wait_for_all: bool) -> Option<&OpenStep> {
-        let siblings = self.pending.iter().take(before).filter(|open| open.within == within);
-        siblings.filter(|open| wait_for_all || open.is_suspension() || open.is_failed()).min_by_key(|open| !open.is_failed())
+        match self.failures.get(&within) {
+            Some(failure) => Some(Err(failure.clone())),
+            None => self.pending.iter().take(before).all(|other| other.within != within || !wait_for_all && other.step.operation.kind == OperationKind::Step).then_some(Ok(())),
+        }
     }
 }
 
@@ -417,33 +436,37 @@ impl Worker {
     pub async fn step(&self, lease: &Lease, name: &str, number: NonZero<u32>, result: Option<Box<RawValue>>) -> Result<Option<Box<RawValue>>, JobsError> {
         let operation = Operation { kind: OperationKind::Step, name: name.to_owned() };
         let ask = Ask { delivery: lease.delivery, request: self.next_request_id(), within: None, operation, delay: None, result, external: false, receipt: None };
-        self.call((lease.id, lease.delivery), Call::Ask(ask, Some(number))).await.map(Answer::recorded)
+        self.call((lease.id, lease.delivery), Question::Ask(ask, RequestMode::Numbered(number))).await.map(Answer::recorded)
     }
 
-    pub async fn sleep(&self, lease: &Lease, duration: Duration) -> Result<bool, JobsError> {
-        self.suspend(lease, OperationKind::Sleep, "sleep", duration).await.map(|answer| answer.recorded().is_some())
-    }
+    pub async fn sleep(&self, lease: &Lease, duration: Duration) -> Result<bool, JobsError> { self.suspend(lease, OperationKind::Sleep, "sleep", duration).await.map(Option::unwrap_or_default) }
 
-    pub async fn wait(&self, lease: &Lease, name: &str, timeout: PositiveDuration) -> Result<Option<SignalResult>, JobsError> {
-        let received = self.suspend(lease, OperationKind::Wait, name, timeout.get()).await?.recorded();
-        Ok(received.map(|text| serde_path_to_error::deserialize(text.as_ref())).transpose()?)
-    }
+    pub async fn wait(&self, lease: &Lease, name: &str, timeout: PositiveDuration) -> Result<Option<SignalResult>, JobsError> { self.suspend(lease, OperationKind::Wait, name, timeout.get()).await }
 
     fn operation(&self, lease: &Lease, kind: OperationKind, name: &str, delay: Option<Duration>) -> Ask {
         let within = CURRENT_STEP.try_get().ok().and_then(|(delivery, outer)| (delivery == lease.delivery).then_some(outer));
         Ask { delivery: lease.delivery, request: self.next_request_id(), within, operation: Operation { kind, name: name.to_owned() }, delay, result: None, external: false, receipt: None }
     }
 
-    async fn suspend(&self, lease: &Lease, kind: OperationKind, name: &str, duration: Duration) -> Result<Answer, JobsError> {
+    async fn suspend<R: DeserializeOwned>(&self, lease: &Lease, kind: OperationKind, name: &str, duration: Duration) -> Result<Option<R>, JobsError> {
         let ask = self.operation(lease, kind, name, Some(duration));
-        let asking = self.cancel_unfinished_step_on_drop(lease, ask.request);
-        let answer = self.call((lease.id, lease.delivery), Call::Ask(ask, None)).await?;
-        DropGuard::dismiss(asking);
-        Ok(answer)
+        self.read(lease, ask.request, self.call((lease.id, lease.delivery), Question::Ask(ask, RequestMode::Typed))).await
     }
 
-    fn cancel_unfinished_step_on_drop(&self, lease: &Lease, request: u32) -> DropGuard<u32, impl FnOnce(u32)> {
+    async fn read<R: DeserializeOwned, E: From<JobsError>>(&self, lease: &Lease, request: u32, answer: impl Future<Output = Result<Answer, E>>) -> Result<Option<R>, E> {
         let delivery = (lease.id, lease.delivery);
-        DropGuard::new(request, move |request| drop(self.call(delivery, Call::Fail { request, reason: None })))
+        let asking = DropGuard::new(request, |request| self.tell(delivery, Call::Fail { request, reason: None }));
+        match answer.await? {
+            Answer::Recorded(result) => {
+                let value = serde_path_to_error::deserialize(result.as_ref()).map_err(JobsError::from)?;
+                self.tell(delivery, Call::Decoded(DropGuard::dismiss(asking)));
+                Ok(Some(value))
+            }
+            Answer::Settled => {
+                DropGuard::dismiss(asking);
+                Ok(None)
+            }
+            Answer::Ready | Answer::Opened { .. } => Err(lease.lost().into()),
+        }
     }
 }

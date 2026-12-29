@@ -1,3 +1,8 @@
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod applications;
+mod registry;
+
 use core::error::Error;
 use std::collections::BTreeMap;
 use std::io;
@@ -6,6 +11,7 @@ use std::path::Path;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
 use oci_spec::image::Platform;
+use secrecy::SecretString;
 use zirbana_build::ecosystems::evaluation::{Evaluation, Evaluator};
 use zirbana_build::{Application, Build, BuildError, Capture, Content, Destination, Ecosystem, Image, WorkingTree};
 use zirbana_deployment::ownership::NAMESPACE;
@@ -16,17 +22,14 @@ use zirbana_registry::{AuthConfig, Client, PinnedImage};
 
 use crate::support::{own, unique};
 
-mod applications;
-mod registry;
-
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-fn evaluating(docker: &Docker, platform: &Platform) -> io::Result<impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, BuildError>> {
+fn evaluating(docker: &Docker, platform: &Platform, secrets: BTreeMap<String, SecretString>) -> io::Result<impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, BuildError>> {
     let namespace = Namespace::from(unique("host-evaluation"));
     own(docker, &[Object::Labelled(&namespace.key(Label::Project), &Project::helper(namespace.clone()).to_string())])?;
     let readings = Cache::new(Path::new(env!("CARGO_TARGET_TMPDIR")).join("readings"), env!("CARGO_MANIFEST_DIR").into());
     let evaluator = Evaluator { cache: readings, namespace, .. };
-    Ok(async move |evaluation: Evaluation<'_>| evaluator.run(docker, platform, evaluation, &BTreeMap::default()).await)
+    Ok(async move |evaluation: Evaluation<'_>| evaluator.run(docker, platform, evaluation, &secrets).await)
 }
 
 async fn working(case: &str) -> Result<WorkingTree, Box<dyn Error>> {
@@ -44,7 +47,7 @@ async fn captured(docker: &Docker, case: &str, content: Content, generated: &[(&
         generated: generated.iter().map(|&(path, text)| (path.to_owned(), text.to_owned())).collect(),
         labels: BTreeMap::from([(NAMESPACE.key("build"), label.to_owned())]),
     };
-    Ok(working(case).await?.capture(&image, evaluating(docker, &platform)?).await?)
+    Ok(working(case).await?.capture(&image, evaluating(docker, &platform, BTreeMap::new())?).await?)
 }
 
 fn repository(docker: &Docker) -> io::Result<Reference> {

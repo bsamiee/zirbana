@@ -42,6 +42,7 @@ jobs:
         outputs:
             publish: ${{ github.ref_type == 'tag' && !inputs.dry-run }}
             version: ${{ steps.plan.outputs.version }}
+            npm: ${{ steps.plan.outputs.npm }}
             tag: ${{ steps.plan.outputs.tag }}
             engines: ${{ steps.plan.outputs.engines }}
             built: ${{ steps.plan.outputs.built }}
@@ -122,7 +123,6 @@ jobs:
             run:
                 shell: nix develop --no-update-lock-file .#release --command bash --noprofile --norc -eo pipefail {0}
         env:
-            PNPM_CONFIG_TAG: ${{ needs.plan.outputs.tag }}
             UV_PUBLISH_CHECK_URL: https://pypi.org/simple
             VERSION: ${{ needs.plan.outputs.version }}
         steps:
@@ -134,14 +134,17 @@ jobs:
                     timeout-minutes: *net
                     with:
                         path: wheels
-                        pattern: engine-*
+                        pattern: ${{ format('@({0})', join(fromJSON(needs.plan.outputs.engines).include.*.artifact, '|')) }}
                         run-id: ${{ needs.plan.outputs.built || github.run_id }}
                         github-token: ${{ github.token }}
             - name: Stage engines from their wheels
+              env:
+                  PLATFORMS: ${{ join(fromJSON(needs.plan.outputs.engines).include.*.platform, ' ') }}
               run: |-
                   mkdir engines
-                  for package in sdks/typescript/cli-*; do
-                    platform="${package#*/cli-}" native="$PWD/runtimes/${platform/darwin/osx}/native"
+                  read -ra platforms <<<"$PLATFORMS"
+                  for platform in "${platforms[@]}"; do
+                    package="sdks/typescript/cli-$platform" native="$PWD/runtimes/${platform/darwin/osx}/native"
                     unzip -jq "wheels/engine-$platform"/*.whl '*.data/scripts/zirbana' -d "$package"
                     mkdir -p "$native"
                     ln "$package/zirbana" "$native"
@@ -150,12 +153,18 @@ jobs:
                   (cd engines && sha256sum -- * >SHA256SUMS)
             - parallel:
                   - name: Pack npm packages
+                    env:
+                        SDK: ${{ needs.plan.outputs.npm }}
+                        ENGINES: ${{ join(fromJSON(needs.plan.outputs.engines).include.*.package, ' ') }}
                     run: |-
-                        pnpm install
-                        pnpm --recursive --filter './sdks/typescript/**' pkg set "version=$VERSION"
+                        pnpm install --frozen-lockfile
+                        read -ra engines <<<"$ENGINES"
+                        workspace=(pnpm --recursive --filter "$SDK" "${engines[@]/#/--filter=}")
+                        "${workspace[@]}" pkg set "version=${VERSION%%+*}"
                         mkdir npm typescript
-                        pnpm --recursive --filter './sdks/typescript/**' pack --pack-destination "$PWD/npm"
-                        tar -xzf "npm/zirbana-$VERSION.tgz" --strip-components=1 -C typescript
+                        "${workspace[@]}" pack --out "npm/%s-$VERSION.tgz" --json > "$RUNNER_TEMP/packages.json"
+                        archive=$(jq -er '.[] | select(.name == $ENV.SDK) | .filename' "$RUNNER_TEMP/packages.json")
+                        tar -xzf "$archive" --strip-components=1 -C typescript
                   - name: Pack NuGet packages
                     run: |-
                         export SOURCE_DATE_EPOCH="$(git show -s --format=%ct)"
@@ -187,7 +196,17 @@ jobs:
                   - name: Publish npm packages
                     if: *publish
                     timeout-minutes: *net
-                    run: pnpm --recursive --filter './sdks/typescript/**' publish
+                    env:
+                        TAG: ${{ needs.plan.outputs.tag }}
+                    run: |-
+                        jq -r '.[] | ["\(.name)@\(.version)", .filename] | @tsv' "$RUNNER_TEMP/packages.json" |
+                          while IFS=$'\t' read -r package archive; do
+                            result=$(pnpm view "$package" version --json) && continue
+                            case $(jq -r '.error.code' <<<"$result") in
+                              ERR_PNPM_FETCH_404|ERR_PNPM_PACKAGE_NOT_FOUND) pnpm publish "$archive" --tag "$TAG" ;;
+                              *) printf '%s\n' "$result" >&2; exit 1 ;;
+                            esac
+                          done
                   - name: Push NuGet packages
                     if: *publish
                     timeout-minutes: *net

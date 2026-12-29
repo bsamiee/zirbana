@@ -1,6 +1,7 @@
 use core::{num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
+use futures::future::OptionFuture;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -75,9 +76,44 @@ pub struct Silence {
     pub reason: Option<String>,
 }
 
+#[derive(FromRow)]
+struct OccurrenceRow {
+    occurrence: String,
+    #[sqlx(json)]
+    identity: AlertIdentity,
+    #[sqlx(json)]
+    severity: Severity,
+    opened: UnixNanos,
+    through: UnixNanos,
+    firing: Option<bool>,
+    recovered: Option<UnixNanos>,
+    acknowledged: Option<UnixNanos>,
+    #[sqlx(json)]
+    evidence: Value,
+}
+
+impl OccurrenceRow {
+    fn into_occurrence(self) -> Occurrence {
+        let Self { occurrence, identity, severity, opened, through, firing, recovered, acknowledged, evidence } = self;
+        Occurrence {
+            id: occurrence,
+            alert: identity,
+            severity,
+            opened: opened.into(),
+            through: through.into(),
+            firing,
+            recovered: recovered.map(Timestamp::from),
+            acknowledged: acknowledged.map(Timestamp::from),
+            evidence,
+        }
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 impl MonitoringStore {
+    // --- [EVALUATION]
+
     pub async fn thresholds(
         &self,
         definition: &str,
@@ -189,6 +225,8 @@ impl MonitoringStore {
         Ok(transaction.commit().await?)
     }
 
+    // --- [OCCURRENCES]
+
     pub async fn retain_alerts(&self, age: Duration, now: Timestamp) -> Result<(), StoreError> {
         let expired = now.saturating_sub(age).unwrap_or(Timestamp::MIN);
         let remove = sqlx::query(
@@ -218,6 +256,8 @@ impl MonitoringStore {
         let changed = changed.bind(occurrence).bind(UnixNanos::from(now)).fetch_optional(self.database.writer().await?).await?;
         Ok(changed.map(OccurrenceRow::into_occurrence))
     }
+
+    // --- [SILENCES]
 
     pub async fn silence(&self, definition: &str, rule: Option<&str>, subject: &BTreeMap<String, String>, until: Timestamp, now: Timestamp, reason: Option<&str>) -> Result<Silence, StoreError> {
         let id = sqlx::query_scalar("INSERT INTO monitoring_silence VALUES (lower(hex(randomblob(16))), ?1, ?2, ?3, ?4, ?5, ?6) RETURNING id");
@@ -289,25 +329,19 @@ async fn retire(connection: &mut SqliteConnection, definition: &str, through: Ti
 async fn transition(
     connection: &mut SqliteConnection,
     alert: AlertIdentity,
-    (firing, observed_severity, evidence): (Option<bool>, Severity, Value),
+    (observed_firing, observed_severity, evidence): (Option<bool>, Severity, Value),
     through: Timestamp,
     destinations: &[Destination<'_>],
 ) -> Result<(), StoreError> {
-    let (firing, statement) = match firing {
-        Some(true) => (
-            true,
-            sqlx::query_as::<_, (String, UnixNanos, Json<Severity>)>(
-                "INSERT INTO monitoring_occurrence (occurrence, identity, severity, opened, through, firing, evidence)
+    let statement = match observed_firing {
+        Some(true) => sqlx::query_as::<_, (String, UnixNanos, bool, Json<Severity>)>(
+            "INSERT INTO monitoring_occurrence (occurrence, identity, severity, opened, through, firing, evidence)
              VALUES (lower(hex(randomblob(16))), ?1, ?2, ?3, ?3, TRUE, ?4)
              ON CONFLICT (identity) WHERE recovered IS NULL DO UPDATE SET severity = excluded.severity, through = excluded.through, firing = TRUE, evidence = excluded.evidence
-             RETURNING occurrence, opened, severity",
-            ),
+             RETURNING occurrence, opened, firing, severity",
         ),
-        Some(false) => (
-            false,
-            sqlx::query_as(
-                "UPDATE monitoring_occurrence SET through = ?3, recovered = ?3, firing = FALSE, evidence = ?4 WHERE identity = ?1 AND recovered IS NULL RETURNING occurrence, opened, severity",
-            ),
+        Some(false) => sqlx::query_as(
+            "UPDATE monitoring_occurrence SET through = ?3, recovered = ?3, firing = FALSE, evidence = ?4 WHERE identity = ?1 AND recovered IS NULL RETURNING occurrence, recovered, firing, severity",
         ),
         None => {
             sqlx::query("UPDATE monitoring_occurrence SET through = ?2, firing = NULL, evidence = ?3 WHERE identity = ?1 AND recovered IS NULL")
@@ -320,43 +354,6 @@ async fn transition(
         }
     };
     let changed = statement.bind(Json(&alert)).bind(Json(observed_severity)).bind(UnixNanos::from(through)).bind(Json(&evidence)).fetch_optional(&mut *connection).await?;
-    if let Some((occurrence, opened, Json(severity))) = changed {
-        let since = if firing { opened.into() } else { through };
-        let notification = Notification { delivery: String::new(), occurrence, severity, alert, firing, since, through, evidence };
-        enqueue(connection, &notification, destinations).await?;
-    }
-    Ok(())
-}
-
-#[derive(FromRow)]
-struct OccurrenceRow {
-    occurrence: String,
-    #[sqlx(json)]
-    identity: AlertIdentity,
-    #[sqlx(json)]
-    severity: Severity,
-    opened: UnixNanos,
-    through: UnixNanos,
-    firing: Option<bool>,
-    recovered: Option<UnixNanos>,
-    acknowledged: Option<UnixNanos>,
-    #[sqlx(json)]
-    evidence: Value,
-}
-
-impl OccurrenceRow {
-    fn into_occurrence(self) -> Occurrence {
-        let Self { occurrence, identity, severity, opened, through, firing, recovered, acknowledged, evidence } = self;
-        Occurrence {
-            id: occurrence,
-            alert: identity,
-            severity,
-            opened: opened.into(),
-            through: through.into(),
-            firing,
-            recovered: recovered.map(Timestamp::from),
-            acknowledged: acknowledged.map(Timestamp::from),
-            evidence,
-        }
-    }
+    let notification = changed.map(|(occurrence, since, firing, Json(severity))| Notification { delivery: String::new(), occurrence, severity, alert, firing, since: since.into(), through, evidence });
+    OptionFuture::from(notification.as_ref().map(|notice| enqueue(connection, notice, destinations))).await.unwrap_or(Ok(()))
 }

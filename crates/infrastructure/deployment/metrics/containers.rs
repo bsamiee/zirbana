@@ -1,9 +1,11 @@
 use core::fmt;
 use std::collections::BTreeMap;
 use std::error::Report;
+use std::sync::Arc;
 
 use bollard::models::{ContainerStateStatusEnum, ContainerSummary, ContainerSummaryStateEnum, HealthStatusEnum};
 use futures::{StreamExt, future::OptionFuture, stream};
+use itertools::Either;
 use jiff::Timestamp;
 use opentelemetry::KeyValue;
 use opentelemetry_proto::tonic::metrics::v1::Metric;
@@ -79,14 +81,14 @@ struct SampleFailure {
     observed: Timestamp,
     #[serde_as(serialize_as = "ErrorReport")]
     #[schemars(with = "String")]
-    error: DeploymentError,
+    error: Arc<DeploymentError>,
 }
 
 impl ContainerSamples {
     pub(super) async fn observe(docker: &Docker, project: &Project, record: &Record, sampling: &Sampling) -> Result<Self, DeploymentError> {
         let held = sampling.within("list project containers", docker.project_containers(project)).await?;
         let observed = Timestamp::now();
-        let running = held.into_iter().filter(|container| project.runs_currently(container)).filter_map(|container| Some((container.id.clone()?, container))).collect::<Vec<_>>();
+        let running = held.into_iter().filter(|container| project.runs_currently(container)).filter_map(|mut container| Some((container.id.take()?, container))).collect::<Vec<_>>();
         let unstarted = record
             .instances
             .keys()
@@ -113,8 +115,8 @@ impl ContainerSamples {
         let services = self.containers.iter().flat_map(move |(id, sample)| {
             let service = sample.identity(machine);
             let observed = sample.observed;
-            let attempt = |source, result: Result<(), String>| Reading::new(service.clone(), source, observed, sample.attributes(&self.project, id), result.map(|()| Vec::new()));
-            let report = |error| Report::new(error).to_string();
+            let attempt = |source, result: Result<(), Arc<DeploymentError>>| Reading::new(service.clone(), source, observed, sample.attributes(&self.project, id), result.map(|()| Vec::new()));
+            let report = |error| Arc::new(DeploymentError::Reported(Report::new(error).to_string()));
             let inspect = attempt("container", sample.status.container.as_ref().map(|_| ()).map_err(report));
             let usage = sample.status.sample.as_ref().map(|_| ()).map_err(report);
             let usage = (!matches!(sample.status.sample, Ok(None))).then(|| attempt("container-usage", usage));
@@ -128,7 +130,7 @@ impl ContainerSamples {
             let held = self.containers.get(&sample.subject);
             let identity = held.map_or_else(|| machine.clone(), |container| container.identity(machine));
             let attributes = held.into_iter().flat_map(|container| container.attributes(&self.project, &sample.subject));
-            Reading::new(identity, sample.source, sample.observed, attributes, Err(Report::new(&sample.error).to_string()))
+            Reading::new(identity, sample.source, sample.observed, attributes, Err(Arc::clone(&sample.error)))
         });
         let unstarted = self.unstarted.iter().map(|name| postgres_status(workload(machine, None, Some(name), None, None), self.observed, false));
         services.chain(failures).chain(unstarted)
@@ -164,8 +166,8 @@ impl ContainerSample {
     pub(super) fn metrics(&self) -> impl Iterator<Item = Metric> {
         let Self { status, server, sizes, pooler, .. } = self;
         let server = server.iter().flat_map(|server| match server {
-            ServerSample::Postgres(server) => server.metrics().collect::<Vec<_>>(),
-            ServerSample::Redis(server) => server.metrics().collect(),
+            ServerSample::Postgres(server) => Either::Left(server.metrics()),
+            ServerSample::Redis(server) => Either::Right(server.metrics()),
         });
         status.metrics().chain(server).chain(sizes.iter().flat_map(DatabaseSizes::metrics)).chain(pooler.iter().flat_map(|pooler| pooler.metrics()))
     }
@@ -191,17 +193,17 @@ impl fmt::Display for ContainerSamples {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 async fn read(docker: &Docker, id: String, container: ContainerSummary, pools: &BTreeMap<String, ServiceTarget<'_>>, sampling: &Sampling) -> ((String, ContainerSample), Vec<SampleFailure>) {
-    let names = names(&container).collect::<Vec<_>>();
-    let pool = names.iter().find_map(|name| pools.get(*name).map(|target| (*name, *target)));
-    let name = pool.map(|(name, _)| name).or_else(|| names.first().copied()).map(str::to_owned);
+    let pool = names(&container).find_map(|name| pools.get(name).map(|target| (name, *target)));
+    let name = pool.map(|(name, _)| name).or_else(|| names(&container).next()).map(str::to_owned);
     let observed = Timestamp::now();
-    let failure = |source, error: DeploymentError| SampleFailure { subject: id.clone(), source, observed, error };
+    let failure = |source, error: DeploymentError| SampleFailure { subject: id.clone(), source, observed, error: Arc::new(error) };
     let is_running = container.state == Some(ContainerSummaryStateEnum::RUNNING);
     let labels = container.labels.as_ref();
     let instance = labelled(labels, Label::Name).map(str::to_owned);
     let application = labelled(labels, WorkloadLabel::Application).and_then(|label| ProcessReference::from_hostname(label).ok());
     let release = labelled(labels, WorkloadLabel::Release).map(str::to_owned);
-    let engine = [ServiceEngine::Postgres, ServiceEngine::Redis, ServiceEngine::Valkey].into_iter().find(|&engine| labelled(labels, WorkloadLabel::ServiceEngine) == Some(engine.into()));
+    let label = labelled(labels, WorkloadLabel::ServiceEngine);
+    let engine = [ServiceEngine::Postgres, ServiceEngine::Redis, ServiceEngine::Valkey].into_iter().find(|&engine| label == Some(engine.into()));
     let running = engine.filter(|_| is_running);
     let server = OptionFuture::from(running.map(async |database| {
         let sampled = async {

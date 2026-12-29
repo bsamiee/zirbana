@@ -9,6 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::signal::unix::SignalKind;
 use uuid::Uuid;
 use zirbana::{app::process::Ready, decoding::read};
+use zirbana_deployment::requests::{Operation, releases::Apply};
 use zirbana_deployment::{DeploymentError, Exchange, controller, development::sessions, machines::daemons::wait_ready, monitoring, plan::Target, runs, worker};
 use zirbana_jobs::bindings::serve;
 use zirbana_leases::{LeaseKey, server::report_ready};
@@ -114,13 +115,10 @@ impl ServiceCommand {
                         input.rewind().await.map_err(CliError::during("rewind retained operation input"))?;
                         read(&bytes).map_err(DeploymentError::from)?
                     };
-                    Box::pin(runs::work(&project.run("apply")?, &document, &environment, id, &project.host()?)).await?;
+                    Box::pin(runs::work(&project.run(Apply::NAME)?, &document, &environment, id, &project.host()?)).await?;
                 }
                 Self::Operation { name } => {
-                    let mut data = Vec::new();
-                    let mut input = Reader::stdin()?;
-                    project.run("operation")?.bounded(async || input.read_to_end(&mut data).await.map_err(CliError::during("read the operation arguments"))).await?;
-                    let result = RegisteredCommand::invoke(project, &name, &data).await;
+                    let result = RegisteredCommand::invoke(project, &name).await;
                     print_result(format_args!("{}\n", serde_json::to_string(&result).map_err(DeploymentError::from)?))?;
                 }
             }

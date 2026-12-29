@@ -1,5 +1,5 @@
 use core::time::Duration;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use futures::future::{OptionFuture, join};
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,10 @@ use crate::commands::{Privilege, shell};
 use crate::facts::storage::{BlockDevice, Filesystem};
 use crate::files::{Content, Placement};
 use crate::{Machine, MachineError};
+
+// --- [MODULES] -------------------------------------------------------------------------
+
+mod directories;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -34,19 +38,21 @@ impl Format {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectoryChange<T> {
+    Inspect,
+    Read { name: String },
+    Create { name: String, record: T },
+    Keep { name: String, record: T },
+    PreviewRemoval { name: String },
+    Remove { name: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mount {
     pub path: PathBuf,
     pub uuid: Uuid,
     pub format: Format,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
-#[strum(serialize_all = "lowercase")]
-pub enum Directory {
-    Read,
-    Ensure,
-    Remove,
 }
 
 impl Mount {
@@ -146,36 +152,6 @@ impl Mount {
     pub async fn disable(&self, machine: &Machine) -> Result<(), MachineError> {
         let units = self.installed(machine).await?;
         OptionFuture::from((!units.is_empty()).then(|| unit_command(machine, "disable", &units))).await.transpose().map(drop)
-    }
-
-    pub async fn directory(&self, machine: &Machine, name: &Path, action: Directory) -> Result<(PathBuf, bool), MachineError> {
-        const OPEN: &str = r#"
-            set -e
-            cd -P -- "$1"
-            test "$PWD" = "$1"
-            device=$(blkid -c /dev/null -t "UUID=$2" -o device)
-            source=$(findmnt --noheadings --output SOURCE --types "$5" --mountpoint "$1")
-            test "$device" -ef "$source"
-            test ! -L "$3"
-            test ! -e "$3" || test "$(findmnt --first-only --noheadings --output TARGET --target "$3")" = "$1"
-            case $4 in
-                ensure) test -d "$3" || { mkdir -- "$3" && printf created; };;
-                read) test -d "$3";;
-                remove)
-                    mounts=$(findmnt --noheadings --raw --output TARGET)
-                    while IFS= read -r mounted; do
-                        case $mounted/ in "$PWD/$3/"*) exit 1;; esac
-                    done <<EOF
-$mounts
-EOF
-                    rm -rf --one-file-system -- "$3";;
-            esac"#;
-        matches!(name.components().next(), Some(Component::Normal(part)) if part == name.as_os_str())
-            .ok_or_else(|| machine.failed(format!("open a mount directory named `{}`", name.display()), None))?;
-        let made = machine
-            .exec(shell(OPEN, [self.path.as_path(), Path::new(&self.uuid.to_string()), name, Path::new(&action.to_string()), Path::new(&self.format.to_string())]), &[], Privilege::Root)
-            .await?;
-        Ok((self.path.join(name), !made.is_empty()))
     }
 
     async fn device_units(&self, machine: &Machine, device: &BlockDevice) -> Result<([(PathBuf, Vec<u8>); 2], bool), MachineError> {

@@ -1,8 +1,6 @@
 use core::{num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::{StreamExt, TryStreamExt, stream};
-use itertools::Itertools;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zirbana::daemon::{BACKUP, BACKUP_PRUNE};
@@ -13,6 +11,7 @@ use zirbana::reference::{Address, Id, Kind};
 use zirbana_backup::{Capture, Subject};
 use zirbana_docker::Host;
 use zirbana_docker::client::hosts::SYSTEM_SOCKET;
+use zirbana_machine::Machine;
 use zirbana_placement::PlanError;
 use zirbana_placement::catalog::{Generated, ServiceEngine, ports};
 use zirbana_placement::placement::Placement;
@@ -21,9 +20,8 @@ use zirbana_service_manager::supervision::{Scope, Stop};
 use zirbana_service_manager::{Schedule, Service, ServiceId, Timing};
 
 use super::data::{self, Data};
-use super::{Backups, Database, Failure, capture, databases, each, lock_end, lost_machine, pruning, repository, repository_as};
+use super::{Backups, Database, accounts, capture, databases, each, lock_end, lost_machine, pruning, repository, repository_as};
 use crate::accounts::credentials::Secret;
-use crate::accounts::{Accounts, Secrets};
 use crate::host::Run;
 use crate::host::paths::EngineHome;
 use crate::machines::bootstrap::engine_path;
@@ -33,6 +31,7 @@ use crate::ownership::project;
 use crate::record::{self, Record, Volumes};
 use crate::services::ServiceTarget;
 use crate::state::Snapshot;
+use crate::volumes::{directories::Directory, local};
 use crate::worker::{Duty, VARIABLE};
 use crate::{DeploymentError, RecordError};
 
@@ -45,10 +44,17 @@ pub(crate) struct Scheduled {
     store: Store,
     lock: Option<zirbana::quantities::Duration>,
     databases: BTreeSet<Database>,
-    data: Vec<(Data, Subject)>,
+    data: Vec<ArchiveSource>,
     pub(crate) record: Record,
     volumes: Volumes,
     credentials: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct ArchiveSource {
+    source: Data,
+    subject: Subject,
+    directory: Option<Directory>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -63,6 +69,8 @@ pub(crate) struct Retention {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [PLACEMENT]
 
 pub(crate) fn volumes<'placed>(placement: &'placed Placement, machine: &'placed Id<{ Kind::Machine }>) -> impl Iterator<Item = Address> + 'placed {
     let managed = placement.resources.instances.iter().filter_map(|instance| instance.volume.as_ref()).collect::<BTreeSet<_>>();
@@ -91,10 +99,12 @@ pub(crate) fn isolation(named: &Environment, placement: &Placement) -> Result<()
     })
 }
 
+// --- [SERVICES]
+
 pub(crate) fn service(operator: &Operator<'_>, named: &Environment, instances: &[Instance], volumes: impl IntoIterator<Item = Address>, state: &Snapshot) -> Result<Option<Service>, DeploymentError> {
     let lost = lost_machine::pins(state)?;
     let databases = databases(instances).map(|(database, _)| database).filter(|database| !lost.databases.contains_key(database)).collect::<BTreeSet<_>>();
-    let data = data::subjects(instances, volumes).filter(|data| data.covered(state) && !lost.resources.contains_key(data.owner())).collect::<BTreeSet<_>>();
+    let data = data::subjects(instances, volumes).filter(|data| data.covered(state) && !data.awaiting(state, &lost)).collect::<BTreeSet<_>>();
     let policy = named.backup.as_ref().and_then(|backup| Some((backup, backup.schedule?)));
     policy
         .filter(|_| !databases.is_empty() || !data.is_empty())
@@ -125,23 +135,20 @@ pub(crate) fn service(operator: &Operator<'_>, named: &Environment, instances: &
                 Ok::<_, DeploymentError>((instance.clone(), source))
             });
             let record = Record { instances: sources.collect::<Result<_, _>>()? };
-            let selected = data
-                .iter()
-                .filter_map(|data| match data {
-                    Data::Volume(owner) => Some(state.volumes.of(owner)),
-                    Data::Bucket { .. } => None,
-                })
-                .flatten()
-                .map(|(point, kept)| (point.clone(), kept.clone()))
-                .collect();
             let credentials = Secret::from(&policy.store).supplied(&operator.accounts.credentials);
-            let data = data
+            let (data, retained): (Vec<_>, Vec<_>) = data
                 .into_iter()
                 .map(|source| {
                     let subject = data::subject(&data::archived_owner(state, source.owner()));
-                    (source, subject)
+                    let retained = match &source {
+                        Data::Volume(owner) => state.volumes.named(owner)?,
+                        Data::Bucket { .. } => None,
+                    };
+                    let directory = retained.map(|(_, kept)| Directory::recorded(state, &operator.project, source.owner(), kept)).transpose()?.flatten();
+                    let volume = retained.map(|(point, kept)| (point.clone(), kept.clone()));
+                    Ok::<_, DeploymentError>((ArchiveSource { source, subject, directory }, volume))
                 })
-                .collect();
+                .collect::<Result<_, _>>()?;
             let scheduled = Scheduled {
                 backend: operator.document.backend.clone(),
                 environment: named.id.name().clone(),
@@ -150,7 +157,7 @@ pub(crate) fn service(operator: &Operator<'_>, named: &Environment, instances: &
                 databases,
                 data,
                 record,
-                volumes: Volumes(selected),
+                volumes: Volumes(retained.into_iter().flatten().collect()),
                 credentials,
             };
             unit(operator, BACKUP, schedule, &Duty::Archive(Box::new(scheduled)))
@@ -192,6 +199,8 @@ fn unit(operator: &Operator<'_>, name: &str, schedule: BackupSchedule, duty: &Du
     })
 }
 
+// --- [RUNS]
+
 pub(crate) async fn run(run: &Run, Scheduled { backend, environment, store, lock, databases, data, record, volumes, credentials }: Scheduled) -> Result<Backups, DeploymentError> {
     let (id, project) = (Uuid::now_v7(), &project(&backend, &environment));
     let connecting = async || {
@@ -200,41 +209,30 @@ pub(crate) async fn run(run: &Run, Scheduled { backend, environment, store, lock
         Ok::<_, DeploymentError>((docker, repository(&backend, &environment, &store, &accounts).await?))
     };
     let (docker, storage) = &run.bounded(connecting).await?;
-    let state = Snapshot::from_storage(record, volumes);
+    let state = &Snapshot::from_storage(record, volumes);
     let save = async |database: &Database| {
-        run.bounded(async || {
-            let target = ServiceTarget { docker, project, stored: state.services.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
-            let (source, file) = capture(target, &database.name).await?;
-            Ok(storage
-                .save(Capture { subject: &database.subject(), id, captured: source.captured(), is_scheduled: true, description: &source, file: file.path(), retain_until: lock.map(lock_end) })
-                .await?)
-        })
-        .await
+        let target = ServiceTarget { docker, project, stored: state.services.stored(&database.instance)?, bound: NonZero::<usize>::MIN };
+        let (source, file) = capture(target, &database.name).await?;
+        Ok(storage
+            .save(Capture { subject: &database.subject(), id, captured: source.captured(), is_scheduled: true, description: &source, file: file.path(), retain_until: lock.map(lock_end) })
+            .await?)
     };
-    let data = stream::iter(&data)
-        .map(async |(source, subject)| {
-            let saving = async {
-                let (captured, description, file) = source.open(run, docker, project, &state).await?.capture().await?;
-                Ok(storage.save(Capture { subject, id, captured, is_scheduled: true, description: &description, file: file.path(), retain_until: lock.map(lock_end) }).await?)
+    let resources = data.iter().map(|ArchiveSource { source, subject, directory }| {
+        let saving = async move {
+            let local = async |retained: &record::Retained| match directory {
+                Some(directory) => directory.read(&Machine::Local).await.map(Some),
+                None => local::review(&Machine::Local, project, source.owner(), retained).await.map(|()| None),
             };
-            let saved = run.bounded(async || saving.await).await;
-            Ok::<_, DeploymentError>(DeploymentError::contained(saved)?.map_err(|error| Failure::new(source.subject(), error)))
-        })
-        .buffered(run.parallel.get())
-        .try_collect::<Vec<_>>();
-    let (databases, data) = tokio::join!(Box::pin(each(run, &databases, save)), data);
-    let (databases, data) = crate::errors::both(databases, data)?;
-    let (saved, failures): (Vec<_>, Vec<_>) = data.into_iter().partition_result();
-    Ok(Backups { archives: databases.0.into_iter().chain(saved).collect(), failures: databases.1.into_iter().chain(failures).collect(), ..Backups::default() })
+            let (captured, description, file) = source.open_at(run, docker, project, state, local).await?.capture().await?;
+            Ok(storage.save(Capture { subject, id, captured, is_scheduled: true, description: &description, file: file.path(), retain_until: lock.map(lock_end) }).await?)
+        };
+        (source, saving)
+    });
+    each(run, &databases, save, resources).await
 }
 
 pub(crate) async fn prune(run: &Run, Retention { backend, environment, store, credential, schedule, subjects, credentials }: Retention) -> Result<pruning::Pruned, DeploymentError> {
     let accounts = accounts(credentials);
     let storage = run.bounded(async || repository_as(&backend, &environment, &store, Some(&credential), &accounts).await).await?;
     pruning::expire(run, &storage, &subjects, schedule, true).await
-}
-
-fn accounts(credentials: Option<BTreeMap<String, String>>) -> Accounts {
-    let ambient = credentials.is_none();
-    Secrets::new(credentials.into_iter().flatten().map(|(name, value)| (name, value.into())).collect(), ambient).accounts()
 }

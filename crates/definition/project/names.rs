@@ -208,11 +208,16 @@ fn identifier(name: String, reserved: &str) -> String {
     }
 }
 
+#[must_use]
 #[expect(clippy::expect_used, reason = "The origin, path and names of an address are an address")]
-pub(crate) fn redacted_url(url: &Url) -> Url {
+pub fn redacted_url(url: &Url) -> Url {
     let stated = format!("{}{}", &url[..Position::BeforeUsername], &url[Position::BeforeHost..Position::AfterPath]);
-    let names = url.query_pairs().filter(|(_, value)| !value.is_empty()).map(|(name, _)| (name, "withheld")).collect::<Vec<_>>();
-    if names.is_empty() { stated.parse() } else { Url::parse_with_params(&stated, names) }.expect("an address")
+    let mut names = url.query_pairs().filter(|(_, value)| !value.is_empty()).map(|(name, _)| (name, "withheld"));
+    match names.next() {
+        None => stated.parse(),
+        Some(first) => Url::parse_with_params(&stated, core::iter::once(first).chain(names)),
+    }
+    .expect("an address")
 }
 
 #[expect(clippy::expect_used, reason = "Each pattern is a literal of the engine")]

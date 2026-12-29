@@ -108,6 +108,16 @@ fn settles(wanted: &ServerSpec<'_>, plan: &ServerPlan, observed: &LiveState, (co
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+#[test]
+fn retiring_a_sender_keeps_active_and_unselected_logins_in_the_same_catalog() {
+    let [retired, serving, unrelated] = ["old", "current", "other"];
+    let logins = [LoginSpec { role: serving, direct_connections: 1, pooled_clients: BTreeMap::new() }];
+    let wanted = ServerSpec { logins: &logins, recorded_logins: &[retired, serving], ..server_spec(&[]) };
+    let roles = [retired, serving, unrelated].map(|name| (name.to_owned(), Role { state: RoleState::Active, connection_limit: Some(1), .. })).into();
+    let (plan, _) = wanted.plan(&LiveState { roles, open_files: None, ..observed_server(100) }, NonZero::<usize>::MIN);
+    assert_eq!(plan.roles, BTreeMap::from([(retired.to_owned(), vec![RoleChange::Disable])]));
+}
+
 #[rstest]
 #[case::own_server(Some(1_000), 100, 1, 3, (87, 8, 80), [0, 0])]
 #[case::last_pooled_connection_stays(Some(1_000), 11, 1, 1, (3, 3, 1), [1, 1])]

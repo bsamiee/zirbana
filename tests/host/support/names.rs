@@ -1,23 +1,26 @@
 use core::error::Error;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::net::Ipv4Addr;
 use core::time::Duration;
 use std::io;
 use std::process::Stdio;
 use std::sync::Arc;
 
 use http::{Method, StatusCode};
+use itertools::Itertools;
 use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tempfile::TempDir;
-use tokio::net::TcpStream;
 use tokio::process::Command;
-use tokio::time::{sleep, timeout};
+use tokio::sync::Mutex;
+use zirbana::decoding::read;
 use zirbana_accounts_tests::{Bytes, Cloud, Outcome, Reply, Request, Shelf, reply};
 use zirbana_docker::Docker;
 use zirbana_docker_tests::Object;
+use zirbana_filesystem::replacement::replace;
 
+use crate::support::endpoint::listening;
 use crate::support::{home, own, unique};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -38,16 +41,16 @@ const WITHIN: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone)]
 pub(crate) struct Names {
     shelf: Arc<Shelf>,
-    serial: Arc<AtomicU32>,
+    serial: Arc<Mutex<u32>>,
     folder: Arc<TempDir>,
-    address: String,
+    address: Ipv4Addr,
     zone: &'static str,
 }
 
 #[async_trait::async_trait]
 impl Cloud for Names {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
-        let (path, is_read) = (request.uri().path().to_owned(), *request.method() == Method::GET);
+        let (path, is_read) = (request.uri().path(), *request.method() == Method::GET);
         let shown = |result: &Value| reply(StatusCode::OK, json!({ "success": true, "result": result }).to_string());
         match path.strip_suffix("/connections").filter(|_| is_read) {
             Some(tunnel) => {
@@ -55,13 +58,14 @@ impl Cloud for Names {
                 shown(&json!([{ "id": "connector", "config_version": held.get("version"), "conns": [{}] }]))
             }
             None if path.ends_with("/token") => shown(&json!(TOKEN)),
-            None => {
+            None if !is_read && path.starts_with(RECORDS) => {
                 let answer = self.shelf.answer(request).await;
                 match self.serve().await {
                     Ok(()) => answer,
                     Err(error) => reply(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
                 }
             }
+            None => self.shelf.answer(request).await,
         }
     }
 
@@ -76,8 +80,8 @@ impl Cloud for Names {
 impl Names {
     pub(crate) fn new(zone: &'static str, shelf: Shelf) -> io::Result<Self> {
         let [first, second, third] = UnwrapErr(SysRng).random::<[u8; 3]>();
-        let address = format!("127.{first}.{second}.{}", third.clamp(2, 254));
-        Ok(Self { shelf: Arc::new(shelf), serial: Arc::new(AtomicU32::new(1)), folder: Arc::new(home()?), address, zone })
+        let address = Ipv4Addr::new(127, first, second, third.clamp(2, 254));
+        Ok(Self { shelf: Arc::new(shelf), serial: Arc::default(), folder: Arc::new(home()?), address, zone })
     }
 
     pub(crate) async fn start(&self, docker: &Docker) -> Result<(), Box<dyn Error>> {
@@ -91,12 +95,7 @@ impl Names {
         own(docker, &[Object::Named(&name)])?;
         let volume = format!("{}:/names:ro", self.folder.path().display());
         zirbana_docker_tests::docker(&["run", "--detach", "--name", &name, "--network", "host", "--user", "0", "--volume", &volume, "--workdir", "/names", NAME_SERVER], "")?;
-        let answers = async {
-            while TcpStream::connect((address.as_str(), 53)).await.is_err() {
-                sleep(Duration::from_millis(50)).await;
-            }
-        };
-        timeout(WITHIN, answers).await.map_err(|_| format!("no name server answers at {address}: {}", zirbana_docker_tests::docker(&["logs", &name], "").unwrap_or_default()))?;
+        listening(*address, 53, WITHIN).await.map_err(|error| format!("no name server answers at {address}: {error}: {}", zirbana_docker_tests::docker(&["logs", &name], "").unwrap_or_default()))?;
         Ok(())
     }
 
@@ -113,24 +112,23 @@ impl Names {
 
     pub(crate) async fn held(&self, path: &str) -> Value {
         let answer = self.shelf.answer(Request::builder().uri(path).body(Bytes::new()).unwrap_or_default()).await;
-        let answered = str::from_utf8(answer.body()).ok().and_then(|text| text.parse::<Value>().ok());
-        answered.and_then(|answered| answered.get("result").cloned()).unwrap_or_default()
+        read::<Map<String, Value>>(answer.body()).ok().and_then(|mut object| object.remove("result")).unwrap_or_default()
     }
 
     async fn serve(&self) -> io::Result<()> {
+        let mut serial = self.serial.lock().await;
         let records = self.records().await;
-        let served = records.iter().map(|record| {
+        let served = records.iter().format_with("", |record, output| {
+            let name = text(record, "name");
+            if is_proxied(record) {
+                return output(&format_args!("{name}. A 104.16.0.1\n"));
+            }
             let ttl = record.get("ttl").and_then(Value::as_u64).unwrap_or_default();
-            let [name, kind, content] = ["name", "type", "content"].map(|field| text(record, field));
-            if is_proxied(record) { format!("{name}. 300 A 104.16.0.1\n") } else { format!("{name}. {ttl} {kind} {content}\n") }
+            output(&format_args!("{name}. {ttl} {} {}\n", text(record, "type"), text(record, "content")))
         });
-        let (served, zone) = (served.collect::<String>(), self.folder.path().join("zone"));
-        let known = fs_err::read_to_string(&zone).unwrap_or_default();
-        if known.split_once("\n\n").is_none_or(|(_, listed)| listed != served) {
-            let serial = self.serial.fetch_add(1, Ordering::Relaxed);
-            fs_err::write(&zone, format!("$TTL 300\n@ SOA ns.test. hostmaster {serial} 3600 600 86400 60\n@ NS ns.test.\n\n{served}"))?;
-        }
-        Ok(())
+        *serial += 1;
+        let contents = format!("$TTL 300\n@ SOA ns.test. hostmaster {} 3600 600 86400 60\n@ NS ns.test.\n\n{served}", *serial);
+        replace(&self.folder.path().join("zone"), 0o644, contents.as_bytes())
     }
 }
 

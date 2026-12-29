@@ -159,11 +159,19 @@ impl Project {
         self.owns(labels) && self.namespace.owner(labels) == self.owner.as_ref().map_or([None; 3], |owner| owner.values().map(Some))
     }
 
+    #[must_use]
+    pub fn owns_invocation<S>(&self, labels: Option<&HashMap<String, String, S>>, name: &str) -> bool
+    where S: BuildHasher {
+        self.namespace.value(labels, Label::Invocation) == Some(name) && self.matches(labels)
+    }
+
     pub(crate) fn filter(&self) -> HashMap<String, Vec<String>> { filters("label", vec![format!("{}={self}", self.namespace.key(Label::Project))]) }
 
     fn network_peer(&self, held: &ContainerSummary) -> bool {
         let labels = held.labels.as_ref();
-        !self.network_peers.is_empty() && self.namespace.value(labels, Label::Project).is_some_and(|name| self.network_peers.contains(name)) && self.namespace.owner(labels) == [None; 3]
+        self.namespace.value(labels, Label::Project).is_some_and(|name| self.network_peers.contains(name))
+            && self.namespace.owner(labels) == [None; 3]
+            && self.namespace.value(labels, Label::Invocation).is_none()
     }
 }
 
@@ -174,6 +182,7 @@ pub struct Observation {
     pub networks: Vec<Network>,
     pub network_members: BTreeMap<String, BTreeSet<String>>,
     pub helpers: BTreeSet<String>,
+    pub invocations: BTreeSet<String>,
     pub listed: Vec<ContainerSummary>,
     pub volumes: Vec<Volume>,
     pub volumes_complete: bool,
@@ -214,12 +223,10 @@ impl Docker {
     pub async fn observe_project(&self, project: &Project, bound: NonZero<usize>) -> Result<Observation, NEVec<DockerError>> {
         self.orphans_finished(project).await?;
         let (time, prefix) = (Timestamp::now(), project.container_name(""));
+        let managed = |held: &ContainerSummary| project.owns(held.labels.as_ref()) && project.namespace.value(held.labels.as_ref(), Label::Invocation).is_none();
         let inspecting = async {
             let listed = self.containers(HashMap::new()).await?;
-            let owned = listed
-                .iter()
-                .filter(|held| project.owns(held.labels.as_ref()) && project.namespace.value(held.labels.as_ref(), Label::Invocation).is_none())
-                .map(async |held| self.container(summary_id(held)?).await);
+            let owned = listed.iter().filter(|held| managed(held)).map(async |held| self.container(summary_id(held)?).await);
             let containers = run_bounded(owned.collect(), bound).await?.into_iter().flatten().collect::<Vec<_>>();
             Ok::<_, NEVec<DockerError>>((listed, containers))
         };
@@ -228,16 +235,16 @@ impl Docker {
         let (inspected, networks, volumes) = future::join3(inspecting, networks, volumes).await;
         let ((mut listed, containers), networks, (mut volumes, volumes_complete)) = (inspected?, networks?, volumes?);
 
-        listed.retain(|held| {
-            !project.owns(held.labels.as_ref()) || project.namespace.value(held.labels.as_ref(), Label::Invocation).is_some() || containers.iter().any(|container| container.id == held.id)
-        });
+        listed.retain(|held| !managed(held) || containers.iter().any(|container| container.id == held.id));
         let owned = networks.iter().filter(|held| project.owns(held.labels.as_ref())).filter_map(|held| held.id.as_deref().zip(held.name.as_deref()));
         let network_members = owned.map(|(id, name)| (id.to_owned(), members(&listed, id, name).collect())).collect();
         let helper = Project::helper(project.namespace.clone());
-        let helpers = listed.iter().filter(|held| helper.owns(held.labels.as_ref())).filter_map(|held| held.id.clone()).collect();
+        let temporary = |held: &&ContainerSummary| helper.matches(held.labels.as_ref()) && project.namespace.value(held.labels.as_ref(), Label::Invocation).is_none();
+        let helpers = listed.iter().filter(temporary).filter_map(|held| held.id.clone()).collect();
+        let invocations = listed.iter().filter(|held| names(held).any(|name| project.owns_invocation(held.labels.as_ref(), name))).filter_map(|held| held.id.clone()).collect();
         listed.retain(|held| names(held).any(|name| name.starts_with(&prefix)) || project.network_peer(held));
         volumes.retain(|held| held.name.starts_with(&prefix) || project.owns(Some(&held.labels)));
-        Ok(Observation { time, containers, networks, network_members, helpers, listed, volumes, volumes_complete, ..Observation::default() })
+        Ok(Observation { time, containers, networks, network_members, helpers, invocations, listed, volumes, volumes_complete, ..Observation::default() })
     }
 }
 

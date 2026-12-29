@@ -25,12 +25,9 @@ Matching `@revoked` entries apply even to a declared key. If the recorded key is
 
 ### [01.2]-[SHARED_HOSTS]
 
-[Maintenance](#031-upkeep) and [SSH key rotation](security.md#043-ssh_keys) use declarations and deployment state to identify shared machines.
+[Maintenance](#031-upkeep) and [SSH key rotation](security.md#043-ssh_keys) look for aliases of a server in this environment, other environments and previews. Matching SSH addresses and ports or provider IDs within the same scope can reveal sharing before both machines enroll. An alias can also match the server's recorded SSH host key through its own record or a key in `connection.host`. A common certificate authority alone cannot identify a server.
 
-- Another environment declares the same SSH host and port or the same provider and native ID
-- Deployment state records the same SSH host key under another machine name, in another environment or in a preview
-
-`zirbana rotate production machine:web` can replace the login key on an enrolled machine. On a shared host the selected machine needs a distinct SSH user. Rotation reports it as unsupported if another login has the same or an unknown username, or if it cannot read the other environments' state. Different keys for the same user still count as a shared login.
+`zirbana rotate production machine:web` can replace the login key on an enrolled machine. On a shared host the selected machine needs a distinct SSH user. Rotation uses the username of the active replacement key when available. It reports a login as unsupported if another login has the same or an unknown username, or if it cannot read the other environments' state. Different keys for the same user still count as a shared login.
 
 Rotation looks again before removing the old key. If it then finds a shared login, the replacement stays active and the old key remains authorized. Unreadable state at this stage leaves rotation pending.
 
@@ -92,7 +89,9 @@ Google Cloud projects with `enable-oslogin` in their metadata ignore SSH keys in
 |  [09]   | Monitoring service                                  | This machine evaluates alerts                          |
 |  [10]   | Mount and automount units                           | [Disk](#05-disks_and_addresses) with a filesystem      |
 
-Docker needs access to the image registries and `quay.io` for the HTTP, TCP and draining helper. The system installation uses `/usr/local/sbin/zirbana` and `/var/lib/zirbana`. For deployments from macOS or across CPU architectures, supply the matching Linux builds and `SHA256SUMS` in [`ZIRBANA_ENGINE_ASSETS`](../../cli/README.md#016-installation). Install a [controller](releases.md#041-controllers) separately.
+Docker needs access to the image registries and `quay.io` for the HTTP, TCP and draining helper. The controller, route probes and monitoring service need the host’s trusted root certificates to start their HTTP clients. On a minimal Debian installation, include `ca-certificates` in [upkeep](#031-upkeep).
+
+System services run `/usr/local/sbin/zirbana` and store their data in `/var/lib/zirbana`. For deployments from macOS or across CPU architectures, supply the matching Linux builds and `SHA256SUMS` in [`ZIRBANA_ENGINE_ASSETS`](../../cli/README.md#016-installation). Install a [controller](releases.md#041-controllers) separately.
 
 Use `zirbana metrics production` for [machine activity](observability.md) and `zirbana connect machine:web production` for a shell.
 
@@ -105,7 +104,7 @@ import { environment, machine, ssh } from 'zirbana';
 
 const web = machine('web', ssh({ host: '203.0.113.7', user: 'deploy' }), {
     upkeep: {
-        packages: ['jq'],
+        packages: ['ca-certificates'],
         files: { '/etc/motd': { content: 'Production\n', mode: 0o644 } },
         sysctls: { 'vm.swappiness': '10' },
     },
@@ -126,27 +125,50 @@ Before starting updates or requesting a reboot, maintenance refuses [shared host
 
 - Running containers outside the project, including unlabeled ones. The shared preview proxy is exempt
 - Running, paused or restarting project containers the engine cannot match to a deployed workload or ingress
-- Active `zirbana.` services outside the project or loaded from an unexpected file. The cleanup service is exempt
+- Active `zirbana.` units outside the project, except the installed cleanup timer
+- Active `zirbana.` units with an unexpected file, a unit-specific override or a pending reload
+- Project commands still running under a timer, even after the timer stops
 
-Maintenance reports these refusals as errors. It can continue to other hosts until a pending update needs attention. `apply` still installs declared packages and writes host files on a shared machine.
+Maintenance requires the [managed firewall](#032-host_drift) to match the applied policy. Finish any change that left both old and new policies active. `apply` still installs declared packages and writes host files on a shared machine.
 
-Maintenance records the host, boot ID and transient systemd unit before dispatch. After a lost reply, repeat `zirbana maintain production`. It resumes the pending host and reads the same unit while the host still matches. A failed unit stops the run. Use `journalctl -u` with the unit name in the error. The next attempt can repeat package commands if the unit was reset or disappeared, even if some packages changed.
+`deferred` lists skipped machines and the reasons. Before an attempt starts, a missing or outdated host record only defers that machine. A refused update or reboot fails `maintain` with a partial report. Maintenance can continue to other hosts until a pending update needs attention.
 
-Dispatched updates can finish after the window closes. Maintenance restores workloads while a required reboot waits for the next window. After a reboot it expects a new boot ID and the selected kernel when known. It waits for Docker and disk-backed volumes, resumes recorded containers and services, and restores affected routes before advancing. A single copy can be unavailable during the update.
+Before starting updates, the engine records the SSH host key, machine ID, boot ID and update attempt. The host saves each package command's outcome before starting the next command. After a lost reply, repeat `zirbana maintain production`. It resumes the same attempt only on the original host and skips recorded successes even after a reboot or removal of the transient systemd unit.
+
+When a command fails, inspect `journalctl -u <unit>` with the unit name from the error. After correcting the cause, repeat `maintain` or let the controller resume at the failed command in an open window.
+
+When the host records a command start but loses its exit status, maintenance waits for your decision. In the partial report from `zirbana maintain production --json`, `pending` names the machine and `uncertain` identifies the attempt, command and systemd invocation. Use the `journalctl` command in the error to compare that invocation with the APT and dpkg logs or DNF history. Pass the UUID from `uncertain.invocation` to one of these commands.
+
+| [INDEX] | [COMMAND]                                              | [WHEN]                      |
+| :-----: | :----------------------------------------------------- | :-------------------------- |
+|  [01]   | `zirbana maintain production --completed <INVOCATION>` | Command already succeeded   |
+|  [02]   | `zirbana maintain production --retry <INVOCATION>`     | Safe to repeat this command |
+
+If neither choice is safe, leave the attempt pending. Each decision applies to one command on the pending machine. A retry gets a new invocation UUID, and the engine rejects decisions for earlier invocations. If you lose the reply, run `zirbana maintain production --json` without either flag to resume and read the current outcome.
+
+You can record a decision outside the window. Maintenance starts an update worker or requests a reboot only in an open window. A running worker can finish the remaining commands after the window closes. Maintenance restores workloads while a required reboot waits for the next window.
+
+After a reboot, maintenance expects a new boot ID and the selected kernel when known. It waits for Docker and disk-backed volumes, resumes recorded containers and services, and restores affected routes before advancing. A single copy can be unavailable during the update. Once a host finishes, its next update uses a new attempt in a later window.
 
 ### [03.2]-[HOST_DRIFT]
 
 `zirbana drift production` compares [declared, recorded and observed values](releases.md#011-observation) for provider identity, power, size, SSH host key, Docker engine ID and mounted filesystems. For `web`, upkeep differences appear under `machine:web/runtime`.
 
-- Packages report whether each declared name is installed
-- Files report mode and content at the exact declared paths. A symlink or directory counts as an absent file
+Drift covers both the current declaration and the last applied settings. Editing the definition alone leaves the recorded values unchanged.
+
+- Packages report whether each name is installed
+- Files report mode and content at each path. A symlink or directory counts as an absent file
 - Drift normalizes whitespace in live kernel values and compares the project's boot profile even after removal of the last setting
 
 For file and profile contents, the report shows `declared` or `recorded` for a match and `changed` for other contents. It omits both text and digests.
 
-For the [host firewall](networks.md#021-host_firewall), the report compares this project's policy on the host with its declaration. This comparison alone has no recorded baseline. When the host holds a policy for this project, drift compares the saved rules with the combined policies of all projects and reports whether the systemd unit has the expected contents and is enabled at boot.
+For the [host firewall](networks.md#021-host_firewall), the report compares this environment's declared policy, the policies recorded by `apply` and those on the host. The record can include both old and new policies until withdrawal succeeds. After the last policy for this environment is withdrawn, its reappearance counts as drift.
 
-Live comparison covers only the engine's nftables table. It reports a missing table and compares the rules with the last saved fingerprint when available, ignoring the temporary rule for the applying SSH session.
+While this environment has a policy on the host, drift compares the boot rules with the combined policies of all owners. It checks the systemd unit's contents, loaded file, unit-specific overrides, pending reload and enablement.
+
+Live comparison covers only the engine's nftables table. A missing table counts as drift for an applied policy. The table must match the saved fingerprint of the installed rules or the boot rules. Only the installed rules can include an exception for the SSH session that applied them. An extra rule changes the fingerprint.
+
+If the rules or boot unit remain without the owners file, drift reports the firewall under `unread`. Restore `/etc/nftables.d/zirbana_machine.json` before applying changes. A missing policy record for an applied firewall or a missing fingerprint for a live table also appears under `unread`.
 
 ## [04]-[CHANGES]
 
@@ -196,9 +218,15 @@ Use `volume('uploads')` for Docker storage on the chosen machine. Add `{ disk: s
 
 Set `mounts: { '/uploads': uploads }` on a process or container. Each path must be absolute, with no empty, `.` or `..` components. All consumers run on the volume's machine. At most one self-hosted instance can use a given `volume`. [Backups](backup-and-movement.md#01-coverage) capture that service's data through the service and other named volumes as files.
 
-Recorded machine-local volumes stay on their machine. For a disk-backed volume, `apply` can recreate the Docker mount on another machine after moving the same disk. A [rename](definition.md#021-aliases) preserves the recorded directory and original archive address. Use the current volume address for [recovery](backup-and-movement.md#06-moves). Another backing disk or a missing directory requires a transfer or restore.
+Machine-local volumes stay on their machine. Disk-backed volumes can share a disk. Each has its own directory and an ownership record in `.volumes` at the root of the filesystem. Keep this catalog with the disk. After a [move](#052-attachments), `apply` recreates missing Docker mounts on the destination and reopens the same directories. Repeat `apply` after an interruption to finish creating a volume.
 
-Remove the mounts and declaration before deleting a volume. Review the whole `zirbana destroy production --delete volume:data` plan before adding `--apply`. It can also remove other obsolete resources. Deleting a disk-backed volume removes its directory and keeps the disk. For retained storage of a container or process, select `container:worker`, `app:shop/process:web` or a copy such as `app:shop/process:web/machine:web/replica:1`.
+Apply a [rename](definition.md#021-aliases) before reusing the former name. The renamed volume keeps its directory and Docker name. Remove the alias before declaring another volume under the former name. That volume gets separate storage. While the renamed volume holds the original archive address, [archive operations](backup-and-movement.md#06-moves) use its current address and exclude the new volume.
+
+Remove the mounts and declaration before deleting a volume. Keep its disk attached to a reachable machine. Review the whole `zirbana destroy production --delete volume:data` plan before adding `--apply`. It can also remove other obsolete resources. Any container left with the volume mounted blocks deletion, even if stopped. Other Docker mounts that overlap its directory also block deletion.
+
+`destroy` removes the Docker volume and its directory. It leaves the disk and its other volumes intact. Before deleting files, the engine moves the directory so `apply` cannot reopen it. Repeat `destroy` with the same selection to finish an interrupted deletion.
+
+For retained storage of a container or process, select `container:worker`, `app:shop/process:web` or a copy such as `app:shop/process:web/machine:web/replica:1`.
 
 ### [05.2]-[ATTACHMENTS]
 
@@ -216,7 +244,7 @@ Google Cloud regional disks and global addresses use resource paths such as `pro
 
 ### [05.3]-[COPIES]
 
-`diskSnapshot('before', storage)` captures a disk. Use `snapshot` on a new disk to start from that copy. A machine can stand in for the source disk to locate an existing snapshot in its account and location. Stop writers before taking a consistent copy.
+`diskSnapshot('before', storage)` captures a disk. Use `snapshot` on a new disk to start from that copy. A machine can stand in for the source disk to locate an existing snapshot in its account and location. Stop writers before taking a consistent copy. A copied volume catalog still identifies the original disk. Use a [volume transfer](backup-and-movement.md#06-moves) to move a named volume to a different disk.
 
 `machineImage('base', web)` captures the boot disk of a stopped server. Stop it first. The engine can restart a managed server after capture. At AWS, deleting an image also deletes its snapshots unless another image uses them.
 
@@ -265,11 +293,19 @@ Protection keeps data recorded. Once the machine has left the definition, set `p
 
 ### [07.3]-[LOST_STATE]
 
-If the server survives but deployment state is lost, keep the backend and environment names and reconnect to the same machine. Use [`adopt` with `mark`](definition.md#032-lost_state) for marked provider objects. The boot disk and, at Azure, the network card and address take the machine's new mark too.
+After losing deployment state, keep the backend and environment names. Reconnect to the original server if it survives. Use [`adopt` with `mark`](definition.md#032-lost_state) to reclaim marked provider objects. The boot disk and, at Azure, the network card and address take the machine's new mark too.
 
-For each named volume, `apply` looks for a surviving Docker volume from this project under its current name or [aliases](definition.md#021-aliases). More than one match blocks recovery. For a disk-backed volume, the Docker mount identifies the directory on the disk. Without state or that mount, the disk alone cannot tell the engine which directory to reopen.
+For a surviving data disk, declare its provider ID, the same `filesystem` and its [named volumes](#051-volumes). Use `existing` to keep the current attachment or `adopt` to attach a free disk. Without a recorded attachment, stop writers and detach the disk from any other machine first.
 
-Keep each service's address, engine and container in place. The ownership mark carries no credentials. For a self-hosted service, `apply` can recover server access from the volume's access file or, when the file is absent, a matching container that mounts the volume. Follow [database recovery](backup-and-movement.md#051-databases) to reconnect clients.
+For machine-local storage, keep the original Docker volumes and the server's records in `/var/lib/zirbana/volumes`. Each record ties the current owner and any archive address to the Docker volume's name and creation time. Docker's label can still carry a former name after a rename.
+
+Without a machine record, `apply` matches the Docker name against the declaration and its aliases. Restore the record before reusing a former name. Recovery stops if more than one volume matches or if Docker disagrees with the record. If no volume matches, `apply` can create empty storage. Locate the original data or a recovery copy before starting writers.
+
+Run `zirbana apply production`. Even if Docker lost its mounts, the engine looks up the current volume name and its [aliases](definition.md#021-aliases) in the disk's `.volumes` catalog for this project. The provider, location, account, disk identity and filesystem UUID must match the catalog. A missing or replaced directory blocks reuse. To move data to another disk, use a [volume transfer](backup-and-movement.md#06-moves).
+
+When both deployment state and the catalog lack a record, `apply` looks for a surviving Docker volume from this project under the current name or an alias. Recovery stops if more than one volume matches or ownership conflicts. If an unclaimed volume directory remains on disk, recover its catalog entry or original Docker mount before creating another volume. If deployment state still records the directory, restore its catalog entry.
+
+Keep each service's address, engine and any surviving container in place. For a self-hosted service, `apply` can recover server access from the volume's access file or, when the file is absent, a matching container that mounts the volume. Follow [database recovery](backup-and-movement.md#051-databases) to reconnect clients.
 
 ## [08]-[RETIREMENT]
 

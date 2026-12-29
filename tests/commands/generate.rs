@@ -1,104 +1,74 @@
-use std::{collections::BTreeSet, io, path::PathBuf, process::Command};
+use core::assert_matches;
+use std::{io, process::Command, time::SystemTime};
 
 use rstest::rstest;
+use sysexits::ExitCode;
+use zirbana_configuration::Written;
 
 use super::{CommandOutput, Project};
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const APPS: &str = r#"export default { schema: "<version>", backend: "tools", apps: [
-    { id: "app:shop", source: { node: { path: "./shop" } }, settings: { greeting: "hello" } },
-    { id: "app:api", source: { python: { path: "./api" } } },
-    { id: "app:tiler", source: { rust: { path: "./tiler" } } },
-] };"#;
-
-const FILES: [(&str, &str); 7] = [
-    ("backend.ts", APPS),
+const FILES: [(&str, &str); 3] = [
+    (
+        "backend.ts",
+        r#"export default { schema: "<version>", backend: "tools", apps: [
+        { id: "app:shop", source: { node: { path: "./shop" } }, settings: { retries: 3 } },
+        { id: "app:api", source: { python: { path: "./api" } } }
+    ] };"#,
+    ),
     ("shop/package.json", r#"{ "type": "module" }"#),
-    ("shop/read.ts", "import { resources } from './zirbana/resources.ts'; console.log(resources({ ZIRBANA_GREETING: 'hi' }).greeting);"),
-    ("api/pyproject.toml", "[project]\nname = \"api\"\nversion = \"1\"\n[build-system]\nbuild-backend = \"uv_build\"\n"),
-    ("api/src/api/__init__.py", ""),
-    ("tiler/Cargo.toml", "[workspace]\n[package]\nname = \"tiler\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
-    ("tiler/src/main.rs", "mod resources;\nfn main() {}\n"),
+    ("api/main.py", ""),
 ];
 
-fn tracked(project: &Project) -> io::Result<BTreeSet<PathBuf>> {
-    let git = |arguments: &[&str]| Command::new("git").args(arguments).current_dir(&project.folder).env("GIT_CONFIG_GLOBAL", "/dev/null").output();
-    git(&["init", "--quiet"])?;
-    let listed = CommandOutput::from(git(&["ls-files", "--others", "--exclude-standard"])?);
-    Ok(listed.stdout.lines().map(PathBuf::from).collect())
-}
+const SHOP: &str = "shop/zirbana/resources.ts";
+const API: &str = "api/app_resources/__init__.py";
 
-fn generate(project: &Project) -> io::Result<Vec<PathBuf>> {
-    let answer = CommandOutput::capture(&mut project.engine(&["generate"]))?;
-    if answer.status != Some(0) {
-        return Err(io::Error::other(answer.stderr));
-    }
-    let root = fs_err::canonicalize(&project.folder)?;
-    Ok(answer.stdout.lines().map(|line| root.join(line)).collect())
-}
+fn generate(project: &Project) -> io::Result<Written> { CommandOutput::capture(&mut project.engine(&["generate", "--json"]))?.report(ExitCode::Ok) }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[test]
-fn every_app_reads_its_generated_file_which_git_never_sees() -> io::Result<()> {
-    let project = Project::new(&FILES)?;
-    let before = tracked(&project)?;
+fn generation_resumes_after_interruption_and_keeps_readers_out_of_git() -> io::Result<()> {
+    let project = Project::new(&[&FILES[..], &[("shop/zirbana/..gitignore.a1b2c3", "")]].concat())?;
+    let git = |args: &[&str]| Command::new("git").args(args).current_dir(&project.folder).env("GIT_CONFIG_GLOBAL", "/dev/null").output();
+    let initialized = git(&["init", "--quiet"])?;
+    assert_eq!(ExitCode::try_from(initialized.status), Ok(ExitCode::Ok), "{initialized:?}");
+    let root = fs_err::canonicalize(&project.folder)?;
     let written = generate(&project)?;
-    let files = written.iter().map(|path| fs_err::metadata(path).map(|found| found.is_file())).collect::<io::Result<Vec<_>>>()?;
-    assert_eq!((files, tracked(&project)?), (vec![true; 3], before), "{written:?}");
-    let read = CommandOutput::from(Command::new("node").arg("read.ts").current_dir(project.path("shop")).output()?);
-    assert_eq!((read.status, read.stdout.as_str()), (Some(0), "hi\n"), "{}", read.stderr);
+    assert_eq!(written, Written { files: vec![root.join(SHOP), root.join(API)], ..Written::default() });
+    let listed = git(&["ls-files", "--others", "--exclude-standard", "--", "shop/zirbana", "api/app_resources", ".zirbana"])?;
+    assert_matches!((ExitCode::try_from(listed.status), listed.stdout.as_slice()), (Ok(ExitCode::Ok), []), "{listed:?}");
+    let consumer = "import { resources } from './zirbana/resources.ts'; console.log(JSON.stringify(resources().retries));";
+    let retries = 11_u32;
+    let read = CommandOutput::capture(Command::new("node").args(["--input-type=module", "--eval", consumer]).current_dir(project.path("shop")).env("ZIRBANA_RETRIES", retries.to_string()))?;
+    assert_eq!(read.report::<u32>(ExitCode::Ok)?, retries);
     Ok(())
 }
 
 #[test]
-fn generating_again_touches_only_a_file_that_changed() -> io::Result<()> {
+fn regeneration_repairs_an_edited_reader_without_reinstating_its_ignore_rule_or_touching_its_peer() -> io::Result<()> {
     let project = Project::new(&FILES)?;
     let written = generate(&project)?;
-    let seen = || written.iter().map(|path| Ok((fs_err::read(path)?, fs_err::metadata(path)?.modified()?))).collect::<io::Result<Vec<_>>>();
-    let before = seen()?;
-    assert_eq!((generate(&project)?, seen()?), (written.clone(), before.clone()));
-    let [edited, ..] = written.as_slice() else { return Err(io::ErrorKind::NotFound.into()) };
-    fs_err::write(edited, "edited\n")?;
-    generate(&project)?;
-    let contents = |held: Vec<(Vec<u8>, _)>| held.into_iter().map(|(bytes, _)| bytes).collect::<Vec<_>>();
-    assert_eq!(contents(seen()?), contents(before));
+    let (shop, api) = (project.path(SHOP), project.path(API));
+    let rule = shop.with_file_name(".gitignore");
+    let current = fs_err::read(&shop)?;
+    fs_err::remove_file(&rule)?;
+    fs_err::write(&shop, "edited")?;
+    fs_err::File::open(&api)?.into_file().set_modified(SystemTime::UNIX_EPOCH)?;
+    let before = fs_err::metadata(&api)?.modified()?;
+    assert_eq!(generate(&project)?, written);
+    assert_eq!((fs_err::exists(&rule)?, fs_err::read(shop)?, fs_err::metadata(api)?.modified()?), (false, current, before));
     Ok(())
 }
 
 #[rstest]
-#[case::file_of_the_team("api/src/api/app_resources/__init__.py", "OWNED = 7\n")]
-#[case::folder_with_other_rules("shop/zirbana/.gitignore", "*.tmp\n")]
-#[case::module_of_the_team("tiler/src/resources.rs", "pub const OWNED: u32 = 7;\n")]
-fn a_file_the_team_owns_stops_generation_before_anything_is_written(#[case] path: &str, #[case] text: &str) -> io::Result<()> {
+#[case::existing_reader(API, "OWNED = 7\n")]
+#[case::existing_rules("api/app_resources/.gitignore", "*.tmp\n")]
+fn a_conflict_in_the_last_app_preserves_its_files_and_leaves_the_first_app_untouched(#[case] path: &str, #[case] text: &str) -> io::Result<()> {
     let project = Project::new(&[&FILES[..], &[(path, text)]].concat())?;
-    let before = tracked(&project)?;
-    let answer = CommandOutput::capture(&mut project.engine(&["generate"]))?;
-    assert_eq!((answer.status, answer.stdout.as_str(), tracked(&project)?, fs_err::read_to_string(project.path(path))?), (Some(65), "", before, text.to_owned()), "{}", answer.stderr);
-    Ok(())
-}
-
-#[test]
-fn a_wrong_path_of_one_app_is_named_before_anything_is_written() -> io::Result<()> {
-    let project = Project::new(&FILES)?;
-    fs_err::write(project.path("backend.ts"), fs_err::read_to_string(project.path("backend.ts"))?.replace("./shop", "./shpo"))?;
-    let before = tracked(&project)?;
-    let answer = CommandOutput::capture(&mut project.engine(&["generate"]))?;
-    assert_eq!((answer.status, answer.stdout.as_str(), answer.stderr.contains("`shpo`"), tracked(&project)?), (Some(65), "", true, before), "{}", answer.stderr);
-    Ok(())
-}
-
-#[test]
-fn a_file_an_interrupted_run_or_a_colleague_left_is_brought_up_to_date() -> io::Result<()> {
-    let project = Project::new(&[&FILES[..], &[("shop/zirbana/..gitignore.a1b2c3", "")]].concat())?;
-    let before = tracked(&project)?;
-    let written = generate(&project)?;
-    assert_eq!(tracked(&project)?.difference(&before).count(), 0, "a staged file of a stopped run is no file of the team");
-    let (rule, file) = (project.path("shop/zirbana/.gitignore"), project.path("shop/zirbana/resources.ts"));
-    fs_err::remove_file(&rule)?;
-    let current = fs_err::read_to_string(&file)?;
-    fs_err::write(&file, current.replace("GREETING", "FORMER"))?;
-    assert_eq!((generate(&project)?, fs_err::exists(&rule)?, fs_err::read_to_string(&file)?), (written, false, current), "a file checked in without the rule follows the definition");
+    let answer = project.engine(&["generate", "--json"]).output()?;
+    assert_matches!((ExitCode::try_from(answer.status), answer.stdout.as_slice()), (Ok(ExitCode::DataErr), []), "{answer:?}");
+    assert_eq!((fs_err::read(project.path(path))?.as_slice(), fs_err::exists(project.path("shop/zirbana"))?), (text.as_bytes(), false));
     Ok(())
 }

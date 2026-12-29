@@ -29,9 +29,8 @@ use std::{env, fs, io};
 use async_trait::async_trait;
 use nonempty_collections::NEBTreeSet;
 use tokio::process::Command;
-use zirbana_reverse_proxy::traefik::proxy::Switch;
-use zirbana_reverse_proxy::traefik::{Administration, Host, Proxy, Routes};
-use zirbana_reverse_proxy::{Route, RouteError};
+use zirbana_reverse_proxy::traefik::configuration::Routes;
+use zirbana_reverse_proxy::traefik::{Administration, Host, Proxy, Route, RouteError, Switch};
 
 const CHANGE: &str = "orders.json";
 
@@ -132,7 +131,7 @@ Store each file's `Switch` before calling `hand_over`. After an interruption, pa
 
 Before skipping an update, call `proxy.is_current(file, &routes, &proxy.loaded().await?).await?`. It compares both live configuration and saved bytes. Traefik can still serve old routes after a file changes or disappears.
 
-When a hostname changes its entry point, visitors can already use the new one before a failure. Put the result of `previous.with_additional_entry_points(&routes)` in `previous` of the `Switch`, and the old backends come back at both entry points.
+When a hostname changes its entry point, visitors may reach the new one before a failure. To restore the old backends at both entry points, set `Switch::previous` to `previous.with_additional_entry_points(&routes, ["web", "websecure"])`. List only entry points that serve the same audience. Both routers must use entry points from that list and match the same rule. A private route can then share the hostname and path without becoming public during recovery.
 
 `HandOverError` says where traffic goes:
 
@@ -152,6 +151,8 @@ One invalid file in the folder keeps Traefik from loading any change, in other f
 - Backends speak plain HTTP. Use sockets or `configuration::Endpoint` for names with a port
 - Map each backend to a `Health::http` probe in `Route::health` to let Traefik skip unhealthy backends until they recover
 - `Routes::health` returns the probe for a router ID and endpoint, even when backends expect different HTTP statuses
+- `LoadedConfiguration::healthy` requires Traefik to load the expected monitored services and report each backend up
+- Changing a probe invalidates the old result. Use `serves` on the same observation to check the file revision and routers
 - Without `response_timeout`, visitors wait forever for a backend that accepts and never answers. With it they get 504
 
 `Proxy::install` writes other Traefik configurations. Give each backend generation a stable DNS name that follows its restarts. Use `Endpoint::Name` to keep that name in saved routes. For draining, `Host::resolve` must return addresses as Traefik sees them. Override its default lookup when Traefik uses a different DNS resolver.

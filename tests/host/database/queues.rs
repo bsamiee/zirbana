@@ -30,6 +30,12 @@ use crate::support::shared;
 
 const ORDERS: &str = "orders";
 
+#[derive(Debug, Clone, Copy)]
+enum Planned {
+    GroupAtTheEnd,
+    Retention,
+}
+
 fn purposes(name: &str) -> [QueueDefinition; 4] {
     let moved = QueueDefinition { location: QueueLocation::Remote { app: "mail".to_owned(), database: Some("main/spare".to_owned()), is_stream: false }, ..local(name) };
     [local(name), stream(name, StreamStorage::default()), remote(name), moved]
@@ -261,7 +267,8 @@ async fn finished_work_goes_once_its_window_has_passed_and_unfinished_work_keeps
         schema.signal(&pool, queue, "paid", &1).await?;
     }
     let order = NewJob::new(&"payment")?.with_key("order-7".to_owned());
-    schema.send(&pool, "events", &order).await?;
+    let submitted = schema.send(&pool, "events", &order).await?;
+    let failure = format!("charge outcome unknown for {submitted}");
     sqlx::query("CREATE TABLE charge (key uuid PRIMARY KEY, receipt uuid NOT NULL DEFAULT uuidv7())").execute(&pool).await?;
     let reader = jobs.stream("events".to_owned(), "payments".to_owned(), InitialPosition::Start, WorkerConfig::default());
     let (stop, payment) = (CancellationToken::new(), Cell::new(None));
@@ -277,7 +284,7 @@ async fn finished_work_goes_once_its_window_has_passed_and_unfinished_work_keeps
         let result = delivery.step_external("charge", lookup, dispatch).await;
         payment.set(Some((delivery.envelope().lease.id, result)));
         stop.cancel();
-        Outcome::Retry { delay: None, reason: None }
+        Outcome::Retry { delay: None, reason: Some(failure.clone()) }
     });
     timeout(Duration::from_secs(30), run).await??;
     let (payment, reported) = payment.into_inner().ok_or("the stream reader did not handle the payment")?;
@@ -305,7 +312,7 @@ async fn finished_work_goes_once_its_window_has_passed_and_unfinished_work_keeps
     let filter = DeadLetterFilter { cause: Some(DeadLetterCause::Cancelled), key: order.key, group: Some("payments".to_owned()), limit: NonZero::<u16>::MIN, .. };
     let cancelled = schema.dead_letters(&pool, "events", filter).await?;
     let [cancelled] = cancelled.as_array().ok_or_else(|| format!("expected the cancelled payment after maintenance, got {cancelled:?}"))?;
-    assert_eq!((cancelled.id, cancelled.decode::<&str>()?), (payment, "payment"));
+    assert_eq!((cancelled.id, cancelled.decode::<&str>()?, cancelled.failure.as_ref()), (payment, "payment", Some(&failure)));
     assert_matches!(cancelled.pending_effects.as_slice(), [effect] if (effect.key, effect.name.as_str(), effect.receipt.as_deref()) == (key, "charge", Some(receipt.as_str())));
     assert_eq!(schema.replay(&pool, "events", cancelled.id, cancelled.finished).await?, Replay::Unavailable);
     assert!(schema.release_dead(&pool, "events", cancelled.id, cancelled.finished).await?);
@@ -521,12 +528,6 @@ async fn a_new_group_begins_at_the_first_record_though_it_opens_while_that_one_i
     Ok(server.dropped(&pool).await?)
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Planned {
-    GroupAtTheEnd,
-    Retention,
-}
-
 #[rstest]
 #[tokio::test]
 async fn records_stored_between_the_plan_and_the_snapshot_of_a_statement_are_neither_passed_over_nor_deleted(
@@ -585,9 +586,11 @@ async fn a_batch_of_large_messages_stays_within_the_memory_of_one_operation() ->
     let large = NewJob::new(&"a".repeat(100_000))?;
     schema.send_batch(&pool, (0..200).map(|number| (if number % 2 == 0 { ORDERS } else { "mail" }, &large))).await?;
     let sizes = sqlx::query_as::<_, (i64, i64, i64)>(
-        r#"SELECT (SELECT sum(octet_length(payload::text)) FROM jobs.lease('orders', ARRAY(SELECT uuidv7() FROM generate_series(1, 100)), 5, '1 min', NULL)),
-                  (SELECT octet_length(batch::text) FROM jobs.next_batch('{"queues":[{"name":"mail","stream":false}]}', '[]'))::bigint,
-                  pg_size_bytes(current_setting('work_mem'))"#,
+        "SELECT (SELECT sum(octet_length(payload::text)) FROM jobs.lease('orders', ARRAY(SELECT uuidv7() FROM generate_series(1, 100)), 5, '1 min', NULL)),
+                (SELECT octet_length(batch::text) FROM jobs.queue q CROSS JOIN LATERAL jobs.next_batch(
+                    json_build_object('destination', q.remote_app, 'queues', json_build_array(json_build_object('name', q.name, 'stream', q.stream, 'route', q.route))), '[]')
+                 WHERE q.name = 'mail')::bigint,
+                pg_size_bytes(current_setting('work_mem'))",
     );
     let (leased, relayed, most) = sizes.fetch_one(&pool).await?;
     assert!((100_000..=most).contains(&leased) && (100_000..=most + 4_096).contains(&relayed), "{leased} bytes leased and {relayed} relayed at once, where an operation may take {most}");

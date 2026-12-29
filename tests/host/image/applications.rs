@@ -2,18 +2,19 @@ use core::assert_matches;
 use core::error::Error;
 use core::num::NonZero;
 use core::pin::pin;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use bollard::models::ContainerCreateBody;
 use futures::future::{Either, select};
 use nonempty_collections::{NEVec, nev};
 use rstest::rstest;
-use zirbana_build::{Application, BuildError, Content, Ecosystem};
+use zirbana_build::{Application, BuildError, Content, Ecosystem, WorkingTree};
 use zirbana_deployment::ownership::NAMESPACE;
 use zirbana_docker::containers::exec::Limits;
 use zirbana_docker::containers::health::{Check, Probe};
 use zirbana_docker::images::Image;
-use zirbana_docker::{ContainerSpec, Project};
+use zirbana_docker::{ContainerSpec, DockerError, Project};
 use zirbana_registry::platforms;
 
 use crate::image::{application, built, captured, evaluating, loaded, repository, working};
@@ -48,6 +49,8 @@ fn dotnet(folder: &Path) -> (Ecosystem, &'static str) {
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+// --- [APPLICATIONS]
+
 #[rstest]
 #[case::pnpm("node", node, "apps/portfolio", "packages/ui", "zirbana/resources.js", &["dist/server.js"], "ui 37\n")]
 #[case::npm("npm", node, "apps/portfolio", "packages/ui", "zirbana/resources.js", &["dist/server.js"], "ui 37\n")]
@@ -71,11 +74,11 @@ async fn an_app_is_built_from_its_own_closure_and_its_image_runs(
     let docker = local_docker().await?;
     let (ecosystem, proof) = app(&Path::new(".").join(folder));
     let application = application(ecosystem);
-    let inputs = application.inputs(working(fixture).await?.manifests().await?, evaluating(&docker, &docker.daemon().await?.platform)?).await?;
+    let inputs = application.inputs(working(fixture).await?.manifests().await?, evaluating(&docker, &docker.daemon().await?.platform, BTreeMap::new())?).await?;
     assert_eq!(inputs.sources, [folder, linked].map(str::to_owned).into(), "the app and what it depends on");
     let generated = Path::new(folder).join(generated).display().to_string();
     let image = Box::pin(built(&docker, fixture, Content::Application(application), &[(&generated, proof)])).await?;
-    let (_, status, stdout, stderr) = run_image(&docker, &image.reference, command).await?;
+    let (status, stdout, stderr) = run_image(&docker, &image.reference, command).await?;
     assert_eq!((status, String::from_utf8_lossy(&stdout).as_ref(), String::from_utf8_lossy(&stderr).as_ref()), (0, printed, ""));
     Ok(())
 }
@@ -97,10 +100,94 @@ async fn an_app_is_built_from_its_own_closure_and_its_image_runs(
 async fn an_app_trusts_the_authorities_of_public_servers(#[case] case: &str, #[case] ecosystem: Ecosystem, #[case] generated: (&str, &str), #[case] command: &[&str]) -> Result<(), Box<dyn Error>> {
     let docker = local_docker().await?;
     let image = Box::pin(built(&docker, case, Content::Application(application(ecosystem)), &[generated])).await?;
-    let (_, status, _, stderr) = run_image(&docker, &image.reference, command).await?;
+    let (status, _, stderr) = run_image(&docker, &image.reference, command).await?;
     assert_eq!((status, String::from_utf8_lossy(&stderr).as_ref()), (0, ""));
     Ok(())
 }
+
+#[tokio::test]
+async fn msbuild_captures_published_archives_and_packages_from_enabled_project_feeds() -> Result<(), Box<dyn Error>> {
+    let docker = local_docker().await?;
+    let project = br#"<Project Sdk="Microsoft.NET.Sdk">
+        <PropertyGroup>
+            <TargetFramework>net10.0</TargetFramework>
+            <RestoreConfigFile>settings/feeds.config</RestoreConfigFile>
+        </PropertyGroup>
+        <Import Project="settings/build.xml" Condition="Exists('settings/build.xml')"/>
+        <ItemGroup>
+            <ProjectReference Include="libs/Shared.csproj;tools/Tool.csproj"/>
+            <Content Include="assets/Example.nupkg" CopyToPublishDirectory="PreserveNewest"/>
+            <Content Remove="assets/tools/Old.nupkg"/>
+        </ItemGroup>
+    </Project>"#;
+    let imported = br#"<Project>
+        <PropertyGroup Condition="'$(SelfContained)' == 'true' And '$(Configuration)' == 'Release'">
+            <RestoreAdditionalProjectSources>runtime-feed</RestoreAdditionalProjectSources>
+        </PropertyGroup>
+        <ItemGroup>
+            <Content Include="assets/tools/**/*" Exclude="assets/tools/private/**"/>
+            <None Update="assets/templates/*.nupkg" CopyToOutputDirectory="Always"/>
+        </ItemGroup>
+    </Project>"#;
+    let explicit = br#"<configuration><packageSources><clear/><add key="app" value="../app-feed"/></packageSources></configuration>"#;
+    let config = br#"<configuration>
+        <packageSources>
+            <clear/>
+            <add key="local" value="../vendor packages"/>
+            <add key="old" value="../retired"/>
+        </packageSources>
+        <disabledPackageSources><add key="old" value="true"/></disabledPackageSources>
+    </configuration>"#;
+    let mapped = br#"<configuration>
+        <packageSources>
+            <clear/>
+            <add key="tools" value="../assets/tools"/>
+            <add key="other" value="../other"/>
+        </packageSources>
+        <packageSourceMapping><packageSource key="other"><package pattern="*"/></packageSource></packageSourceMapping>
+    </configuration>"#;
+    let projects = [("Api.csproj", project.as_slice()), ("libs/Shared.csproj", b"<Project/>".as_slice()), ("tools/Tool.csproj", b"<Project/>".as_slice())];
+    let settings = [("settings/feeds.config", explicit.as_slice()), ("settings/build.xml", imported.as_slice()), ("libs/NuGet.Config", config.as_slice()), ("tools/NuGet.Config", mapped.as_slice())];
+    let selected =
+        ["app-feed/Api.1.0.0.nupkg", "runtime-feed/Host.1.0.0.nupkg", "vendor packages/Support.1.0.0.nupkg", "assets/Example.nupkg", "assets/tools/Tool.nupkg", "assets/templates/Kit.nupkg"];
+    let excluded = ["retired/Support.0.9.0.nupkg", "assets/tools/private/Tool.nupkg", "assets/tools/Old.nupkg", "assets/Unused.nupkg"];
+    let packages = selected.into_iter().chain(excluded);
+    let checkout = tempfile::tempdir()?;
+    projects.into_iter().chain(settings).chain(packages.clone().map(|path| (path, b"".as_slice()))).try_for_each(|(path, bytes)| {
+        let file = checkout.path().join(path);
+        fs_err::create_dir_all(file.parent().unwrap_or(checkout.path()))?;
+        fs_err::write(file, bytes)
+    })?;
+    let tree = WorkingTree::read(checkout.path()).await?;
+    let app = application(Ecosystem::Dotnet { project: "Api.csproj".into() });
+    let inputs = app.inputs(tree.manifests().await?, evaluating(&docker, &docker.daemon().await?.platform, BTreeMap::new())?).await?;
+    let sources = inputs.source_paths(tree.paths());
+    let captured = packages.filter(|&path| inputs.files.contains(path) || sources.iter().any(|at| Path::new(path).starts_with(at)));
+    let configs = settings.map(|(path, _)| path);
+    assert_eq!(configs.into_iter().filter(|&path| inputs.files.contains(path)).collect::<Vec<_>>(), configs);
+    assert_eq!(captured.collect::<Vec<_>>(), selected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_msbuild_import_reports_the_error_without_the_password_from_nuget_credentials() -> Result<(), Box<dyn Error>> {
+    let (docker, password) = (local_docker().await?, unique("password"));
+    let name = "NuGetPackageSourceCredentials_local";
+    let credentials = [(name.to_owned(), format!("Username=build;Password={password}").into())].into();
+    let feed = unique("feed");
+    let project = format!(
+        r#"<Project>
+        <Import Condition="'$({name})' != ''" Project="{feed}/$([System.Text.RegularExpressions.Regex]::Replace('$({name})', '^.*Password=', '')).props"/>
+    </Project>"#
+    );
+    let app = Application { secrets: [name.parse()?].into(), ..application(Ecosystem::Dotnet { project: "Api.csproj".into() }) };
+    let files = BTreeMap::from([("Api.csproj".to_owned(), project.into_bytes())]);
+    let result = app.inputs(&files, evaluating(&docker, &docker.daemon().await?.platform, credentials)?).await;
+    assert_matches!(result, Err(BuildError::Docker(DockerError::Exited { source, .. })) if source.diagnostic.contains(&feed) && !source.diagnostic.contains(&password));
+    Ok(())
+}
+
+// --- [STATIC_FILES]
 
 #[tokio::test]
 async fn a_folder_is_served_with_each_byte_mode_and_link_and_nothing_beside_it() -> Result<(), Box<dyn Error>> {
@@ -129,6 +216,8 @@ async fn a_folder_of_thousands_of_small_files_is_built() -> Result<(), Box<dyn E
     assert!(docker.acquire(&image, None).await?.has_digest(&image.digest));
     Ok(())
 }
+
+// --- [BUILDS]
 
 #[tokio::test]
 async fn a_failed_build_returns_what_its_command_said_and_one_no_engine_can_run_is_refused_before_it_starts() -> Result<(), Box<dyn Error>> {

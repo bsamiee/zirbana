@@ -7,17 +7,18 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use zirbana::container::{Lifetime, Run};
 use zirbana::errors::Site;
+use zirbana::names::Name;
 use zirbana::quantities::{Cpus, Size};
-use zirbana::reference::{Address, Id, Segment};
+use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::volume::MountPath;
-use zirbana::{names::Name, reference::Kind};
 use zirbana_docker::Project;
 use zirbana_docker::containers::name_of;
 use zirbana_placement::placement::{Intent, Placement};
 use zirbana_placement::{catalog::ServiceEngine, services::ServicePlacement};
 use zirbana_postgres::installation::POOLER;
 
-use super::{Difference, Field, Reading, resources::known};
+use super::resources::{known, standing};
+use super::{Difference, Field, Reading};
 use crate::DeploymentError;
 use crate::application::container::process_name;
 use crate::inventory::Reached;
@@ -27,24 +28,73 @@ use crate::state::{CONTAINERS, Snapshot};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default)]
-struct Profile {
+struct Limits {
     memory: Option<Size>,
     cpus: Option<Cpus>,
 }
 
 #[derive(Default)]
 struct Unit<'plan> {
-    declared: Option<Profile>,
+    declared: Option<Limits>,
     command: Option<Value>,
     mounts: Option<&'plan BTreeMap<MountPath, Id<{ Kind::Volume }>>>,
     running: Option<bool>,
 }
 
+impl Unit<'_> {
+    fn compare(self, project: &Project, state: &Snapshot, owner: &Address, machine: &Name, name: &str, held: Option<&ContainerInspectResponse>) -> Result<Option<Difference>, DeploymentError> {
+        let Self { declared, command, mounts, running } = self;
+        let expected = state.container_id(owner, machine, name);
+        let remembered = expected.and_then(|_| standing(state, owner));
+        let id = Field::compared("Id", [Reading::Unknown, known(expected), held.map_or(Reading::Absent, |held| known(held.id.as_deref()))]);
+        let observed = held.map_or(Reading::Absent, |held| known(held.state.as_ref().and_then(|status| status.running)));
+        let running = Field::compared("State.Running", [known(running), known(expected.map(|_| true)), observed]);
+        let subject = Some(format!("machine:{machine}/{name}"));
+        let Some(inspected) = held else {
+            return Ok(Difference::of(owner.clone(), subject, id.into_iter().chain(running)));
+        };
+        let incomplete = || crate::storage::refused(owner, format!("Docker returned incomplete details for {name} on {machine}"));
+        let actual = inspected.host_config.as_ref().ok_or_else(incomplete)?;
+        let pooler = || {
+            let service = owner.parent().and_then(|instance| state.services.server(&instance));
+            service.is_some_and(|(native, _)| crate::ownership::unit(project, native, Some(POOLER)).is_ok_and(|pooler| pooler == name))
+        };
+        let recorded = match remembered {
+            Some(_) if owner.kind() == Kind::Runtime && pooler() => Some(Limits::default()),
+            Some(work) => Some(serde_path_to_error::deserialize(work)?),
+            None => None,
+        };
+        let docker_limits = |Limits { memory, cpus }| crate::containers::limits(HostConfig::default(), memory, cpus, &Site::from(owner.clone()));
+        let [declared, recorded] = [declared, recorded].try_map(|limits| limits.map(docker_limits).transpose())?;
+        let limit = |field: fn(&HostConfig) -> Option<i64>| {
+            [declared.as_ref(), recorded.as_ref(), Some(actual)].map(|host| host.map_or(Reading::Unknown, |host| field(host).filter(|&amount| amount > 0).map(Value::from).into()))
+        };
+        let limits = [Field::compared("HostConfig.Memory", limit(|host| host.memory)), Field::compared("HostConfig.NanoCpus", limit(|host| host.nano_cpus))];
+        let base = id.into_iter().chain(running).chain(limits.into_iter().flatten());
+        let (field, key, live) = match owner.kind() {
+            Kind::Process => ("Config.Entrypoint", "entry", inspected.config.as_ref().map(|config| config.entrypoint.as_ref())),
+            Kind::Container => ("Config.Cmd", "command", inspected.config.as_ref().map(|config| config.cmd.as_ref())),
+            _ => return Ok(Difference::of(owner.clone(), subject, base)),
+        };
+        let reading = live.map_or(Reading::Unknown, |setting| setting.map(|words| json!(words)).into());
+        let command = Field::compared(field, [known(command), known(remembered.and_then(|work| work.get(key))), reading]);
+        let mounted = mount_changes(project, state, owner, (machine, name), remembered, inspected, mounts)?;
+        Ok(Difference::of(owner.clone(), subject, base.chain(command).chain(mounted)))
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-pub(super) fn read(planner: &Planner<'_>, intent: &Intent, placement: Option<&Placement>, machines: &BTreeMap<Name, Reached>, state: &Snapshot) -> Vec<Result<Option<Difference>, DeploymentError>> {
+pub(super) fn read(
+    planner: &Planner<'_>,
+    intent: &Intent,
+    placement: Option<&Placement>,
+    machines: &BTreeMap<Name, Reached>,
+    state: &Snapshot,
+    concerns: impl Fn(&Address) -> bool,
+) -> Vec<Result<Option<Difference>, DeploymentError>> {
     let project = &planner.operator.project;
     let sources = planner.operator.document.apps.iter().map(|app| (&app.id, &app.source)).collect::<BTreeMap<_, _>>();
     let source = |id: &Id<{ Kind::App }>| sources.get(id).copied();
@@ -53,7 +103,7 @@ pub(super) fn read(planner: &Planner<'_>, intent: &Intent, placement: Option<&Pl
         let containers = containers.map(move |container| {
             let key = ((&container.id).into(), container.on.name().clone(), project.container_name(container.id.name()));
             (key, Unit {
-                declared: Some(Profile { memory: container.memory, cpus: container.cpus }),
+                declared: Some(Limits { memory: container.memory, cpus: container.cpus }),
                 command: container.command.as_ref().map(|command| json!(command)),
                 mounts: Some(&container.mounts),
                 running: Some(true),
@@ -65,7 +115,7 @@ pub(super) fn read(planner: &Planner<'_>, intent: &Intent, placement: Option<&Pl
                 let command = command.clone();
                 (1..=copies.get()).map(move |number| {
                     let key = ((&run.process).into(), on.name().clone(), process_name(project, run.process.app.name(), &run.process.process, NonZero::new(number)));
-                    (key, Unit { declared: Some(Profile { memory: run.memory, cpus: run.cpus }), command: command.clone(), mounts: Some(&run.mounts), running: Some(true) })
+                    (key, Unit { declared: Some(Limits { memory: run.memory, cpus: run.cpus }), command: command.clone(), mounts: Some(&run.mounts), running: Some(true) })
                 })
             })
         });
@@ -74,7 +124,8 @@ pub(super) fn read(planner: &Planner<'_>, intent: &Intent, placement: Option<&Pl
             core::iter::once(None).chain(pooler).filter_map(move |role| {
                 let name = crate::ownership::unit(project, instance.name(), role).ok()?;
                 let key = (instance.address().child(Segment::Runtime), instance.placed.machine()?.name().clone(), name);
-                Some((key, Unit { declared: role.is_none().then_some(Profile { memory: instance.memory, cpus: instance.cpus }), running: Some(true), ..Unit::default() }))
+                let limits = role.map_or(Limits { memory: instance.memory, cpus: instance.cpus }, |_| Limits::default());
+                Some((key, Unit { declared: Some(limits), running: Some(true), ..Unit::default() }))
             })
         });
         containers.chain(processes).chain(instances)
@@ -95,9 +146,10 @@ pub(super) fn read(planner: &Planner<'_>, intent: &Intent, placement: Option<&Pl
         let running = (!unresolved(address)).then_some(false);
         names.keys().map(move |name| ((address.clone(), machine.clone(), name.clone()), Unit { running, ..Unit::default() }))
     });
-    let mut units = recorded.collect::<BTreeMap<_, _>>();
-    units.extend(declared);
-    units
+    recorded
+        .chain(declared)
+        .filter(|((address, ..), _)| concerns(address))
+        .collect::<BTreeMap<_, _>>()
         .into_iter()
         .map(|((address, machine, name), unit)| {
             let observed = machines.get(&machine).and_then(|machine| machine.engine.as_ref()).map(|(_, _, observed)| observed);
@@ -110,57 +162,8 @@ pub(super) fn read(planner: &Planner<'_>, intent: &Intent, placement: Option<&Pl
                 None => Ok(None),
             }
         })
-        .chain(volumes(state, machines))
+        .chain(volumes(state, machines, &concerns))
         .collect()
-}
-
-impl Unit<'_> {
-    fn compare(self, project: &Project, state: &Snapshot, owner: &Address, machine: &Name, name: &str, held: Option<&ContainerInspectResponse>) -> Result<Option<Difference>, DeploymentError> {
-        let Self { declared, command, mounts, running } = self;
-        let request = state.record(owner).and_then(|record| record.standing.as_ref());
-        let expected = state.container_id(owner, machine, name);
-        let remembered = expected.and(request).map(|request| &request.work);
-        let id = Field::compared("Id", [Reading::Unknown, known(expected), held.map_or(Reading::Absent, |held| known(held.id.as_deref()))]);
-        let observed = held.map_or(Reading::Absent, |held| known(held.state.as_ref().and_then(|status| status.running)));
-        let running = Field::compared("State.Running", [known(running), known(expected.map(|_| true)), observed]);
-        let subject = Some(format!("machine:{machine}/{name}"));
-        let Some(inspected) = held else {
-            return Ok(Difference::of(owner.clone(), subject, id.into_iter().chain(running)));
-        };
-        let incomplete = || crate::storage::refused(owner, format!("Docker returned incomplete details for {name} on {machine}"));
-        let actual = inspected.host_config.as_ref().ok_or_else(incomplete)?;
-        let pooler = match owner.segments() {
-            [Segment::Instance(instance), Segment::Runtime] => crate::ownership::unit(project, instance, Some(POOLER)).is_ok_and(|pooler| pooler == name),
-            _ => false,
-        };
-        let recorded = remembered.filter(|_| !pooler).map(serde_path_to_error::deserialize::<_, Profile>).transpose()?;
-        let docker_limits = |Profile { memory, cpus }| crate::containers::limits(HostConfig::default(), memory, cpus, &Site::from(owner.clone()));
-        let (declared, recorded) = (declared.map(docker_limits).transpose()?, recorded.map(docker_limits).transpose()?);
-        let limit = |field: fn(&HostConfig) -> Option<i64>| {
-            let read = |host: Option<&HostConfig>, infer: bool| {
-                host.filter(|host| !infer || field(host).is_some()).map_or(Reading::Unknown, |host| field(host).filter(|&amount| amount > 0).map(Value::from).into())
-            };
-            let infer = owner.kind() == Kind::Runtime;
-            [read(declared.as_ref(), infer), read(recorded.as_ref(), infer), read(Some(actual), false)]
-        };
-        let limits = [Field::compared("HostConfig.Memory", limit(|host| host.memory)), Field::compared("HostConfig.NanoCpus", limit(|host| host.nano_cpus))];
-        let command = match owner.kind() {
-            Kind::Container | Kind::Process => {
-                let (field, key, live) = match owner.kind() {
-                    Kind::Process => ("Config.Entrypoint", "entry", inspected.config.as_ref().map(|config| config.entrypoint.as_ref())),
-                    _ => ("Config.Cmd", "command", inspected.config.as_ref().map(|config| config.cmd.as_ref())),
-                };
-                let reading = live.map_or(Reading::Unknown, |setting| setting.map(|words| json!(words)).into());
-                Field::compared(field, [known(command), known(remembered.and_then(|work| work.get(key))), reading])
-            }
-            _ => None,
-        };
-        let mounted = match owner.kind() {
-            Kind::Container | Kind::Process => mount_changes(project, state, owner, (machine, name), remembered, inspected, mounts)?,
-            _ => Vec::new(),
-        };
-        Ok(Difference::of(owner.clone(), subject, id.into_iter().chain(running).chain(limits.into_iter().flatten()).chain(command).chain(mounted)))
-    }
 }
 
 fn mount_changes(
@@ -219,8 +222,8 @@ fn mount_changes(
         .collect())
 }
 
-fn volumes<'plan>(state: &'plan Snapshot, machines: &'plan BTreeMap<Name, Reached>) -> impl Iterator<Item = Result<Option<Difference>, DeploymentError>> {
-    state.volumes.0.iter().filter_map(|(point, held)| {
+fn volumes<'plan>(state: &'plan Snapshot, machines: &'plan BTreeMap<Name, Reached>, concerns: impl Fn(&Address) -> bool) -> impl Iterator<Item = Result<Option<Difference>, DeploymentError>> {
+    state.volumes.0.iter().filter(move |(point, _)| concerns(&point.replica.owner)).filter_map(|(point, held)| {
         let machine = point.replica.machine.as_ref()?;
         let Some((_, _, seen)) = machines.get(machine).and_then(|machine| machine.engine.as_ref()) else {
             return Some(Err(crate::storage::refused(&point.replica.owner, format!("could not read volume {} on {machine}", held.volume))));

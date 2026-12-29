@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
-use core::{error::Error, iter::repeat_n, net::SocketAddr};
+use core::{error::Error, future::ready, iter::repeat_n, net::SocketAddr};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::{net::TcpListener, sync::Arc, thread};
 
@@ -16,6 +16,7 @@ use reqwest::header::{HeaderMap, RETRY_AFTER};
 use reqwest::{Method, StatusCode, Url, redirect::Policy};
 use rstest::rstest;
 use serde_json::{Value, json};
+use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError};
 use tokio::time::{Instant, advance};
 use zirbana_accounts::aws_sdk::write_error;
 use zirbana_accounts::http::{Client, Grant, Issuer};
@@ -83,6 +84,24 @@ async fn mutation_status_distinguishes_rejection_from_uncertainty(#[case] reply:
     assert_eq!(written.err().as_ref().map(ProviderError::is_rejected), Some(rejected));
     assert_eq!(requests()?, 1, "mutation request count");
     Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn losing_ownership_stops_mutation_retries_but_allows_queries() -> Outcome {
+    let retries = [answer("429 Too Many Requests", ""), answer("401 Unauthorized", "")];
+    let permits = Semaphore::new(retries.len());
+    let (server, requests) = serve(retries.into_iter().chain([answer("200 OK", "{}")]))?;
+    let endpoint = server.url([])?;
+    let retry = reqwest::retry::for_host(endpoint.host_str().ok_or("missing loopback host")?.to_owned()).no_budget().classify_fn(|attempt| match attempt.status() {
+        Some(StatusCode::TOO_MANY_REQUESTS) => attempt.retryable(),
+        _ => attempt.success(),
+    });
+    let client = Client::new(Provider::Digitalocean, reqwest::Client::builder().retry(retry).redirect(Policy::none()).build()?, endpoint)?;
+    let client = client.fenced(move || ready(permits.try_acquire().map(SemaphorePermit::forget))).issued(Arc::new(TokenIssuer::default()));
+    let removal = client.delete(["droplets", "1"]).await;
+    core::assert_matches!(removal, Err(ProviderError::NotSent(source)) if source.is::<TryAcquireError>(), "the refreshed login must respect the lost claim");
+    client.ask::<Value>(["query"], &json!({})).await?;
+    requests().map(drop)
 }
 
 #[tokio::test(start_paused = true)]

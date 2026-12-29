@@ -1,9 +1,10 @@
 use core::fmt;
-use std::collections::BTreeSet;
+use core::num::NonZero;
+use std::collections::{BTreeMap, BTreeSet};
 
 use futures::future::OptionFuture;
 use futures::{StreamExt, TryStreamExt, stream};
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use jiff::Timestamp;
 use oci_spec::distribution::Reference;
 use schemars::JsonSchema;
@@ -37,7 +38,7 @@ use self::data::Data;
 use crate::DeploymentError;
 use crate::accounts::credentials::Secret;
 use crate::accounts::requirements::Scope;
-use crate::accounts::{AccountError, Accounts};
+use crate::accounts::{AccountError, Accounts, Secrets};
 use crate::errors::both;
 use crate::host::{Host, Run};
 use crate::operator::Operator;
@@ -59,9 +60,6 @@ pub mod restoration;
 pub(crate) mod schedule;
 pub mod service_restore;
 
-pub use data::{DataRestoration, DataRestored};
-pub use pruning::{Expired, Pruned};
-
 // --- [TYPES] ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema, clap::Args, derive_more::Display)]
@@ -75,10 +73,12 @@ pub struct Database {
 }
 
 impl Database {
+    const KEY_VALUE: &str = "0";
+
     fn of(instance: &Instance<impl ServicePlacement>, share: &Share) -> Option<Self> {
         let name = match (instance.placed.engine()?, &share.kind) {
             (ServiceEngine::Postgres, ShareKind::Database { .. }) => share.object(),
-            (ServiceEngine::Valkey | ServiceEngine::Redis, ShareKind::Prefix) if instance.category == ServiceKind::Resource(ResourceKind::Kv) => "0",
+            (ServiceEngine::Valkey | ServiceEngine::Redis, ShareKind::Prefix) if instance.category == ServiceKind::Resource(ResourceKind::Kv) => Self::KEY_VALUE,
             _ => return None,
         };
         Some(Self { instance: instance.name().clone(), name: name.to_owned() })
@@ -133,50 +133,36 @@ impl Coverage {
                 Some(Exclusion { resource: share.owner.clone(), instance: instance.name().clone(), reason })
             })
         });
-        let mut coverage = Self { databases: databases(instances).map(|(database, _)| database).collect(), excluded: excluded.collect(), ..Self::default() };
+        let (databases, owners): (BTreeSet<_>, BTreeSet<_>) = databases(instances).map(|(database, share)| (database, &share.owner)).unzip();
         let requested = data::subjects(instances, named.volumes.iter().map(|volume| (&volume.id).into()));
-        for source in requested {
+        let (resources, unavailable): (BTreeSet<_>, Vec<_>) = requested.partition_map(|source| {
             let owner = source.owner();
-            match state.filter(|state| !source.covered(state)) {
-                Some(state) => {
-                    let host = source.machine(state).unwrap_or_else(|| named.id.name()).clone();
-                    let original = data::archived_owner(state, owner);
-                    let reason = if data::current_owner(state, &original) == *owner { ExclusionReason::RetainedService } else { ExclusionReason::Occupied };
-                    coverage.excluded.insert(Exclusion { resource: owner.clone(), instance: host, reason });
-                }
-                None => {
-                    coverage.resources.insert(owner.clone());
-                }
-            }
-        }
-        let Some(state) = state else { return coverage };
-        let shares = databases(instances).map(|(_, share)| &share.owner).chain(&coverage.resources).collect::<BTreeSet<_>>();
-        let mut managed = instances.iter().filter_map(|instance| Some(Address::from(instance.volume.as_ref()?))).collect::<BTreeSet<_>>();
-        for (name, held) in state.services.instances.iter().filter(|(_, held)| held.keeps_data()) {
-            managed.insert(held.address(name));
-            managed.extend(held.volume.as_deref().and_then(|volume| state.volumes.owner(volume)).cloned());
-            coverage.excluded.extend(held.data(name).into_iter().filter(|owner| !shares.contains(owner)).map(|resource| Exclusion {
-                resource,
-                instance: name.clone(),
-                reason: ExclusionReason::RetainedService,
-            }));
-        }
-        coverage.excluded.extend(state.volumes.0.keys().filter_map(|point| {
-            let resource = &point.replica.owner;
-            (!managed.contains(resource) && !shares.contains(resource)).then_some(Exclusion {
-                resource: resource.clone(),
-                instance: point.replica.machine.clone()?,
-                reason: ExclusionReason::RetainedVolume,
-            })
-        }));
-        coverage
+            let Some(state) = state.filter(|state| !source.covered(state)) else { return Either::Left(owner.clone()) };
+            let instance = source.machine(state).unwrap_or_else(|| named.id.name()).clone();
+            let reason = match source {
+                Data::Volume(_) if data::owns_archive(state, owner) => ExclusionReason::RetainedService,
+                _ => ExclusionReason::Occupied,
+            };
+            Either::Right(Exclusion { resource: owner.clone(), instance, reason })
+        });
+        let Some(state) = state else { return Self { databases, resources, excluded: excluded.collect() } };
+        let uncovered = |owner: &Address| !owners.contains(owner) && !resources.contains(owner);
+        let retained = state.services.instances.iter().filter(|(_, held)| held.keeps_data());
+        let mounted = retained.clone().flat_map(|(name, held)| {
+            let volume = held.volume.as_deref().and_then(|volume| state.volumes.owner(volume)).cloned();
+            core::iter::once(held.address(name)).chain(volume)
+        });
+        let declared = instances.iter().filter_map(|instance| instance.volume.as_ref().map(Address::from));
+        let managed = declared.chain(mounted).chain(unavailable.iter().map(|entry| entry.resource.clone())).collect::<BTreeSet<_>>();
+        let services = retained
+            .flat_map(|(name, held)| held.data(name).into_iter().filter(uncovered).map(move |resource| Exclusion { resource, instance: name.clone(), reason: ExclusionReason::RetainedService }));
+        let volumes = state.volumes.0.keys().map(|point| &point.replica).filter(|replica| uncovered(&replica.owner) && !managed.contains(&replica.owner));
+        let volumes = volumes.filter_map(|replica| Some(Exclusion { resource: replica.owner.clone(), instance: replica.machine.clone()?, reason: ExclusionReason::RetainedVolume }));
+        let excluded = excluded.chain(services).chain(volumes).chain(unavailable).collect();
+        Self { databases, resources, excluded }
     }
 
     pub(crate) const fn is_empty(&self) -> bool { self.databases.is_empty() && self.resources.is_empty() }
-}
-
-pub(crate) fn databases<'instances, P: ServicePlacement + 'instances>(instances: impl IntoIterator<Item = &'instances Instance<P>>) -> impl Iterator<Item = (Database, &'instances Share)> {
-    instances.into_iter().flat_map(|instance| instance.shares.iter().filter_map(move |share| Some((Database::of(instance, share)?, share))))
 }
 
 #[derive(Debug, Default, Serialize, schemars::JsonSchema)]
@@ -298,6 +284,13 @@ enum Source {
 }
 
 impl Source {
+    fn matches(&self, database: &Database, engine: ServiceEngine) -> bool {
+        match self {
+            Self::Postgres(snapshot) => engine == ServiceEngine::Postgres && snapshot.database == database.name,
+            Self::Valkey(dataset) => database.name == Database::KEY_VALUE && key_value(engine) == Some(dataset.engine),
+        }
+    }
+
     const fn captured(&self) -> Timestamp {
         match self {
             Self::Postgres(snapshot) => snapshot.captured,
@@ -339,10 +332,6 @@ impl fmt::Display for Recovery {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-// --- [BACKUP]
-
 struct Archives<'project> {
     operator: Operator<'project>,
     named: &'project Environment,
@@ -359,23 +348,19 @@ impl<'project> Archives<'project> {
     async fn open_for(run: &Run, document: &'project Document, environment: &Name, host: &'project Host, scope: Scope<'_>) -> Result<Self, DeploymentError> {
         let named = crate::plan::environment(document, environment)?;
         let policy = named.backup.as_ref().ok_or_else(|| Site::from(&named.id).refuse("declares no backup destination"))?;
-        let deleting = matches!(scope, Scope::Prune);
         let mut operator = Operator::connecting(run, document, Some(named), host).access(run).await?;
-        if let Some(deletion) = &policy.deletion {
-            distinct(named, policy, &operator.accounts)?;
-            let credentials = &operator.accounts.credentials;
-            let secret = Secret::for_store(&policy.store, Some(&deletion.credential));
-            if deleting {
-                let supplied = secret.supplied(credentials).into_iter().flatten().map(|(name, value)| (name, value.into()));
-                operator.accounts = crate::accounts::Secrets::new(supplied.collect(), false).accounts();
-            } else if secret.variables().any(|name| credentials.names.contains_key(name.as_ref())) {
-                let mut retained = credentials.clone();
-                let variables = std::sync::Arc::make_mut(&mut retained.names);
+        distinct(named, policy, &operator.accounts)?;
+        let deletion = policy.deletion.as_ref().map(|deletion| Secret::for_store(&policy.store, Some(&deletion.credential)));
+        let credentials = &mut operator.accounts.credentials;
+        match (scope, deletion) {
+            (Scope::Prune, Some(secret)) => operator.accounts = accounts(secret.supplied(credentials)),
+            (_, Some(secret)) if secret.variables().any(|name| credentials.names.contains_key(name.as_ref())) => {
+                let variables = std::sync::Arc::make_mut(&mut credentials.names);
                 secret.variables().for_each(|name| {
                     variables.remove(name.as_ref());
                 });
-                operator.accounts = retained.accounts();
             }
+            _ => {}
         }
         Ok(Self { operator, named, store: &policy.store, policy, repository: OnceCell::new() })
     }
@@ -408,7 +393,7 @@ impl<'project> Archives<'project> {
         let saving = async || {
             let machine = data.machine(&state).ok_or_else(|| data::refused(data.owner(), "has no recorded machine. Apply it before archiving its data"))?;
             let docker = operator.docker(Some(machine), &state).await?;
-            data.open(run, &docker, &operator.project, &state).await?.capture().await
+            data.open(run, &docker, self, &state).await?.capture().await
         };
         let subject = data::subject(&data::archived_owner(&state, data.owner()));
         self.save(SubmissionSource::Data { subject }, data.owner(), claim, saving).await
@@ -437,6 +422,34 @@ impl<'project> Archives<'project> {
     }
 }
 
+// --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [SOURCES]
+
+pub(crate) fn databases<'instances, P: ServicePlacement + 'instances>(instances: impl IntoIterator<Item = &'instances Instance<P>>) -> impl Iterator<Item = (Database, &'instances Share)> {
+    instances.into_iter().flat_map(|instance| instance.shares.iter().filter_map(move |share| Some((Database::of(instance, share)?, share))))
+}
+
+fn readers<'state>(state: &'state crate::state::Snapshot, instance: &Name, name: &str) -> impl Iterator<Item = &'state Address> {
+    let server = state.services.address(instance);
+    let reads = move |request: &Request<Address>| {
+        request.dependencies.contains(&server) && matches!(crate::changes::origin(&request.work), Some(zirbana::reference::Origin::Existing(object)) if object == name)
+    };
+    state.records.iter().filter(move |(_, record)| record.live().any(&reads)).map(|(address, _)| address)
+}
+
+impl Data {
+    fn awaiting(&self, state: &crate::state::Snapshot, lost: &lost_machine::Pins) -> bool {
+        let writer = match self {
+            Self::Bucket { instance, name, writable: false, .. } => state.services.instances.get(instance).and_then(|held| held.ownership.as_ref()?.shares.get(name)),
+            Self::Volume(_) | Self::Bucket { writable: true, .. } => None,
+        };
+        core::iter::once(self.owner()).chain(writer).any(|owner| lost.resources.contains_key(owner))
+    }
+}
+
+// --- [BACKUP]
+
 pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &Host, selected: Option<&Database>, resource: Option<&Address>) -> Result<Backups, DeploymentError> {
     let archives = Archives::open(run, document, environment, host).await?;
     let state = run.bounded(async || archives.operator.state().await).await?;
@@ -446,7 +459,7 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
     let owners = requested.filter(|(database, _)| !lost.databases.contains_key(database)).map(|(database, share)| (database, [&share.owner]));
     let owners = zirbana::errors::grouped::<_, _, BTreeSet<_>>(owners);
     let data = data::subjects(&instances, archives.named.volumes.iter().map(|volume| (&volume.id).into()))
-        .filter(|data| data.covered(&state) && !lost.resources.contains_key(data.owner()) && selected.is_none() && resource.is_none_or(|address| data.owner() == address))
+        .filter(|data| selected.is_none() && resource.is_none_or(|address| data.owner() == address) && data.covered(&state) && !data.awaiting(&state, &lost))
         .collect::<BTreeSet<_>>();
     let uncovered = || DeploymentError::from(Site::from(&archives.named.id).key("backup").refuse("covers no data on a machine"));
     (!owners.is_empty() || !data.is_empty()).ok_or_else(|| match (selected, resource) {
@@ -469,41 +482,41 @@ pub async fn backup(run: &Run, document: &Document, environment: &Name, host: &H
         service_restore::ensure_idle(&current)?;
         data::ensure_idle(&current)?;
         let pending = lost_machine::pins(&current)?;
-        (owners.keys().all(|database| !pending.databases.contains_key(database)) && data.iter().all(|entry| entry.covered(&current) && !pending.resources.contains_key(entry.owner())))
+        (owners.keys().all(|database| !pending.databases.contains_key(database)) && data.iter().all(|entry| entry.covered(&current) && !entry.awaiting(&current, &pending)))
             .ok_or_else(|| Site::from(&archives.named.id).key("backup").refuse("the affected data changed while waiting for its archive. Review the replacement and retry"))?;
         let save = async |database: &Database| {
             let owner = owners.get(database).and_then(BTreeSet::first).copied().ok_or_else(|| database.unmanaged())?;
-            run.bounded(async || Box::pin(archives.record(run, database, owner, claim)).await).await
+            archives.record(run, database, owner, claim).await
         };
-        let data = stream::iter(&data)
-            .map(async |entry| {
-                let saved = run.bounded(async || Box::pin(archives.record_data(run, entry, claim)).await).await;
-                Ok::<_, DeploymentError>(DeploymentError::contained(saved)?.map_err(|source| Failure::new(entry.subject(), source)))
-            })
-            .buffered(run.parallel.get())
-            .try_collect::<Vec<_>>();
-        let (databases, data) = tokio::join!(each(run, owners.keys(), save), data);
-        let (databases, data) = both(databases, data)?;
-        let (saved, failures): (Vec<_>, Vec<_>) = data.into_iter().partition_result();
-        Ok(Backups { archives: databases.0.into_iter().chain(saved).collect(), failures: databases.1.into_iter().chain(failures).collect(), excluded, ..Backups::default() })
+        let resources = data.iter().map(|entry| (entry, archives.record_data(run, entry, claim)));
+        Ok(Backups { excluded, ..each(run, owners.keys(), save, resources).await? })
     });
     saving.await
 }
 
-async fn each<'database, T>(
+async fn each<'source>(
     run: &Run,
-    databases: impl IntoIterator<Item = &'database Database>,
-    work: impl AsyncFn(&Database) -> Result<T, DeploymentError>,
-) -> Result<(Vec<T>, Vec<Failure>), DeploymentError> {
+    databases: impl IntoIterator<Item = &'source Database>,
+    work: impl AsyncFn(&Database) -> Result<Archive, DeploymentError>,
+    resources: impl IntoIterator<Item = (&'source Data, impl Future<Output = Result<Archive, DeploymentError>>)>,
+) -> Result<Backups, DeploymentError> {
     let attributed = async |database: &Database| {
-        let done = DeploymentError::contained(work(database).await)?;
+        let done = DeploymentError::contained(run.bounded(async || work(database).await).await)?;
         Ok::<_, DeploymentError>(done.map_err(|source| Failure::new(database.subject(), source)))
     };
     let databases = databases.into_iter().collect::<Vec<_>>();
     let servers = stream::iter(databases.chunk_by(|one, other| one.instance == other.instance));
     let working = servers.map(async |server| stream::iter(server).then(async |database| attributed(database).await).try_collect::<Vec<_>>().await);
-    let done = run.unlimited().bounded(async || working.buffered(run.parallel.get()).try_collect::<Vec<_>>().await).await?;
-    Ok(done.into_iter().flatten().partition_result())
+    let saving = stream::iter(resources).map(async |(data, capture)| {
+        let done = DeploymentError::contained(run.bounded(async || capture.await).await)?;
+        Ok::<_, DeploymentError>(done.map_err(|source| Failure::new(data.subject(), source)))
+    });
+    let unlimited = run.unlimited();
+    let capturing = unlimited.bounded(async || working.buffered(run.parallel.get()).try_collect::<Vec<_>>().await);
+    let (groups, copies) = tokio::join!(capturing, saving.buffered(run.parallel.get()).try_collect::<Vec<_>>());
+    let (groups, copies) = both(groups, copies)?;
+    let (archives, failures) = groups.into_iter().flatten().chain(copies).partition_result();
+    Ok(Backups { archives, failures, ..Backups::default() })
 }
 
 pub(crate) async fn settle((backend, environment): (&Name, &Name), accounts: &Accounts, claim: &Claim, address: &Address, request: &Request<Address>) -> Result<Option<Outputs>, DeploymentError> {
@@ -533,7 +546,11 @@ pub async fn backups(run: &Run, document: &Document, environment: &Name, host: &
     let destination = Archives::open(run, document, environment, host).await?;
     run.bounded(async || {
         let subject = match resource {
-            Some(owner) => Some(data::subject(&data::archived_owner(&destination.operator.state().await?, owner))),
+            Some(owner) => {
+                let state = destination.operator.state().await?;
+                data::owns_archive(&state, owner).ok_or_else(|| data::refused(owner, "another resource owns its archive history"))?;
+                Some(data::subject(&data::archived_owner(&state, owner)))
+            }
             None => selected.map(Database::subject),
         };
         let repository = destination.repository().await?;
@@ -541,6 +558,11 @@ pub async fn backups(run: &Run, document: &Document, environment: &Name, host: &
         Ok(Backups { archives, unread, ..Backups::default() })
     })
     .await
+}
+
+fn accounts(credentials: Option<BTreeMap<String, String>>) -> Accounts {
+    let ambient = credentials.is_none();
+    Secrets::new(credentials.into_iter().flatten().map(|(name, value)| (name, value.into())).collect(), ambient).accounts()
 }
 
 async fn repository(backend: &Name, environment: &Name, store: &Store, accounts: &Accounts) -> Result<Repository, DeploymentError> {
@@ -581,13 +603,44 @@ async fn check_lock(repository: &Repository, policy: &zirbana::environment::Back
 
 fn lock_end(period: zirbana::quantities::Duration) -> Timestamp { Timestamp::now().checked_add(core::time::Duration::from(period)).unwrap_or(Timestamp::MAX) }
 
+// --- [RESERVATIONS]
+
+fn rehearsal_scope() -> zirbana_state::Scope { zirbana_state::Scope::default().reading([Address::from(Segment::Backup)]) }
+
+async fn reserve<'archive>(archives: impl IntoIterator<Item = &'archive Archive>, claim: &Claim, repository: &Repository, request: Uuid, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    reservations(archives, claim, bound, async |archive| {
+        repository.reserve_subject(&archive.subject, request).await?;
+        claim.admit().await?;
+        Ok(repository.reserve(archive, request).await?)
+    })
+    .await
+}
+
+async fn release<'archive>(archives: impl IntoIterator<Item = &'archive Archive>, claim: &Claim, repository: &Repository, request: Uuid, bound: NonZero<usize>) -> Result<(), DeploymentError> {
+    reservations(archives, claim, bound, async |archive| Ok(repository.release(&archive.subject, request).await?)).await
+}
+
+async fn reservations<'archive>(
+    archives: impl IntoIterator<Item = &'archive Archive>,
+    claim: &Claim,
+    bound: NonZero<usize>,
+    change: impl AsyncFn(&'archive Archive) -> Result<(), DeploymentError>,
+) -> Result<(), DeploymentError> {
+    let changes = stream::iter(archives).map(async |archive| {
+        claim.admit().await?;
+        change(archive).await
+    });
+    DeploymentError::all(changes.buffer_unordered(bound.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await)
+}
+
 // --- [RECOVERY]
 
 pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &Host, database: &Database, archive: ArchiveId, machine: Option<&Name>) -> Result<Recovery, DeploymentError> {
     let archives = Archives::open(run, document, environment, host).await?;
-    run.bounded(async || {
-        let (operator, repository, subject) = (&archives.operator, archives.repository().await?, database.subject());
-        let finding = archive.find(repository, subject, || DeploymentError::NoArchive(database.clone()));
+    let operator = &archives.operator;
+    let repository = run.bounded(async || archives.repository().await).await?;
+    let testing = run.bounded(async || {
+        let finding = archive.find(repository, database.subject(), || DeploymentError::NoArchive(database.clone()));
         let connecting = async {
             let state = OptionFuture::from(machine.map(|_| operator.state())).await.transpose()?.unwrap_or_default();
             operator.docker(machine, &state).await
@@ -598,10 +651,19 @@ pub async fn verify(run: &Run, document: &Document, environment: &Name, host: &H
         let file = NamedTempFile::new()?;
         repository.open(&found, file.reopen()?).await?;
         let rehearsal = restore(&docker, source, &file, &operator.registry()?).await?;
-        repository.rehearsed(&found).await?;
-        Ok(Recovery { database: database.clone(), archive: Some(found.id), version: found.version, machine: machine.cloned(), rehearsal })
-    })
-    .await
+        Ok::<_, DeploymentError>((found, rehearsal))
+    });
+    let (found, rehearsal) = testing.await?;
+    operator
+        .claimed(run, rehearsal_scope(), format_args!("backup test {database}"), async |claim| {
+            run.bounded(async || {
+                claim.admit().await?;
+                Ok(repository.rehearsed(&found).await?)
+            })
+            .await
+        })
+        .await?;
+    Ok(Recovery { database: database.clone(), archive: Some(found.id), version: found.version, machine: machine.cloned(), rehearsal })
 }
 
 pub async fn recover(run: &Run, document: &Document, target: &Target, host: &Host, request: &Address) -> Result<Recovery, DeploymentError> {
@@ -645,6 +707,14 @@ fn selected<P: ServicePlacement>(document: &Document, instances: &[Instance<P>],
 
 // --- [SNAPSHOTS]
 
+const fn key_value(engine: ServiceEngine) -> Option<Engine> {
+    match engine {
+        ServiceEngine::Redis => Some(Engine::Redis),
+        ServiceEngine::Valkey => Some(Engine::Valkey),
+        _ => None,
+    }
+}
+
 async fn capture(target: ServiceTarget<'_>, database: &str) -> Result<(Source, NamedTempFile), DeploymentError> {
     let file = NamedTempFile::new()?;
     let mut archive = tokio::fs::File::from_std(file.reopen()?);
@@ -671,3 +741,8 @@ async fn restore(docker: &Docker, source: Source, file: &NamedTempFile, registry
         Source::Valkey(source) => Rehearsal::Valkey { keys: Box::pin(source.rehearse(docker, &NAMESPACE, image, file)).await?, source },
     })
 }
+
+// --- [EXPORTS] -------------------------------------------------------------------------
+
+pub use data::{DataRestoration, DataRestored};
+pub use pruning::{Expired, Pruned};

@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use itertools::Itertools;
 use proptest::collection::btree_map;
 use proptest::prelude::{ProptestConfig, Strategy, prop_assert_eq};
@@ -30,12 +32,13 @@ fn resource_names() -> impl Strategy<Value = String> {
     })
 }
 
-fn recorded_names<P>(instances: &[Instance<P>], current: impl Fn(&Address) -> Address) -> NativeNames {
+pub(super) fn recorded_names<P>(instances: &[Instance<P>], current: impl Fn(&Address) -> Address) -> NativeNames {
     let shares = || instances.iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share)));
     let messages = shares().flat_map(|(_, share)| share.kind.messages()).map(|message| (current(&message.name), message.native_name.clone()));
+    let senders = shares().flat_map(|(_, share)| share.kind.received()).flat_map(|(_, senders)| senders).map(|(owner, sender)| (current(owner), sender.role.clone()));
     let held = shares().map(|(instance, share)| (current(&share.owner), instance.name.clone()));
     let declared = instances.iter().filter_map(|instance| Some((current(&Address::from(instance.declared.as_ref()?)), instance.name.clone())));
-    let resources = shares().map(|(_, share)| (current(&share.owner), share.native_name.clone())).chain(messages).collect();
+    let resources = shares().map(|(_, share)| (current(&share.owner), share.native_name.clone())).chain(messages).chain(senders).collect();
     NativeNames { instances: held.chain(declared).collect(), resources }
 }
 
@@ -128,6 +131,32 @@ fn derived_names_respect_provider_length_limits(#[case] longest: usize, #[case] 
 fn name_conflicts_and_reserved_words_follow_provider_rules(#[case] apps: &[String], #[case] fields: &str, #[case] want: &[&str]) -> Result<(), Failure> {
     let text = production(apps, fields);
     assert_refused(planned(&text)?, want, &text);
+    Ok(())
+}
+
+#[test]
+fn recovery_finds_every_declared_reader_of_the_same_object_on_the_same_server() -> Result<(), Failure> {
+    let account = r#""db":{"postgres":{}},"files":{"bucket":{}}"#;
+    let apps = [app("shop", account), app("api", account), app("desk", DB), app("blog", DB), app("archive", DB)];
+    let fields = r#","instances":[
+        {"service":"postgres","id":"instance:main"},
+        {"service":"postgres","id":"instance:old","serves":["app:archive"]},
+        {"service":"bucket","id":"instance:files"}
+    ],"overrides":[
+        {"app":"app:shop","resources":{"db":{"adopt":"ledger"},"files":{"adopt":"media"}}},
+        {"app":"app:api","resources":{"db":{"existing":"ledger"},"files":{"existing":"media"}}},
+        {"app":"app:desk","resources":{"db":{"existing":"ledger"}}},
+        {"app":"app:blog","resources":{"db":{"existing":"posts"}}},
+        {"app":"app:archive","resources":{"db":{"existing":"ledger"}}}
+    ]"#;
+    let intent = planned(&production(&apps, fields))?.map_err(PlanError::Refused)?;
+    let database = "app:shop/database:db".parse::<Address>()?;
+    let bucket = "app:shop/bucket:files".parse::<Address>()?;
+    let api = "app:api/database:db".parse::<Address>()?;
+    let desk = "app:desk/database:db".parse::<Address>()?;
+    let files = "app:api/bucket:files".parse::<Address>()?;
+    let expected = BTreeSet::from([(&database, &api), (&database, &desk), (&bucket, &files)]);
+    assert_eq!(intent.dependencies.readers().collect::<BTreeSet<_>>(), expected);
     Ok(())
 }
 

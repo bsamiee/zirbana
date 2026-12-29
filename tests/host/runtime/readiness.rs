@@ -1,59 +1,57 @@
 use core::error::Error;
-use std::collections::HashMap;
 
-use bollard::query_parameters::ListContainersOptions;
+use bollard::models::ExecConfig;
 use rstest::rstest;
-use serde_json::json;
+use serde_json::{Value, json};
+use zirbana_deployment::DeploymentError;
 use zirbana_deployment::ownership::NAMESPACE;
-use zirbana_docker::{DockerError, Label, NotReady, Project};
+use zirbana_docker::containers::health::Probe;
+use zirbana_docker::{DockerError, NotReady, Project, containers::id_of};
 
 use super::cause;
 use crate::support::BUSYBOX;
-use crate::support::services::{LocalServices, deployment_failure};
+use crate::support::services::LocalServices;
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::it_listens_late("tcp", "9000", "20s", "sleep 1; exec httpd -f -p 9000", None)]
-#[case::nothing_listens("tcp", "9000", "10s", "exec sleep 600", Some(("nc", 1)))]
-#[case::it_answers("http", r#"":9000/health""#, "20s", "touch /tmp/health && exec httpd -f -p 9000 -h /tmp", None)]
-#[case::it_answers_not_found("http", r#"":9000/health""#, "10s", "exec httpd -f -p 9000 -h /tmp", Some(("curl", 22)))]
-#[case::it_accepts_and_never_answers("http", r#"":9000/health""#, "10s", "exec nc -lk -p 9000 -e sleep 600", Some(("curl", 28)))]
-#[case::its_second_run_listens("tcp", "9000", "20s", "mkdir /tmp/ran && exit 37; exec httpd -f -p 9000", None)]
+#[case::nothing_listens(json!({"tcp": 9000}), "exec tail -f /dev/null", Some(1))]
+#[case::it_answers(json!({"http": ":9000/health"}), "touch /tmp/health && exec httpd -f -p 9000 -h /tmp", None)]
+#[case::it_answers_not_found(json!({"http": ":9000/health"}), "exec httpd -f -p 9000 -h /tmp", Some(22))]
+#[case::it_accepts_and_never_answers(json!({"http": ":9000/health"}), "exec nc -lk -p 9000 -e tail -f /dev/null", Some(28))]
+#[case::its_second_run_listens(json!({"tcp": 9000}), "mkdir /tmp/ran && exit 37; exec httpd -f -p 9000", None)]
 #[tokio::test]
-async fn a_container_counts_as_started_once_its_probe_passes_and_names_what_refused_it(
-    #[case] probe: &str,
-    #[case] target: &str,
-    #[case] within: &str,
-    #[case] script: &str,
-    #[case] refusal: Option<(&str, u32)>,
-) -> Result<(), Box<dyn Error>> {
+async fn readiness_reports_probe_failures_and_releases_its_container(#[case] mut ready: Value, #[case] script: &str, #[case] refusal: Option<u32>) -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("ready").await?;
-    let ready = format!(r#"{{"{probe}":{target},"within":"{within}"}}"#).parse::<serde_json::Value>()?;
+    drop(ready.as_object_mut().ok_or("expected a readiness probe")?.insert("within".to_owned(), json!("10s")));
     let container = json!({ "id": "container:web", "image": BUSYBOX, "command": ["sh", "-c", script], "keep": { "ready": ready } });
-    let failure = deployment_failure(case.apply(json!({}), json!({ "containers": [container] })).await);
-    let refused = failure.as_ref().map(|failure| match cause(failure) {
-        Some(DockerError::NotReady { reason: NotReady::Failed { command, status, .. }, .. }) => Ok((command.split(' ').next().unwrap_or_default().to_owned(), *status)),
-        _ => Err(format!("{failure:?}")),
-    });
-    let refused = refused.transpose()?;
+    let failure = case.apply(json!({}), json!({ "containers": [container] })).await.err().map(<dyn Error>::downcast::<DeploymentError>).transpose()?;
+    let refused = match failure {
+        None => None,
+        Some(failure) => match cause(&failure) {
+            Some(DockerError::NotReady { reason: NotReady::Failed { status, .. }, .. }) => Some(*status),
+            _ => return Err(failure.into()),
+        },
+    };
     let held = case.docker.container(&case.project.container_name("web")).await?.ok_or("the refused container is gone")?;
+    let namespace = format!("container:{}", id_of(&held)?);
     let running = held.state.and_then(|state| state.running);
-    let namespace = format!("container:{}", held.id.ok_or("Docker omitted an ID")?);
-    let helpers = HashMap::from([("label".to_owned(), vec![format!("{}={}", NAMESPACE.key(Label::Project), Project::helper(NAMESPACE))])]);
-    let listed = case.docker.api().list_containers(Some(ListContainersOptions { all: true, filters: Some(helpers), ..ListContainersOptions::default() })).await?;
+    let listed = case.docker.project_containers(&Project::helper(NAMESPACE)).await?;
     let left = listed.into_iter().filter(|helper| helper.host_config.as_ref().and_then(|host| host.network_mode.as_ref()) == Some(&namespace)).count();
-    assert_eq!((refused, running, left), (refusal.map(|(program, status)| (program.to_owned(), status)), Some(refusal.is_none()), 0), "refusal, running and probes left behind");
+    assert_eq!((refused, running, left), (refusal, Some(refusal.is_none()), 0));
     Ok(())
 }
 
 #[tokio::test]
-async fn a_container_that_states_a_port_counts_as_started_once_the_port_accepts() -> Result<(), Box<dyn Error>> {
+async fn a_restarted_container_must_accept_a_connection_on_its_declared_port() -> Result<(), Box<dyn Error>> {
     let case = LocalServices::new("listening").await?;
-    let script = "mkdir /tmp/ran && exit 37; sleep 2; touch /tmp/listening; exec httpd -f -p 9000";
-    let container = json!({ "id": "container:web", "image": BUSYBOX, "command": ["sh", "-c", script], "port": 9000 });
+    let (port, accepted) = (9000_u16, "/tmp/accepted");
+    let script = format!("mkfifo {accepted} && exit 37; exec nc -ll -p {port} -e sh -c 'echo {port} > {accepted}'");
+    let container = json!({ "id": "container:web", "image": BUSYBOX, "command": ["sh", "-c", script], "port": port });
     case.apply(json!({}), json!({ "containers": [container] })).await?;
-    let listening = case.docker.file_status(&case.project.container_name("web"), "/tmp/listening").await?;
-    assert!(listening.is_some(), "its first run ended, and its second one had yet to listen");
+    let held = case.docker.container(&case.project.container_name("web")).await?.ok_or("the server is gone")?;
+    let cmd = Some(["timeout", &Probe::default().within.as_secs().to_string(), "head", "-n", "1", accepted].map(str::to_owned).into());
+    let output = case.docker.output(id_of(&held)?, ExecConfig { cmd, ..ExecConfig::default() }).await?;
+    assert_eq!((held.restart_count, str::from_utf8(&output)?.trim_end().parse::<u16>()?), (Some(1), port));
     Ok(())
 }

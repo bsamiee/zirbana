@@ -5,7 +5,7 @@ use std::{
 };
 
 use bollard::models::{ContainerStateStatusEnum, HealthStatusEnum};
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use oci_spec::image::Digest;
 use serde::{Serialize, Serializer};
 use serde_json::Value;
@@ -16,7 +16,7 @@ use zirbana::daemon::{Daemon, Supervision};
 use zirbana::environment::{Backups, Environment};
 use zirbana::names::{Name, VariableName};
 use zirbana::project::Document;
-use zirbana::reference::{Address, Id, Kind, ProcessReference};
+use zirbana::reference::{Address, Id, Kind, ProcessReference, Segment};
 use zirbana::route::Addressed;
 use zirbana::{app::source::Source, container::Container};
 use zirbana::{errors::grouped, hosting::ServiceKind};
@@ -28,8 +28,9 @@ use zirbana_placement::network::Routes;
 use zirbana_placement::placement::{Intent, Placement};
 use zirbana_placement::postgres::{EngineRole, engine_role};
 use zirbana_placement::resources::{Resources, Run, runs};
+use zirbana_placement::scheduling::Choice;
+use zirbana_placement::selection::{Role, Selection};
 use zirbana_placement::services::{Hosting, Instance, InstancePlacement, ServicePlacement, Share, ShareKind};
-use zirbana_placement::{scheduling::Choice, selection::Selection};
 use zirbana_postgres::installation::POOLER;
 use zirbana_provisioning::graph::Graph;
 use zirbana_registry::PinnedImage;
@@ -50,6 +51,8 @@ pub mod local;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [SERIALIZATION]
+
 pub(crate) struct ErrorReport;
 
 impl<E: Error> SerializeAs<E> for ErrorReport {
@@ -61,6 +64,8 @@ pub(crate) struct Outcome;
 impl<T: Serialize, E: Error> SerializeAs<Result<T, E>> for Outcome {
     fn serialize_as<S: Serializer>(outcome: &Result<T, E>, serializer: S) -> Result<S::Ok, S::Error> { zirbana_machine::facts::outcome(outcome, serializer) }
 }
+
+// --- [PLANS]
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Plan {
@@ -142,6 +147,199 @@ pub struct Schema {
     pub owner: Address,
     pub digest: String,
 }
+
+impl Plan {
+    #[must_use]
+    pub const fn inventory(&self) -> Option<&Inventory> {
+        match &self.scope {
+            Scope::Named { inventory, .. } => Some(inventory),
+            Scope::Local { .. } => None,
+        }
+    }
+
+    pub(crate) fn failures(&self) -> impl Iterator<Item = &DeploymentError> {
+        let (unscheduled, failures) = match &self.scope {
+            Scope::Local { failures, .. } => (None, failures),
+            Scope::Named { inventory, .. } => (inventory.unscheduled.as_ref(), &inventory.failures),
+        };
+        unscheduled.into_iter().chain(failures)
+    }
+
+    pub(crate) fn map_failures(&mut self, map: impl Fn(DeploymentError, &Name) -> DeploymentError) {
+        let apply = |failure| map(failure, &self.environment);
+        let failures = match &mut self.scope {
+            Scope::Local { failures, .. } => failures,
+            Scope::Named { inventory, .. } => {
+                inventory.unscheduled = inventory.unscheduled.take().map(apply);
+                &mut inventory.failures
+            }
+        };
+        *failures = core::mem::take(failures).into_iter().map(apply).collect();
+    }
+
+    #[must_use]
+    pub fn is_partial(&self) -> bool {
+        let withheld = match &self.scope {
+            Scope::Local { failures, .. } => !failures.is_empty() || self.changes.iter().flat_map(|changes| changes.iter()).any(|change| change.work.get(local::BLOCKED).is_some()),
+            Scope::Named { inventory, .. } => inventory.is_partial(),
+        };
+        withheld || self.backup_unavailable() || self.unconnected().next().is_some()
+    }
+
+    pub(crate) fn backup_unavailable(&self) -> bool { matches!(&self.scope, Scope::Named { archiving: Some(archiving), .. } if archiving.backup.schedule.is_some() && archiving.coverage.is_empty()) }
+
+    fn selected_apps(&self) -> impl Iterator<Item = (&Name, &Application)> {
+        match &self.scope {
+            Scope::Named { selection, .. } if !selection.is_empty() => Either::Left(selection.0.iter().filter_map(|(address, member)| match address.segments() {
+                [Segment::App(name)] if member.role == Role::Included => self.applications.get_key_value(name),
+                _ => None,
+            })),
+            Scope::Named { .. } | Scope::Local { .. } => Either::Right(self.applications.iter()),
+        }
+    }
+
+    fn unconnected(&self) -> impl Iterator<Item = &PlanError> {
+        self.selected_apps().flat_map(|(_, app)| {
+            let needs = app.resources.values().filter_map(|need| match &need.supplier {
+                Supplier::Unresolved { unresolved } => Some(unresolved),
+                Supplier::Service { .. } | Supplier::Process { .. } => None,
+            });
+            needs.chain(app.processes.values().filter_map(|process| process.unavailable.as_ref()))
+        })
+    }
+
+    pub(crate) fn record_inputs(&mut self, state: Option<Fingerprint>, builds: &Builds<'_>, definitions: &SchemaInputs) {
+        if let Scope::Named { basis, schemas, .. } = &mut self.scope {
+            *basis = state;
+            *schemas = definitions.digests().collect();
+        }
+        self.applications.iter_mut().for_each(|(app, report)| {
+            let planned = builds.planned.get(app).and_then(Option::as_ref);
+            let restored = || builds.restored.get(app).and_then(|(_, images)| images.values().next());
+            report.capture = planned.map(|planned| planned.capture.clone());
+            report.image = planned.and_then(Planned::image).or_else(restored).cloned().map(Withheld::from);
+        });
+    }
+
+    pub(crate) fn propose(&mut self, proposed: Graph<Address, Value>) { (self.changes, self.graph) = (Some(proposed.clone().into()), Some(Kept(proposed))); }
+
+    pub(crate) fn unresolved(mut self, unread: Vec<DeploymentError>) -> Self {
+        if let Scope::Local { failures, .. } = &mut self.scope {
+            *failures = unread;
+        }
+        self
+    }
+
+    pub fn local(document: &Document, resources: &Resources, changes: Graph<Address, Value>, seen: Option<&Observation>) -> Self {
+        let runs = runs(&document.apps).map(|run| Run { on: BTreeMap::new(), ..run });
+        let dependencies = resources.dependencies(document);
+        let needed = |app: &App| {
+            let needed = dependencies.command_resources(app, &document.apps);
+            resources.instances.iter().filter(|instance| needed.contains(&instance.address())).map(Instance::name).cloned().collect()
+        };
+        let exec = document.apps.iter().map(|app| (app.id.name().clone(), needed(app))).collect();
+        let scope = Scope::Local { exec, observed: seen.map(observed), failures: Vec::new() };
+        let placed = |&engine: &_| InstancePlacement { hosting: Hosting::run_by(engine, None), major: None };
+        let mut plan = Self::new((document, None), resources, runs, |()| None, placed, scope);
+        plan.propose(changes);
+        plan
+    }
+
+    #[must_use]
+    pub fn named<'image>(document: &Document, environment: &Environment, placement: &Placement, images: impl IntoIterator<Item = &'image PinnedImage>, inventory: Inventory) -> Self {
+        let runs = placement.processes.iter().map(|run| Run { on: run.on.iter().map(|(machine, &copies)| (machine.clone(), copies)).collect(), ..run.clone() });
+        let decided = (placement.selection.clone(), placement.choices.clone(), placement.paths.clone());
+        Self::project((document, environment), (&placement.resources, &placement.routes), runs, decided, images, inventory, |on| Some(on.clone()))
+    }
+
+    pub(crate) fn unplaced<'image>(document: &Document, environment: &Environment, intent: &Intent, images: impl IntoIterator<Item = &'image PinnedImage>, inventory: Inventory) -> Self {
+        let runs = intent.processes.iter().map(|run| Run { on: BTreeMap::new(), ..run.clone() });
+        Self::project((document, environment), (&intent.resources, &intent.routes), runs, <_>::default(), images, inventory, |_| None)
+    }
+
+    fn project<'image, M: Clone>(
+        (document, environment): (&Document, &Environment),
+        (resources, routes): (&Resources<M, InstancePlacement<M>>, &[Addressed]),
+        runs: impl IntoIterator<Item = Run<BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>>>,
+        (selection, choices, paths): (Selection, BTreeMap<Address, Choice>, Routes),
+        images: impl IntoIterator<Item = &'image PinnedImage>,
+        mut inventory: Inventory,
+        machine: impl Fn(&M) -> Option<Id<{ Kind::Machine }>>,
+    ) -> Self {
+        let closed = "SSH is closed to the declared `operators`, so machines behind it were not read. `apply` opens it first and plans the rest then";
+        let excluded = inventory.excluded_operators().next().is_some();
+        inventory.notes.extend(excluded.then(|| closed.to_owned()));
+        let coverage = inventory.coverage.take().unwrap_or_else(|| Coverage::of(&resources.instances, environment, None));
+        let missing = match &environment.backup {
+            None => Some("has no archive destination"),
+            Some(policy) if policy.schedule.is_none() => Some("has no automatic archive schedule"),
+            Some(_) => None,
+        };
+        let durable = coverage.databases.iter().map(ToString::to_string).chain(coverage.resources.iter().map(ToString::to_string));
+        inventory.notes.extend(missing.into_iter().flat_map(|reason| durable.clone().map(move |subject| format!("{subject} holds durable data and {reason}"))));
+        inventory.notes.extend(coverage.excluded.iter().map(|subject| format!("{subject} holds durable data outside this environment's archive coverage")));
+        let no_retention = environment.backup.as_ref().is_some_and(|backup| backup.schedule.is_some() && backup.deletion.is_none());
+        inventory.notes.extend(
+            no_retention.then(|| "Archive retention needs a distinct deletion credential. Scheduled writes keep earlier archives and unfinished uploads until that credential is supplied".to_owned()),
+        );
+        let scope = Scope::Named {
+            selection,
+            choices,
+            routes: routes.to_vec(),
+            images: images.into_iter().cloned().sorted_unstable_by(|left, right| left.reference.cmp(&right.reference)).map(Withheld::from).collect(),
+            inventory: Box::new(inventory),
+            ingress: environment.ingress.clone().map(|ingress| Box::new(ingress.into())),
+            private_paths: paths,
+            basis: None,
+            schemas: Vec::new(),
+            archiving: environment.backup.clone().map(|backups| Box::new(Archiving { backup: backups.into(), coverage })),
+        };
+        let placed = |InstancePlacement { hosting, major }: &_| {
+            let hosting = match hosting {
+                Hosting::Machine { engine, on } => Hosting::Machine { engine: *engine, on: machine(on) },
+                Hosting::Provider(offering) => Hosting::Provider(offering.clone()),
+                Hosting::Unserved(engine) => Hosting::Unserved(*engine),
+            };
+            InstancePlacement { hosting, major: *major }
+        };
+        Self::new((document, Some(environment)), resources, runs, &machine, placed, scope)
+    }
+
+    fn new<M: Clone, P: Clone>(
+        (document, environment): (&Document, Option<&Environment>),
+        resources: &Resources<M, P>,
+        runs: impl IntoIterator<Item = Run<BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>>>,
+        machine: impl Fn(&M) -> Option<Id<{ Kind::Machine }>>,
+        placed: impl Fn(&P) -> InstancePlacement<Option<Id<{ Kind::Machine }>>>,
+        scope: Scope,
+    ) -> Self {
+        let bindings = Bindings::new(&resources.instances);
+        let mut runs = grouped::<_, _, Vec<_>>(runs.into_iter().map(|run| (run.process.app.clone(), [run])));
+        let applications = document.apps.iter().filter_map(|app| Some((app.id.name().clone(), application(app, runs.remove(&app.id)?, &bindings, environment)))).collect();
+        let proxy = resources.instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy).filter(|_| environment.is_none()).map(Instance::name);
+        let instances = resources.instances.iter().map(|instance| (instance.name().clone(), service(instance, placed(&instance.placed), environment.is_none(), proxy)));
+        let containers = resources.containers.iter().map(|container| Container { on: machine(&container.on), ..container.clone() }.into());
+        let daemons = resources.daemons.iter().map(|daemon| Daemon { on: machine(&daemon.on), ..daemon.clone() }.into());
+        let volumes = resources.volumes.iter().map(|volume| Volume { id: volume.id.clone(), on: machine(&volume.on), disk: volume.disk.clone() }).collect();
+        Self {
+            backend: document.backend.clone(),
+            executable: None,
+            environment: environment.map_or_else(|| zirbana::literal!(Name, zirbana::reference::LOCAL), |environment| environment.id.name().clone()),
+            graph: None,
+            changes: None,
+            awaiting_restore: BTreeMap::new(),
+            drift: None,
+            applications,
+            instances: instances.collect(),
+            volumes,
+            containers: containers.collect(),
+            daemons: daemons.collect(),
+            scope,
+        }
+    }
+}
+
+// --- [WORKLOADS]
 
 #[serde_as]
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -231,166 +429,6 @@ pub struct Service {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-impl Plan {
-    #[must_use]
-    pub const fn inventory(&self) -> Option<&Inventory> {
-        match &self.scope {
-            Scope::Named { inventory, .. } => Some(inventory),
-            Scope::Local { .. } => None,
-        }
-    }
-
-    #[must_use]
-    pub fn is_partial(&self) -> bool {
-        let withheld = match &self.scope {
-            Scope::Local { failures, .. } => !failures.is_empty() || self.changes.iter().flat_map(|changes| changes.iter()).any(|change| change.work.get(local::BLOCKED).is_some()),
-            Scope::Named { inventory, .. } => inventory.is_partial(),
-        };
-        withheld || self.backup_unavailable() || self.unconnected().next().is_some()
-    }
-
-    pub(crate) fn backup_unavailable(&self) -> bool { matches!(&self.scope, Scope::Named { archiving: Some(archiving), .. } if archiving.backup.schedule.is_some() && archiving.coverage.is_empty()) }
-
-    fn unconnected(&self) -> impl Iterator<Item = &PlanError> {
-        self.applications.values().flat_map(|app| {
-            let needs = app.resources.values().filter_map(|need| if let Supplier::Unresolved { unresolved } = &need.supplier { Some(unresolved) } else { None });
-            needs.chain(app.processes.values().filter_map(|process| process.unavailable.as_ref()))
-        })
-    }
-
-    pub(crate) fn record_inputs(&mut self, state: Option<Fingerprint>, builds: &Builds<'_>, definitions: &SchemaInputs) {
-        if let Scope::Named { basis, schemas, .. } = &mut self.scope {
-            *basis = state;
-            *schemas = definitions.digests().collect();
-        }
-        for (app, report) in &mut self.applications {
-            let planned = builds.planned.get(app).and_then(Option::as_ref);
-            let restored = builds.restored.get(app).and_then(|(_, images)| images.values().next());
-            report.capture = planned.map(|planned| planned.capture.clone());
-            report.image = planned.and_then(Planned::image).or(restored).cloned().map(Withheld::from);
-        }
-    }
-
-    pub(crate) fn propose(&mut self, selected: Selection, proposed: Graph<Address, Value>) {
-        if let Scope::Named { selection, .. } = &mut self.scope {
-            *selection = selected;
-        }
-        (self.changes, self.graph) = (Some(proposed.clone().into()), Some(Kept(proposed)));
-    }
-
-    pub(crate) fn unresolved(mut self, unread: Vec<DeploymentError>) -> Self {
-        if let Scope::Local { failures, .. } = &mut self.scope {
-            *failures = unread;
-        }
-        self
-    }
-
-    pub fn local(document: &Document, resources: &Resources, changes: Graph<Address, Value>, seen: Option<&Observation>) -> Self {
-        let runs = runs(&document.apps).map(|run| Run { on: BTreeMap::new(), ..run });
-        let dependencies = resources.dependencies(document);
-        let needed = |app: &App| {
-            let needed = dependencies.command_resources(app, &document.apps);
-            resources.instances.iter().filter(|instance| needed.contains(&instance.address())).map(Instance::name).cloned().collect()
-        };
-        let exec = document.apps.iter().map(|app| (app.id.name().clone(), needed(app))).collect();
-        let scope = Scope::Local { exec, observed: seen.map(observed), failures: Vec::new() };
-        let placed = |&engine: &_| InstancePlacement { hosting: Hosting::run_by(engine, None), major: None };
-        Self { graph: Some(Kept(changes.clone())), changes: Some(changes.into()), ..Self::new((document, None), resources, runs, |()| None, placed, scope) }
-    }
-
-    #[must_use]
-    pub fn named<'image>(document: &Document, environment: &Environment, placement: &Placement, images: impl IntoIterator<Item = &'image PinnedImage>, inventory: Inventory) -> Self {
-        let runs = placement.processes.iter().map(|run| Run { on: run.on.iter().map(|(machine, &copies)| (machine.clone(), copies)).collect(), ..run.clone() });
-        let decided = (placement.choices.clone(), placement.paths.clone());
-        Self::project((document, environment), (&placement.resources, &placement.routes), runs, decided, images, inventory, |on| Some(on.clone()))
-    }
-
-    pub(crate) fn unplaced<'image>(document: &Document, environment: &Environment, intent: &Intent, images: impl IntoIterator<Item = &'image PinnedImage>, inventory: Inventory) -> Self {
-        let runs = intent.processes.iter().map(|run| Run { on: BTreeMap::new(), ..run.clone() });
-        Self::project((document, environment), (&intent.resources, &intent.routes), runs, <_>::default(), images, inventory, |_| None)
-    }
-
-    fn project<'image, M: Clone>(
-        (document, environment): (&Document, &Environment),
-        (resources, routes): (&Resources<M, InstancePlacement<M>>, &[Addressed]),
-        runs: impl IntoIterator<Item = Run<BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>>>,
-        (choices, paths): (BTreeMap<Address, Choice>, Routes),
-        images: impl IntoIterator<Item = &'image PinnedImage>,
-        mut inventory: Inventory,
-        machine: impl Fn(&M) -> Option<Id<{ Kind::Machine }>>,
-    ) -> Self {
-        let closed = "SSH is closed to the declared `operators`, so machines behind it were not read. `apply` opens it first and plans the rest then";
-        inventory.notes.extend(inventory.excludes_operators().then(|| closed.to_owned()));
-        let coverage = inventory.coverage.take().unwrap_or_else(|| Coverage::of(&resources.instances, environment, None));
-        let missing = match &environment.backup {
-            None => Some("has no archive destination"),
-            Some(policy) if policy.schedule.is_none() => Some("has no automatic archive schedule"),
-            Some(_) => None,
-        };
-        let durable = coverage.databases.iter().map(ToString::to_string).chain(coverage.resources.iter().map(ToString::to_string));
-        inventory.notes.extend(missing.into_iter().flat_map(|reason| durable.clone().map(move |subject| format!("{subject} holds durable data and {reason}"))));
-        inventory.notes.extend(coverage.excluded.iter().map(|subject| format!("{subject} holds durable data outside this environment's archive coverage")));
-        let no_retention = environment.backup.as_ref().is_some_and(|backup| backup.schedule.is_some() && backup.deletion.is_none());
-        inventory.notes.extend(
-            no_retention.then(|| "Archive retention needs a distinct deletion credential. Scheduled writes keep earlier archives and unfinished uploads until that credential is supplied".to_owned()),
-        );
-        let scope = Scope::Named {
-            selection: Selection::default(),
-            choices,
-            routes: routes.to_vec(),
-            images: images.into_iter().cloned().sorted_unstable_by(|left, right| left.reference.cmp(&right.reference)).map(Withheld::from).collect(),
-            inventory: Box::new(inventory),
-            ingress: environment.ingress.clone().map(|ingress| Box::new(ingress.into())),
-            private_paths: paths,
-            basis: None,
-            schemas: Vec::new(),
-            archiving: environment.backup.clone().map(|backups| Box::new(Archiving { backup: backups.into(), coverage })),
-        };
-        let placed = |InstancePlacement { hosting, major }: &_| {
-            let hosting = match hosting {
-                Hosting::Machine { engine, on } => Hosting::Machine { engine: *engine, on: machine(on) },
-                Hosting::Provider(offering) => Hosting::Provider(offering.clone()),
-                Hosting::Unserved(engine) => Hosting::Unserved(*engine),
-            };
-            InstancePlacement { hosting, major: *major }
-        };
-        Self::new((document, Some(environment)), resources, runs, &machine, placed, scope)
-    }
-
-    fn new<M: Clone, P: Clone>(
-        (document, environment): (&Document, Option<&Environment>),
-        resources: &Resources<M, P>,
-        runs: impl IntoIterator<Item = Run<BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>>>,
-        machine: impl Fn(&M) -> Option<Id<{ Kind::Machine }>>,
-        placed: impl Fn(&P) -> InstancePlacement<Option<Id<{ Kind::Machine }>>>,
-        scope: Scope,
-    ) -> Self {
-        let bindings = Bindings::new(&resources.instances);
-        let mut runs = grouped::<_, _, Vec<_>>(runs.into_iter().map(|run| (run.process.app.clone(), [run])));
-        let applications = document.apps.iter().filter_map(|app| Some((app.id.name().clone(), application(app, runs.remove(&app.id)?, &bindings, environment)))).collect();
-        let proxy = resources.instances.iter().find(|instance| instance.category == ServiceKind::ReverseProxy).filter(|_| environment.is_none()).map(Instance::name);
-        let instances = resources.instances.iter().map(|instance| (instance.name().clone(), service(instance, placed(&instance.placed), environment.is_none(), proxy)));
-        let containers = resources.containers.iter().map(|container| Container { on: machine(&container.on), ..container.clone() }.into());
-        let daemons = resources.daemons.iter().map(|daemon| Daemon { on: machine(&daemon.on), ..daemon.clone() }.into());
-        let volumes = resources.volumes.iter().map(|volume| Volume { id: volume.id.clone(), on: machine(&volume.on), disk: volume.disk.clone() }).collect();
-        Self {
-            backend: document.backend.clone(),
-            executable: None,
-            environment: environment.map_or_else(|| zirbana::literal!(Name, zirbana::reference::LOCAL), |environment| environment.id.name().clone()),
-            graph: None,
-            changes: None,
-            awaiting_restore: BTreeMap::new(),
-            drift: None,
-            applications,
-            instances: instances.collect(),
-            volumes,
-            containers: containers.collect(),
-            daemons: daemons.collect(),
-            scope,
-        }
-    }
-}
 
 fn application<P>(app: &App, runs: Vec<Run<BTreeMap<Id<{ Kind::Machine }>, NonZero<usize>>>>, bindings: &Bindings<'_, P>, environment: Option<&Environment>) -> Application {
     let (source, access) = match &app.source {

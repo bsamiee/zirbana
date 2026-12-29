@@ -1,6 +1,7 @@
 use core::{net::Ipv4Addr, num::NonZero, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 
+use http::StatusCode;
 use itertools::Itertools;
 use nonempty_collections::{IntoNonEmptyIterator, NonEmptyArrayExt, NonEmptyIterator, nev};
 use rand::{rand_core::UnwrapErr, rngs::SysRng};
@@ -33,17 +34,20 @@ const ROOT_PASSWORD: &str = "/etc/rustfs/root-password";
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-const fn software(engine: ServiceEngine) -> Option<Engine> {
-    match engine {
-        ServiceEngine::Seaweedfs => Some(Engine::Seaweedfs),
-        ServiceEngine::Rustfs => Some(Engine::Rustfs),
-        ServiceEngine::Postgres | ServiceEngine::Valkey | ServiceEngine::Redis | ServiceEngine::Traefik | ServiceEngine::Zitadel | ServiceEngine::Cloudflared => None,
-    }
+// --- [CONTAINERS]
+
+fn software(engine: ServiceEngine) -> Option<(Engine, NonZero<u16>)> {
+    let implementation = match engine {
+        ServiceEngine::Seaweedfs => Engine::Seaweedfs,
+        ServiceEngine::Rustfs => Engine::Rustfs,
+        ServiceEngine::Postgres | ServiceEngine::Valkey | ServiceEngine::Redis | ServiceEngine::Traefik | ServiceEngine::Zitadel | ServiceEngine::Cloudflared => return None,
+    };
+    Some((implementation, *ports(engine).first()?))
 }
 
 pub(super) fn ready(engine: ServiceEngine) -> Option<(NonZero<u16>, Ready<NonZero<u16>>)> {
-    let (software, &port) = software(engine).zip(ports(engine).first())?;
-    Some((port, Ready { probe: Probe::Exec(software.healthcheck(port)), .. }))
+    let (engine, port) = software(engine)?;
+    Some((port, Ready { probe: Probe::Exec(engine.healthcheck(port)), .. }))
 }
 
 const fn encryption_key(engine: Engine) -> &'static str {
@@ -60,7 +64,7 @@ pub(super) async fn recover(
     unit: &str,
     environment: &[String],
 ) -> Result<BTreeMap<Generated, SecretString>, DeploymentError> {
-    let engine = software(engine).ok_or_else(|| DockerError::Missing { subject: unit.to_owned() })?;
+    let (engine, _) = software(engine).ok_or_else(|| DockerError::Missing { subject: unit.to_owned() })?;
     let variable = encryption_key(engine);
     let encryption = environment
         .iter()
@@ -86,9 +90,9 @@ pub(super) async fn recover(
     Ok([(Generated::KeyEncryptionKey, encryption.into()), (Generated::AccessKeyId, id), (Generated::SecretAccessKey, secret)].into())
 }
 
-pub(super) fn container(engine: ServiceEngine, memory: Option<Size>, stated: &BTreeMap<String, SettingValue>, stored: InstanceRecord<'_>) -> Option<ServiceContainer> {
-    let secrets = &stored.instance.secrets;
-    let (software, (port, ready)) = software(engine).zip(ready(engine))?;
+pub(super) fn container(engine: ServiceEngine, memory: Option<Size>, stated: &BTreeMap<String, SettingValue>, stored: InstanceRecord<'_>) -> Result<Option<ServiceContainer>, RecordError> {
+    let Some((software, port)) = software(engine) else { return Ok(None) };
+    let ready = Ready { probe: Probe::Exec(software.healthcheck(port)), .. };
     let data = "/data";
     let (command, settings, upload) = match software {
         Engine::Seaweedfs => (
@@ -112,7 +116,7 @@ pub(super) fn container(engine: ServiceEngine, memory: Option<Size>, stated: &BT
             .into_nonempty_vec(),
             Vec::from_iter(memory.map(|Size(bytes)| ("GOMEMLIMIT", bytes.to_string()))),
             {
-                let access = access_key(|word| stored.secret(word)).ok()?;
+                let access = access_key(|word| stored.secret(word))?;
                 let former = match stored.instance.credentials.former_administrator.as_ref() {
                     Some(Authority::Bucket(held)) => Some(held.access()),
                     Some(Authority::Login(_)) | None => None,
@@ -141,13 +145,15 @@ pub(super) fn container(engine: ServiceEngine, memory: Option<Size>, stated: &BT
             },
         ),
     };
-    let secured = core::iter::once((encryption_key(software).to_owned(), secrets[&Generated::KeyEncryptionKey].clone()));
+    let secured = core::iter::once((encryption_key(software).to_owned(), stored.secret(Generated::KeyEncryptionKey)?.clone()));
     let environment = stated.iter().filter(|_| matches!(software, Engine::Rustfs)).map(|(variable, value)| (variable.clone(), value.to_string().into()));
     let flags = stated.iter().filter(|_| matches!(software, Engine::Seaweedfs)).map(|(name, value)| format!("-{name}={value}"));
     let command = command.into_nonempty_iter().chain(flags).collect();
     let env = secured.chain(settings.into_iter().map(|(variable, value)| (variable.to_owned(), value.into()))).chain(environment).collect();
-    Some(ServiceContainer { command, env, uploads: vec![upload], volume: Some(data), port, ready, .. })
+    Ok(Some(ServiceContainer { command, env, uploads: vec![upload], volume: Some(data), port, ready, .. }))
 }
+
+// --- [ADMINISTRATION]
 
 fn access_key<'stored>(read: impl Fn(Generated) -> Result<&'stored SecretString, RecordError>) -> Result<AccessKey<'stored>, RecordError> {
     Ok(AccessKey { id: read(Generated::AccessKeyId)?.expose_secret(), secret: read(Generated::SecretAccessKey)?.expose_secret(), session_token: None })
@@ -160,7 +166,7 @@ pub(crate) async fn connected<T>(target: ServiceTarget<'_>, work: impl AsyncFnOn
 async fn connect_as<T>(target: ServiceTarget<'_>, administrator: AccessKey<'_>, work: impl AsyncFnOnce(Server) -> Result<T, DeploymentError>) -> Result<T, DeploymentError> {
     let engine = target.stored.ownership()?.engine;
     let unsupported = || DeploymentError::Unsupported { target: target.stored.name.clone(), reason: format!("{engine} keeps no buckets") };
-    let (software, &port) = software(engine).zip(ports(engine).first()).ok_or_else(unsupported)?;
+    let (software, port) = software(engine).ok_or_else(unsupported)?;
     let connecting = async |published| work(Server::connect(software, &format!("http://{}:{published}", Ipv4Addr::LOCALHOST), REGION, administrator, Ready::within().into())).await;
     target.docker.with_loopback(target.stored.port(port)?, connecting).await
 }
@@ -195,29 +201,24 @@ pub(crate) async fn rotate_administrator(target: ServiceTarget<'_>, former: Acce
         }
         engine => return Err(DeploymentError::Unsupported { target: target.stored.name.clone(), reason: format!("{engine} keeps no buckets") }),
     }
+    let opens = async |key| {
+        connect_as(target, key, async |server| match server.storage().bucket_names().await {
+            Ok(_) => Ok(true),
+            Err(source) if matches!(source.status(), Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)) => Ok(false),
+            Err(source) => Err(source.into()),
+        })
+        .await
+    };
     let reloading = async {
-        loop {
-            let opened = connect_as(target, next, async |server| Ok(server.storage().bucket_names().await.map(drop))).await?;
-            match opened {
-                Ok(()) if !retiring => break Ok(()),
-                Ok(()) => {
-                    let closed = connect_as(target, former, async |server| Ok(server.storage().bucket_names().await.map(drop))).await?;
-                    match closed {
-                        Err(source) if denied(&source) => break Ok(()),
-                        Err(source) => break Err(source.into()),
-                        Ok(()) => (),
-                    }
-                }
-                Err(source) if denied(&source) => (),
-                Err(source) => break Err(source.into()),
-            }
+        while !opens(next).await? || retiring && opens(former).await? {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        Ok(())
     };
     tokio::time::timeout(Ready::within().into(), reloading).await.map_err(std::io::Error::from)?
 }
 
-fn denied(source: &zirbana_accounts::ProviderError) -> bool { source.status().is_some_and(|status| matches!(status.as_u16(), 401 | 403)) }
+// --- [BUCKETS]
 
 pub(super) async fn others(target: ServiceTarget<'_>, known: &BTreeSet<&str>) -> Result<BTreeSet<String>, DeploymentError> {
     connected(target, async |server| Ok(server.storage().bucket_names().await?.into_iter().filter(|bucket| !known.contains(bucket.as_str())).collect())).await
@@ -239,19 +240,28 @@ pub(crate) async fn rotate(target: ServiceTarget<'_>, tenancy: Tenancy<'_>, key:
     .await
 }
 
-pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareRequest<'_>]) -> Result<Vec<DeploymentError>, DeploymentError> {
-    if target.stored.ownership()?.engine == ServiceEngine::Rustfs {
+pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareRequest<'_>], retires: bool) -> Result<Vec<DeploymentError>, DeploymentError> {
+    let ownership = target.stored.ownership()?;
+    if ownership.engine == ServiceEngine::Rustfs {
         service_account(target, access_key(|word| target.stored.secret(word))?, None).await?;
     }
-    let wanted = requests.iter().filter_map(|request| {
+    let wanted = requests.iter().filter(|request| request.is_selected).filter_map(|request| {
         let ShareKind::Bucket(policy) = &request.share.kind else { return None };
         Some((request.share.native_name.as_str(), (request.share, bucket_spec(policy))))
     });
     let wanted = wanted.collect::<BTreeMap<_, _>>();
     connected(target, async |server| {
-        let tenancies = target.shares(requests).into_iter().map(|user| wanted.get(user).map_or_else(|| user.into(), |(share, _)| Tenancy { user, bucket: share.object() }));
+        let mut users = target.shares(requests);
+        if retires {
+            let declared = requests.iter().map(|request| &request.share.native_name).collect::<BTreeSet<_>>();
+            users.extend(ownership.shares.keys().filter(|name| !declared.contains(name)).map(String::as_str));
+        }
+        let tenancies = users
+            .into_iter()
+            .filter(|user| !target.stored.instance.credentials.revoked.contains(*user))
+            .map(|user| wanted.get(user).map_or_else(|| user.into(), |(share, _)| Tenancy { user, bucket: share.object() }));
         let planned = server.observe(tenancies, target.bound).await?.into_iter().map(|(tenancy, observed)| {
-            let held = observed?;
+            let mut held = observed?;
             let grant = match wanted.get(tenancy.user) {
                 Some((share, _)) if held.bucket.is_none() && share.origin.id().is_some() => return Err(Provider::S3Compatible.refuse(tenancy.bucket, Refusal::Absent).into()),
                 Some((share, spec)) => Some(Grant {
@@ -260,7 +270,10 @@ pub(super) async fn reconcile(target: ServiceTarget<'_>, requests: &[ShareReques
                     spec,
                     manage_bucket: !share.is_read(),
                 }),
-                None => None,
+                None => {
+                    held.bucket = held.bucket.filter(|_| ownership.shares.contains_key(tenancy.user));
+                    None
+                }
             };
             Ok::<_, DeploymentError>((tenancy, held.plan(tenancy, grant)?))
         });

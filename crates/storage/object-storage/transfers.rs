@@ -5,7 +5,8 @@ use aws_s3_transfer::config::RuntimeConfig;
 use aws_s3_transfer::error::{Error, ErrorKind};
 use aws_s3_transfer::types::{ChecksumStrategy, ObjectLockMode};
 use aws_s3_transfer::{io::InputStream, operation::download::DownloadOutput};
-use aws_sdk_s3::{error::SdkError, operation::head_object::HeadObjectError, primitives::DateTime, types::ObjectLockRetentionMode};
+use aws_sdk_s3::operation::{complete_multipart_upload::CompleteMultipartUploadError, get_object::GetObjectError, head_object::HeadObjectError, put_object::PutObjectError};
+use aws_sdk_s3::{error::SdkError, primitives::DateTime, types::ObjectLockRetentionMode};
 use futures::future::OptionFuture;
 use http::StatusCode;
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -54,18 +55,19 @@ impl ObjectStorage {
             .set_checksum_strategy(until.map(|_| ChecksumStrategy::default()))
             .initiate()
             .map_err(&failed)?;
-        match transfer.join().await {
+        let uploaded = transfer.join().await.map_err(|error| match (error.kind(), error.operation_name()) {
+            (_, Some("PutObject")) => failed(error).mutation(),
+            (_, Some("CompleteMultipartUpload")) => failed(error).unconfirmed(),
+            (ErrorKind::InputInvalid | ErrorKind::IOError, _) | (_, Some("CreateMultipartUpload" | "UploadPart")) => failed(error),
+            _ => failed(error).unconfirmed(),
+        });
+        match uploaded {
             Ok(stored) => match (stored.version_id.filter(|id| !id.is_empty() && self.supports(Capability::Versions)), is_locked) {
                 (version, true) if version.as_deref().is_none_or(|id| id == "null") => Err(ProviderError::incomplete(self.provider, key).unconfirmed()),
                 (version, _) => Ok(Uploaded::Stored { version }),
             },
-            Err(error) if create_only && error.code() == Some("PreconditionFailed") => Ok(Uploaded::Held),
-            Err(error) => Err(match (error.kind(), error.operation_name()) {
-                (_, Some("PutObject")) => failed(error).mutation(),
-                (_, Some("CompleteMultipartUpload")) => failed(error).unconfirmed(),
-                (ErrorKind::InputInvalid | ErrorKind::IOError, _) | (_, Some("CreateMultipartUpload" | "UploadPart")) => failed(error),
-                _ => failed(error).unconfirmed(),
-            }),
+            Err(error) if create_only && conditional && error.status() == Some(StatusCode::PRECONDITION_FAILED) => Ok(Uploaded::Held),
+            Err(error) => Err(error),
         }
     }
 
@@ -82,12 +84,12 @@ impl ObjectStorage {
 
     pub(crate) fn failed(&self, operation: &'static str) -> impl Fn(Error) -> ProviderError + use<> {
         let provider = self.provider;
-        move |error| {
-            let unexplained = || StatusCode::from_u16(error::Error::source(&error)?.downcast_ref::<SdkError<HeadObjectError>>()?.raw_response()?.status().as_u16()).ok();
-            match error.code().and_then(aws_sdk::status).or_else(unexplained) {
-                None => ProviderError::sdk(provider, operation)(error),
-                status => ProviderError::Sdk { provider, operation, status, after: None, source: Box::new(error) },
-            }
+        move |error| match error.code().and_then(aws_sdk::status).or_else(|| {
+            let cause = error::Error::source(&error)?;
+            [response::<HeadObjectError>, response::<GetObjectError>, response::<PutObjectError>, response::<CompleteMultipartUploadError>].into_iter().find_map(|read| read(cause))
+        }) {
+            None => ProviderError::sdk(provider, operation)(error),
+            status => ProviderError::Sdk { provider, operation, status, after: None, source: Box::new(error) },
         }
     }
 
@@ -103,4 +105,9 @@ impl ObjectStorage {
             })
             .await
     }
+}
+
+fn response<E: error::Error + 'static>(cause: &(dyn error::Error + 'static)) -> Option<StatusCode> {
+    let status = cause.downcast_ref::<SdkError<E>>()?.raw_response()?.status();
+    (!status.is_success()).then(|| status.into())
 }

@@ -164,9 +164,11 @@ import { getInbox, getReceipts, type ReceiptsMessage } from "./orders.ts";
 declare const transaction: Transaction;
 const receipt: ReceiptsMessage = { id: 7, lines: [{ name: "pen" }], state: "open" };
 await send(transaction, getReceipts(), receipt);
+await send(transaction, getReceipts(), { ...receipt, id: 9007199254740993n, amounts: [2.5, 9007199254740993n], ledger: 9007199254740993n });
 await work(getInbox(), (job) => {
+    const identifier = BigInt(job.payload.id);
     const first: string | undefined = job.payload.lines[0]?.name;
-    if (first === undefined) return "failed";
+    if (first === undefined || identifier < 0n) return "failed";
 });
 // @ts-expect-error
 await send(transaction, getReceipts(), { id: "7", lines: [], state: "open" });
@@ -176,7 +178,9 @@ await work(getInbox(), (job) => void job.payload.total);
 )]
 #[case::python(
     Target::Python,
-    r#"from orders import ReceiptsMessage, get_inbox, get_receipts, resources
+    r#"from json import dumps
+from typing import Literal
+from orders import ReceiptsMessage, get_inbox, get_origin, get_receipts, resources
 from psycopg import AsyncConnection
 from zirbana.jobs import Job, send, work
 
@@ -187,15 +191,25 @@ async def handle(job: Job[ReceiptsMessage]) -> None:
 
 
 async def main(connection: AsyncConnection) -> None:
-    receipt: ReceiptsMessage = {"id": 7, "lines": [{"name": "pen"}], "state": "open"}
+    receipt: ReceiptsMessage = {"id": 7, "lines": [{"name": "pen", "None": False}], "state": "open"}
+    sender: Literal["sender"] = get_receipts().role
+    receiver: Literal["receiver"] = resources().inbox.role
+    connection_info: tuple[str, bool] = (get_inbox().store, get_receipts().tls)
     await send(connection, get_receipts(), receipt)
+    await send(connection, get_origin(), None)
     await send(connection, get_receipts(), "pen")  # ty: ignore[no-matching-overload]
     await work(get_inbox(), handle)
 
 
 properties = ("STORE", "URL", "POOL_URL", "NAME", "APP", "TLS")
-found = resources({f"ZIRBANA_{key}_{name}": "false" if name == "TLS" else key for key in ("EVENTS", "INBOX", "NOTES", "RECEIPTS") for name in properties})
-print(found.inbox.name, found.receipts.name)
+values = {f"ZIRBANA_{key}_{name}": "false" if name == "TLS" else f"ZIRBANA_{key}_{name}" for key in ("EVENTS", "INBOX", "ORIGIN", "RECEIPTS") for name in properties}
+found = resources(values)
+assert (found.inbox, found.origin, found.receipts) == (get_inbox(values), get_origin(values), get_receipts(values))
+outgoing: ReceiptsMessage = {
+    "id": 9007199254740993, "state": "open",
+    "lines": [{"name": found.inbox.name, "None": found.inbox.tls}, {"name": found.origin.name}, {"name": found.receipts.name}],
+}
+print(dumps(outgoing))
 "#
 )]
 #[case::csharp(
@@ -204,20 +218,26 @@ print(found.inbox.name, found.receipts.name)
 using Zirbana;
 using Zirbana.OrdersApp;
 
-ReceiptsMessage receipt = new() { Id = 7, Lines = [new() { Name = "pen" }], State = "open" };
-ResourceValues found = Resources.Load(static name => name.EndsWith("_TLS", StringComparison.Ordinal) ? "false" : name.Split('_')[1]);
+ResourceValues found = Resources.Load(static name => name.EndsWith("_TLS", StringComparison.Ordinal) ? "false" : name);
 MessageConnection<QueueReceiverConnection, ReceiptsMessage> inbox = found.Inbox;
-MessageConnection<QueueConnection, string?> notes = found.Notes;
-if (JsonSerializer.Serialize(receipt) is not """{"id":7,"lines":[{"name":"pen"}],"state":"open"}""") throw new InvalidOperationException(notes.Name);
-Console.WriteLine($"{inbox.Name} {found.Receipts.Name}");
+MessageConnection<QueueConnection, string?> origin = found.Origin;
+ReceiptsMessage receipt = new()
+{
+    Id = 9007199254740993, State = "open",
+    Lines = [new() { Name = inbox.Name, None = inbox.Connection.Tls }, new() { Name = origin.Name }, new() { Name = found.Receipts.Name }],
+};
+Console.Write(JsonSerializer.Serialize(receipt));
 "#
 )]
 fn a_message_type_reaches_the_code_that_sends_and_the_code_that_receives(#[case] target: Target, #[case] consumer: &str) -> Result<(), Failure> {
-    let line = json!({ "type": "object", "properties": { "name": { "type": "string" } }, "required": ["name"] });
+    let line = json!({ "type": "object", "properties": { "name": { "type": "string" }, "None": { "type": "boolean" } }, "required": ["name"] });
     let receipt = json!({
         "type": "object",
         "description": "Receipt of one \"order\", */ & <all>",
-        "properties": { "id": { "type": "integer" }, "lines": { "type": "array", "items": line }, "note": { "type": "string" }, "state": { "enum": ["open", "paid"] } },
+        "properties": {
+            "id": { "type": "integer" }, "lines": { "type": "array", "items": line }, "note": { "type": "string" }, "state": { "enum": ["open", "paid"] },
+            "amounts": { "type": "array", "items": { "type": "number" } }, "ledger": { "const": 9_007_199_254_740_993_i64 }
+        },
         "required": ["id", "lines", "state"]
     });
     let event = json!({ "anyOf": [{ "const": 1 }, { "type": "object", "properties": { "read-at": { "type": "number" }, "to string": { "type": "boolean" } } }] });
@@ -227,7 +247,7 @@ fn a_message_type_reaches_the_code_that_sends_and_the_code_that_receives(#[case]
         "resources": {
             "events": { "stream": { "message": event } },
             "inbox": { "receive": { "queue": { "name": "receipts", "message": receipt } } },
-            "notes": { "queue": { "message": { "oneOf": [{ "type": "string" }, { "type": "null" }] } } },
+            "origin": { "queue": { "message": { "oneOf": [{ "type": "string" }, { "type": "null" }] } } },
             "receipts": { "queue": { "name": "receipts", "message": receipt } }
         }
     }))?;
@@ -250,10 +270,14 @@ fn a_message_type_reaches_the_code_that_sends_and_the_code_that_receives(#[case]
             let options = json!({ "types": ["node"], "typeRoots": [root.join("node_modules/@types")], "paths": { "zirbana/jobs": [root.join("sdks/typescript/zirbana/jobs.ts")] } });
             fs_err::write(project.path().join("tsconfig.json"), json!({ "extends": root.join("tests/fixtures/tsconfig.json"), "compilerOptions": options }).to_string())?;
             fs_err::write(project.path().join("package.json"), r#"{ "type": "module" }"#)?;
-            run_command(Command::new(root.join("node_modules/.bin/tsc")).arg("-p").arg(project.path())).map(|_| "INBOX RECEIPTS".to_owned())?
+            return run_command(Command::new(root.join("node_modules/.bin/tsc")).arg("-p").arg(project.path())).map(drop);
         }
     };
-    assert_eq!(printed.trim(), "INBOX RECEIPTS");
+    let expected = json!({
+        "id": 9_007_199_254_740_993_i64, "state": "open",
+        "lines": [{"name": "ZIRBANA_INBOX_NAME", "None": false}, {"name": "ZIRBANA_ORIGIN_NAME"}, {"name": "ZIRBANA_RECEIPTS_NAME"}]
+    });
+    assert_eq!(zirbana::decoding::read::<Value>(printed.as_bytes())?, expected);
     Ok(())
 }
 

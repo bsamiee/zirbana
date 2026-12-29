@@ -6,8 +6,9 @@ use futures::{future, future::BoxFuture};
 use itertools::Itertools;
 use oci_spec::image::Platform;
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Notify;
 use tokio::{runtime::Handle, time::timeout};
-use tokio_util::task::TaskTracker;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::Instrument;
 use zirbana_registry::platforms;
 
@@ -40,6 +41,7 @@ pub struct Docker {
     connector: Connector,
     requests: Arc<RequestPolicy>,
     identity: Arc<tokio::sync::OnceCell<String>>,
+    closed: CancellationToken,
     effects: TaskTracker,
     releases: TaskTracker,
 }
@@ -48,7 +50,7 @@ impl Docker {
     pub fn connect(host: Host) -> Result<Self, DockerError> {
         let (connector, effects, releases) = (Connector::new(host), TaskTracker::new(), TaskTracker::new());
         [&effects, &releases].into_iter().for_each(|tracker| _ = tracker.close());
-        Ok(Self { api: transport::connect(connector.clone())?, connector, requests: Arc::default(), identity: Arc::default(), effects, releases })
+        Ok(Self { api: transport::connect(connector.clone())?, connector, requests: Arc::default(), identity: Arc::default(), closed: CancellationToken::new(), effects, releases })
     }
 
     #[must_use]
@@ -59,17 +61,21 @@ impl Docker {
 
     #[must_use]
     pub fn fenced(self, fence: impl Fn() -> BoxFuture<'static, Result<(), Box<dyn Error + Send + Sync>>> + Send + Sync + 'static) -> Self {
-        let requests = RequestPolicy { timeout: self.requests.timeout, fence: Some(Arc::new(fence)) };
+        let requests = RequestPolicy { fence: Some(Arc::new(fence)), ..(*self.requests).clone() };
         self.with_request_policy(requests)
     }
 
-    pub(crate) fn unfenced(&self) -> Self { self.clone().with_request_policy(RequestPolicy { timeout: self.requests.timeout, fence: None }) }
+    pub(crate) fn unfenced(&self) -> Self { self.clone().with_request_policy(RequestPolicy { fence: None, ..(*self.requests).clone() }) }
 
     #[must_use]
     pub fn with_request_timeout(self, limit: Duration) -> Self {
-        let requests = RequestPolicy { timeout: Some(limit), fence: self.requests.fence.clone() };
+        let requests = RequestPolicy { timeout: Some(limit), ..(*self.requests).clone() };
         self.with_request_policy(requests)
     }
+
+    pub(crate) fn request_timeout(&self) -> Option<Duration> { self.requests.timeout }
+
+    pub(crate) fn notify_on_headers(&self, accepted: Arc<Notify>) -> Self { self.clone().with_request_policy(RequestPolicy { accepted: Some(accepted), ..(*self.requests).clone() }) }
 
     fn with_request_policy(self, requests: RequestPolicy) -> Self {
         let requests = Arc::new(requests);
@@ -86,21 +92,35 @@ impl Docker {
         T: Send + 'static,
         E: From<DockerError> + Send + 'static,
     {
-        joined(self.effects.spawn(effect.in_current_span()).await)?
+        let closed = self.closed.clone();
+        let finishing = async move {
+            tokio::select! {
+                biased;
+                () = closed.cancelled() => Err(DockerError::from(io::Error::from(io::ErrorKind::Interrupted)).into()),
+                done = effect => done,
+            }
+        };
+        joined(self.effects.spawn(finishing.in_current_span()).await)?
     }
 
     pub fn release_later(&self, runtime: &Handle, release: impl Future<Output = ()> + Send + 'static) {
-        let effects = self.effects.clone();
+        let (effects, closed) = (self.effects.clone(), self.closed.clone());
         let releasing = async move {
             effects.wait().await;
             release.await;
         };
-        drop(self.releases.spawn_on(releasing.in_current_span(), runtime));
+        let tracked = async move { _ = closed.run_until_cancelled(releasing).await };
+        drop(self.releases.spawn_on(tracked.in_current_span(), runtime));
     }
 
     pub async fn finished(&self) {
         self.effects.wait().await;
         self.releases.wait().await;
+    }
+
+    pub async fn shutdown(&self) {
+        self.closed.cancel();
+        self.finished().await;
     }
 
     pub async fn open_stream(&self) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + use<>, DockerError> { self.connector.open().await.map_err(DockerError::from) }

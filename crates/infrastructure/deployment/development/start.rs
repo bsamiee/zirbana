@@ -70,7 +70,7 @@ impl LocalApp<'_> {
 pub(super) struct Starting<'run> {
     environment: &'run LocalEnvironment<'run>,
     claim: &'run Claim,
-    reached: Option<(Docker, Daemon)>,
+    reached: OnceCell<Option<(Docker, Daemon)>>,
     project: Project,
     inputs: SchemaInputs,
     services: Services<'run>,
@@ -83,20 +83,22 @@ pub(super) struct Starting<'run> {
     session: Mutex<Session>,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl<'run> Starting<'run> {
-    pub(super) async fn new(environment: &'run LocalEnvironment<'run>, claim: &'run Claim, reached: Option<(Docker, Daemon, Owner)>) -> Self {
+    pub(super) fn new(
+        environment: &'run LocalEnvironment<'run>,
+        claim: &'run Claim,
+        reached: Option<(Docker, Daemon, Owner)>,
+        (inputs, uncaptured): (SchemaInputs, Vec<(Address, DeploymentError)>),
+    ) -> Self {
         let (reached, owner) = reached.map(|(docker, daemon, owner)| ((docker, daemon), owner)).unzip();
-        let (project, apps) = (Project { owner, ..environment.project.clone() }, &environment.document.apps);
-        let (inputs, uncaptured) = environment.schemas().await;
+        let (project, apps) = (Project { owner, ..environment.project.clone() }, environment.apps());
         let (services, unresolved) = environment.resolved(&inputs);
         let continuous = apps.iter().flat_map(|app| app.processes().filter(|(_, process)| !process.run.is_task()).map(move |(name, _)| (app.id.name(), name)));
         let processes = continuous.map(|(app, name)| process_name(&project, app, name, None)).collect();
         Self {
             environment,
             claim,
-            reached,
+            reached: OnceCell::new_with(reached.map(Some)),
             project,
             inputs,
             services,
@@ -122,7 +124,8 @@ impl<'run> Starting<'run> {
             [Segment::Volume(name)] => {
                 let volume = self.environment.resources.volumes.iter().find(|volume| volume.id.name() == name).ok_or_else(|| missing(name))?;
                 let engine = self.engine()?;
-                step.bounded(Box::pin(crate::volumes::ensure(self.claim, &self.environment.project, &engine.docker, &engine.observed, volume, None))).await?
+                let host = crate::volumes::Host::Local(&self.environment.host.home);
+                step.bounded(Box::pin(crate::volumes::ensure(self.claim, &self.environment.project, &engine.docker, &engine.observed, volume, host))).await?
             }
             [Segment::Machine(_), Segment::Daemons] => step.bounded(self.supervise(step)).await?,
             [Segment::Daemon(name)] if self.environment.resources.daemons.iter().any(|daemon| daemon.id.name() == name && daemon_deferred(daemon)) => {
@@ -134,7 +137,7 @@ impl<'run> Starting<'run> {
             [Segment::App(name), Segment::Artifacts] => step.bounded(Box::pin(self.acquire(name))).await?,
             [Segment::App(name), Segment::Process(process)] => {
                 let held = self.app(name)?;
-                let (process, declared) = held.app.processes().find(|(declared, _)| *declared == process).ok_or_else(|| missing(process))?;
+                let declared = held.app.process(process).ok_or_else(|| missing(process))?;
                 match &declared.run {
                     Trigger::Continuous => step.bounded(Box::pin(self.launch(held, process, declared))).await?,
                     Trigger::Release | Trigger::Seed(_) => return Box::pin(self.run(step, held, process, declared)).await,
@@ -150,18 +153,32 @@ impl<'run> Starting<'run> {
         performed.map(|()| Outputs::default())
     }
 
-    pub(super) fn ended(self, Execution { completed, failed, withheld }: Execution<Address, DeploymentError>, ended: Option<DeploymentError>) -> Session {
+    pub(super) async fn finish(&self) {
+        let Some(Some((docker, _))) = self.reached.get() else { return };
+        docker.finished().await;
+    }
+
+    pub(super) async fn ended(self, Execution { completed, failed, withheld }: Execution<Address, DeploymentError>, ended: Option<DeploymentError>) -> Session {
+        _ = OptionFuture::from(self.reached.get().and_then(Option::as_ref).map(|(docker, _)| docker.shutdown())).await;
         let (session, record) = (self.session.into_inner(), self.claim.state().services.clone());
         let is_running = |name: &Name| completed.contains_key(&record.address(name).child(Segment::Runtime));
         let ports = record.instances.iter().filter(|(name, _)| is_running(name)).map(|(name, held)| (name.clone(), held.ports.clone())).collect();
         let released = completed.keys().filter_map(|address| ProcessReference::try_from(address).ok()).filter_map(|reference| {
             let LocalApp { app, acquired } = self.apps.get(reference.app.name())?;
-            app.processes().find(|(name, process)| **name == reference.process && matches!(process.run, Trigger::Release))?;
+            app.process(&reference.process).filter(|process| matches!(process.run, Trigger::Release))?;
             let name = process_name(&self.project, app.id.name(), &reference.process, None);
             Some(Launch::completed(reference, name, acquired.get()?.image.reference.digest.clone()))
         });
         let launched = session.processes.into_iter().sorted_by(|left, right| left.reference.cmp(&right.reference));
-        Session { processes: released.chain(launched).collect(), ports, schemas: Kept(self.inputs.folders()), record: Kept(record), outcome: Outcome::unfinished(failed, withheld, ended), ..session }
+        Session {
+            checkout: Some((self.environment.document.backend.clone(), self.environment.host.root.clone())),
+            processes: released.chain(launched).collect(),
+            ports,
+            schemas: Kept(self.inputs.folders()),
+            record: Kept(record),
+            outcome: Outcome::unfinished(failed, withheld, ended),
+            ..session
+        }
     }
 
     fn app(&self, name: &Name) -> Result<&LocalApp<'run>, DeploymentError> { self.apps.get(name).ok_or_else(|| missing(name)) }
@@ -176,13 +193,17 @@ impl<'run> Starting<'run> {
     // --- [ENGINE]
 
     async fn prepare(&self) -> Result<(), DeploymentError> {
-        let LocalEnvironment { document, host, project, resources, lifetime, bound, .. } = self.environment;
-        let reached = match &self.reached {
-            Some(reached) => Some(reached.clone()),
-            None if self.environment.needs_docker() => Some(self.environment.reach().await?),
-            None => guest::observe(EngineHome::User(&host.home)).await?.0,
-        };
-        let Some((docker, daemon)) = reached else { return Ok(()) };
+        let LocalEnvironment { host, project, resources, lifetime, bound, .. } = self.environment;
+        let reached = self
+            .reached
+            .get_or_try_init(async || {
+                if self.environment.needs_docker() {
+                    return self.environment.reach().await.map(Some);
+                }
+                guest::observe(EngineHome::User(&host.home)).await.map(|(client, _)| client)
+            })
+            .await?;
+        let Some((docker, daemon)) = reached.clone() else { return Ok(()) };
         let docker = self.claim.fenced(docker);
         let checkout = self.claim.state().checkout.clone().map(|checkout| checkout.bound(&docker, daemon.info.id.as_deref())).transpose()?;
         let binding = self.claim.update(|state| {
@@ -190,16 +211,18 @@ impl<'run> Starting<'run> {
             Ok::<_, DeploymentError>(())
         });
         binding.await?;
-        let runs_apps = *lifetime == Lifetime::Session && !document.apps.is_empty();
+        let runs_apps = !self.apps.is_empty();
         let observed = docker.observe_project(project, *bound).await?;
-        let observed = if runs_apps && !observed.replacing(project).is_empty() {
+        let recovering = (runs_apps && !observed.replacing(project).is_empty()).then(async || {
             docker.recover_replacements(&self.project, |_| true).await?;
-            docker.observe_project(project, *bound).await?
-        } else {
-            observed
-        };
-        let ends_together = resources.containers.is_empty() && durable(&observed).next().is_none();
-        let network = if ends_together { &self.project } else { project }.network();
+            Ok::<_, DeploymentError>(docker.observe_project(project, *bound).await?)
+        });
+        let observed = OptionFuture::from(recovering).await.transpose()?.unwrap_or(observed);
+        let network = match resources.containers.as_slice() {
+            [] if durable(&observed).next().is_none() => &self.project,
+            _ => project,
+        }
+        .network();
         let is_absent = runs_apps && observed.networks.iter().all(|held| held.name.as_ref() != Some(&network.name));
         let created = OptionFuture::from(is_absent.then(|| docker.ensure_network(&project.namespace, network.clone()))).await.transpose()?;
         let joined = created.map(|id| Network { id: Some(id), name: Some(network.name), labels: network.labels, ..Network::default() });
@@ -217,9 +240,7 @@ impl<'run> Starting<'run> {
         let (manager, prefix, wanted, unfilled) = self.environment.daemons()?;
         let blocked = unfilled.iter().map(|(owner, _)| owner.clone()).collect::<BTreeSet<_>>();
         let deferred = self.environment.resources.daemons.iter().filter(|daemon| daemon_deferred(daemon)).map(|daemon| &daemon.id).collect::<BTreeSet<_>>();
-        for (owner, error) in unfilled {
-            step.settle_part(&owner, Err(error));
-        }
+        unfilled.into_iter().for_each(|(owner, error)| step.settle_part(&owner, Err(error)));
         let is_included =
             |daemon: &zirbana::reference::Id<{ zirbana::reference::Kind::Daemon }>| !deferred.contains(&daemon) && !blocked.contains(&daemon.into()) && !self.environment.keeps(&state, &daemon.into());
         supervise(&manager, &prefix, None, &wanted, &is_included, self.environment.bound).await?;
@@ -271,7 +292,7 @@ impl<'run> Starting<'run> {
             Ok(operations)
         };
         let started = start(docker, project, *bound, &services.reserved_ports(), prepare, self.claim, step).await;
-        started.and(stamp(self.claim, docker, None).await)
+        DeploymentError::cleaned(started, stamp(self.claim, docker, None).await)
     }
 
     async fn contents(&self, address: &Address, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
@@ -292,15 +313,10 @@ impl<'run> Starting<'run> {
         let observed = docker.observe_project(project, *bound).await?;
         let values = LocalValues::new(Values { document, environment: None, secrets: &held.names }, Some(project), &resources.instances, &state.services);
         let environment = values.environment(address, &container.env)?;
-        let images = containers::resolve_images((docker, &daemon.platform), [container.image.as_ref()], self.environment.registry().await?, *bound).await?;
-        let image = |reference: &oci_spec::distribution::Reference| {
-            images
-                .get(reference)
-                .ok_or_else(|| DockerError::Missing { subject: reference.whole() })?
-                .as_ref()
-                .cloned()
-                .map_err(|error| DeploymentError::Reported(std::error::Report::new(error).to_string()))
-        };
+        let reference = container.image.as_ref();
+        let mut images = containers::resolve_images((docker, &daemon.platform), [reference], self.environment.registry().await?, *bound).await?;
+        let pinned = images.remove(reference).ok_or_else(|| missing(reference))??;
+        let image = |_: &oci_spec::distribution::Reference| Ok(pinned.clone());
         let declared = slice::from_ref(container);
         let mounts = containers::mounts(Some(self.claim), &state.volumes, (docker, project, &observed), None, declared, &image).await?;
         let environments = BTreeMap::from([(address.clone(), Ok(environment))]);
@@ -342,8 +358,13 @@ impl<'run> Starting<'run> {
             let capture = match app.source {
                 Source::Image(_) => None,
                 Source::Base(_) | Source::Files(_) | Source::Dockerfile(_) => {
-                    let apps = document.apps.iter().collect::<Vec<_>>();
-                    let sources = self.sources.get_or_try_init(async || Sources::open(host, &document.apps, &apps, *bound, &secrets.names).await).await?;
+                    let sources = self
+                        .sources
+                        .get_or_try_init(async || {
+                            let apps = document.apps.iter().collect::<Vec<_>>();
+                            Sources::open(host, &document.apps, &apps, *bound, &secrets.names).await
+                        })
+                        .await?;
                     let written = sources.write(&document.apps, app).await?;
                     self.session.lock().files.extend(written);
                     Some(sources.capture(&document.backend, app, nev![daemon.platform.clone()], Some((docker, &daemon.platform)), &secrets.names).await?)
@@ -425,5 +446,7 @@ impl<'run> Starting<'run> {
         }
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn missing(subject: &(impl ToString + ?Sized)) -> DeploymentError { DockerError::Missing { subject: subject.to_string() }.into() }

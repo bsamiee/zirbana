@@ -102,22 +102,21 @@ impl Supplier<Firewall> for Team {
     fn marks(&self) -> bool { false }
 
     async fn apply(&self, found: &Observation<Firewall>, wanted: &FirewallRequest<'_>, _: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let (owner, tag, (firewalls, droplets)) = (PROVIDER.owner(found)?, network_tag(wanted.network), firewalls_and_droplets(self).await?);
-        let own = owned(wanted.network, &firewalls, owner)?;
-        let standing = || own.into_iter().flat_map(FirewallResponse::rules);
-        let held = standing().filter_map(FirewallRule::admitted).flatten().collect::<BTreeSet<_>>();
-        let inbound = rules(&if wanted.closes { wanted.ingress.clone() } else { &held | &wanted.ingress });
-        if own.is_some_and(|own| own.is_tagged(&tag)) && rules(&held) == inbound {
-            let exposed = inside(wanted.network, &droplets).filter(|droplet| !droplet.tags.contains(&tag)).map(|droplet| droplet.id.to_string()).collect_vec();
+        let (owner, tag, current) = (PROVIDER.owner(found)?, network_tag(wanted.network), firewalls_and_droplets(self).await?);
+        let own = owned(wanted.network, &current.0, owner)?;
+        let held = observe(wanted.network, &current, own, &wanted.ingress).observed;
+        let inbound = held.managed(wanted);
+        if own.is_some_and(|own| own.is_tagged(&tag)) && held.ingress == inbound {
+            let exposed = inside(wanted.network, &current.1).filter(|droplet| !droplet.tags.contains(&tag)).map(|droplet| droplet.id.to_string()).collect_vec();
             return self.client.tag(&tag, "droplet", exposed.iter().map(String::as_str)).await.map(|()| None);
         }
-        let unread = standing().filter(|rule| rule.admitted().is_none()).map(|rule| json!(rule));
+        let unread = own.into_iter().flat_map(FirewallResponse::rules).filter(|rule| rule.admitted().is_none()).map(|rule| json!(rule));
         let outbound = || json!(["tcp", "udp", "icmp"].map(|protocol| json!({ "protocol": protocol, "ports": "0", "destinations": { "addresses": INTERNET } })));
         let body = json!({
             "name": named(owner),
             "droplet_ids": own.and_then(|own| own.droplet_ids.as_ref()),
             "tags": own.and_then(|own| own.tags.as_ref()).into_iter().flatten().chain([&tag]).collect::<BTreeSet<_>>(),
-            "inbound_rules": inbound.into_iter().chain(unread).collect_vec(),
+            "inbound_rules": rules(&inbound).into_iter().chain(unread).collect_vec(),
             "outbound_rules": own.map_or_else(outbound, |own| json!(own.outbound_rules)),
         });
         let (method, path) = own.map_or((Method::POST, vec![PATH]), |own| (Method::PUT, vec![PATH, &own.id]));
@@ -167,7 +166,7 @@ fn observe(network: &str, (firewalls, droplets): &(Vec<FirewallResponse>, Vec<Dr
         NativeRule { mark: owner, traffic: Some(combine_protocol_rules(&admitted, wanted)), text: own.name.clone(), .. }
     });
     let is_covered = own.is_some_and(|own| own.is_tagged(&tag)) && droplets.iter().all(|droplet| droplet.tags.contains(&tag));
-    let held = Firewall::new(owner, (!is_covered).then(BTreeSet::new), others.chain(ours), wanted.iter().map(|rule| (*rule, 0)));
+    let held = Firewall::new(owner, (!is_covered).then(BTreeSet::new), others.chain(ours), wanted, |_| Some(0));
     let firewall = Firewall { unmanaged: combine_protocol_rules(&held.unmanaged, &BTreeSet::new()), ..held };
     let failure = own.filter(|own| own.status == "failed").map(|own| format!("{} {}", own.status, own.pending_changes.iter().flatten().format(", ")));
     let failure = failure.or_else(|| firewall.obstacle(wanted));

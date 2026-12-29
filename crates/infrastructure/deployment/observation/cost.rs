@@ -106,8 +106,8 @@ impl fmt::Display for Report<'_> {
 }
 
 impl<Listed> Quote<Listed> {
-    fn new(resources: BTreeSet<Address>, product: &impl fmt::Display, account: Option<&VariableName>, answer: Result<Option<Listed>, AccountError>) -> Option<Self> {
-        Some(Self { resources, product: product.to_string(), account: account.cloned(), evidence: answer.transpose()? })
+    fn new(resources: impl FnOnce() -> BTreeSet<Address>, product: &impl fmt::Display, account: Option<&VariableName>, answer: Result<Option<Listed>, AccountError>) -> Option<Self> {
+        answer.transpose().map(|evidence| Self { resources: resources(), product: product.to_string(), account: account.cloned(), evidence })
     }
 }
 
@@ -158,7 +158,7 @@ pub async fn read<'document>(run: &Run, document: &'document Document, environme
     let access = needs_account.then(|| run.bounded(async || operator.supplier_accounts().await));
     let accounts = OptionFuture::from(access).await.transpose()?.unwrap_or(&operator.accounts);
     let (machines, disks, boots, databases, billing) = tokio::join!(
-        each(capacities, run.parallel, async |(capacity, resources)| Quote::new(resources, capacity, capacity.credential_scope(), accounts.offering(capacity, at).await)),
+        each(capacities, run.parallel, async |(capacity, resources)| Quote::new(|| resources, capacity, capacity.credential_scope(), accounts.offering(capacity, at).await)),
         accounts.disk_prices(&standing, at, run.parallel),
         each(boots, run.parallel, async |(machine, boot)| {
             let address = Address::from(&machine.id);
@@ -171,14 +171,14 @@ pub async fn read<'document>(run: &Run, document: &'document Document, environme
         }),
         each(hosted.clone(), run.parallel, async |(instance, service)| {
             let answer = accounts.database_offer(service, instance.placed.major, at).await;
-            Quote::new(BTreeSet::from([instance.address()]), service, service.terms().credential, answer)
+            Quote::new(|| [instance.address()].into(), service, service.terms().credential, answer)
         }),
         OptionFuture::from(billed.map(|dates| bill(accounts, named, &standing, dates, at, run.parallel))),
     );
     let (machines, databases) = (machines.into_iter().flatten().collect::<Vec<_>>(), databases.into_iter().flatten().collect::<Vec<_>>());
-    let disks = disks.into_iter().filter_map(|(disk, price)| {
-        let product = disk.size.iter().map(ToString::to_string).chain(disk.kind.iter().map(|kind| kind.name.to_string())).join(" ");
-        Quote::new([Address::from(&disk.id)].into(), &product, disk.credential.as_ref(), price)
+    let disks = disks.into_iter().filter_map(|(disk, credential, price)| {
+        let product = disk.size.iter().map(Either::Left).chain(disk.kind.iter().map(|kind| Either::Right(&kind.name))).format(" ");
+        Quote::new(|| [Address::from(&disk.id)].into(), &product, credential, price)
     });
     let disks = disks.collect::<Vec<_>>();
     let (existing, managed): (BTreeSet<_>, Vec<_>) = supplied(&standing).partition_map(|(address, origin)| match origin {
@@ -186,13 +186,13 @@ pub async fn read<'document>(run: &Run, document: &'document Document, environme
         Origin::Create | Origin::Adopt(_) => Either::Right(address),
     });
     let stated = managed.into_iter().chain(hosted.map(|(instance, _)| instance.address())).collect::<BTreeSet<_>>();
-    let owned = state.standing().map(|address| Ok::<_, DeploymentError>(state.held(address)?.and_then(|held| held.owner).map(|_| address.clone())));
-    let owned = owned.filter_map(Result::transpose).collect::<Result<BTreeSet<_>, _>>()?;
-    let quoted = machines.iter().map(|quote| &quote.resources).chain(disks.iter().map(|quote| &quote.resources)).chain(databases.iter().map(|quote| &quote.resources)).flatten().collect::<Vec<_>>();
-    let is_unpriced = |address: &&Address| is_metered(address) && !quoted.iter().any(|whole| whole.contains(address));
-    let unpriced = stated.iter().chain(&owned).filter(is_unpriced).cloned().collect();
+    let owned = state.standing().filter_map(|address| state.held(address).map(|held| held?.owner.map(|_| address)).transpose());
+    let quoted = machines.iter().map(|quote| &quote.resources).chain(disks.iter().map(|quote| &quote.resources)).chain(databases.iter().map(|quote| &quote.resources)).flatten();
+    let is_unpriced = |address: &&Address| is_metered(address) && !quoted.clone().any(|whole| whole.contains(address));
+    let unpriced = stated.iter().map(Ok).chain(owned).filter_ok(is_unpriced).map_ok(Clone::clone).collect::<Result<_, _>>()?;
     let unrecorded = stated.iter().filter(|address| !state.standing().any(|held| address.contains(held))).cloned().collect();
-    Ok(Report { at, backend: &document.backend, environment: named.id.name(), machines, disks: disks.into_iter().chain(boots).collect(), databases, unpriced, unrecorded, existing, billing })
+    let disks = disks.into_iter().chain(boots).collect();
+    Ok(Report { at, backend: &document.backend, environment: named.id.name(), machines, disks, databases, unpriced, unrecorded, existing, billing })
 }
 
 fn supplied(environment: &Environment) -> impl Iterator<Item = (Address, &Origin)> {

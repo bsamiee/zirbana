@@ -85,6 +85,12 @@ State `readiness` for each service that matters. Without it, a program that exit
 
 ## [03]-[CHANGES_AND_FAILURES]
 
+`ServiceManager::settings` returns unit fields and a digest for each managed environment variable. `compare` pairs declared and observed entries in that order, with `None` for an absent entry. Keep the digests private. You can report changed variables by name with `Difference::Variable`.
+
+On systemd, each field value includes its section. Moving `MemoryMax` from `[Service]` to `[Unit]` changes the comparison even when the number stays the same. `compare` groups inline `Environment=` directives under a single digest named `Environment=`. It reads variables from the file the manager writes and excludes the contents of an external `environment_file`. On launchd, it reads `EnvironmentVariables` from the property list. An unreadable property list returns an error.
+
+`Comparison::enabled` accounts for the link that starts the installed service or timer at boot or login. Declaring a new schedule leaves this reading unchanged until you apply it. A unit enabled elsewhere can still lack the link in its target. `Comparison::status` retains the supervisor’s own reading.
+
 When its program, arguments, variables or settings change, a service is stopped and started again. No second copy runs beside it, so it is away until the new process is ready. One that was stopped by hand or failed starts again, unless its `start` is `Start::Manual`. launchd leaves a failed one with `Restart::Never` stopped.
 
 After you update a program without `upload`, call `control` with `Control::Restart`.
@@ -99,7 +105,9 @@ After you update a program without `upload`, call `control` with `Control::Resta
 
 Other services are changed all the same, and `apply` returns every error. It does not wait until a restored service is ready.
 
-After an interruption, `apply` refuses to change services in that scope until `recover` ran. `recover` keeps an unfinished service whose new version started and passes its readiness check once. It returns every other one to its former version. You can repeat it.
+After an interruption, call `recover` before planning again. It keeps a new version that started and passes its readiness check once. It restores the former version of each unfinished service. You can repeat recovery.
+
+For a partial change, pass the same selection to `recover_selected` and `Plan::of`. Selecting either side of a move between user and system scopes includes both sides. Other services keep their interrupted changes. If a selected service still needs recovery when `apply` takes the lock, it returns `ServiceError::Interrupted`.
 
 Let one caller at a time work on a prefix. A second `apply` waits for the first without a limit, and then carries out a plan that is older than the changes of the first.
 
@@ -126,7 +134,9 @@ fn export() -> Result<Service, Box<dyn std::error::Error>> {
 - Scheduled runs use the shorter of `within` and `runtime_limit` and skip triggers while running
 - Without a `zone`, the clock of the host counts, and times that it skips in spring are skipped
 - Missed calendar times are made up by one run, under systemd at the next boot, under launchd after sleep alone
-- `Timing::Interval` takes a `Period`, which divides a day into whole minutes or a week into whole hours, so 36 hours is none
+- For `Timing::Interval`, choose a `Period` in whole minutes dividing a day or whole hours dividing a week
+
+`period.offset(&service.id.name)` returns the time from Sunday midnight to the first scheduled start of the week. systemd uses UTC and launchd uses the host clock.
 
 launchd also starts an entry for 29 February on 1 April of each common year. A job with that day therefore looks at the date before it runs your program, and ends at once, with success, when launchd moved the start:
 - Missed runs are still made up after sleep, however long it lasted
@@ -140,7 +150,9 @@ Under launchd, `within` ends a run with the signal `ALRM`, so the program has to
 
 For a systemd timer, `Control::Start` and `Control::Restart` run its command immediately. `Control::Stop` stops the timer before its command. Call `resume` to arm the timer again. A missed time can trigger one catch-up run. Activation state and trigger times describe the timer. Process, exit time and result describe its command.
 
-`update_systemd_environment` edits one variable in the manager's own environment file. It returns `false` when the file or variable is absent or your callback returns `None`. The next start reads the new value. Restart a running service with `control` if it needs the change immediately.
+`ServiceStatus::needs_stop` includes both active units and running commands. A command can still be running after its timer stops. `ServiceManager::loaded` identifies the installed unit from the reported path. It returns `None` for a missing or foreign path, a mask or a drop-in for the unit or its name prefix. System-wide defaults in `service.d` or `timer.d` still apply.
+
+`update_systemd_environment` edits one variable in the manager's own environment file. It returns `EnvironmentUpdate::Missing` when the file or variable is absent and `EnvironmentUpdate::Unrelated` when your callback returns `None`. Returning a value yields `EnvironmentUpdate::Updated` even when the file already holds that value. The next start reads the new value. Restart a running service with `control` if it needs the change immediately.
 
 Log files of launchd grow without end. Call `rotate_logs` on a schedule on that Mac. It keeps `Logs::max_files` files of about `Logs::max_size`, by default one of 50 MB, and deletes logs of services that are gone.
 

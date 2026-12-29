@@ -1,10 +1,12 @@
-use core::{fmt, num::NonZero, time::Duration};
+use core::{num::NonZero, time::Duration};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sqlx::{AssertSqlSafe, Connection, PgConnection, PgExecutor, PgPool, SqlSafeStr, SqlStr, types::Json};
 use tokio::time::sleep;
+use uuid::Uuid;
 use zirbana_postgres::schema::installation::{self, IdentityColumn, SchemaChange, SchemaObjects};
 use zirbana_postgres::{PostgresError, installation::MAX_IDENTIFIER_LENGTH, roles::privileges::SchemaGrant};
 
@@ -27,7 +29,7 @@ const DECLARATION: &str = concat!(
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 pub struct Schema(Arc<str>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +75,7 @@ pub struct StreamStorage {
 pub struct StoredQueue {
     #[serde(flatten)]
     pub definition: QueueDefinition,
+    pub route: Uuid,
     pub is_retired: bool,
     pub contents: BTreeSet<Contents>,
 }
@@ -114,10 +117,6 @@ impl Default for Schema {
     fn default() -> Self { Self(DEFAULT_NAME.into()) }
 }
 
-impl fmt::Display for Schema {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { formatter.write_str(&self.0) }
-}
-
 impl Schema {
     pub const WORKER: SchemaGrant<'static> = SchemaGrant { tables: &["SELECT", "INSERT", "UPDATE", "DELETE"], sequences: &["USAGE", "SELECT"], routines: None };
     pub const PRODUCER: SchemaGrant<'static> = SchemaGrant { tables: &[], sequences: &[], routines: Some(&["send", "send_batch", "signal"]) };
@@ -130,18 +129,14 @@ impl Schema {
 
     #[must_use]
     pub fn definition(&self) -> Definition {
-        let [declaration, rows] = [DECLARATION, "insert into jobs.installation default values on conflict (one) do nothing"].map(|text| self.qualify(text));
+        let [declaration, rows] = [DECLARATION, "insert into jobs.installation default values on conflict (one) do nothing"].map(|text| self.qualify(text).into_owned());
         Definition { name: Arc::clone(&self.0), declaration, rows }
     }
 
     pub async fn install(&self, connection: &mut PgConnection) -> Result<bool, JobsError> { installation::install(connection, &self.definition().schema_objects()).await.map_err(self.failed()) }
 
-    pub async fn reconcile(&self, connection: &mut PgConnection) -> Result<SchemaChange, JobsError> {
-        installation::reconcile(connection, &self.definition().schema_objects()).await.map_err(self.failed())
-    }
-
-    pub async fn reconcile_owned(&self, connection: &mut PgConnection, owner: &str) -> Result<SchemaChange, JobsError> {
-        installation::reconcile(connection, &SchemaObjects { owner: Some(owner), ..self.definition().schema_objects() }).await.map_err(self.failed())
+    pub async fn reconcile(&self, connection: &mut PgConnection, owner: Option<&str>) -> Result<SchemaChange, JobsError> {
+        installation::reconcile(connection, &SchemaObjects { owner, ..self.definition().schema_objects() }).await.map_err(self.failed())
     }
 
     pub async fn installed(&self, connection: &mut PgConnection) -> Result<Installed, JobsError> {
@@ -156,10 +151,13 @@ impl Schema {
 
     pub async fn upgraded_queues(&self, connection: &mut PgConnection, owner: &str) -> Result<BTreeMap<String, StoredQueue>, JobsError> {
         let mut transaction = connection.begin().await?;
-        self.reconcile_owned(&mut transaction, owner).await?;
-        let queues = self.queues(&mut *transaction).await?;
-        transaction.rollback().await?;
-        Ok(queues)
+        let observed = async {
+            self.reconcile(&mut transaction, Some(owner)).await?;
+            self.queues(&mut *transaction).await
+        }
+        .await;
+        let rollback = transaction.rollback().await.map_err(JobsError::from);
+        observed.and_then(|queues| rollback.map(|()| queues))
     }
 
     fn failed(&self) -> impl Fn(PostgresError) -> JobsError { |source| JobsError::Schema { schema: self.to_string(), source: Arc::new(source) } }
@@ -168,17 +166,12 @@ impl Schema {
         Ok(sqlx::query(self.sql("SELECT jobs.define_queue($1)")).bind(Json(queue)).execute(executor).await.map(drop)?)
     }
 
-    pub(crate) fn sql(&self, text: &'static str) -> SqlStr {
-        match &*self.0 {
-            DEFAULT_NAME => text.into_sql_str(),
-            _ => AssertSqlSafe(self.qualify(text)).into_sql_str(),
-        }
-    }
+    pub(super) fn sql(&self, text: &'static str) -> SqlStr { AssertSqlSafe(self.qualify(text)).into_sql_str() }
 
-    pub(crate) fn qualify(&self, text: &str) -> String {
+    fn qualify(&self, text: &'static str) -> Cow<'static, str> {
         match &*self.0 {
-            DEFAULT_NAME => text.to_owned(),
-            name => text.replace("jobs.", &format!("\"{name}\".")),
+            DEFAULT_NAME => Cow::Borrowed(text),
+            name => Cow::Owned(text.replace("jobs.", &format!("\"{name}\"."))),
         }
     }
 

@@ -7,7 +7,7 @@ use heck::ToUpperCamelCase;
 use itertools::{Either, Itertools};
 use zirbana::{names::python_identifier, schema::Annotation};
 
-use crate::bindings::{Bindings, Builder, Child, Conversion, Language, Parameter, RenderContext, formatted, is_identifier, split_qualified};
+use crate::bindings::{Bindings, Builder, Conversion, Language, Parameter, ProgramInput, RenderContext, formatted, is_identifier, split_qualified};
 use crate::schema::{SchemaNode, SchemaType};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -39,7 +39,7 @@ fn files(context: RenderContext<'_, '_>) -> Vec<(PathBuf, String)> {
     });
     let handles = context.children().map(|child| class(context, &child.handle, &format!("One of the {} of `{}()`, for builders that take one.", child.field, python_identifier(&child.builder)), None));
     let builders = context.builders().flat_map(|built| {
-        [class(context, &declaration_class_name(context, built), &summary(context.bindings, built), built.child()), (python_identifier(&built.name), builder_function(context, built))]
+        [class(context, &declaration_class_name(context, built), &summary(context.bindings, built), Some(built)), (python_identifier(&built.name), builder_function(context, built))]
     });
     let declared = types.into_iter().chain(handles).chain(builders).collect::<Vec<_>>();
     iter::once(module(context, &declared, &records)).chain((!records.is_empty()).then(|| module(apart, &records, &[]))).collect()
@@ -202,8 +202,18 @@ fn definition(context: RenderContext<'_, '_>, name: &str, node: &SchemaNode<'_>)
             }
         }
     } else {
+        let program = context.bindings.program(name).is_some();
+        let body = if program {
+            let members = node.union_members().iter().map(|member| -> python::Tokens {
+                let scoped = context.bindings.builder_for_return_type(member).and_then(|built| built.program_input);
+                quote!($(annotated(context, member))$(if scoped.is_some() { [Owner] }))
+            });
+            quote!($(for member in members join ($[' ']|$[' ']) => $member))
+        } else {
+            annotated(context, node)
+        };
         quote! {
-            type $local = $(annotated(context, node))
+            type $local$(if program { [Owner: App | None = App | None] }) = $body
             $(text(context.bindings.definitions.get(name).and_then(|shape| shape.description)))
         }
     };
@@ -212,9 +222,10 @@ fn definition(context: RenderContext<'_, '_>, name: &str, node: &SchemaNode<'_>)
 
 // --- [BUILDERS]
 
-fn class(context: RenderContext<'_, '_>, name: &str, summary: &str, child: Option<Child<'_>>) -> (String, python::Tokens) {
+fn class(context: RenderContext<'_, '_>, name: &str, summary: &str, builder: Option<&Builder<'_>>) -> (String, python::Tokens) {
     let local = split_qualified(name).1;
-    let children = child.map(|child| -> python::Tokens {
+    let scope = builder.and_then(|built| built.program_input);
+    let children = builder.and_then(Builder::child).map(|child| -> python::Tokens {
         let rows: python::Tokens = quote!($(python::import("collections.abc", "Mapping"))[str, $(named(context, &child.handle))]);
         quote! {
             _children: $(&rows)
@@ -226,7 +237,7 @@ fn class(context: RenderContext<'_, '_>, name: &str, summary: &str, child: Optio
         }
     });
     let declared = quote! {
-        class $local($(value(context, "Declaration"))):
+        class $local$(if scope.is_some() { [Owner: App | None = App | None] })($(value(context, "Declaration"))):
             $(docstring(summary))
             $['\n']
             __slots__ = ()
@@ -237,6 +248,7 @@ fn class(context: RenderContext<'_, '_>, name: &str, summary: &str, child: Optio
 
 fn builder_function<'description>(context: RenderContext<'_, 'description>, built: &Builder<'description>) -> python::Tokens {
     let bindings = context.bindings;
+    let children = built.child();
     let parameters = built.arguments.iter().chain(built.options.iter().sorted_by_key(|parameter| !parameter.node.required)).collect::<Vec<_>>();
     let helper = |item: &str| {
         let import = value(context, item);
@@ -256,7 +268,11 @@ fn builder_function<'description>(context: RenderContext<'_, 'description>, buil
                 }
                 (_, Some(Conversion::Children(_)) | None) => quote!($name),
             };
-            (quote!($name: $(annotated(context, &accepted))$(if !parameter.node.required { $[' ']| None = None })), quote!($(quoted(parameter.key)): $given))
+            let annotation = match bindings.environment(&accepted) {
+                Some(program) if children.is_none() => quote!($(python::import("collections.abc", "Mapping"))[str, $program[App]]),
+                _ => annotated(context, &accepted),
+            };
+            (quote!($name: $annotation$(if !parameter.node.required { $[' ']| None = None })), quote!($(quoted(parameter.key)): $given))
         })
         .unzip();
     let fields = fields.into_iter().chain(built.constants.iter().map(|parameter| quote!($(quoted(parameter.key)): $(quoted(context.version))))).collect::<Vec<_>>();
@@ -282,13 +298,27 @@ fn builder_function<'description>(context: RenderContext<'_, 'description>, buil
         kinds("many", false),
         built.tag.map(|tag| quote!(tag=$(quoted(tag)))),
         built.reference_name().map(|(key, kind)| quote!(reference=None if $(python_identifier(key)) is None else $(address(kind, &python_identifier(key))))),
-        built
-            .child()
-            .map(|child| quote!(children=$(helper("Children"))(field=$(quoted(child.field)), kind=$(quoted(child.kind)), implied=$(quoted(child.implied)), made=$(named(context, &child.handle))))),
+        children.map(|child| quote!(children=$(helper("Children"))(field=$(quoted(child.field)), kind=$(quoted(child.kind)), implied=$(quoted(child.implied)), made=$(named(context, &child.handle))))),
     ];
     let given = given.into_iter().flatten().collect::<Vec<python::Tokens>>();
+    let function = python_identifier(&built.name);
+    let declaration = listed(0, &quote!(def $(&function)$("(")), &signature, &format!(") -> {result}:"));
+    let overloads = built.program_input.map(|input| -> python::Tokens {
+        let overload = python::import("typing", "overload");
+        let supplied: python::Tokens = match input {
+            ProgramInput::Parts(key) => quote!($(python_identifier(key)): ListOf[$(built.definition)[App]], /),
+            ProgramInput::Owner(key) => quote!($(for argument in arguments => $argument, ) /, *, $(python_identifier(key)): App),
+        };
+        quote! {
+            @$(&overload)
+            def $function($supplied) -> $result[App]: ...
+            @$overload
+            $(&declaration) ...
+        }
+    });
     quote! {
-        $(listed(0, &quote!(def $(python_identifier(&built.name))$("(")), &signature, &format!(") -> {result}:")))
+        $(if let Some(overloads) = overloads => $overloads$['\r'])
+        $declaration
             $(docstring(&documented(bindings, built, &parameters)))
             $(listed(4, &quote!(return $(helper("build"))$("(")), &given, ")"))
     }

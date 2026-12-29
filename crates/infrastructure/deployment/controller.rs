@@ -14,7 +14,7 @@ use uuid::Uuid;
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana_state::store::write_confirmed;
-use zirbana_state::{Environment, Holder, Readers, Scope, StateFailure};
+use zirbana_state::{Claim, Environment, Holder, Readers, Scope, StateFailure};
 
 use crate::host::{Host, Run};
 use crate::operator::Operator;
@@ -36,7 +36,7 @@ const ENROLLMENT: &str = "enrollment";
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     pub environment: Name,
@@ -45,7 +45,7 @@ pub struct Status {
     pub machines: BTreeMap<Name, MachineStatus>,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineStatus {
     pub installed: bool,
@@ -76,7 +76,9 @@ impl fmt::Display for Status {
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-struct Enrollment {
+pub(crate) struct Enrollment {
+    id: Uuid,
+    pending: Option<Uuid>,
     machines: BTreeMap<Name, Member>,
     desired: Option<Update>,
 }
@@ -140,6 +142,8 @@ struct Fleet {
 }
 
 impl Fleet {
+    // --- [ENROLLMENT]
+
     async fn new(main: Environment) -> Result<Self, StateFailure> {
         let location = main.location().await?;
         let enrollment = main.partition(CONTROLLERS);
@@ -162,7 +166,11 @@ impl Fleet {
         Ok(inspected.state.get(&ENROLLMENT.to_owned()).cloned().unwrap_or_default())
     }
 
-    async fn change(&self, run: &Run, host: &Host, change: impl FnOnce(&mut Enrollment) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
+    fn installed(&self, member: &Member) -> bool { self.location == Some(member.location) }
+
+    fn session(&self, enrollment: &Enrollment) -> Option<Uuid> { enrollment.machines.values().any(|member| self.installed(member)).then_some(enrollment.id) }
+
+    async fn change(&self, run: &Run, host: &Host, change: impl AsyncFnOnce(&Claim<String, Enrollment>, String, Enrollment) -> Result<(), DeploymentError>) -> Result<(), DeploymentError> {
         let key = ENROLLMENT.to_owned();
         let holder = host.claimant(CONTROLLERS);
         let held = run
@@ -175,23 +183,19 @@ impl Fleet {
                 }
             })
             .await?;
-        let changed = held
-            .update(|draft| {
-                let mut roster = draft.get(&key).cloned().unwrap_or_default();
-                change(&mut roster)?;
-                draft.set(key, Some(roster))?;
-                Ok(())
-            })
-            .await;
+        let roster = held.found().get(&key).cloned().unwrap_or_default();
+        let changed = change(&held, key, roster).await;
         DeploymentError::cleaned(changed, held.release().await.map_err(DeploymentError::from))
     }
+
+    // --- [STATUS]
 
     async fn status(&self, run: &Run, environment: &Name) -> Result<Status, DeploymentError> {
         let (enrollment, leadership) = tokio::join!(self.read(), self.leadership.inspect::<String, ()>());
         let (enrollment, leadership) = (enrollment?, leadership?);
-        let desired = enrollment.desired.filter(|_| enrollment.machines.values().any(|member| self.location == Some(member.location)));
+        let desired = self.session(&enrollment).and(enrollment.desired);
         let reports = stream::iter(enrollment.machines).map(async |(machine, member)| {
-            let installed = self.location == Some(member.location);
+            let installed = self.installed(&member);
             let reading = installed.then(async || self.enrollment.store.read(&member.heartbeat(&self.enrollment)).await);
             let heartbeat = OptionFuture::from(reading).await.transpose().map_err(StateFailure::from)?.flatten();
             let observed = heartbeat.map(|stored| zirbana::decoding::read::<Heartbeat>(&stored.bytes)).transpose()?;
@@ -209,7 +213,9 @@ impl Fleet {
         Ok(Status { environment: environment.clone(), desired_version: desired.map(|update| update.version), leader, machines })
     }
 
-    async fn prune(&self, publisher: &zirbana_state::Claim<String, ()>) -> Result<(), DeploymentError> {
+    // --- [RETENTION]
+
+    async fn prune(&self, publisher: &Claim<String, ()>) -> Result<(), DeploymentError> {
         let store = &self.enrollment.store;
         let artifacts = self.enrollment.root.clone().join(ARTIFACTS);
         let beats = self.enrollment.root.clone().join(HEARTBEATS);
@@ -232,7 +238,26 @@ fn shared(document: &Document, environment: &Name) -> Result<(), DeploymentError
 
 pub(crate) async fn installed(main: &Environment) -> Result<bool, StateFailure> {
     let fleet = Fleet::new(main.clone()).await?;
-    Ok(fleet.read().await?.machines.values().any(|member| fleet.location == Some(member.location)))
+    Ok(fleet.session(&fleet.read().await?).is_some())
+}
+
+pub(crate) async fn enrolled(main: &Environment, machine: &Name) -> Result<bool, StateFailure> {
+    let fleet = Fleet::new(main.clone()).await?;
+    Ok(fleet.read().await?.machines.get(machine).is_some_and(|member| fleet.installed(member)))
+}
+
+pub(crate) async fn has_enrollment(main: &Environment) -> Result<bool, StateFailure> { Ok(!main.partition(CONTROLLERS).inspect::<String, Enrollment>().await?.state.is_empty()) }
+
+pub(crate) async fn observe_enrollment(
+    main: &Environment,
+    holder: &Holder,
+    write: impl AsyncFnOnce(Option<Uuid>, &Claim<String, Enrollment>) -> Result<(), DeploymentError>,
+) -> Result<(), DeploymentError> {
+    let fleet = Fleet::new(main.clone()).await?;
+    let key = ENROLLMENT.to_owned();
+    let reader = fleet.enrollment.claim::<String, Enrollment>(Scope::default().reading([&key]), holder).await?;
+    let active = reader.found().get(&key).and_then(|roster| fleet.session(roster));
+    DeploymentError::cleaned(write(active, &reader).await, reader.release().await.map_err(DeploymentError::from))
 }
 
 pub(crate) async fn share(environment: &Environment, readers: &Readers, holder: &Holder) -> Result<(), StateFailure> {

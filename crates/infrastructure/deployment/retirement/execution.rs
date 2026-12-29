@@ -1,21 +1,20 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 use std::sync::nonpoison::Mutex;
 
-use futures::{StreamExt, stream};
+use futures::{StreamExt, future::OptionFuture, stream};
 use itertools::Itertools;
 use tokio::time::sleep;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::{daemon::BACKUP, names::Name};
 use zirbana_compute::machines::Removal;
 use zirbana_docker::containers::{is_running, labels};
-use zirbana_machine::Machine;
-use zirbana_machine::mounts::Directory;
+use zirbana_machine::{Machine, firewall, sysctl};
 use zirbana_provisioning::execution::{Execution, Outputs, Step};
 use zirbana_state::StateFailure;
 
 use super::report::{Allocation, Effect, Outcome, ProviderImpact, Reason, Settlement, Stage, Target};
+use super::storage::Stored;
 use super::{Applied, Difference, RemovalError, Retirement, Role, Selection, changed, in_use, orders};
 use super::{data::Cleared, discovery::Inputs, observation::Runtime};
 use crate::ingress::{detach, dns};
@@ -128,29 +127,31 @@ impl Removing<'_> {
         let (address, claim, state) = (&step.change.address, self.suppliers.claim, self.suppliers.state);
         let machine = self.inputs.recorded.machines.iter().find(|machine| Address::from(&machine.id) == *address).ok_or_else(|| self.plan.stale(Difference::Observed))?;
         let (name, effect) = (machine.id.name(), self.reviewed(address)?);
-        if let Effect::Host(reviewed) = effect {
+        if let Effect::Host { emptying, firewall, sysctls } = effect {
             let runtime = self.machines.contains_key(name).then(|| self.runtime(address)).transpose()?;
             let host = Machine::from(self.suppliers.connections.open(machine, state.into()).await?);
             let services = manager(host.clone(), &host.home().await?);
+            let docker = match runtime {
+                Some(runtime) => Some(runtime.current().await?),
+                None if super::hosts::is_docker_absent(&host).await? => None,
+                None => return Err(self.plan.stale(Difference::Observed).into()),
+            };
             claim.admit().await?;
-            let emptying = reviewed.complete(
-                || self.plan.stale(Difference::Observed).into(),
-                &services,
-                self.suppliers.connections.project,
-                runtime.map(|runtime| &runtime.docker),
-                operation_timeout(address) / 2,
-                self.bound,
-            );
+            let emptying = emptying.complete(|| self.plan.stale(Difference::Observed).into(), &services, self.suppliers.connections.project, docker, operation_timeout(address) / 2, self.bound);
             step.bounded(Box::pin(emptying)).await??;
             let owner = crate::ownership::owner(self.suppliers.connections.project);
-            if machine.upkeep.firewall {
+            let withdraw = firewall.then(async || {
                 claim.admit().await?;
-                zirbana_machine::firewall::reconcile(&host, owner, zirbana_machine::firewall::Change::Remove, operation_timeout(address)).await?;
-            }
-            if !machine.upkeep.sysctls.is_empty() {
+                firewall::reconcile(&host, owner, firewall::Change::Remove, operation_timeout(address)).await?;
+                Ok::<_, DeploymentError>(())
+            });
+            OptionFuture::from(withdraw).await.transpose()?;
+            let clear = sysctls.then(async || {
                 claim.admit().await?;
-                zirbana_machine::sysctl::reconcile(&host, &owner.simple().to_string(), &BTreeMap::new()).await?;
-            }
+                sysctl::reconcile(&host, &owner.simple().to_string(), &BTreeMap::new()).await?;
+                Ok::<_, DeploymentError>(())
+            });
+            OptionFuture::from(clear).await.transpose()?;
         }
         let is_forgotten = self.inputs.forgotten.contains(name);
         let forgetting = claim.update(|draft| {
@@ -223,28 +224,18 @@ impl Removing<'_> {
     // --- [RESOURCES]
 
     async fn storage(&self, step: &Step<'_, Address, DeploymentError>) -> Result<(), DeploymentError> {
-        let address = &step.change.address;
-        let Effect::Storage { volumes, .. } = self.reviewed(address)? else { return Err(self.plan.stale(Difference::Observed).into()) };
+        let Effect::Storage { volumes, .. } = self.reviewed(&step.change.address)? else { return Err(self.plan.stale(Difference::Observed).into()) };
         let claim = self.suppliers.claim;
         let state = claim.state();
+        let admit = async || {
+            claim.admit().await?;
+            step.remaining()?;
+            Ok(())
+        };
         let removing = volumes.iter().map(async |(point, held)| {
             let Some(on) = &point.replica.machine else { return Ok(()) };
-            let machine = machine_address(on, None);
-            let runtime = self.runtime(&machine)?;
-            let project = &self.inputs.operator.project;
-            let backing = futures::future::OptionFuture::from(held.backing.as_ref().map(|backing| self.inputs.mount(&state, &runtime.docker, backing))).await.transpose()?;
-            if let Some(volume) = runtime.docker.volume(&held.volume).await? {
-                let directory = backing.as_ref().map(|(_, mount, name)| mount.path.join(name.as_ref()));
-                let agrees = project.owns_volume(&volume, directory.as_deref()) && (held.backing.is_some() || held.loss(Some(&volume)).is_none());
-                agrees.then_some(()).ok_or_else(|| self.plan.stale(Difference::Observed))?;
-                claim.admit().await?;
-                runtime.docker.remove_observed_volume(&volume).await?;
-            }
-            if let Some((remote, mount, name)) = backing {
-                claim.admit().await?;
-                mount.directory(&remote, Path::new(name.as_ref()), Directory::Remove).await?;
-            }
-            Ok::<_, DeploymentError>(())
+            let runtime = self.runtime(&machine_address(on, None))?;
+            Stored { point, held }.remove(self.inputs, &state, runtime, &admit).await
         });
         DeploymentError::all(stream::iter(removing).buffer_unordered(self.bound.get()).collect::<Vec<_>>().await.into_iter().filter_map(Result::err))
     }
@@ -257,7 +248,7 @@ impl Removing<'_> {
         });
         let named = named.collect::<Result<BTreeSet<_>, _>>()?;
         let Some(server) = named.first().and_then(|owner| self.inputs.server(state, owner)) else { return Ok(()) };
-        let Cleared { settled, unnamed } = server.clear(&named, self.machines, self.is_blocked, self.bound).await?;
+        let Cleared { settled, unnamed } = server.clear(&named, |on| self.runtime(&machine_address(on, None)), self.is_blocked, self.bound).await?;
         settled.into_iter().for_each(|(owner, result)| step.settle_part(&owner, result));
         if !unnamed.is_empty() {
             let whole = server.whole();
@@ -313,7 +304,7 @@ impl Removing<'_> {
             (None, Some(needs)) => Settlement::Unavailable(format!("waits for {}", needs.iter().format(", "))),
             (None, None) if matches!(self.found.get(target), Some(Effect::Abandoned(_))) => Settlement::Forgotten,
             (None, None) if completed.contains_key(step) => match self.found.get(target) {
-                Some(Effect::Host(_)) => Settlement::Emptied,
+                Some(Effect::Host { .. }) => Settlement::Emptied,
                 Some(Effect::Object(None) | Effect::Order { found: None, .. }) => Settlement::Absent,
                 Some(Effect::Storage { volumes, .. }) if volumes.iter().all(|(point, _)| point.replica.machine.is_none()) => Settlement::Forgotten,
                 Some(

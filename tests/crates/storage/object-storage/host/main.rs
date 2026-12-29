@@ -10,6 +10,8 @@ use zirbana_faults::{Fault, Line, sweep, wire};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
+#[cfg(feature = "transfers")]
+mod archives;
 mod buckets;
 mod retention;
 mod tenants;

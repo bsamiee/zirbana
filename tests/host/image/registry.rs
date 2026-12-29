@@ -1,22 +1,25 @@
+use core::assert_matches;
+use core::cmp::Ordering;
 use core::error::Error;
 use core::mem;
 use core::net::SocketAddr;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::Read;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, nonpoison::Mutex};
 
+use http::Method;
 use nonempty_collections::{NEVec, nev};
 use oci_spec::distribution::Reference;
-use oci_spec::image::MediaType;
+use oci_spec::image::{Arch, Digest, ImageIndex, MediaType, Os, Platform};
 use reqwest::header::ACCEPT;
 use tempfile::TempDir;
 use zirbana_build::ecosystems::evaluation::Evaluation;
-use zirbana_build::{Application, Artifact, Build, BuildError, Builder, Capture, Content, Destination, Ecosystem, Image, WorkingTree};
+use zirbana_build::{Application, Artifact, Build, BuildError, Builder, Capture, Content, Destination, Ecosystem, Image, Observer, WorkingTree};
 use zirbana_docker::Docker;
 use zirbana_docker_tests::{Object, registry};
 use zirbana_faults::{Fault, Line, sweep, wire};
-use zirbana_registry::{AuthConfig, Client, PinnedImage, platforms};
+use zirbana_registry::{AuthConfig, Client, PinnedImage, platforms, tagged};
 
 use crate::image::{application, captured};
 use crate::support::container::run_image;
@@ -31,12 +34,11 @@ fn client() -> Client { Client::new(AuthConfig::default()) }
 
 fn named(host: &str, repository: &str) -> Reference { Reference::with_tag(host.to_owned(), repository.to_owned(), String::new()) }
 
-async fn page(names: &[&str]) -> Outcome<Capture> {
+async fn page(platforms: NEVec<Platform>) -> Outcome<Capture> {
     const FOLDER: &str = "site";
     let checkout = TempDir::new()?;
     fs_err::create_dir(checkout.path().join(FOLDER))?;
     fs_err::write(checkout.path().join(FOLDER).join("index.html"), unique("page"))?;
-    let platforms = NEVec::try_from_vec(names.iter().filter_map(|name| platforms::parse(name)).collect()).ok_or("a platform")?;
     let image = Image { content: Content::Files { folder: FOLDER.into(), from: None }, platforms, .. };
     let unasked = async |_: Evaluation<'_>| Ok::<_, BuildError>(Vec::new());
     Ok(WorkingTree::read(checkout.path()).await?.capture(&image, unasked).await?)
@@ -53,20 +55,32 @@ fn shown(failures: impl Into<Vec<BuildError>>) -> Box<dyn Error> { format!("{:?}
 
 #[tokio::test]
 async fn runners_that_publish_one_capture_together_end_with_one_image_for_every_platform() -> Outcome<()> {
-    let (docker, repository, capture) = (local_docker().await?, named(&registry(None)?, "apps"), page(&["linux/amd64", "linux/arm64"]).await?);
+    let capture = page(nev![platforms::new(Os::Linux, Arch::Amd64, None), platforms::new(Os::Linux, Arch::ARM64, None)]).await?;
+    let (docker, repository) = (local_docker().await?, named(&registry(None)?, "apps"));
     own(&docker, &[Object::Image(&format!("{}/apps", repository.registry()))])?;
     let (image, other) = Box::pin(async { tokio::join!(published(&docker, &capture, &repository), published(&docker, &capture, &repository)) }).await;
     let image = &image.map_err(shown)?;
     assert_eq!(&other.map_err(shown)?, image);
     let registry = client();
-    let (_, built) = registry.resolve(&capture.definition().published_in(&repository)).await?;
-    assert_eq!(built.iter().map(|platform| platforms::display(platform).to_string()).collect::<BTreeSet<_>>(), ["linux/amd64", "linux/arm64"].map(str::to_owned).into());
+    let (resolved, built) = registry.resolve(&capture.definition().published_in(&repository)).await?;
+    assert_eq!(resolved.digest, image.digest);
+    let requested = &capture.definition().platforms;
+    assert_eq!(built.len(), requested.len().get());
+    assert!(requested.iter().all(|platform| built.iter().any(|target| platforms::compare(platform, target) == Some(Ordering::Equal))), "{built:?} for {requested:?}");
     let platform = &docker.daemon().await?.platform;
-    let index = reqwest::Client::new().get(format!("http://{}/v2/apps/manifests/{}", repository.registry(), image.digest)).header(ACCEPT, MediaType::ImageIndex.to_string());
-    assert!(index.send().await?.text().await?.contains("attestation-manifest"), "{image} states its provenance");
+    let request = reqwest::Client::new().get(format!("http://{}/v2/{}/manifests/{}", repository.registry(), repository.repository(), image.digest)).header(ACCEPT, MediaType::ImageIndex.to_string());
+    let index: ImageIndex = zirbana_registry::decode(&request.send().await?.error_for_status()?.bytes().await?)?;
+    let subjects = index.manifests().iter().filter_map(|descriptor| {
+        let annotations = descriptor.annotations().as_ref()?;
+        (annotations.get("vnd.docker.reference.type")? == "attestation-manifest").then_some(annotations.get("vnd.docker.reference.digest")?)
+    });
+    let manifests = index.manifests().iter().filter(|descriptor| descriptor.platform().as_ref().is_some_and(|target| built.contains(target)));
+    let digests = manifests.map(|descriptor| descriptor.digest().clone()).collect::<HashSet<_>>();
+    assert_eq!((digests.len(), subjects.map(|subject| subject.parse::<Digest>()).collect::<Result<HashSet<_>, _>>()?), (built.len(), digests));
     assert_eq!(Capture::fetch(&registry, image).await?.as_ref().map(Capture::definition), Some(capture.definition()), "the capture {image} refers to");
     assert!(docker.acquire(image, Some(platform)).await?.has_digest(&image.digest));
-    assert_eq!(run_image(&docker, &image.reference, &["--version"]).await?.1, 0, "{image} runs");
+    let (status, ..) = run_image(&docker, &image.reference, &["--version"]).await?;
+    assert_eq!(status, 0, "{image} runs");
     Ok(())
 }
 
@@ -74,21 +88,34 @@ async fn runners_that_publish_one_capture_together_end_with_one_image_for_every_
 async fn a_publication_cut_at_any_write_is_finished_by_a_runner_without_the_checkout() -> Outcome<()> {
     let (docker, host) = (local_docker().await?, registry(None)?);
     let server = host.parse::<SocketAddr>()?;
+    let platform = docker.daemon().await?.platform;
     let run = async |line: &Arc<Line>| {
-        let (apps, registry, capture) = (unique("apps"), client(), page(&["linux/amd64"]).await?);
-        let (repository, digest) = (named(&host, &apps), capture.definition().digest());
-        let (relay, wire) = wire::http_over_tcp(server, line, |method, _| !matches!(method.as_str(), "GET" | "HEAD")).await?;
-        drop(line.until_killed(Box::pin(published(&docker, &capture, &named(&relay.to_string(), &apps)))).await);
-        drop(wire);
-        let finished = match Capture::find(&registry, &repository, &digest).await? {
-            None => published(&docker, &capture, &repository).await.map_err(shown)?,
-            Some(Artifact::Capture(left)) => published(&docker, &left, &repository).await.map_err(shown)?,
-            Some(Artifact::Image(image)) => image,
+        let apps = unique("apps");
+        let repository = named(&host, &apps);
+        let (digest, relayed, completed) = {
+            let capture = page(NEVec::new(platform.clone())).await?;
+            capture.publish(&client(), &repository).await?;
+            let (relay, _wire) = wire::http_over_tcp(server, line, |method, _| !matches!(*method, Method::GET | Method::HEAD)).await?;
+            let relayed = named(&relay.to_string(), &apps);
+            let attempt = line.until_killed(Box::pin(published(&docker, &capture, &relayed))).await;
+            (capture.definition().digest(), relayed, attempt.transpose().map_err(shown)?)
         };
-        let found = Capture::find(&registry, &repository, &digest).await?;
-        assert!(matches!(&found, Some(Artifact::Image(image)) if image.digest == finished.digest), "{found:?} after {line}");
+        let registry = client();
+        let (reported, origin) = match completed {
+            Some(image) => (image, &relayed),
+            None => {
+                let image = match Capture::find(&registry, &repository, &digest).await?.ok_or_else(|| format!("lost capture {digest} after {line}"))? {
+                    Artifact::Capture(left) => published(&docker, &left, &repository).await.map_err(shown)?,
+                    Artifact::Image(image) => image,
+                };
+                (image, &repository)
+            }
+        };
+        let (finished, built) = registry.resolve(&tagged(&repository, digest.digest())).await?;
+        assert_eq!(reported, PinnedImage::new(&tagged(origin, digest.digest()), finished.digest.clone(), None), "after {line}");
+        assert_matches!(built.as_slice(), [target] if platforms::compare(&platform, target) == Some(Ordering::Equal), "{platform:?} after {line}");
+        assert_matches!(Capture::find(&registry, &repository, &digest).await?, Some(Artifact::Image(image)) if image == finished, "{finished} after {line}");
         assert_eq!(Capture::fetch(&registry, &finished).await?.map(|held| held.definition().digest()), Some(digest), "the capture after {line}");
-        registry.copy(&finished, &named(&host, &format!("{apps}-copied")).clone_with_digest(finished.digest.to_string())).await?;
         Outcome::Ok(())
     };
     sweep(Fault::KilledAfter, 4, async |line| Box::pin(run(line)).await).await.map(drop).map_err(|broken| broken.to_string().into())
@@ -96,20 +123,49 @@ async fn a_publication_cut_at_any_write_is_finished_by_a_runner_without_the_chec
 
 #[tokio::test]
 async fn a_secret_of_a_build_reaches_its_command_and_nothing_that_is_published() -> Outcome<()> {
-    let (docker, host, secret, argument) = (local_docker().await?, registry(None)?, unique("secret"), unique("argument"));
-    let script = format!(r#"test "$TOKEN" = "$(printf %s '{}' | rev)" && mkdir dist && echo "$VISIBLE" > dist/server.js"#, secret.chars().rev().collect::<String>());
+    let (docker, host, secret) = (local_docker().await?, registry(None)?, unique("secret"));
+    let code = i32::try_from(secret.len())?;
+    let [argument, user, part] = ["argument", "user", "denied"].map(|name| unique(name).replace(&code.to_string(), "_"));
+    let denied = format!("{};{}", unique("prefix"), part.repeat(2048));
+    let script = format!(
+        r#"credentials=$NuGetPackageSourceCredentials_local
+password=${{credentials#*Password=}}
+password=${{password%%;ValidAuthenticationTypes=*}}
+test "$password" = "$(printf %s '{}' | rev)" || {{
+    username=${{credentials%%;*}}
+    printf '%s:%s:%s' "$VISIBLE" "${{username#Username=}}" "$password" >&2
+    exit "$STATUS"
+}}
+mkdir dist && echo "$VISIBLE" > dist/server.js"#,
+        secret.chars().rev().collect::<String>()
+    );
+    let source = "NuGetPackageSourceCredentials_local".parse::<zirbana_build::VariableName>()?;
     let stated = Application {
         command: Some(nev!["sh".to_owned(), "-c".to_owned(), script]),
         arguments: BTreeMap::from([("VISIBLE".parse()?, argument.clone())]),
-        secrets: ["TOKEN".parse()?].into(),
+        secrets: [source.clone(), "STATUS".parse()?].into(),
         ..application(Ecosystem::Node { folder: "./".into(), .. })
     };
     let capture = captured(&docker, "lone", Content::Application(stated), &[], "secret").await?;
     let (repository, registry, builders) = (named(&host, "apps"), client(), [Builder::docker(&docker).await?]);
-    let (unset, supplied) = (BTreeMap::new(), BTreeMap::from([("TOKEN".to_owned(), secret.clone().into())]));
-    let build = |secrets| Build { registry: &registry, repository: &repository, destination: Destination::Registry(&builders), secrets, .. };
+    let entries =
+        |value: &str| BTreeMap::from([("STATUS".to_owned(), code.to_string().into()), (source.to_string(), format!("Username={user};Password={value};ValidAuthenticationTypes=Basic\n").into())]);
+    let (unset, rejected, supplied) = (BTreeMap::from([("STATUS".to_owned(), code.to_string().into())]), entries(&denied), entries(&secret));
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let observer: Observer = {
+        let logs = Arc::clone(&logs);
+        Arc::new(move |_, report| logs.lock().extend(report.logs.iter().flat_map(|log| log.msg.iter().copied())))
+    };
+    let build = |secrets| Build { registry: &registry, repository: &repository, destination: Destination::Registry(&builders), secrets, observer: Some(Arc::clone(&observer)), .. };
     let refused = capture.build(&build(&unset)).await;
-    assert!(matches!(refused.as_ref().map_err(NEVec::first), Err(BuildError::Secret { name }) if name.to_string() == "TOKEN"), "{refused:?}");
+    assert_matches!(refused.as_ref().map_err(NEVec::first), Err(BuildError::Secret { name }) if name == &source);
+    let failed = capture.build(&build(&rejected)).await;
+    let Err(BuildError::Command { code: status, output, .. }) = failed.as_ref().map_err(NEVec::first) else { return Err(format!("{failed:?}").into()) };
+    assert_eq!(*status, code);
+    let progress = String::from_utf8_lossy(&logs.lock()).into_owned();
+    assert_eq!(output.split_once(':').map(|(visible, _)| visible), Some(argument.as_str()));
+    assert!(progress.contains(output.as_ref()));
+    assert!(!progress.contains(&user) && !progress.contains(&part));
     capture.build(&build(&supplied)).await.map_err(shown)?;
     let server = zirbana_docker_tests::docker(&["ps", "--quiet", "--filter", &format!("publish={}", host.rsplit(':').next().unwrap_or_default())], "")?;
     let stored = Command::new("docker").args(["cp", &format!("{server}:/var/lib/registry"), "-"]).output()?.stdout;
@@ -121,7 +177,7 @@ async fn a_secret_of_a_build_reaches_its_command_and_nothing_that_is_published()
             let packed = mem::take(&mut bytes);
             flate2::read::GzDecoder::new(packed.as_slice()).read_to_end(&mut bytes)?;
         }
-        found.extend([&secret, &argument].into_iter().filter(|text| bytes.windows(text.len()).any(|window| window == text.as_bytes())));
+        found.extend([&user, &secret, &part, &argument].into_iter().filter(|text| bytes.windows(text.len()).any(|window| window == text.as_bytes())));
     }
     assert_eq!(found, [&argument].into(), "the argument is found where the secret is not");
     Ok(())

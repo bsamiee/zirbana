@@ -1,9 +1,10 @@
 use core::cell::RefCell;
 use core::{future::ready, pin::pin};
-use std::{collections::BTreeMap, error::Report, path::PathBuf, rc::Rc};
+use std::path::{Path, PathBuf};
+use std::{collections::BTreeMap, error::Report, rc::Rc};
 
-use futures::TryFutureExt;
 use futures::future::{LocalBoxFuture, join_all};
+use futures::{FutureExt, TryFutureExt};
 use jiff::Timestamp;
 use rmcp::handler::server::common::reject_cursor;
 use rmcp::handler::server::tool::{ToolCallContext, ToolRouter};
@@ -23,7 +24,7 @@ use tokio::task::{JoinHandle, LocalSet};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use zirbana::{project::Document, quantities::Duration};
 use zirbana_deployment::host::{Host, Run};
-use zirbana_deployment::requests::{Failure, Progress, Project, Reply, Request, defined};
+use zirbana_deployment::requests::{Failure, Progress, Project, Reply, Request, ToolCall, defined};
 use zirbana_deployment::{Cancel, DeploymentError, Language};
 use zirbana_service_manager::supervision::Stop;
 
@@ -44,7 +45,8 @@ const INSTRUCTIONS: &str = "Operate a backend from its definition. `directory` s
     zirbana://sessions holds the ports of each session `up` holds, with the `failures` of the last edit and the `earlier` processes that still serve, \
     or the failure that ended it. Call `up` again to restore one. \
     Results include a completion or failure status. Progress notifications carry the change under `zirbana/progress` in `_meta`. \
-    Disconnecting requests cancellation of an attached apply. Use `detach` or `handoff` to leave the work running and use its environment and run ID with `run-follow`, `run-resume` or `run-cancel`. \
+    Disconnecting requests cancellation of an attached apply. With `detach` or `handoff`, save the receipt's environment and run ID for `run-follow`, `run-resume` or `run-cancel`. \
+    A completed `run-follow` reports the run's outcome in `result.status.state`. Disconnecting a follower leaves the worker running. \
     A failure names its class, the call to make next and what finished before it.";
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -93,7 +95,7 @@ struct ConnectionState {
 
 struct DevelopmentSession {
     stop: CancellationToken,
-    status: watch::Receiver<Result<Value, Failure<Value>>>,
+    status: watch::Receiver<Result<Value, Failure<Value, ToolCall>>>,
     running: JoinHandle<Result<(), DeploymentError>>,
 }
 
@@ -119,7 +121,7 @@ pub(crate) struct Stopped {
     ended: bool,
 }
 
-struct SessionReply(watch::Sender<Result<Value, Failure<Value>>>);
+struct SessionReply(watch::Sender<Result<Value, Failure<Value, ToolCall>>>);
 
 impl<R: Request> Reply<R> for SessionReply {
     fn send(&mut self, value: &R::Item<'_>) -> Result<(), DeploymentError> {
@@ -191,24 +193,27 @@ impl Server {
 }
 
 impl Connection {
-    pub(crate) async fn prepare_run(&self, command: &'static str, project: Project, Call { scope: Scope { directory, within }, stop, progress }: Call) -> Result<(Run, Host), DeploymentError> {
+    // --- [CALLS]
+
+    pub(crate) async fn prepare_run(
+        &self,
+        command: &'static str,
+        project: Project,
+        Call { scope: Scope { directory, within }, stop, progress }: Call,
+    ) -> Result<(Run, Host, Option<PathBuf>), DeploymentError> {
         let ConnectionState { host, within: limit, .. } = self.0.as_ref();
         let started = Timestamp::now();
         let run = Run::new(command, started).with_cancellation(stop).within(within).within(*limit);
         let run = match progress {
             None => run,
             Some((sender, lagged)) => run.with_progress(move |event| {
-                if !lagged.is_cancelled()
-                    && let Some(sender) = sender.upgrade()
-                    && sender.try_send(event).is_err()
-                {
-                    lagged.cancel();
-                }
+                let Some(sender) = sender.upgrade().filter(|_| !lagged.is_cancelled()) else { return };
+                drop(sender.try_send(event).inspect_err(|_| lagged.cancel()));
             }),
         };
-        let folder = host.root.join(directory.unwrap_or_default());
-        let root = run.bounded(async || project.resolve(&folder).await).await?;
-        Ok((run, Host { root, started, ..host.clone() }))
+        let folder = directory.as_ref().map(|path| host.root.join(path));
+        let root = run.bounded(async || project.resolve(folder.as_deref().unwrap_or(&host.root)).await).await?;
+        Ok((run, Host { root, started, ..host.clone() }, directory))
     }
 
     pub(crate) async fn call(
@@ -230,21 +235,19 @@ impl Connection {
         let (sender, messages) = mpsc::channel(1024);
         let lagged = CancellationToken::new();
         let progress = (task_options.is_some() || context.meta.get_progress_token().is_some()).then(|| (sender.downgrade(), lagged.clone()));
-        let work = work(self.clone(), Call { scope, stop: stop.clone(), progress });
-        let answering = async move {
-            let answer = work.await;
-            drop(sender);
-            answer
-        };
+        let answering = work(self.clone(), Call { scope, stop: stop.clone(), progress }).inspect(move |_| drop(sender));
         let incomplete = lagged.clone();
         let meta = move || incomplete.is_cancelled().then(|| MetaObject(JsonObject::from_iter([("zirbana/progressIncomplete".to_owned(), Value::Bool(true))])));
+        let answer = async move |task, cancellation| {
+            let answer = with_progress(answering, cancellation, messages, lagged, context, task, directory.as_deref()).await;
+            answer.into_result(directory.as_deref())
+        };
         match task_options {
             Some(options) => {
                 let task = tasks.spawn(options, move |task| {
                     let abandoned = stop.clone().drop_guard();
                     let operation = children.spawn_local(async move {
-                        let answer = with_progress(answering, stop, messages, lagged, context, Some(task)).await;
-                        match answer.into_result(directory.as_deref()) {
+                        match answer(Some(task), stop).await {
                             Err(failure) if matches!(failure.as_ref(), Failure { cancelled: true, run: None, partial: None, .. }) => Err(TaskExit::Cancelled),
                             answer => Ok(answer.unwrap_or_else(failed).with_meta(meta())),
                         }
@@ -258,22 +261,19 @@ impl Connection {
                 Ok(CallToolResponse::Task(CreateTaskResult::new(task)))
             }
             None => {
-                let answer = children.spawn_local(with_progress(answering, stop, messages, lagged, context, None)).await.map_err(internal)?;
-                Ok(answer.into_result(directory.as_deref()).unwrap_or_else(failed).with_meta(meta()).into())
+                let answer = children.spawn_local(answer(None, stop)).await.map_err(internal)?;
+                Ok(answer.unwrap_or_else(failed).with_meta(meta()).into())
             }
         }
     }
 
-    async fn document(&self, call: Call) -> Result<Vec<u8>, DeploymentError> {
-        let (run, host) = self.prepare_run("read document", Project::Required, call).await?;
-        defined(&run, &host, async |_, definition| Ok(definition.bytes().to_vec())).await
-    }
+    // --- [SESSIONS]
 
     pub(crate) async fn start_session<R: Request>(self, call: Call, request: R) -> ToolOutcome {
-        let (stop, directory) = (call.stop.clone(), call.scope.directory.clone());
+        let stop = call.stop.clone();
         let ConnectionState { children, sessions, .. } = self.0.as_ref();
         let startup = async {
-            let (run, host) = self.prepare_run(R::NAME, request.project(), call).await?;
+            let (run, host, directory) = self.prepare_run(R::NAME, request.project(), call).await?;
             let root = host.root.clone();
             let (updates, mut status) = watch::channel(Ok(Value::Null));
             let running = children.spawn_local(async move {
@@ -332,7 +332,14 @@ impl Connection {
             }
         };
         let ended = removed.is_some();
-        DevelopmentSession::finish(removed.unwrap_or_default()).await.map_or_else(|error| ToolOutcome::Failed { error, partial: None }, |()| ToolOutcome::answered(json!(Stopped { ended })))
+        DevelopmentSession::finish(removed.unwrap_or_default()).await.map_or_else(|error| ToolOutcome::Failed { error, partial: None }, |()| ToolOutcome::answered(Stopped { ended }))
+    }
+
+    // --- [RESOURCES]
+
+    async fn document(&self, call: Call) -> Result<Vec<u8>, DeploymentError> {
+        let (run, host, _) = self.prepare_run("read document", Project::Required, call).await?;
+        defined(&run, &host, async |_, definition| Ok(definition.bytes().to_vec())).await
     }
 
     fn session_status(&self) -> JsonObject {
@@ -410,6 +417,7 @@ async fn with_progress(
     lagged: CancellationToken,
     context: RequestContext<RoleServer>,
     task: Option<TaskContext>,
+    directory: Option<&Path>,
 ) -> ToolOutcome {
     let token = context.meta.get_progress_token();
     let cancelled = async {
@@ -430,7 +438,8 @@ async fn with_progress(
             });
             let Some(token) = token.clone() else { continue };
             let mut notice = ProgressNotificationParam::new(token, step.into()).with_message(message);
-            notice.meta = Some(MetaObject(JsonObject::from_iter([("zirbana/progress".to_owned(), json!(event))])).into());
+            let progress = event.map_next(|call| call.into_tool(directory));
+            notice.meta = Some(MetaObject(JsonObject::from_iter([("zirbana/progress".to_owned(), json!(progress))])).into());
             tokio::select! {
                 () = stop.cancelled() => {
                     lagged.cancel();

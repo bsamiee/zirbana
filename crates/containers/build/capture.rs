@@ -64,11 +64,13 @@ impl fmt::Debug for Build<'_> {
 }
 
 impl Capture {
+    fn new(definition: ImageDefinition, source: Snapshot) -> Self { Self { definition: definition.normalized(), source } }
+
     #[must_use]
     pub const fn definition(&self) -> &ImageDefinition { &self.definition }
 
     #[must_use]
-    pub fn on(&self, platforms: NEVec<Platform>) -> Self { Self { definition: ImageDefinition { platforms, ..self.definition.clone() }.normalized(), source: self.source.clone() } }
+    pub fn on(&self, platforms: NEVec<Platform>) -> Self { Self::new(ImageDefinition { platforms, ..self.definition.clone() }, self.source.clone()) }
 
     pub async fn build(&self, build: &Build<'_>) -> Result<PinnedImage, NEVec<BuildError>> {
         let target = self.definition.published_in(build.repository);
@@ -88,7 +90,8 @@ impl Capture {
         let Some(image) = registry.find(&tag_with_suffix(&target, CAPTURE_SUFFIX)).await? else { return Ok(None) };
         let capture = Self::unpack(registry, &image).await?;
         let found = capture.definition.digest();
-        if found == *digest { Ok(Some(Artifact::Capture(Box::new(capture)))) } else { Err(RegistryError::Content { expected: digest.clone(), found }.into()) }
+        (found == *digest).ok_or_else(|| RegistryError::Content { expected: digest.clone(), found })?;
+        Ok(Some(Artifact::Capture(Box::new(capture))))
     }
 
     pub async fn publish(&self, registry: &Client, repository: &Reference) -> Result<PinnedImage, BuildError> {
@@ -110,7 +113,7 @@ impl Capture {
 
     async fn unpack(registry: &Client, artifact: &PinnedImage) -> Result<Self, BuildError> {
         let (definition, source) = registry.unpack(artifact, |definition: &ImageDefinition, files| Ok(Snapshot::unpack(files, definition.tree))).await?;
-        Ok(Self { definition, source: source? })
+        Ok(Self::new(definition, source?))
     }
 
     async fn build_and_publish(&self, builders: &[Builder], target: &Reference, build: &Build<'_>) -> Result<PinnedImage, NEVec<BuildError>> {
@@ -208,31 +211,37 @@ impl WorkingTree {
     pub async fn capture<E>(&self, image: &Image, run: impl AsyncFn(Evaluation<'_>) -> Result<Vec<u8>, E>) -> Result<Capture, E>
     where E: From<EcosystemError> + From<SourceError> {
         let Image { content, platforms, generated, labels } = image;
-        let files = generated.iter().map(|(path, text)| Ok((join_within("", path)?, text.as_bytes().to_vec()))).collect::<Result<BTreeMap<_, _>, EcosystemError>>()?;
-        let capture = |source: Snapshot, dockerfile, frontend, arguments, secrets, cross| {
-            let definition = ImageDefinition { tree: source.tree(), dockerfile, frontend, arguments, secrets, labels: labels.clone(), cross, platforms: platforms.clone() }.normalized();
-            Capture { definition, source }
+        let (arguments, secrets, output) = match content {
+            Content::Application(app) => (app.arguments.clone(), app.secrets.clone(), None),
+            Content::Files { folder, from: Some(app) } => (app.arguments.clone(), app.secrets.clone(), Some(folder.as_path())),
+            Content::Dockerfile(recipe) => (recipe.arguments.clone(), recipe.secrets.clone(), None),
+            Content::Files { from: None, .. } => Default::default(),
         };
-        let Recipe { dockerfile, arguments, secrets, cross, paths, placeholders } = match content {
+        secrets.iter().try_for_each(|name| (!arguments.contains_key(name)).ok_or_else(|| EcosystemError::PublicSecret { name: name.clone() }))?;
+        let files = generated.iter().map(|(path, text)| Ok((join_within("", path)?, text.as_bytes().to_vec()))).collect::<Result<BTreeMap<_, _>, EcosystemError>>()?;
+        let capture = |source: Snapshot, dockerfile, frontend, cross| {
+            let definition = ImageDefinition { tree: source.tree(), dockerfile, frontend, arguments, secrets, labels: labels.clone(), cross, platforms: platforms.clone() };
+            Capture::new(definition, source)
+        };
+        let Recipe { dockerfile, cross, paths, placeholders } = match content {
             Content::Files { folder, from: None } => Recipe::files(folder)?,
             Content::Files { from: Some(application), .. } | Content::Application(application) => {
                 let inputs = application.inputs(self.manifests().await?, run).await?;
-                let output = if let Content::Files { folder, .. } = content { Some(folder.as_path()) } else { None };
-                Recipe::application(application, inputs, output)?
+                Recipe::application(application, inputs, self.paths(), output)?
             }
-            Content::Dockerfile(Dockerfile { path, context, target, arguments, secrets }) => {
+            Content::Dockerfile(Dockerfile { path, context, target, .. }) => {
                 let path = join_within("", path)?;
                 let (parent, filename) = path.rsplit_once('/').unwrap_or(("", &path));
                 let context = PathBuf::from(context.as_ref().map(|folder| join_within("", folder)).transpose()?.unwrap_or_else(|| parent.to_owned()));
                 files.keys().try_for_each(|name| Path::new(name).starts_with(&context).ok_or_else(|| EcosystemError::OutsideContext { path: name.into(), context: context.clone() }))?;
                 let frontend = DockerfileFrontend { filename: filename.to_owned(), context, target: target.clone() };
                 let (source, dockerfile) = self.dockerfile(path.into(), frontend.context.clone(), files).await?;
-                return Ok(capture(source, dockerfile, Some(frontend), arguments.clone(), secrets.clone(), false));
+                return Ok(capture(source, dockerfile, Some(frontend), false));
             }
         };
         let overlay = placeholders.into_iter().map(|path| (path, vec![0xFF])).chain(files).collect();
         let source = self.scope(paths).await?.with_files(overlay).await?;
-        Ok(capture(source, dockerfile, None, arguments, secrets, cross))
+        Ok(capture(source, dockerfile, None, cross))
     }
 }
 

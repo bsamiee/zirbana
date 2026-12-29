@@ -26,7 +26,10 @@ use crate::signals::{Batch, RESERVED, Signal, excerpt, read};
 #[cfg(feature = "storage")]
 use crate::storage::StoreError;
 
+// --- [VALUES] --------------------------------------------------------------------------
+
 pub(crate) const BATCH_ID: HeaderName = HeaderName::from_static("otlp-batch-id");
+pub(crate) const BATCH_TIME: HeaderName = HeaderName::from_static("otlp-batch-time");
 pub(crate) const HISTORY_TIME: HeaderName = HeaderName::from_static("otlp-history-time");
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -91,6 +94,12 @@ struct Route {
     identify_batches: bool,
 }
 
+pub(crate) struct BatchReceipt<'batch> {
+    pub(crate) identity: Option<&'batch str>,
+    pub(crate) origin: Timestamp,
+    pub(crate) history: Option<Timestamp>,
+}
+
 struct Settings<'stated> {
     signal: Signal,
     variables: &'stated HashMap<OsString, OsString>,
@@ -150,6 +159,8 @@ impl DeliveryError {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+// --- [DELIVERY]
+
 impl OtlpExporter {
     pub fn new(destinations: &Destinations, variables: impl IntoIterator<Item = (OsString, OsString)>) -> Result<Self, DeliveryError> {
         let is_replaced = |name: &OsStr| destinations.base.is_some() && name.to_str().is_some_and(|text| text.ends_with("_ENDPOINT") || text.ends_with("_PROTOCOL"));
@@ -204,18 +215,18 @@ impl OtlpExporter {
             return Ok(Delivery::Accepted { warning: None });
         }
         let route = self.route(batch.signal());
-        route.export(batch.encode(route.protocol).map_err(io::Error::from)?.into(), None, None).await
+        route.export(batch.encode(route.protocol).map_err(io::Error::from)?.into(), None).await
     }
 
-    pub async fn forward(&self, signal: Signal, protobuf: Bytes) -> Result<Delivery, DeliveryError> { self.forward_batch(signal, protobuf, None, None).await }
+    pub async fn forward(&self, signal: Signal, protobuf: Bytes) -> Result<Delivery, DeliveryError> { self.forward_batch(signal, protobuf, None).await }
 
-    pub(crate) async fn forward_batch(&self, signal: Signal, protobuf: Bytes, identity: Option<&str>, history: Option<Timestamp>) -> Result<Delivery, DeliveryError> {
+    pub(crate) async fn forward_batch(&self, signal: Signal, protobuf: Bytes, receipt: Option<BatchReceipt<'_>>) -> Result<Delivery, DeliveryError> {
         let route = self.route(signal);
         let payload = match route.protocol {
             Protocol::Grpc | Protocol::HttpProtobuf => protobuf,
             Protocol::HttpJson => Batch::decode(signal, Protocol::HttpProtobuf, &protobuf).map_err(io::Error::other)?.encode(Protocol::HttpJson).map_err(io::Error::from)?.into(),
         };
-        route.export(payload, identity, history).await
+        route.export(payload, receipt).await
     }
 
     pub fn endpoints(&self) -> impl Iterator<Item = &Url> { self.0.iter().map(|route| &route.endpoint) }
@@ -320,7 +331,7 @@ fn header_list(text: &str) -> Result<HeaderMap, Box<dyn Error + Send + Sync>> {
 }
 // --- [REQUESTS]
 impl Route {
-    async fn export(&self, plain: Bytes, identity: Option<&str>, history: Option<Timestamp>) -> Result<Delivery, DeliveryError> {
+    async fn export(&self, plain: Bytes, receipt: Option<BatchReceipt<'_>>) -> Result<Delivery, DeliveryError> {
         (plain.len() <= self.request_bytes).ok_or(DeliveryError::RequestSize { limit: self.request_bytes })?;
         let body = match self.protocol {
             Protocol::Grpc => {
@@ -331,11 +342,15 @@ impl Route {
             Protocol::HttpProtobuf | Protocol::HttpJson if self.is_compressed => read(GzEncoder::new(&*plain, flate2::Compression::default()))?.into(),
             Protocol::HttpProtobuf | Protocol::HttpJson => plain,
         };
-        let identified = identity.filter(|_| self.identify_batches).and_then(|identity| HeaderValue::from_str(identity).ok());
         let mut headers = self.headers.clone();
-        headers.extend(identified.map(|value| (BATCH_ID, value)));
-        let original = history.map(|at| HeaderValue::try_from(at.as_nanosecond().to_string())).transpose().map_err(io::Error::other)?;
-        headers.extend(original.map(|value| (HISTORY_TIME, value)));
+        if let Some(BatchReceipt { identity, origin, history }) = receipt {
+            let identified = identity.filter(|_| self.identify_batches).map(HeaderValue::from_str).transpose().map_err(io::Error::other)?;
+            let times = [(BATCH_TIME, identified.as_ref().map(|_| origin)), (HISTORY_TIME, history)];
+            headers.extend(identified.map(|value| (BATCH_ID, value)));
+            for (name, time) in times.into_iter().filter_map(|(name, time)| Some((name, time?))) {
+                headers.insert(name, HeaderValue::try_from(time.as_nanosecond().to_string()).map_err(io::Error::other)?);
+            }
+        }
         let started = Instant::now();
         let attempts = (|| self.attempt(&headers, body.clone())).retry(ExponentialBuilder::default().with_jitter().without_max_times()).adjust(|failure, planned| match failure.disposition() {
             Disposition::Retryable { after } => planned.map(|delay| delay.max(after)).filter(|delay| started.elapsed().saturating_add(*delay) < self.timeout),

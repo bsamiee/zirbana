@@ -6,15 +6,15 @@ Publish whole operations, with the choices, results and recovery a caller needs.
 
 - Let callers construct the values they choose. Return an ID a provider issues from discovery or creation, with its account or host
 - Put an operation on the value that owns its state. Use a free function for a calculation across independent inputs
-- Use cases for modes that exclude each other (`InitialPosition`) and fields for independent choices. Derive what follows from them where the rule is
+- Use variants for mutually exclusive modes (`InitialPosition`) and fields for independent choices
 - Keep omission, an empty selection and a request for the default apart. `ZoneClient::records` reads all for `None` and nothing for an empty set
 - Keep unit, currency and scope with a value, as `Price` does with `currency`, `measure` and `period`
 - Take deadlines and concurrency from the caller, within the limits of the provider. State a default where its meaning is defined
-- Decode text at the boundary, and carry typed values through planning and execution
+- Decode text at the boundary. Keep IDs, units and status typed through planning and execution. Render them at the output boundary
 
 ## [02]-[OUTCOMES]
 
-- Keep absence apart from a failed read. [`existing`](../../crates/hosts/filesystem/lib.rs) turns a missing path alone into `None`
+- Keep absence apart from a failed read. [`existing`](../../crates/hosts/filesystem/lib.rs) maps `NotFound` and `NotADirectory` to `None`
 - Keep an unknown capacity or price apart from zero, as `Hardware::memory_bytes` does with `None`
 - Return a receipt for pending work (`Submission`), and a ready value only when its prerequisites hold
 - Tell an unchanged resource, a refused request and an unknown result after dispatch apart, with the identity a caller needs to recover
@@ -28,7 +28,9 @@ Publish whole operations, with the choices, results and recovery a caller needs.
 - Give connections, leases, listeners, child processes and tasks an owner with an explicit lifetime. A dropped `JoinHandle` detaches its task
 - Put cancellation and completion on that owner. State what continues after cancellation, as blocking work does, and how to collect its outcome
 - Await the release of a scoped resource before the operation that acquired it returns
-- When release can fail or needs an await, publish a method that returns its result (`Forward::close`). Use `Drop` for local synchronous release
+- When release can fail or needs an await, publish a method that returns its result. Use `Drop` for local synchronous release
+
+[`Forward::close`](../../crates/hosts/ssh/forwarding.rs) consumes the SSH forwarding handle, requests cancellation and awaits the serving task. Dropping the handle requests cancellation alone. Only `close` returns the outcome of the task.
 
 ## [04]-[DISTRIBUTIONS]
 

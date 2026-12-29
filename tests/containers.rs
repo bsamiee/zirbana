@@ -1,74 +1,62 @@
-mod guest;
-
 use core::error::Error;
-use core::net::Ipv4Addr;
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use bollard::models::{ContainerConfig, ContainerInspectResponse};
 use jiff::{SignedDuration, Timestamp};
 use rstest::rstest;
+use zirbana::app::process::Lifecycle;
+use zirbana::container::{Container, Lifetime};
 use zirbana::literal;
+use zirbana::quantities::Duration;
+use zirbana::reference::ResourceOptions;
 use zirbana_deployment::containers::declared;
-use zirbana_deployment::ownership::project;
+use zirbana_deployment::ownership::{labelled, project};
 use zirbana_docker::expiry::Deadline;
-use zirbana_docker::{ContainerSpec, Gateway};
-use zirbana_placement::resources::{Os, resolved};
-use zirbana_placement::services::NativeNames;
-use zirbana_project_tests::decode;
+use zirbana_docker::{Gateway, Label};
 use zirbana_registry::PinnedImage;
-
-// --- [VALUES] --------------------------------------------------------------------------
-
-const IMAGE: &str = "docker.io/library/busybox@sha256:5f1d3c9a2b7e4f60a8c1d2e3f405162738495a6b7c8d9e0f1a2b3c4d5e6f7081";
-
-const SEARCH: &str = "zirbana.tools.local.search";
-
-const TWO_DAYS: &str = r#","command":["sleep","300"],"lifetime":{"expiring":{"time":"2d"}}"#;
-
-// --- [FIXTURES] ------------------------------------------------------------------------
-
-fn at(hours: i64) -> Timestamp { Timestamp::constant(1_795_514_400, 0) + SignedDuration::from_hours(hours) }
-
-fn specified(fields: &str, now: Timestamp, observed: &[ContainerInspectResponse], records: &BTreeMap<String, Deadline>) -> Result<ContainerSpec, Box<dyn Error>> {
-    let document = decode(&format!(r#"{{"schema":"<version>","backend":"tools","local":{{"containers":[{{"id":"container:search","image":"busybox:1.37.0"{fields}}}]}}}}"#))?;
-    let resources = resolved(&document, Os::Linux, &NativeNames::default()).map_err(|refusals| format!("{refusals:?}"))?;
-    let container = resources.containers.first().ok_or("the declared container")?;
-    let owner = project(&literal!(Name, "tools"), &literal!(Name, "local"));
-    Ok(declared(&owner, container, Gateway::Bridge(Ipv4Addr::LOCALHOST.into()), &PinnedImage::parse(IMAGE)?, now, (observed, records), (Vec::new(), &BTreeMap::new()))?)
-}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
-#[case::another_command(TWO_DAYS, SEARCH, &[], None, Some(18))]
-#[case::renewed_since_it_was_made(TWO_DAYS, SEARCH, &[], Some(("held", 30)), Some(30))]
-#[case::shortened_since_it_was_made(TWO_DAYS, SEARCH, &[], Some(("held", 5)), Some(5))]
-#[case::a_record_of_another_container(TWO_DAYS, SEARCH, &[], Some(("other", 5)), Some(18))]
-#[case::a_label_that_holds_no_time(TWO_DAYS, SEARCH, &[("zirbana.deadline", "soon")], None, Some(48))]
-#[case::another_policy(r#","lifetime":{"expiring":{"time":"2d","renew":true}}"#, SEARCH, &[], None, Some(48))]
-#[case::another_name(TWO_DAYS, "zirbana.tools.local.other", &[], None, Some(48))]
-#[case::its_former_name(r#","lifetime":{"expiring":{"time":"2d"}},"aliases":["container:other"]"#, "zirbana.tools.local.other", &[], None, Some(18))]
-#[case::another_project(TWO_DAYS, SEARCH, &[("zirbana.project", "shop.local")], None, Some(48))]
-#[case::a_container_that_stays(r#","command":["sleep","300"]"#, SEARCH, &[], Some(("held", 5)), None)]
-fn a_container_ends_when_the_one_it_replaces_would_have(
-    #[case] fields: &str,
+#[case::renewed("search", None, None, Some(("held", 30)), Some(false), Some(30))]
+#[case::shortened("search", None, None, Some(("held", 5)), Some(false), Some(5))]
+#[case::another_record("search", None, None, Some(("other", 5)), Some(false), Some(18))]
+#[case::malformed_deadline("search", None, Some((Label::Deadline, "soon")), None, Some(false), Some(48))]
+#[case::changed_policy("search", None, None, None, Some(true), Some(48))]
+#[case::another_name("other", None, None, None, Some(false), Some(48))]
+#[case::renamed("other", Some("container:other"), None, None, Some(false), Some(18))]
+#[case::another_project("search", None, Some((Label::Project, "shop.local")), None, Some(false), Some(48))]
+#[case::stable("search", None, None, Some(("held", 5)), None, None)]
+fn replacements_inherit_only_their_own_unmodified_lifetime(
     #[case] name: &str,
-    #[case] labels: &[(&str, &str)],
+    #[case] alias: Option<&str>,
+    #[case] label: Option<(Label, &str)>,
     #[case] record: Option<(&str, i64)>,
-    #[case] want: Option<i64>,
+    #[case] renew: Option<bool>,
+    #[case] expected: Option<i64>,
 ) -> Result<(), Box<dyn Error>> {
-    let earlier = specified(r#","lifetime":{"expiring":{"time":"2d"}}"#, at(-30), &[], &BTreeMap::new())?;
-    let labels = earlier.labels()?.into_iter().chain(labels.iter().map(|(label, value)| ((*label).to_owned(), (*value).to_owned()))).collect();
+    let owner = project(&literal!(Name, "tools"), &literal!(Name, "local"));
+    let at = |hours| Timestamp::UNIX_EPOCH + SignedDuration::from_hours(hours);
+    let time = "2d".parse::<Duration>()?;
+    let earlier = zirbana_docker::expiry::Lifetime::new(*time.as_ref(), false)?;
+    let labels = owner.labels().into_iter().chain(earlier.labels(&owner.namespace, at(18))).chain(label.map(|(key, value)| (owner.namespace.key(key), value.to_owned()))).collect();
     let held = ContainerInspectResponse {
         id: Some("held".to_owned()),
-        name: Some(format!("/{name}")),
+        name: Some(format!("/{}", owner.container_name(name))),
         config: Some(ContainerConfig { labels: Some(labels), ..ContainerConfig::default() }),
         ..ContainerInspectResponse::default()
     };
-    let decoded = |(id, hours): (&str, i64)| Deadline::decode(Path::new(id), format!(r#"{{"at":"{}","accepted":0}}"#, at(hours)).as_bytes()).map(|deadline| (id.to_owned(), deadline));
-    let records = record.map(decoded).into_iter().collect::<Result<BTreeMap<_, _>, _>>()?;
-    let ends = specified(fields, at(0), &[held], &records)?.labels()?.remove("zirbana.deadline");
-    assert_eq!(ends, want.map(|hours| at(hours).to_string()));
+    let records = record.into_iter().map(|(id, hours)| (id.to_owned(), Deadline { at: at(hours), accepted: 0 })).collect();
+    let source = Container::new("container:search".parse()?, "busybox:1.37.0".parse()?);
+    let image = PinnedImage::new(source.image.as_ref(), format!("sha256:{}", "9".repeat(64)).parse()?, None);
+    let container = Container {
+        lifetime: renew.map_or(Lifetime::Stable, |renew| Lifetime::Expiring { time, renew }),
+        options: ResourceOptions { aliases: alias.map(str::parse).transpose()?.into_iter().collect(), .. },
+        keep: Lifecycle::default(),
+        ..source
+    };
+    let replacement = declared(&owner, &container, Gateway::Native, &image, at(0), (&[held], &records), (Vec::new(), &BTreeMap::new()))?;
+    let deadline = labelled(Some(&replacement.labels()?), Label::Deadline).map(str::parse::<Timestamp>).transpose()?;
+    assert_eq!(deadline, expected.map(at), "{name} {record:?}");
     Ok(())
 }

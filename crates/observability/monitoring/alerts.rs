@@ -1,11 +1,11 @@
-use core::{cmp::Ordering, fmt, str::FromStr, time::Duration};
+use core::{cmp::Ordering, fmt, iter, str::FromStr, time::Duration};
 use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::InvalidSetting;
-use crate::timing::{format_duration, parse_duration};
+use crate::timing::{Interval, format_duration, parse_duration};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -46,6 +46,59 @@ impl Alert<ThresholdState> {
             && service.is_none_or(|service| self.subject.get(opentelemetry_semantic_conventions::attribute::SERVICE_NAME).is_some_and(|name| name == service))
     }
 }
+
+// --- [SCHEDULED_CAPTURES]
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureSchedule {
+    pub anchor: Timestamp,
+    pub every: Duration,
+    pub within: Duration,
+    pub keep: Duration,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CaptureReview {
+    pub schedule: CaptureSchedule,
+    next: Timestamp,
+    pub missed: Option<Timestamp>,
+    pub firing: Option<bool>,
+}
+
+impl CaptureSchedule {
+    pub fn review(self, previous: Option<CaptureReview>, through: Timestamp, runs: impl IntoIterator<Item = (Timestamp, Timestamp)>, complete: bool) -> Result<CaptureReview, InvalidSetting> {
+        let interval = Interval::new(self.every)?;
+        let slot = |at| interval.start_from(self.anchor, at);
+        let following = |at: Timestamp| at.saturating_add(self.every).unwrap_or(Timestamp::MAX);
+        let ceiling = |at: Timestamp| {
+            let delay = self.anchor.duration_since(at).as_nanos().rem_euclid(self.every.as_nanos().cast_signed());
+            Timestamp::from_nanosecond(at.as_nanosecond() + delay).unwrap_or(Timestamp::MAX)
+        };
+        let prior = previous.filter(|review| review.schedule == self);
+        let next = prior.map_or_else(|| ceiling(through), |review| review.next);
+        let active = prior.filter(|review| review.firing != Some(false)).and_then(|review| review.missed);
+        let mut slots = runs.into_iter().map(|(started, captured)| (slot(started), captured)).collect::<Vec<_>>();
+        let latest = slots.iter().map(|&(_, captured)| captured).max();
+        let Some(due) = through.checked_sub(self.within).ok().filter(|_| complete && latest.is_none_or(|at| at <= through)).map(slot) else {
+            return Ok(CaptureReview { schedule: self, next, missed: active, firing: None });
+        };
+        slots.sort_unstable_by_key(|&(start, _)| start);
+        slots.dedup_by_key(|run| run.0);
+        let first = latest.and_then(|at| at.checked_sub(self.keep).ok()).map_or(next, |cutoff| next.max(ceiling(cutoff)));
+        let observed = slots.iter().rev().map(|&(start, _)| start).filter(|at| *at <= due).map(Some);
+        let missing = iter::successors(Some(due), |at| at.checked_sub(self.every).ok())
+            .take_while(|at| *at >= first)
+            .zip(observed.chain([None]))
+            .find_map(|(expected, found)| (Some(expected) != found).then_some(expected));
+        let last = slots.last().map(|&(at, _)| at);
+        let outstanding = active.filter(|missed| last.is_none_or(|at| at < *missed));
+        let missed = outstanding.or(missing);
+        let firing = (missed.is_some() || last.is_some() || due >= next).then_some(missed.is_some());
+        Ok(CaptureReview { schedule: self, next: next.max(following(due)), missed: missed.or(active), firing })
+    }
+}
+
+// --- [THRESHOLDS]
 
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Serialize)]

@@ -1,6 +1,7 @@
 use core::{fmt, num::NonZero};
 use std::collections::BTreeMap;
 
+use itertools::Itertools;
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -8,6 +9,7 @@ use zirbana::names::Name;
 use zirbana::quantities::Duration;
 
 use super::{PLAN_BASIS, REVISION, TOKEN};
+use crate::accounts::credentials::ROOT_KEY;
 
 // --- [VALUES] --------------------------------------------------------------------------
 
@@ -15,13 +17,15 @@ const RELEASE: &str = r#"assets="$bundle"
 gh release download "v$ENGINE_VERSION" --repo "$ENGINE_REPOSITORY" --dir "$bundle" \
   --pattern "$ENGINE_ASSET" --pattern 'zirbana-linux-*' --pattern SHA256SUMS \
   --pattern "zirbana-$ENGINE_VERSION.tgz" --pattern 'zirbana-*.whl'
+unset GH_TOKEN
 mkdir "$bundle/typescript"
 tar -xzf "$bundle/zirbana-$ENGINE_VERSION.tgz" --strip-components=1 -C "$bundle/typescript"
 wheels="$bundle""#;
 
 const ARTIFACT: &str = r#"assets="$bundle/engines"
 wheels="$bundle/wheels/engine-${ENGINE_ASSET#zirbana-}"
-gh run download "$ENGINE_RUN" --repo "$ENGINE_REPOSITORY" --name "install-$ENGINE_VERSION" --dir "$bundle""#;
+gh run download "$ENGINE_RUN" --repo "$ENGINE_REPOSITORY" --name "install-$ENGINE_VERSION" --dir "$bundle"
+unset GH_TOKEN"#;
 
 const INSTALL: &str = r#"install -m 0755 "$assets/$ENGINE_ASSET" "$bundle/zirbana"
 UV_PYTHON_BIN_DIR="$bundle" uv python install --default 3.15
@@ -112,7 +116,10 @@ impl Workflow<'_> {
         let Self { runner, environment, branch, preview, schedule, .. } = self;
         let pattern =
             branch.chars().flat_map(|character| matches!(character, '\\' | '*' | '?' | '+' | '[' | ']' | '!').then_some('\\').into_iter().chain(core::iter::once(character))).collect::<String>();
-        let maintenance = if schedule.is_some() || preview.is_some() { "zirbana delivery drift" } else { "zirbana delivery report" };
+        let maintenance = match (schedule, preview) {
+            (None, None) => "zirbana delivery report",
+            _ => "zirbana delivery drift",
+        };
         let triggers = [
             Some(("push", json!({ "branches": [pattern] }))),
             Some(("workflow_dispatch", json!({}))),
@@ -173,7 +180,7 @@ impl Workflow<'_> {
             needs: Vec::new(),
             runs_on: runner.to_string(),
             environment: Some(Environment { name: format!("{environment}-maintenance"), deployment: Some(false) }),
-            permissions: permissions(&[("actions", "read"), ("pull-requests", "read"), ("deployments", "write"), ("statuses", "write")]),
+            permissions: permissions(&[("actions", "read"), ("pull-requests", "write"), ("deployments", "write"), ("statuses", "write")]),
             outputs: BTreeMap::new(),
             steps: self.steps(maintenance, &[]),
         };
@@ -195,14 +202,21 @@ impl Workflow<'_> {
     }
 
     fn steps(&self, command: &str, environment: &[(&str, &str)]) -> Vec<Value> {
-        let identity = [
-            (TOKEN, "${{ github.token }}"),
-            ("AZURE_GITHUB_TENANT_ID", "${{ vars.AZURE_TENANT_ID }}"),
-            ("AZURE_GITHUB_CLIENT_ID", "${{ vars.AZURE_CLIENT_ID }}"),
-            ("AZURE_OIDC_AUDIENCE", "${{ vars.AZURE_OIDC_AUDIENCE }}"),
-            ("AZURE_AUTHORITY_HOST", "${{ vars.AZURE_AUTHORITY_HOST }}"),
+        let azure = [
+            ("AZURE_GITHUB_TENANT_ID", "AZURE_TENANT_ID"),
+            ("AZURE_GITHUB_CLIENT_ID", "AZURE_CLIENT_ID"),
+            ("AZURE_OIDC_AUDIENCE", "AZURE_OIDC_AUDIENCE"),
+            ("AZURE_AUTHORITY_HOST", "AZURE_AUTHORITY_HOST"),
         ];
-        let environment = environment.iter().copied().chain(identity).collect::<BTreeMap<_, _>>();
+        let credentials = [ROOT_KEY, "PGPASSWORD"].into_iter().map(|name| (name, "secrets", name)).chain(azure.map(|(name, source)| (name, "vars", source)));
+        let supplied = credentials.clone().format_with("\n", |(name, ..), write| write(&format_args!("[[ -z $DELIVERY_{name} ]] || export {name}=\"$DELIVERY_{name}\"\nunset DELIVERY_{name}")));
+        let environment = environment
+            .iter()
+            .copied()
+            .chain([(TOKEN, "${{ github.token }}")])
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .chain(credentials.map(|(name, context, source)| (format!("DELIVERY_{name}"), format!("${{{{ {context}.{source} }}}}"))))
+            .collect::<Value>();
         let download = self.engine_run.map_or(RELEASE, |_| ARTIFACT);
         let install = format!("bundle=$(mktemp -d \"$RUNNER_TEMP/delivery.XXXXXX\")\n{download}\n{INSTALL}");
         vec![
@@ -278,7 +292,7 @@ impl Workflow<'_> {
                 },
                 "run": STORE_TOKEN,
             }),
-            json!({ "id": "delivery", "env": environment, "run": command }),
+            json!({ "id": "delivery", "env": environment, "run": format!("{supplied}\n{command}") }),
         ]
     }
 }

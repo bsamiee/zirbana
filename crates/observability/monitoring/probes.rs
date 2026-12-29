@@ -3,6 +3,7 @@ use core::net::{IpAddr, SocketAddr};
 use core::{fmt, iter, ops::RangeInclusive, time::Duration};
 use std::{collections::BTreeMap, error::Report, io, sync::Arc};
 
+use futures::future::OptionFuture;
 use futures::stream::{self, FuturesUnordered, Stream, StreamExt};
 use itertools::Itertools;
 use jiff::Timestamp;
@@ -192,10 +193,11 @@ impl Connection {
                 check.peer = response.remote_addr().map(|peer| peer.ip());
                 check.certificate_expires = response.extensions().get::<TlsInfo>().and_then(TlsInfo::peer_certificate).and_then(certificate_expiry);
                 expected.contains(&status).ok_or_else(|| Failure { kind: status.as_str().to_owned(), message: status.to_string() })?;
-                let is_event_stream = response.headers().get(CONTENT_TYPE).is_some_and(|media| media.as_bytes().to_ascii_lowercase().starts_with(b"text/event-stream"));
-                let limit = if is_event_stream { 0 } else { *answer_limit };
+                let media = response.headers().get(CONTENT_TYPE).and_then(|header| header.to_str().ok()).and_then(|text| text.split(';').next());
+                let is_event_stream = media.is_some_and(|name| name.trim().eq_ignore_ascii_case("text/event-stream"));
                 let mut read = 0;
-                while read < limit
+                while !is_event_stream
+                    && read < *answer_limit
                     && let Some(part) = response.chunk().await?
                 {
                     read += part.len();
@@ -205,10 +207,9 @@ impl Connection {
                 let addresses = lookup_host(address.to_string()).await.map_err(|source| Failure::new("dns", source))?.collect::<Vec<_>>();
                 let stream = connect(&addresses).await.map_err(|source| Failure::new("connect", source))?;
                 check.peer = stream.peer_addr().ok().map(|peer| peer.ip());
-                if let Some((config, name)) = tls {
-                    let secured = TlsConnector::from(Arc::clone(config)).connect(name.clone(), stream).await.map_err(|source| Failure::new("tls", source))?;
-                    check.certificate_expires = secured.get_ref().1.peer_certificates().and_then(<[_]>::first).and_then(certificate_expiry);
-                }
+                let handshake = tls.as_ref().map(|(config, name)| TlsConnector::from(Arc::clone(config)).connect(name.clone(), stream));
+                let secured = OptionFuture::from(handshake).await.transpose().map_err(|source| Failure::new("tls", source))?;
+                check.certificate_expires = secured.as_ref().and_then(|tls_stream| tls_stream.get_ref().1.peer_certificates()).and_then(<[_]>::first).and_then(certificate_expiry);
             }
         }
         Ok(())
@@ -229,7 +230,10 @@ impl Check<'_> {
         use zirbana_telemetry::{Batch, ServiceIdentity};
 
         let Self { probe, endpoint, started, elapsed, method, status, peer, certificate_expires, failure } = self;
-        let severity = if failure.is_none() { SeverityNumber::Info } else { SeverityNumber::Error };
+        let (severity, cause) = match failure {
+            Some(failure) => (SeverityNumber::Error, Some(KeyValue::new(ERROR_TYPE, failure.kind.clone()))),
+            None => (SeverityNumber::Info, None),
+        };
         let attributes = [
             Some(KeyValue::new(URL_FULL, endpoint.clone())),
             Some(KeyValue::new("probe.location", probe.location.to_owned())),
@@ -238,7 +242,7 @@ impl Check<'_> {
             status.map(|status| KeyValue::new(HTTP_RESPONSE_STATUS_CODE, i64::from(status))),
             peer.map(|peer| KeyValue::new(NETWORK_PEER_ADDRESS, peer.to_string())),
             certificate_expires.map(|expires| KeyValue::new(TLS_SERVER_NOT_AFTER, expires.to_string())),
-            failure.as_ref().map(|failure| KeyValue::new(ERROR_TYPE, failure.kind.clone())),
+            cause,
         ];
         let completed = started.saturating_add(*elapsed).unwrap_or(*started);
         let record = LogRecord { observed_time_unix_nano: unix_nanos(completed), ..log_record(*started, severity, "probe", self.to_string(), attributes.into_iter().flatten()) };

@@ -26,7 +26,7 @@ Shop reads `ZIRBANA_STRIPE_KEY`. The engine reads `STRIPE_API_KEY` from Doppler 
 
 ### [01.1]-[SOURCES]
 
-Backend `secrets` selects a source for each scope. An environment overrides each field independently. `up` and `exec` use `local.secrets` for application values, falling back to the backend's application source. An unspecified source reads the engine process environment.
+Backend `secrets` selects a source for each scope. A named environment can override any scope independently. For `up` and `exec`, `local.secrets` overrides only the application source. Omitted fields inherit the backend choice, which defaults to the engine process environment.
 
 | [INDEX] | [SCOPE]       | [INPUTS]                                                              |
 | :-----: | :------------ | :-------------------------------------------------------------------- |
@@ -34,7 +34,9 @@ Backend `secrets` selects a source for each scope. An environment overrides each
 |  [02]   | `suppliers`   | SSH keys, cloud and registry logins, archive and deletion credentials |
 |  [03]   | `state`       | State store credentials and `ZIRBANA_ROOT_KEY`                        |
 
-Operations read a selected source as needed and reuse the result for scopes that share it. When an external source omits a name, the engine leaves it missing. Empty and whitespace-only values also count as absent.
+Operations open each source on demand and reuse the result across scopes that share it. Missing names in an external source stay missing even if the process environment supplies them. Empty and whitespace-only values count as absent.
+
+`plan` follows the selected apps and their dependencies. It considers program variables after process overrides and skips build secrets for restored images. Missing inputs and unreadable sources appear against the resources that need them. A [partial plan](releases.md#01-plans) can still guide independent changes on direct `apply`.
 
 | [INDEX] | [SOURCE]               | [LOOKUP]                             | [IDENTITY]                              |
 | :-----: | :--------------------- | :----------------------------------- | :-------------------------------------- |
@@ -46,7 +48,7 @@ Operations read a selected source as needed and reuse the result for scopes that
 |  [06]   | `azure.keyVault`       | Vault URL, secret name and version   | Credential prefix or Azure identity     |
 |  [07]   | `openBao`              | KV v2 mount and entry path           | `token` variable or `BAO_TOKEN`         |
 
-Sealed files and cloud secret payloads hold a JSON object of strings. In the example, `ops/suppliers.age` holds `ZIRBANA_MACHINE_WEB_KEY`. Its age post-quantum identity lives at `.config/age/suppliers.txt` under the engine user's home. A string in place of `{ file: ... }` names a variable holding the identity. Each scope can use a different identity.
+Sealed files and cloud secret payloads hold a JSON object of strings. In the example, `ops/suppliers.age` holds `ZIRBANA_MACHINE_WEB_KEY`. The path stays relative to the original workspace even when the engine stages the source elsewhere. The age post-quantum identity lives at `.config/age/suppliers.txt` under the engine user's home. A string in place of `{ file: ... }` names a variable holding the identity.
 
 AWS defaults to `AWSCURRENT`. Google accepts a full resource name and defaults to `latest`. Azure and OpenBao read the current version by default. OpenBao takes string values directly from its KV v2 entry.
 
@@ -71,6 +73,8 @@ Changing the credentials file path or workspace can restart the controller under
 
 Programs receive plain environment variables. Plans describe value sources and compare keyed fingerprints of secret inputs. A saved deployment plan includes the fingerprint key until state holds one. The engine seals the file for shared state readers. With local state, it writes plain files in mode `0600`.
 
+Reports from `plan` and `state inspect` hide usernames, passwords, query values and fragments in HTTP endpoints. Hosts, paths and query names can remain visible. Saved plans retain the inputs needed to compare changes. `zirbana config` prints the evaluated definition, including literal values and endpoint URLs. Use named secrets for credentials.
+
 | [INDEX] | [PLACE]                        | [CONTENT]                            | [READER]                          |
 | :-----: | :----------------------------- | :----------------------------------- | :-------------------------------- |
 |  [01]   | App and workload containers    | Settings and service logins          | Program and Docker on its machine |
@@ -82,11 +86,13 @@ Programs receive plain environment variables. Plans describe value sources and c
 
 Docker access includes reading container variables and entering service containers. The engine can add the SSH login to the machine's `docker` group when it installs Docker. Daemons receive variables under their service account.
 
-PostgreSQL backup units use server administrator and archive store credentials. Collectors keep the database credentials they need. Collectors exporting directly to an external destination also keep its header values. With [shared collection](observability.md#033-continuous_collection), only the receiver host exports there. Each monitor keeps alert receiver credentials. Anyone with network access to the shared listener can submit signals and read retained telemetry.
+PostgreSQL backup units use server administrator and archive store credentials. Collectors keep the database credentials they need. Each monitor keeps alert receiver credentials.
 
-`connect` can open a shell or a database session. `exec` inherits the caller's environment, removes scoped app variables, recognized runtime and build secret names, OTLP exporter variables and header inputs, then supplies the app's values. The program can read other inherited credentials. Agents invoking either command can read its output.
+Apps and collectors that export directly receive the external OTLP headers. File servers have no exporter. With [shared collection](observability.md#033-continuous_collection), only the receiver host needs the external headers. Anyone with network access to the shared listener can submit signals and read retained telemetry.
 
-Preview application values come from the preview policy's source when set, then the template or backend source. Prefix entries with the uppercase underscore form of the preview environment name and `__`. The engine removes the prefix before resolving app and build values for pull request code. [Previews](releases.md#061-previews)
+`connect` can open a shell or a database session. `exec` removes scoped app variables, OTLP exporter variables and all declared application secret names from the inherited environment. This includes build, telemetry and receiver inputs even when the command skips those sources. It then supplies the selected app's values. The program can read other inherited credentials. Agents invoking either command can read its output.
+
+For [previews](releases.md#061-previews), `preview.applicationSecrets` overrides the template's application source. Prefix each application entry with the uppercase underscore form of the preview environment name and `__`. The engine discards unprefixed entries and strips the prefix before resolving program values, build inputs and OTLP headers.
 
 Self-hosted data services listen on loopback and use the private network for cross-machine access. Use an encrypting mesh for private transit when required. [Hosted PostgreSQL](postgresql.md#06-hosted_servers) uses provider-specific TLS modes and admission rules. Encryption at rest for volumes, buckets and archives depends on the storage system.
 
@@ -100,11 +106,13 @@ Give each person and runner a separate identity. `state share readers.txt` repla
 
 If every identity is lost, running apps keep their values and encrypted state stays unreadable. [Adopting surviving objects](definition.md#032-lost_state) can recover ownership. The engine cannot reconstruct a generated password from an ownership mark.
 
-Service volumes can retain a separate access file with administrator credentials and encryption keys. If the file is missing, recovery looks for the matching project container and volume. For object storage it reads the encryption key from that container and uses its administrator file to recover the SeaweedFS login or issue a new RustFS service account.
+Service volumes can retain a separate access file with administrator credentials and encryption keys. At retirement, rotation updates this file on affected volumes. PostgreSQL keeps the active logins and their rotation IDs so recovery can reconnect through the replacement roles.
+
+If the file is missing, recovery looks for the matching project container and volume. For object storage it reads the encryption key from that container and uses its administrator file to recover the SeaweedFS login or issue a new RustFS service account.
 
 ## [04]-[CHANGED_VALUES]
 
-Update an app secret at its source and run `zirbana apply production`. Running copies keep their previous value until replaced. The plan reports the setting change and the release uses the new value. Keep both valid through deployment while copies can overlap. A retained container still holds its old value. `rollback` needs current values for every secret the earlier release names.
+Update an app secret at its source and run `zirbana apply production`. Running copies keep their previous value until replaced. The plan reports the setting change and the release uses the new value. Keep both valid through deployment while copies can overlap. A retained container still holds its old value. `rollback` needs current values for the earlier release's runtime secrets.
 
 For SSH, supply `ZIRBANA_MACHINE_WEB_KEY` for `machine:web`. `sshCertificate` pairs that private key with a user certificate. `connection.identity: sshAgent()` uses a key or certificate from the SSH agent. When the agent has more than one identity, select a public key. [Machine access](machines.md#011-ssh) covers host keys and authorities.
 
@@ -117,33 +125,39 @@ zirbana rotate production app:shop/database:db machine:web
 zirbana rotate production --id <rotation>
 ```
 
-Finish any pending release first. Omit addresses to rotate all supported credentials. An app address selects its resources. An instance address includes its managed administrator and resource logins. Consumers of a named bucket move together.
+Finish any pending release or restore first. Omit addresses to start a rotation of all supported service and machine credentials.
+
+- App addresses select the app's resource logins and credentials it reads through connection fields in `env`
+- Instance addresses select the managed administrator and resource logins
+- Selecting one consumer of a named bucket moves every recorded consumer of its shared key
 
 Rotation reports its ID, phase, affected addresses and unsupported operations. Use `--json` for the affected apps and workloads. Supported changes can finish even when another credential requires provider action and the command returns failure.
 
 Rotation holds a [claim on the whole environment](releases.md#04-claims_and_state) and renews it on shared storage. The engine records replacements before issuing them. Until rotation completes, ordinary `apply` refuses to deploy and the controller skips repair. This holds even after an interrupted command releases its claim.
 
-- `issuing` adds replacements alongside the former credentials
+- `issuing` adds replacements alongside the former credentials where they can overlap
 - `moving` activates replacements in state and redeploys affected apps from their running releases
 - `retiring` withdraws the former credentials after the recorded consumers have moved
 
-During `moving`, rotation also updates recorded containers and daemons that reference a credential in `env`.
+During `moving`, rotation also updates recorded containers and daemons that reference a credential in `env`. It uses the deployed environment, recorded images and current secret sources. Keep the runtime inputs for those releases available.
 
-If a [workload run](processes.md#041-scheduled_and_requested_runs) still uses a former service login, rotation stops in `moving` and names the workload and run ID. Follow its status with `zirbana workload runs <address> production`. Resume rotation once that run finishes.
+If a queued, running or unconfirmed [workload run](processes.md#041-scheduled_and_requested_runs) still needs a former service login, rotation stops in `moving` and names the workload and run ID. Follow its status with `zirbana workload runs <address> production`. Resume rotation once that run finishes.
 
-Failed rotations can leave both credentials valid. Find the rotation ID and phase with `zirbana state inspect production`. Resume with the same selection or the recorded ID. After completion, `--id` retrieves that receipt until another rotation starts.
+Both credentials can remain valid after an interruption. Find the recorded ID and phase with `zirbana state inspect production`. Resume with `--id` alone or repeat the original set of addresses. Any addresses supplied with `--id` must also match that set. After completion, `--id` retrieves the receipt until another rotation starts.
 
 Published ports or mounted volumes can prevent overlapping app or container releases. The engine refuses a move that requires a service interruption. A retained older copy or a client outside the recorded deployment can still hold an old value and lose access at retirement. Update those consumers separately.
 
 ### [04.2]-[SERVICE_CREDENTIALS]
 
-PostgreSQL app logins rotate on self-hosted servers and on managed DigitalOcean, RDS, Cloud SQL and Azure Flexible Server instances. A successor assumes the stable role with its settings and connection limit. Retirement resets or disables the old login and ends its sessions.
+PostgreSQL app logins rotate on self-hosted servers and on managed DigitalOcean, RDS, Cloud SQL and Azure Flexible Server instances. A successor assumes the stable role with its settings and connection limit. Retirement resets or disables the old login and ends its sessions. For the separate schema migration role, rotation changes the password in place during `issuing`.
 
-For [hosted PostgreSQL](postgresql.md#06-hosted_servers), DigitalOcean supplies the administrator login. RDS supplies one through AWS Secrets Manager when it manages the password. On Cloud SQL and Azure Flexible Server, the engine records its generated administrator password in state. Rotating the instance changes that password in place during retirement and reconnects with the replacement.
+For [hosted PostgreSQL](postgresql.md#06-hosted_servers), DigitalOcean supplies the administrator login. RDS supplies one through AWS Secrets Manager when it manages the password. Rotation reports these administrator logins as unsupported. Replace them with the provider. On Cloud SQL and Azure Flexible Server, the engine records its generated administrator password in state. Rotating the instance changes that password in place during retirement and reconnects with the replacement.
 
 [Managed restores](backup-and-movement.md#052-hosted_databases) require an administrator SQL session on the replacement before the engine switches servers. For RDS, the engine records a `ModifyDBInstance` request after restoring the snapshot to enable provider management of the administrator password. If Cloud SQL or Azure rejects the recorded password, the engine asks the provider to set it on the replacement and tries the session again. A failed connection leaves the original server selected.
 
-Self-hosted PostgreSQL, Valkey and Redis support overlapping administrators. PostgreSQL rotation also moves relay logins and updates PgBouncer, collectors and scheduled backups. Valkey and Redis preserve each app's prefix. Active work can delay retirement. A stopped server needs its recorded data volume for an isolated start.
+Self-hosted PostgreSQL, Valkey and Redis support overlapping administrators. PostgreSQL administrator rotation also moves active relay logins and updates PgBouncer, collectors and scheduled backups. It skips inactive relays and reports unmanaged ones. Valkey and Redis preserve each app's prefix. Active work can delay retirement.
+
+For a stopped persistent service, rotation needs the recorded data volume for an isolated start. It refuses a volume that belongs to another service or is in use. For a stopped cache without a volume, the replacement takes effect at the next start.
 
 SeaweedFS and RustFS rotate bucket keys and administrator credentials while serving requests. If a running container still takes its administrator login from startup variables, apply the service before rotating.
 
@@ -154,11 +168,9 @@ RustFS 1.1.0 reads its root password at startup from `/etc/rustfs/root-password`
 
 ### [04.3]-[SSH_KEYS]
 
-Rotation skips a login shared by another machine name, environment or preview on the same host. It compares the declared hosts and recorded host keys. A matching host with an unknown login user counts as shared. If sharing appears after enrollment, the engine leaves the former key authorized and reports why.
+Rotation skips [shared logins](machines.md#012-shared_hosts) even when different keys authorize the same user. Separate users can rotate independently. If sharing appears after enrollment, the replacement stays active and the engine leaves the former key authorized. If the engine cannot read the other environments at retirement, rotation stays pending.
 
-Separate login users can rotate independently. [Machine upkeep](machines.md#031-upkeep) needs exclusive use of the host because updates and reboots can interrupt other workloads.
-
-Rotation enrolls an Ed25519 key on a recorded machine. For a private key or plain agent key in the login user's `authorized_keys` or `authorized_keys2`, it copies the matching entry's options. The engine connects with the successor before activating it in state and removing matching old entries. When the engine holds the former private key, retirement fails if that key can still log in.
+Rotation enrolls an Ed25519 key for the user who connected. For a private key or plain agent key, it copies each matching entry's options and comment from `authorized_keys` or `authorized_keys2`. It leaves commented lines and `cert-authority` entries intact. The engine connects with the successor before activating it in state and removing matching old entries. When the engine holds the former private key, retirement fails if that key can still log in.
 
 On Google Cloud, rotation can also replace a key in instance metadata. It leaves OS Login, inherited project keys and expiring entries to the provider. A key outside the supported authorization sources appears in the report as unsupported.
 

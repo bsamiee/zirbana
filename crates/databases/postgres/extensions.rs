@@ -53,7 +53,7 @@ impl Server<'_> {
             feature = "docker" => (self.endpoints.container.is_some() && wanted.values().flatten().any(|database| !held.contains_key(database.name))).then_some("template1"),
             _ => None,
         };
-        let resolving = self.endpoints.with_session(template.unwrap_or(self.endpoints.database), async |connection| {
+        let resolving = self.with_cluster(template.unwrap_or(self.endpoints.database), None, async |connection| {
             let mut outcomes = Vec::with_capacity(databases.len());
             for (paths, sharing) in wanted.into_iter().sorted_by(|(left, _), (right, _)| left.cmp(right)) {
                 select_paths(connection, &paths).await?;

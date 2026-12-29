@@ -33,14 +33,13 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    pub(crate) fn engine_scopes(
+    pub(crate) fn engine_scopes<'daemon>(
         &self,
-        machine: &Id<{ Kind::Machine }>,
-        daemons: &[zirbana::daemon::Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>],
+        daemons: impl IntoIterator<Item = &'daemon zirbana::daemon::Daemon<Supervision<Start, Restart, NonZero<u16>>, Scope, Id<{ Kind::Machine }>>>,
         supervised: bool,
     ) -> BTreeSet<Scope> {
         let is_expiring = self.containers.iter().any(|unit| matches!(unit.lifetime, Lifetime::Expiring { .. }));
-        let probed = daemons.iter().filter(|daemon| daemon.on == *machine && matches!(daemon.keep.ready, Some(Readiness::Probe(_)))).map(|daemon| daemon.scope);
+        let probed = daemons.into_iter().filter(|daemon| matches!(daemon.keep.ready, Some(Readiness::Probe(_)))).map(|daemon| daemon.scope);
         probed.chain((is_expiring || supervised).then_some(Scope::System)).collect()
     }
 }

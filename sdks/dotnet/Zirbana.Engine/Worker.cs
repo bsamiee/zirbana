@@ -95,14 +95,19 @@ public sealed record SubscribeOptions : WorkerOptions
 
 // --- [PROTOCOL]
 
-internal sealed record Answer(string Delivery, int Request, JsonElement Result = default, string? Reason = null, string? Step = null, EffectReservation? Effect = null);
+internal sealed record Answer(string Delivery, int Request, JsonElement Result = default, string? Step = null, EffectReservation? Effect = null);
+
+internal sealed record Refusal(string Delivery, int Request, string Reason);
 
 internal sealed record EffectReservation(string Key, bool Unknown, string? Receipt = null);
 
-internal sealed record Cancellation(string Delivery, string Reason);
+[JsonConverter(typeof(JsonStringEnumConverter<CancellationReason>))]
+internal enum CancellationReason { Lost, Shutdown, Suspended, Timeout }
+
+internal sealed record Cancellation(string Delivery, CancellationReason Reason);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
-internal sealed record WorkerEvent(Job<JsonElement>? Work = null, Answer? Recorded = null, Answer? Refused = null, Cancellation? Cancel = null);
+internal sealed record WorkerEvent(Job<JsonElement>? Work = null, Answer? Recorded = null, Refusal? Refused = null, Cancellation? Cancel = null);
 
 [JsonSourceGenerationOptions(JsonSerializerDefaults.Web, MaxDepth = int.MaxValue, RespectNullableAnnotations = true, RespectRequiredConstructorParameters = true)]
 [JsonSerializable(typeof(WorkerEvent))]
@@ -179,7 +184,7 @@ public sealed partial class Engine
         Task sending = SendAsync(child.StandardInput.BaseStream, requests.Reader);
         try
         {
-            using CancellationTokenRegistration drain = stopping.Register(() => requests.Writer.TryWrite("shutdown"));
+            await using CancellationTokenRegistration drain = stopping.Register(() => requests.Writer.TryWrite("shutdown"));
             await foreach (string read in LinesAsync(output).ConfigureAwait(false))
             {
                 line = read;
@@ -191,14 +196,17 @@ public sealed partial class Engine
                         foreach ((string delivery, (Task running, _)) in deliveries)
                             if (running.IsCompleted) deliveries.Remove(delivery);
 
-                        JobAttempt attempt = new(job, options, requests.Writer);
+                        JobAttempt attempt = new(job, options, requests.Writer, stopping);
                         deliveries[job.Delivery] = (Task.Run(() => attempt.RunAsync(source.Name, handler), CancellationToken.None), attempt);
                         break;
-                    case { Recorded: var recorded, Refused: var refused } when (recorded ?? refused) is { } answer:
-                        deliveries.GetValueOrDefault(answer.Delivery).Attempt?.Receive(answer);
+                    case { Recorded: { } answer }:
+                        deliveries.GetValueOrDefault(answer.Delivery).Attempt?.Pending(answer.Request)?.TrySetResult(answer);
+                        break;
+                    case { Refused: { } refusal }:
+                        deliveries.GetValueOrDefault(refusal.Delivery).Attempt?.Pending(refusal.Request)?.TrySetException(new EngineException(refusal.Reason));
                         break;
                     case { Cancel: { } cancelled }:
-                        deliveries.GetValueOrDefault(cancelled.Delivery).Attempt?.End(cancelled.Reason);
+                        deliveries.GetValueOrDefault(cancelled.Delivery).Attempt?.Cancel(cancelled.Reason);
                         break;
                     default:
                         throw new JsonException("The line holds no event of the worker protocol");
@@ -212,7 +220,8 @@ public sealed partial class Engine
         }
         finally
         {
-            foreach ((_, JobAttempt attempt) in deliveries.Values) attempt.End(drained ? "shutdown" : "lost");
+            CancellationReason reason = drained ? CancellationReason.Shutdown : CancellationReason.Lost;
+            foreach ((_, JobAttempt attempt) in deliveries.Values) attempt.Cancel(reason);
             await Task.WhenAll(deliveries.Values.Select(static entry => entry.Handler)).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             requests.Writer.TryComplete();
             await sending.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);

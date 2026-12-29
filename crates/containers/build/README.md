@@ -47,13 +47,17 @@ async fn publish(home: &Path, checkout: &Path, repository: &Reference) -> Result
 
 It returns the reference with its digest, which [zirbana-docker](../docker/README.md) starts. An image that exists is returned without a build.
 
-`WorkingTree::read` takes the files as they are, uncommitted and untracked ones included. An untracked `.env` ends in the capture unless an ignore rule names it. Later edits do not reach the build. Keep the checkout until the capture is built or published, as committed files are read from it.
+`WorkingTree::read` includes uncommitted changes and untracked files allowed by ignore rules. An untracked `.env` can enter the capture. Later edits do not reach the build. Keep the checkout until the capture is built or published, as committed files are read from it.
 
 [Builds](../../../docs/design/builds.md#01-sources) lists the lockfiles, default build commands and image contents of each ecosystem, which are the same here.
 
-`WorkingTree::discover` lists apps with their build source and entry point. Each result names the declaring manifest or Dockerfile. A malformed manifest returns its own error and leaves other candidates available.
+`WorkingTree::discover(None)` consumes the tree and returns app candidates by path with their build source and optional entry point. Automatic discovery skips `node_modules` and `.venv`. Each candidate has its own result, so an unreadable or malformed manifest can fail alongside valid candidates. Selecting a folder favors its Dockerfile. Pass `Some(Path::new("./api/pyproject.toml"))` to select a manifest beside it. For a static site, select a subfolder containing `index.html` or the file itself.
 
-`WorkingTree::archive` returns the metadata and tar bytes of the working tree. Keep both for `ArchivedTree::materialize` to restore the same sources on another runner. A missing Git object or unreadable submodule prevents capture of the apps that need that path.
+`WorkingTree::archive` returns an `ArchivedTree` and tar bytes. The tar holds the entire readable tree, including files an app's capture omits. The metadata records the tree ID and the paths and reasons for refused reads. Keep both parts. On another runner, call `archive.materialize(bytes).await` and keep the returned `TempDir` alive while using that checkout. Calling `WorkingTree::read` there restores the recorded failures relative to the folder you read.
+
+`Application::inputs` returns `BuildInputs`. Its `sources` field lists logical source roots. Use `inputs.source_paths(working.paths())` to see which files and directories the default recipe selects from those roots. It can split a root to omit unrelated workspace members or local NuGet packages. The default recipe adds `files` and `manifests` separately and overlays `placeholders` and generated files after selection.
+
+`WorkingTree::paths` includes refused entries. When a refused path contains a selected input or falls under one, `WorkingTree::scope` returns `SourceError::Refused` with the affected paths and their `Refusal` reasons. Discovery or evaluation can fail earlier on an unavailable manifest. Dockerfile capture applies ignore rules before reporting unavailable context files. The recipe and its applicable ignore file must remain readable.
 
 ### [01.1]-[DIGEST]
 
@@ -63,14 +67,14 @@ Nothing in a digest describes what comes out: builds that download unpinned pack
 
 ## [02]-[CHOICES]
 
-- `Image.platforms` lists the platforms of the image. Each needs a builder that offers it
+- `Image.platforms` lists target platforms. Plain static files and .NET builds without Native AOT can use a builder on another platform
 - `Destination::Registry` publishes to `Build.repository`. `Destination::Engines` builds in the Docker Engines you name, without provenance
 - `Content::Files` makes an image of static files, which an application can build first
 - `Content::Dockerfile` reads the stated file and captures the folder given by `context`, which defaults to the Dockerfile's parent
 - `<Dockerfile>.dockerignore` beside the recipe takes precedence over the context root's `.dockerignore`
 - Ignore patterns match context paths, including `Image.generated` files, before hashing and publication
 - `Dockerfile.target` selects a build stage and `Dockerfile.arguments` supplies its `ARG` values
-- `Application.command` and `Application.images` replace the default build command and the pinned base images
+- `Application.command` replaces the default command and selects the entire working tree. `Application.images` replaces the pinned base images
 - `Application.packages` adds Debian packages to the builder and runtime. A static file server needs its own Debian-based runtime to install packages
 - `Ecosystem::Node.include_workspace_root` installs the pnpm root's tools and builds their local packages before the app
 - `Application.cache` keeps folders between builds with the same `project`. Their content is not part of the image
@@ -82,9 +86,13 @@ Nothing in a digest describes what comes out: builds that download unpinned pack
 
 `Destination::Registry` publishes the source files with their build steps under the tag `<digest>-capture`. Whoever can pull the image can read that source, so keep the repository private for closed code. `Build.cache` holds files with the source too.
 
-State the name of a token in `Application.secrets` or `Dockerfile.secrets` and its value in `Build.secrets`. Generated steps get it as an environment variable. In a Dockerfile, give its ID to `RUN --mount=type=secret`. The capture and BuildKit provenance hold the names alone. A command can add a token to the image by writing it into a file. Build arguments are public to readers of a capture.
+State the name of a token in `Application.secrets` or `Dockerfile.secrets` and its value in `Build.secrets`. Generated steps get it as an environment variable. In a Dockerfile, give its ID to `RUN --mount=type=secret`. Capture stores the names. Build arguments are public to readers of a capture. Reusing a secret name in `arguments` fails capture with `EcosystemError::PublicSecret`.
 
-Pass the same values to `Evaluator::run` when .NET uses a private project SDK. The evaluator sends the variables over standard input to a temporary container and keeps no cached result for that reading. Python builds with pip use the nearest `pip.conf` at or above the project. Supply private index credentials through a mounted variable such as `PIP_INDEX_URL`.
+For .NET, pass values for every name in `Application.secrets` to `Evaluator::run`, even when only the build command uses them. The evaluator sends them over standard input to a temporary container and skips its cache for that reading. MSBuild evaluation receives local `.nupkg` files before the default recipe selects packages by restore source and any configured package source mapping.
+
+Python builds with pip use the nearest `pip.conf` at or above the project. Supply private index credentials through a mounted variable such as `PIP_INDEX_URL`.
+
+`Capture::build` masks literal values of declared secrets in BuildKit log output before it reaches `Build.observer` or a step error. This includes values split across messages from the same step and stream. For `NuGetPackageSourceCredentials_<feed>` in the form `Username=<user>;Password=<password>`, masking also covers the username and password separately. Keep credentials out of source files and build outputs. Masking does not cover transformed values or files a command writes.
 
 ## [04]-[FAILURES]
 
@@ -104,6 +112,6 @@ Builds have no time limit. After the solve ends, status collection stops when th
 - `Builder::docker` needs a Docker Engine with the containerd image store, local or over SSH
 - `Builder::connect` takes a stream to a standalone BuildKit, which can publish to a registry alone
 - Credentials of `Build.registry` need push and pull rights for the repository. BuildKit uses them too
-- .NET and Rust projects are read by their own tools in a container, which the `Evaluator` starts and whose answers it keeps in its `Cache`
+- `Evaluator` runs MSBuild or Cargo in a temporary container and caches results for evaluations without secrets
 
 `Build.observer` receives the status events of BuildKit. `Builder::solve` submits a `SolveRequest` of your own.

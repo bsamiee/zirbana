@@ -1,3 +1,4 @@
+use core::iter;
 use core::net::{IpAddr, SocketAddr};
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
@@ -136,15 +137,17 @@ impl Connectivity {
             .collect();
         let services = requested.into_values().filter_map(|instance| self.candidates(machine, instance, &stored).transpose());
         let services = services.collect::<Result<BTreeMap<_, _>, DeploymentError>>()?;
-        let endpoints = services.values().flat_map(|(link, ports)| link.iter().cartesian_product(ports)).map(|(&address, port)| SocketAddr::new(address, port.get())).collect::<BTreeSet<_>>();
-        let probing = if runs_on_host || endpoints.is_empty() { Ok(BTreeMap::new()) } else { docker.unreachable(project, &endpoints, Ready::within().into()).await };
-        let unreached = probing.map_err(|source| PathError::Unreported(machine.clone(), Box::new(source)))?;
+        let targets = services.values().filter(|_| !runs_on_host).flat_map(|(link, ports)| link.iter().cartesian_product(ports));
+        let endpoints = targets.map(|(&address, port)| SocketAddr::new(address, port.get())).collect::<BTreeSet<_>>();
+        let unreached = docker.unreachable(project, &endpoints, Ready::within().into()).await.map_err(|source| PathError::Unreported(machine.clone(), Box::new(source)))?;
         let hosts = services.into_iter().map(|(service, (link, ports))| {
             let dialed = link.nonempty_iter().map(|&address| {
                 let failed = ports.iter().find_map(|port| unreached.get_key_value(&SocketAddr::new(address, port.get())));
-                failed.map_or(Ok(address), |(endpoint, source)| Err(PathError::Unreached { machine: machine.clone(), endpoint: *endpoint, reason: source.to_string() }))
+                failed.map_or(Ok(address), Err)
             });
-            dialed.reduce(|held, next| held.or_else(|first| next.map_err(|_| first))).map(|address| (service.clone(), address))
+            let reached = dialed.reduce(|held, next| held.or_else(|first| next.map_err(|_| first)));
+            let address = reached.map_err(|(endpoint, source)| PathError::Unreached { machine: machine.clone(), endpoint: *endpoint, reason: source.to_string() })?;
+            Ok::<_, PathError>((service.clone(), address))
         });
         let hosts = hosts.collect::<Result<_, _>>()?;
         let single = placement.runs_on(machine).filter(|(_, copies)| *copies == NonZero::<usize>::MIN);
@@ -172,29 +175,31 @@ impl Connectivity {
 }
 
 impl Publications {
-    pub(crate) fn publish<'part>(&self, parts: &mut [NEVec<ContainerSpec>], owners: impl IntoIterator<Item = (&'part Name, ServiceKind)>, record: &Record, observed: &Observation) {
-        let owners = owners.into_iter().collect::<Vec<_>>();
+    pub(crate) fn publish<'part>(&self, parts: &mut [NEVec<ContainerSpec>], owners: impl Iterator<Item = (&'part Name, ServiceKind)> + Clone, record: &Record, observed: &Observation) {
         let proxied = grouped::<_, _, BTreeSet<_>>(
             owners
-                .iter()
+                .clone()
                 .filter(|(_, category)| interface(*category).routing == Routing::Proxied)
-                .filter_map(|(name, _)| Some((&record.instances.get(*name)?.ports, self.bindings.get(*name)?)))
+                .filter_map(|(name, _)| Some((&record.instances.get(name)?.ports, self.bindings.get(name)?)))
                 .flat_map(|(published, addresses)| published.values().map(|&port| (port, addresses.iter().copied()))),
         );
-        for ((name, category), group) in owners.into_iter().zip(parts) {
-            for row in group {
-                let Some(host) = row.body.host_config.as_mut().filter(|host| host.port_bindings.is_some()) else { continue };
-                let prior = observed.containers.iter().find(|held| name_of(held) == Some(&row.name));
-                let held = requested(prior.and_then(|held| held.host_config.as_ref())).collect::<BTreeSet<_>>();
-                let stated = requested(Some(host)).collect::<BTreeSet<_>>();
-                let additional = stated.iter().filter_map(|published| Some((published, published.port?))).flat_map(|(&published, port)| {
-                    let addresses = if category == ServiceKind::ReverseProxy { proxied.get(&port) } else { self.bindings.get(name) };
-                    let retained =
-                        held.iter().filter(move |held| (held.container, held.port) == (published.container, published.port)).filter_map(|held| held.address).filter(|&ip| self.is_active(ip));
-                    addresses.into_iter().flatten().copied().chain(retained).map(move |ip| PublishedPort { address: Some(ip), ..published })
-                });
-                host.port_bindings = Some(publish(&stated | &additional.collect()));
-            }
+        let hosts = owners.zip(parts).flat_map(|(owner, group)| iter::repeat(owner).zip(group));
+        let published = hosts.filter_map(|(owner, row)| Some((owner, &row.name, row.body.host_config.as_mut().filter(|host| host.port_bindings.is_some())?)));
+        for ((name, category), container, host) in published {
+            let prior = observed.containers.iter().find(|held| name_of(held) == Some(container));
+            let active = requested(prior.and_then(|held| held.host_config.as_ref())).filter(|binding| binding.port.is_some() && binding.address.is_some_and(|ip| self.is_active(ip))).collect_vec();
+            let addresses = self.bindings.get(name);
+            let bindings = requested(Some(host)).flat_map(|binding| {
+                let selected = match (binding.port, category) {
+                    (None, _) => None,
+                    (Some(port), ServiceKind::ReverseProxy) => proxied.get(&port),
+                    (Some(_), _) => addresses,
+                };
+                let retained = active.iter().filter(move |held| (held.container, held.port) == (binding.container, binding.port)).copied();
+                let added = selected.into_iter().flatten().map(move |&ip| PublishedPort { address: Some(ip), ..binding });
+                iter::once(binding).chain(added).chain(retained)
+            });
+            host.port_bindings = Some(publish(bindings.sorted_unstable().dedup()));
         }
     }
 

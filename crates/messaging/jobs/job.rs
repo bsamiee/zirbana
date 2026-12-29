@@ -1,8 +1,9 @@
 use core::{error::Error, num::NonZero, time::Duration};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::error::Report;
 
 use jiff::Timestamp;
+use opentelemetry::propagation::{Extractor, Injector};
 use opentelemetry::{Context, global::get_text_map_propagator, trace::TraceContextExt};
 use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
@@ -29,10 +30,10 @@ pub struct NewJob {
 
 impl NewJob {
     pub fn new(payload: &impl Serialize) -> serde_json::Result<Self> {
-        let mut headers = HashMap::new();
+        let mut job = Self { payload: to_raw_value(payload)?, headers: BTreeMap::new(), .. };
         let context = Some(Span::current().context()).filter(TraceContextExt::has_active_span).unwrap_or_else(Context::current);
-        get_text_map_propagator(|propagator| propagator.inject_context(&context, &mut headers));
-        Ok(Self { payload: to_raw_value(payload)?, headers: headers.into_iter().collect(), .. })
+        get_text_map_propagator(|propagator| propagator.inject_context(&context, &mut job));
+        Ok(job)
     }
 
     #[must_use]
@@ -49,6 +50,10 @@ impl NewJob {
         self.headers.insert(name, value);
         self
     }
+}
+
+impl Injector for NewJob {
+    fn set(&mut self, key: &str, value: String) { self.headers.insert(key.to_lowercase(), value); }
 }
 
 // --- [DELIVERIES]
@@ -91,10 +96,15 @@ impl Envelope {
     pub fn decode<'payload, T: Deserialize<'payload>>(&'payload self) -> Result<T, serde_path_to_error::Error<serde_json::Error>> { serde_path_to_error::deserialize(self.payload.as_ref()) }
 
     pub fn continue_trace(&self, span: &Span) -> Result<(), SetParentError> {
-        let carried = self.headers.iter().map(|(name, value)| (name.to_lowercase(), value.clone())).collect::<HashMap<_, _>>();
-        let sender = get_text_map_propagator(|propagator| propagator.extract_with_context(&Context::new(), &carried));
+        let sender = get_text_map_propagator(|propagator| propagator.extract_with_context(&Context::new(), self));
         sender.has_active_span().then(|| span.set_parent(sender)).transpose().map(drop)
     }
+}
+
+impl Extractor for Envelope {
+    fn get(&self, key: &str) -> Option<&str> { self.headers.iter().rev().find(|(name, _)| name.eq_ignore_ascii_case(key)).map(|(_, value)| value.as_str()) }
+
+    fn keys(&self) -> Vec<&str> { self.headers.keys().map(String::as_str).collect() }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

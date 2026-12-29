@@ -8,7 +8,7 @@ use futures::{
 };
 use jiff::Timestamp;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -16,14 +16,16 @@ use zirbana::names::Name;
 use zirbana::project::{Document, Rename, Renames};
 use zirbana::provider::Store;
 use zirbana::reference::{Address, Kind, Segment};
-use zirbana_backup::{Archive, Capture, Repository, RepositoryError, Subject};
+use zirbana_backup::{Archive, Capture, Repository, Subject};
+use zirbana_docker::Docker;
 use zirbana_object_storage::{BucketError, BucketRestore};
+use zirbana_placement::services::ServicePlacement;
 use zirbana_provisioning::execution::Outputs;
 use zirbana_provisioning::graph::Action;
 
 use super::{Contents, Data, Source, bucket_error, refused};
 use crate::DeploymentError;
-use crate::continuity::{Archives, lock_end, lost_machine, replacement, service_restore};
+use crate::continuity::{Archives, lock_end, lost_machine, release, replacement, reserve, service_restore};
 use crate::disclosure::Withheld;
 use crate::host::{Host, Run};
 use crate::plan::placement;
@@ -43,18 +45,23 @@ pub struct DataRestoration {
     store: Withheld<Store>,
     target: Data,
     machine: Name,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery: Option<Uuid>,
     volume: Option<Retained>,
-    subject: Subject,
-    archive: Uuid,
-    version: Option<String>,
-    digest: String,
-    #[schemars(with = "String")]
-    captured: Timestamp,
+    pub archive: Archive,
     #[schemars(with = "String")]
     keep_until: Timestamp,
     bucket: Option<BucketRestore>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    intervening_archives: Vec<Uuid>,
+    intervening_archives: Vec<Preservation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Preservation {
+    id: Uuid,
+    #[schemars(with = "String")]
+    keep_until: Timestamp,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -68,6 +75,7 @@ pub struct DataRestored {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Former {
+    reservation: Uuid,
     contents: Contents,
     #[serde(rename = "formerUntil")]
     retain_until: Timestamp,
@@ -97,14 +105,38 @@ impl Rename for DataRestoration {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Phase {
     Pausing,
     Preserving,
-    Replacing,
+    Replacing(Box<Archive>),
     Resuming,
     Aborting,
+}
+
+impl Phase {
+    const fn revisable(&self) -> bool { matches!(self, Self::Preserving | Self::Replacing(_)) }
+}
+
+impl Resume {
+    async fn preserved(&self, repository: &Repository, plan: &DataRestoration) -> Result<Option<Archive>, DeploymentError> {
+        let copy = plan.preservation();
+        let archive = match &self.phase {
+            Phase::Replacing(held) => Some(repository.reviewed(held).await?),
+            Phase::Pausing | Phase::Preserving => repository.find(&plan.archive.subject, copy.id).await?,
+            Phase::Resuming | Phase::Aborting => None,
+        };
+        archive
+            .map(|held| {
+                let former = held.read_description::<Former>()?;
+                (held.id == copy.id && held.subject == plan.archive.subject && former.retain_until == copy.keep_until && former.reservation == self.reservation)
+                    .ok_or_else(|| refused(plan.owner(), "the retained copy changed after review"))?;
+                contents(plan.owner(), &held)?;
+                Ok(held)
+            })
+            .transpose()
+    }
 }
 
 pub(in crate::continuity) enum Execution<'held> {
@@ -123,26 +155,44 @@ impl<'held> Execution<'held> {
 
 impl fmt::Display for DataRestoration {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(out, "Restore {} on {} from archive {}, captured {}", self.target.owner(), self.machine, super::super::archive_id(self.archive, self.version.as_deref()), self.captured)?;
+        let archive = super::super::archive_id(self.archive.id, self.archive.version.as_deref());
+        writeln!(out, "Restore {} on {} from archive {archive}, captured {}", self.owner(), self.machine, self.archive.captured)?;
         match &self.bucket {
             Some(plan) => write!(out, "{plan}")?,
             None => writeln!(out, "Replace the contents of volume {}", self.volume.as_ref().map_or("", |volume| volume.volume.as_str()))?,
         }
         match self.intervening_archives.last() {
             None => writeln!(out, "Pause writers and archive the former contents as {} until {}", self.id, self.keep_until),
-            Some(id) => writeln!(out, "Keep writers paused and archive intervening changes as {id}. Former data remains in {}", self.id),
+            Some(Preservation { id, keep_until }) => writeln!(out, "Keep writers paused and archive intervening changes as {id} until {keep_until}. Former data remains in {}", self.id),
         }
     }
 }
 
-impl fmt::Display for DataRestored {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(out, "Restored {} from {}. Former data is in archive {}, kept until {}", self.restoration.target.owner(), self.restoration.archive, self.former_archive, self.restoration.keep_until)?;
-        self.restoration.intervening_archives.iter().try_for_each(|id| writeln!(out, "Intervening changes are in archive {id}"))
+impl DataRestoration {
+    #[must_use]
+    pub const fn owner(&self) -> &Address { self.target.owner() }
+
+    #[must_use]
+    pub const fn bucket(&self) -> Option<&BucketRestore> { self.bucket.as_ref() }
+
+    pub(crate) const fn machine(&self) -> &Name { &self.machine }
+
+    pub(crate) const fn former_archive(&self) -> Uuid { self.id }
+
+    pub(in crate::continuity) fn report(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let archive = super::super::archive_id(self.archive.id, self.archive.version.as_deref());
+        writeln!(out, "Restored {} from {archive}. Former data is in archive {}, kept until {}", self.owner(), self.id, self.keep_until)?;
+        self.intervening_archives.iter().try_for_each(|Preservation { id, keep_until }| writeln!(out, "Intervening changes are in archive {id}, kept until {keep_until}"))
     }
 }
 
+impl fmt::Display for DataRestored {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result { self.restoration.report(out) }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [PLANS]
 
 pub(crate) async fn restore_plan(
     run: &Run,
@@ -158,15 +208,11 @@ pub(crate) async fn restore_plan(
         let state = archives.operator.state().await?;
         lost_machine::ready(&state, archives.named)?;
         service_restore::ensure_idle(&state)?;
-        let pending = match pending(&state)? {
-            Some((plan, progress)) => Some((plan, progress.phase)),
-            None => activating(&state)?.map(|(plan, _)| (plan, Phase::Resuming)),
-        };
-        match pending {
-            Some((plan, phase)) if plan.target.owner() == owner && selected.matches(plan.archive, plan.version.as_deref()) => match phase {
-                Phase::Preserving | Phase::Replacing => plan.reconsider(run, &archives, &state, Some(phase), keep_until).await,
-                _ => Ok(plan),
-            },
+        match unfinished(&state)? {
+            Some((mut plan, progress)) if plan.owner() == owner && selected.matches(plan.archive.id, plan.archive.version.as_deref()) => {
+                plan.reconsider(run, &archives, &state, progress.as_ref(), keep_until).await?;
+                Ok(plan)
+            }
             Some((plan, _)) => Err(plan.unfinished()),
             None => {
                 let pin = lost_machine::resource_archive(&state, owner)?;
@@ -182,24 +228,40 @@ pub(in crate::continuity) async fn lost_plans(
     archives: &Archives<'_>,
     state: &Snapshot,
     keep_until: Timestamp,
-    pins: &BTreeMap<Address, lost_machine::PinnedArchive>,
+    pins: &BTreeMap<Address, (Uuid, lost_machine::PinnedArchive)>,
 ) -> Result<Vec<DataRestoration>, DeploymentError> {
     stream::iter(pins).map(async |(owner, pin)| plan_resource(run, archives, state, owner, ArchiveId::Latest, Some(keep_until), Some(pin)).await).buffered(run.parallel.get()).try_collect().await
 }
 
 pub(in crate::continuity) async fn reconsider(run: &Run, archives: &Archives<'_>, state: &Snapshot, plans: &mut [DataRestoration], keep_until: Option<Timestamp>) -> Result<(), DeploymentError> {
     let pending = pending(state)?;
-    for plan in plans {
-        let phase = pending.as_ref().filter(|(held, _)| held.id == plan.id).map(|(_, progress)| progress.phase);
-        if phase != Some(Phase::Resuming) && state.record(&plan.address()?).is_none_or(|record| record.standing.is_none()) {
-            *plan = plan.reconsider(run, archives, state, phase, keep_until).await?;
-        }
-    }
-    Ok(())
+    let revising = stream::iter(plans).map(async |plan| {
+        let progress = pending.as_ref().filter(|(held, _)| held.id == plan.id).map(|(_, progress)| progress);
+        plan.reconsider(run, archives, state, progress, keep_until).await
+    });
+    revising.buffered(run.parallel.get()).try_collect().await
 }
 
 pub(in crate::continuity) fn revises(updated: &[DataRestoration], prior: &[DataRestoration]) -> bool {
-    updated.len() == prior.len() && updated.iter().zip(prior).all(|(next, held)| next == held || next.revises(held))
+    updated.len() == prior.len() && updated.iter().zip(prior).all(|(next, held)| next.revises(held))
+}
+
+pub(in crate::continuity) async fn review(run: &Run, archives: &Archives<'_>, state: &Snapshot, plans: &[DataRestoration]) -> Result<(), DeploymentError> {
+    let pending = pending(state)?;
+    let operator = &archives.operator;
+    let pins = lost_machine::pins(state)?.resources;
+    let reviewing = stream::iter(plans).map(async |plan| {
+        let prior = pending.as_ref().filter(|(held, _)| held.id == plan.id);
+        let phase = match plan.phase(state, prior, Phase::Preserving)? {
+            None | Some(Phase::Resuming) => return Ok(()),
+            Some(phase) => phase,
+        };
+        let pinned = pins.get(plan.owner()).is_some_and(|(request, pin)| Some(*request) == plan.recovery && plan.archive.version == pin.archive.version && plan.archive.same_capture(&pin.archive));
+        pinned.ok_or_else(|| refused(plan.owner(), "the machine recovery changed after review"))?;
+        let docker = operator.docker(Some(&plan.machine), state).await?;
+        plan.inputs(run, archives, state, &docker, &phase, prior).await.map(drop)
+    });
+    run.bounded(async || reviewing.buffered(run.parallel.get()).try_collect().await).await
 }
 
 async fn plan_resource(
@@ -209,24 +271,20 @@ async fn plan_resource(
     owner: &Address,
     selected: ArchiveId,
     keep_until: Option<Timestamp>,
-    pin: Option<&lost_machine::PinnedArchive>,
+    pin: Option<&(Uuid, lost_machine::PinnedArchive)>,
 ) -> Result<DataRestoration, DeploymentError> {
     let (operator, named) = (&archives.operator, archives.named);
-    let target = resolve(archives, state, owner)?;
-    let machine = target.machine(state).ok_or_else(|| refused(owner, "apply the resource before restoring its data"))?.clone();
-    let now = Timestamp::now();
-    let duration = archives.policy.schedule.map(|policy| policy.keep);
-    let keep_until =
-        keep_until.or_else(|| duration.map(lock_end)).filter(|until| *until > now).ok_or_else(|| refused(owner, "state a future time with --keep-until, or declare a backup schedule with keep"))?;
+    let (target, machine) = resolve(archives, state, owner)?;
+    let keep_until = deadline(owner, archives, keep_until)?;
     let repository = archives.repository().await?;
     crate::continuity::check_lock(repository, archives.policy).await?;
-    let held = match pin.filter(|pin| selected.matches(pin.id, pin.version.as_deref())) {
-        Some(pin) => pin.open(repository).await?,
-        None => select(repository, state, owner, selected).await?,
+    let held = match pin {
+        Some((_, pin)) if selected.matches(pin.archive.id, pin.archive.version.as_deref()) => repository.reviewed(&pin.archive).await?,
+        _ => select(repository, state, owner, selected).await?,
     };
-    let (docker, opened) = join(operator.docker(Some(&machine), state), open(repository, &target, &held)).await;
-    let (docker, (_, file)) = crate::errors::both(docker, opened)?;
-    let (volume, bucket) = match target.open(run, &docker, &operator.project, state).await? {
+    let (docker, opened) = join(operator.docker(Some(machine), state), open(repository, &target, &held)).await;
+    let (docker, file) = crate::errors::both(docker, opened)?;
+    let (volume, bucket) = match target.open(run, &docker, archives, state).await? {
         Source::Volume { identity, .. } => (Some(identity), None),
         source @ Source::Bucket { .. } => (None, source.bucket_plan(&file).await?),
     };
@@ -236,80 +294,71 @@ async fn plan_resource(
         environment: named.id.name().clone(),
         store: archives.store.clone().into(),
         target,
-        machine,
+        machine: machine.clone(),
+        recovery: pin.map(|(request, _)| *request),
         volume,
-        subject: held.subject,
-        archive: held.id,
-        version: held.version,
-        digest: held.sha256,
-        captured: held.captured,
+        archive: held,
         keep_until,
         bucket,
         intervening_archives: Vec::new(),
     })
 }
 
+fn deadline(owner: &Address, archives: &Archives<'_>, requested: Option<Timestamp>) -> Result<Timestamp, DeploymentError> {
+    requested
+        .or_else(|| archives.policy.schedule.map(|policy| lock_end(policy.keep)))
+        .filter(|until| *until > Timestamp::now())
+        .ok_or_else(|| refused(owner, "state a future time with --keep-until, or declare a backup schedule with keep"))
+}
+
+// --- [RESTORATION]
+
 impl DataRestoration {
-    pub(crate) const fn owner(&self) -> &Address { self.target.owner() }
+    async fn incoming(&self, repository: &Repository) -> Result<NamedTempFile, DeploymentError> { open(repository, &self.target, &repository.reviewed(&self.archive).await?).await }
 
-    pub(crate) const fn machine(&self) -> &Name { &self.machine }
+    fn preservation(&self) -> Preservation { self.intervening_archives.last().copied().unwrap_or(Preservation { id: self.id, keep_until: self.keep_until }) }
 
-    pub(crate) const fn former_archive(&self) -> Uuid { self.id }
-
-    pub(in crate::continuity) async fn source(&self, repository: &Repository) -> Result<Archive, DeploymentError> {
-        let held = repository.find_version(&self.subject, self.archive, self.version.as_deref()).await?.ok_or_else(|| RepositoryError::Missing { subject: self.subject.clone(), id: self.archive })?;
-        ((&held.sha256, held.captured, &held.version) == (&self.digest, self.captured, &self.version)).then_some(held).ok_or_else(|| refused(self.owner(), "the reviewed archive changed"))
-    }
-
-    pub(in crate::continuity) async fn reserve(&self, repository: &Repository, request: Uuid) -> Result<(), DeploymentError> {
-        repository.reserve_subject(&self.subject, request).await?;
-        Ok(repository.reserve(&self.source(repository).await?, request).await?)
-    }
-
-    pub(in crate::continuity) async fn release(&self, repository: &Repository, request: Uuid) -> Result<(), DeploymentError> { Ok(repository.release(&self.subject, request).await?) }
-
-    async fn incoming(&self, repository: &Repository) -> Result<NamedTempFile, DeploymentError> { open(repository, &self.target, &self.source(repository).await?).await.map(|(_, file)| file) }
-
-    async fn reconsider(&self, run: &Run, archives: &Archives<'_>, state: &Snapshot, phase: Option<Phase>, keep_until: Option<Timestamp>) -> Result<Self, DeploymentError> {
+    async fn reconsider(&mut self, run: &Run, archives: &Archives<'_>, state: &Snapshot, progress: Option<&Resume>, keep_until: Option<Timestamp>) -> Result<(), DeploymentError> {
+        if progress.is_some_and(|held| !held.phase.revisable()) || state.record(&self.address()?).is_some_and(|record| record.standing.is_some()) {
+            return Ok(());
+        }
+        self.require_placement(archives, state)?;
         let operator = &archives.operator;
         let repository = archives.repository().await?;
-        let replacing = phase == Some(Phase::Replacing);
-        let id = self.intervening_archives.last().copied().unwrap_or(self.id);
-        let preserved = phase.is_some() && repository.find(&self.subject, id).await?.is_some();
-        let mut revised = self.clone();
-        if !preserved && self.keep_until <= Timestamp::now() {
-            revised.keep_until = keep_until
-                .or_else(|| archives.policy.schedule.map(|policy| lock_end(policy.keep)))
-                .filter(|until| *until > Timestamp::now())
-                .ok_or_else(|| refused(self.owner(), "give a future --keep-until for the former contents"))?;
-        }
-        let Some(reviewed) = &self.bucket else { return Ok(revised) };
-        let (docker, file) = join(operator.docker(Some(&self.machine), state), self.incoming(repository)).await;
-        let (docker, file) = crate::errors::both(docker, file)?;
-        let bucket = self.target.open(run, &docker, &operator.project, state).await?.bucket_plan(&file).await?;
-        let covered = match bucket.as_ref() {
-            Some(remaining) if replacing => match reviewed.covers(remaining) {
-                Ok(()) => true,
-                Err(BucketError::Changed(_)) => false,
-                Err(error) => return Err(bucket_error(error)),
-            },
-            _ => bucket == self.bucket,
-        };
-        if !covered {
-            revised.bucket = bucket;
-            if preserved {
-                revised.intervening_archives.push(Uuid::now_v7());
+        let copy = self.preservation();
+        let preserved = OptionFuture::from(progress.map(|held| held.preserved(repository, self))).await.transpose()?.flatten();
+        let changed = match &self.bucket {
+            Some(reviewed) => {
+                let (docker, file) = join(operator.docker(Some(&self.machine), state), self.incoming(repository)).await;
+                let (docker, file) = crate::errors::both(docker, file)?;
+                let current = self.target.open(run, &docker, archives, state).await?.bucket_plan(&file).await?;
+                let remaining = current.ok_or_else(|| refused(self.owner(), "the bucket changed after review"))?;
+                match reviewed.covers(&remaining) {
+                    Ok(()) if progress.is_some_and(|held| matches!(held.phase, Phase::Replacing(_))) || *reviewed == remaining => None,
+                    Ok(()) | Err(BucketError::Changed(_)) => Some(remaining),
+                    Err(error) => return Err(bucket_error(error)),
+                }
             }
+            None => None,
+        };
+        if preserved.is_some() && changed.is_none() {
+            return Ok(());
         }
-        Ok(revised)
+        let keep_until = deadline(self.owner(), archives, Some(copy.keep_until).filter(|until| *until > Timestamp::now()).or(keep_until))?;
+        match preserved {
+            Some(_) => self.intervening_archives.push(Preservation { id: Uuid::now_v7(), keep_until }),
+            None => *self.intervening_archives.last_mut().map_or(&mut self.keep_until, |latest| &mut latest.keep_until) = keep_until,
+        }
+        if let Some(remaining) = changed {
+            self.bucket = Some(remaining);
+        }
+        Ok(())
     }
 
     pub(crate) async fn apply(self, run: &Run, document: &Document, host: &Host) -> Result<DataRestored, DeploymentError> {
         let archives = Archives::open(run, document, &self.environment, host).await?;
         let owner = self.target.owner();
-        (self.backend == document.backend && self.store == archives.store.clone().into())
-            .then_some(())
-            .ok_or_else(|| refused(owner, "the backup store changed after review. Plan the restore again"))?;
+        self.require_store(&archives)?;
         archives
             .operator
             .reviewed(run, zirbana_state::Scope::everything(), format_args!("backup restore {} {owner}", self.environment), async |review| {
@@ -319,9 +368,10 @@ impl DataRestoration {
                 service_restore::ensure_idle(&state)?;
                 let activation = self.activation_address()?;
                 let writers = match activating(&state)? {
-                    Some((plan, writers)) if plan == self || self.revises(&plan) => Some(writers),
+                    Some((plan, writers)) if self.revises(&plan) => Some(writers),
                     Some((plan, _)) => return Err(plan.unfinished()),
-                    None if lost_machine::resource_archive(&state, owner)?.is_some() => {
+                    None if state.record(&self.address()?).is_some_and(|record| record.standing.is_some()) => None,
+                    None if self.recovery.is_some() => {
                         let dependencies = placement(document, archives.named, &state.native())?.dependencies;
                         let writers = replacement::writers(&state, &dependencies)?.into_iter().filter_map(|(writer, needs)| needs.contains(owner).then_some(writer));
                         let daemons = Address::from(Segment::Machine(self.machine.clone())).child(Segment::Daemons);
@@ -339,85 +389,129 @@ impl DataRestoration {
                     claim.record(&activation, |held| held.complete(Outputs::default())).await?;
                     Ok::<_, DeploymentError>(())
                 });
-                OptionFuture::from(starting).await.transpose()?;
-                Ok(DataRestored { restoration: self.clone(), former_archive: self.id })
+                OptionFuture::from(starting).await.transpose().map(drop)
             })
-            .await
+            .await?;
+        let former_archive = self.id;
+        Ok(DataRestored { restoration: self, former_archive })
     }
 
-    pub(in crate::continuity) fn require_placement(&self, archives: &Archives<'_>, state: &Snapshot) -> Result<(), DeploymentError> {
+    fn require_store(&self, archives: &Archives<'_>) -> Result<(), DeploymentError> {
+        (self.backend == archives.operator.document.backend && &self.environment == archives.named.id.name() && self.store == archives.store.clone().into())
+            .ok_or_else(|| refused(self.owner(), "the backup store changed after review. Plan the restore again"))
+    }
+
+    fn require_placement(&self, archives: &Archives<'_>, state: &Snapshot) -> Result<(), DeploymentError> {
+        self.require_store(archives)?;
         let owner = self.owner();
-        let target = resolve(archives, state, owner)?;
-        (target == self.target && target.machine(state) == Some(&self.machine) && super::subject(&super::archived_owner(state, owner)) == self.subject)
+        let (target, machine) = resolve(archives, state, owner)?;
+        (target == self.target && machine == &self.machine && super::subject(&super::archived_owner(state, owner)) == self.archive.subject)
             .ok_or_else(|| refused(owner, "its placement or ownership changed after review"))
+    }
+
+    fn phase(&self, state: &Snapshot, prior: Option<&(Self, Resume)>, initial: Phase) -> Result<Option<Phase>, DeploymentError> {
+        let record = state.record(&self.address()?);
+        match (record.and_then(|held| held.standing.as_ref()), prior) {
+            (Some(done), _) => (done.work == serde_json::to_value(self)?).then_some(None).ok_or_else(|| refused(self.owner(), "a different restore already completed under this ID")),
+            (_, Some((held, progress))) if held == self => Ok(Some(progress.phase.clone())),
+            (_, Some((held, progress))) if progress.phase.revisable() && self.revises(held) => Ok(Some(Phase::Preserving)),
+            (_, Some((held, _))) => Err(held.unfinished()),
+            (_, None) if record.and_then(|held| held.latest.as_ref()).is_some() => Err(refused(self.owner(), "writers resumed after the restore was rejected. Plan the restore again")),
+            (_, None) if self.keep_until <= Timestamp::now() || !self.intervening_archives.is_empty() => Err(refused(self.owner(), "the restore plan expired. Plan the restore again")),
+            (_, None) => Ok(Some(initial)),
+        }
+    }
+
+    async fn inputs(&self, run: &Run, archives: &Archives<'_>, state: &Snapshot, docker: &Docker, phase: &Phase, prior: Option<&(Self, Resume)>) -> Result<NamedTempFile, DeploymentError> {
+        self.require_placement(archives, state)?;
+        let repository = archives.repository().await?;
+        crate::continuity::check_lock(repository, archives.policy).await?;
+        let preserving = self.preservation();
+        match prior {
+            None => repository
+                .find(&self.archive.subject, preserving.id)
+                .await?
+                .is_none()
+                .ok_or_else(|| refused(self.owner(), "the former archive already exists without an active restore. Plan the restore again"))?,
+            Some((previous, progress)) => {
+                let same = previous.preservation().id == preserving.id;
+                let valid = match progress.preserved(repository, previous).await? {
+                    Some(_) => previous == self || !same && preserving.keep_until > Timestamp::now(),
+                    None => same && preserving.keep_until > Timestamp::now(),
+                };
+                valid.ok_or_else(|| refused(self.owner(), "the retained copy changed or expired. Review the remaining changes"))?;
+            }
+        }
+        let (source, file) = join(self.destination(run, archives, state, docker), self.incoming(repository)).await;
+        let (source, file) = crate::errors::both(source, file)?;
+        self.require_bucket(&source, &file, phase).await?;
+        Ok(file)
+    }
+
+    async fn destination<'opened>(&'opened self, run: &Run, archives: &'opened Archives<'_>, state: &'opened Snapshot, docker: &'opened Docker) -> Result<Source<'opened>, DeploymentError> {
+        let source = self.target.open(run, docker, archives, state).await?;
+        match (&source, &self.volume, &self.bucket) {
+            (Source::Volume { identity, .. }, Some(volume), None) if identity == volume => Ok(source),
+            (Source::Bucket { .. }, None, Some(_)) => Ok(source),
+            _ => Err(refused(self.owner(), "the restore destination changed after review")),
+        }
+    }
+
+    async fn require_bucket(&self, source: &Source<'_>, file: &NamedTempFile, phase: &Phase) -> Result<(), DeploymentError> {
+        match (&self.bucket, source.bucket_plan(file).await?) {
+            (None, None) => Ok(()),
+            (Some(reviewed), Some(current)) if matches!(phase, Phase::Replacing(_)) => reviewed.covers(&current).map_err(bucket_error),
+            (Some(reviewed), Some(current)) if *reviewed == current => Ok(()),
+            _ => Err(refused(self.owner(), "the bucket changed after review. Plan the restore again")),
+        }
     }
 
     pub(in crate::continuity) async fn restore_in_claim<'held>(&self, run: &Run, archives: &Archives<'_>, state: &Snapshot, execution: Execution<'held>) -> Result<&'held Claim, DeploymentError> {
         let owner = self.target.owner();
         let address = self.address()?;
-        let work = serde_json::to_value(self)?;
         let pending = pending(state)?;
         let starting = pending.is_none();
-        let revising = match (pending.as_ref(), state.record(&address).and_then(|record| record.standing.as_ref())) {
-            (_, Some(done)) if done.work == work =>
-                return match execution {
-                    Execution::Standalone { review, writers: None } => Ok(review.claim),
-                    continuing => continuing.accept().await,
-                },
-            (_, Some(_)) => return Err(refused(owner, "a different restore already completed under this ID")),
-            (Some((previous, progress)), None) if matches!(progress.phase, Phase::Replacing | Phase::Preserving) && self.revises(previous) => true,
-            (Some((plan, _)), None) if plan != self => return Err(plan.unfinished()),
-            (None, None) if self.keep_until <= Timestamp::now() || !self.intervening_archives.is_empty() => return Err(refused(owner, "the restore plan expired. Plan the restore again")),
-            _ => false,
-        };
-        self.require_placement(archives, state)?;
         let operator = &archives.operator;
         let (claim, writers, parent) = match &execution {
             Execution::Standalone { review, writers } => (review.claim, *writers, None),
             Execution::Integrated { claim, parent } => (*claim, None, Some(*parent)),
         };
-        let docker = claim.fenced(operator.docker(Some(&self.machine), state).await?);
-        let source = self.target.open(run, &docker, &operator.project, state).await?;
-        let current = match (&source, &self.volume) {
-            (Source::Volume { identity, .. }, Some(volume)) => identity == volume,
-            (Source::Bucket { .. }, None) => true,
-            _ => false,
+        let Some(phase) = self.phase(state, pending.as_ref(), parent.map_or(Phase::Pausing, |_| Phase::Preserving))? else {
+            return match execution {
+                Execution::Standalone { review, writers: None } => Ok(review.claim),
+                continuing => continuing.accept().await,
+            };
         };
-        current.then_some(()).ok_or_else(|| refused(owner, "its volume changed after review"))?;
-        let repository = archives.repository().await?;
-        let standalone = parent.is_none();
-        let phase = if standalone { Phase::Pausing } else { Phase::Preserving };
-        let mut progress = pending.map_or_else(|| Resume { reservation: Uuid::now_v7(), writers: BTreeMap::new(), phase }, |(_, progress)| progress);
-        if revising {
-            progress.phase = Phase::Preserving;
-        }
+        let work = serde_json::to_value(self)?;
+        let revising = pending.as_ref().is_some_and(|(previous, _)| previous != self);
+        let repository = run.bounded(async || archives.repository().await).await?;
         let activation = self.activation_address()?;
-        let opening = (!matches!(progress.phase, Phase::Aborting | Phase::Resuming)).then(|| {
-            run.bounded(async || {
-                crate::continuity::check_lock(repository, archives.policy).await?;
-                self.incoming(repository).await
-            })
-        });
-        let incoming = OptionFuture::from(opening).await.transpose()?;
-        let same_bucket = async |file: &NamedTempFile| (source.bucket_plan(file).await? == self.bucket).ok_or_else(|| refused(owner, "the bucket changed after review. Plan the restore again"));
-        if standalone
-            && state.renaming()
-            && let Some(file) = &incoming
-            && progress.phase == Phase::Pausing
-        {
-            same_bucket(file).await?;
-        }
+        let opening = async || {
+            let docker = claim.fenced(operator.docker(Some(&self.machine), state).await?);
+            let recovery = lost_machine::resource_archive(state, owner)?.map(|(request, _)| request);
+            (recovery == self.recovery).ok_or_else(|| refused(owner, "the machine recovery changed after review"))?;
+            let file = self.inputs(run, archives, state, &docker, &phase, pending.as_ref()).await?;
+            Ok::<_, DeploymentError>((docker, file))
+        };
+        let incoming = match phase {
+            Phase::Aborting => Err(refused(owner, "resuming cleanup of the refused restore")),
+            Phase::Resuming => Ok(None),
+            Phase::Pausing if !starting => run.bounded(opening).await.map(Some),
+            Phase::Pausing | Phase::Preserving | Phase::Replacing(_) => Ok(Some(run.bounded(opening).await?)),
+        };
+        let mut progress = match pending {
+            None => Resume { reservation: Uuid::now_v7(), writers: BTreeMap::new(), phase },
+            Some((_, progress)) => Resume { phase, ..progress },
+        };
         let record = async |resume: &Resume| {
             let receipt = serde_json::to_value(resume)?;
             let activating = writers.map(serde_json::to_value).transpose()?;
             claim
                 .update(|next| {
-                    if let Some(parent) = parent {
-                        service_restore::accepted(next, parent, self)?;
-                    }
+                    parent.into_iter().try_for_each(|parent| service_restore::accepted(next, parent, self))?;
                     let mut save = |key: &Address, action, evidence| {
                         let record = next.records.entry(key.clone()).or_default();
-                        if revising && let Some(open) = record.latest.as_mut().filter(|request| request.action == action && request.outcome.is_none()) {
+                        if let Some(open) = record.latest.as_mut().filter(|request| revising && request.action == action && request.outcome.is_none()) {
                             open.work.clone_from(&work);
                         }
                         record.intend(key, action, work.clone(), evidence, None).map(drop)
@@ -428,65 +522,89 @@ impl DataRestoration {
                 })
                 .await
         };
-        let (peers, blocked) = match parent {
+        let (peers, blocked, affected) = match parent {
             None => {
                 let dependencies = placement(operator.document, archives.named, &state.native())?.dependencies;
                 let blocked = replacement::writers(state, &dependencies)?.into_keys().chain(writers.into_iter().flatten().cloned()).collect::<BTreeSet<_>>();
                 let affected = replacement::Writers::for_data(state, &dependencies, &BTreeSet::from([owner.clone()]), [self.machine.clone()].into());
-                let peers = replacement::runtime(operator, state, claim, run.parallel, &affected.machines).await?;
-                if incoming.is_some() {
-                    for (machine, active) in affected.participants(&peers, operator, state, run.parallel).await? {
-                        progress.writers.entry(machine).or_default().extend(active);
-                    }
+                let peers = run.bounded(async || replacement::runtime(operator, state, claim, run.parallel, &affected.machines).await).await?;
+                if starting {
+                    run.bounded(async || affected.containers(&peers, operator, run.parallel).await).await?;
                 }
-                (peers, blocked)
+                (peers, blocked, Some(affected))
             }
-            Some(_) => (BTreeMap::new(), BTreeSet::new()),
+            Some(_) => (BTreeMap::new(), BTreeSet::new(), None),
         };
         execution.accept().await?;
-        OptionFuture::from((standalone && starting).then(async || match self.reserve(repository, progress.reservation).await {
-            Ok(()) => Ok(()),
-            Err(error) => DeploymentError::cleaned(Err(error), self.release(repository, progress.reservation).await),
-        }))
-        .await
-        .transpose()?;
-        let prepare = async |resume: &Resume, input: &NamedTempFile| {
-            record(resume).await?;
-            replacement::pause_writers(&peers, &resume.writers, claim).await?;
-            same_bucket(input).await?;
-            let id = self.intervening_archives.last().copied().unwrap_or(self.id);
-            let former = repository.find(&self.subject, id).await?;
-            let capturing = async {
-                let (captured, contents, file) = source.capture().await?;
-                claim.admit().await?;
-                let retain_until = archives.policy.lock.map(|period| lock_end(period).max(self.keep_until));
-                Ok::<_, DeploymentError>(
-                    repository
-                        .save(Capture { subject: &self.subject, id, captured, is_scheduled: false, description: &Former { contents, retain_until: self.keep_until }, file: file.path(), retain_until })
-                        .await?,
-                )
-            };
-            let preserved = match former {
-                None => capturing.await?,
-                Some(archive) if former_until(&archive) == Some(self.keep_until) => archive,
-                Some(_) => return Err(refused(owner, "the destination for the former contents holds a different archive")),
-            };
-            Ok(repository.reserve(&preserved, resume.reservation).await?)
-        };
-        if matches!(progress.phase, Phase::Pausing | Phase::Preserving | Phase::Aborting) {
-            let outcome = match &incoming {
-                Some(file) => run.bounded(async || Box::pin(prepare(&progress, file)).await).await,
-                None => Err(refused(owner, "resuming cleanup of the refused restore")),
-            };
-            if let Err(error) = outcome {
-                if progress.phase == Phase::Preserving {
-                    return Err(error);
+        let releasing = |reservation| release([&self.archive], claim, repository, reservation, run.parallel);
+        let reserving = async || reserve([&self.archive], claim, repository, progress.reservation, run.parallel).await;
+        if parent.is_none()
+            && starting
+            && let Err(error) = run.bounded(reserving).await
+        {
+            return DeploymentError::cleaned(Err(error), releasing(progress.reservation).await);
+        }
+        let prepare = async |resume: &mut Resume, docker: &Docker, input: &NamedTempFile| {
+            if starting || revising {
+                record(resume).await?;
+            }
+            if let Some(affected) = &affected {
+                let active = affected.participants(&peers, operator, state, run.parallel).await?;
+                active.into_iter().for_each(|(machine, active)| resume.writers.entry(machine).or_default().extend(active));
+                record(resume).await?;
+                replacement::pause_writers(&peers, &resume.writers, claim).await?;
+            }
+            if matches!(resume.phase, Phase::Replacing(_)) {
+                return Ok(None);
+            }
+            let source = self.destination(run, archives, state, docker).await?;
+            self.require_bucket(&source, input, &resume.phase).await?;
+            let Preservation { id, keep_until } = self.preservation();
+            let preserved = match resume.preserved(repository, self).await? {
+                Some(archive) => archive,
+                None => {
+                    (keep_until > Timestamp::now()).ok_or_else(|| refused(owner, "give a future --keep-until for the former contents"))?;
+                    let (captured, contents, file) = source.capture().await?;
+                    claim.admit().await?;
+                    let retain_until = archives.policy.lock.map(|period| lock_end(period).max(keep_until));
+                    let former = Former { reservation: resume.reservation, contents, retain_until: keep_until };
+                    repository.save(Capture { subject: &self.archive.subject, id, captured, is_scheduled: false, description: &former, file: file.path(), retain_until }).await?
                 }
+            };
+            claim.admit().await?;
+            repository.reserve(&preserved, resume.reservation).await?;
+            Ok::<_, DeploymentError>(Some(preserved))
+        };
+        let prepared = match incoming {
+            Ok(Some((docker, file))) => {
+                let prepared = run.bounded(async || Box::pin(prepare(&mut progress, &docker, &file)).await).await;
+                prepared.map(|preserved| Some((docker, file, preserved)))
+            }
+            Ok(None) => Ok(None),
+            Err(error) => Err(error),
+        };
+        let resume = async |paused: &Resume| {
+            replacement::resume(&peers, &paused.writers, &blocked, claim).await?;
+            releasing(paused.reservation).await
+        };
+        match prepared {
+            Ok(Some((docker, file, preserved))) => {
+                if let Some(archive) = preserved {
+                    progress.phase = Phase::Replacing(Box::new(archive));
+                    record(&progress).await?;
+                }
+                claim.admit().await?;
+                run.bounded(async || self.destination(run, archives, state, &docker).await?.extract(&file, self.bucket.as_ref()).await).await?;
+                progress.phase = Phase::Resuming;
+                record(&progress).await?;
+            }
+            Ok(None) => (),
+            Err(error) if progress.phase.revisable() => return Err(error),
+            Err(error) => {
                 progress.phase = Phase::Aborting;
                 let cleanup = async {
                     record(&progress).await?;
-                    replacement::resume(&peers, &progress.writers, &blocked, claim).await?;
-                    self.release(repository, progress.reservation).await?;
+                    resume(&progress).await?;
                     claim
                         .update(|next| {
                             [&address, &activation].into_iter().for_each(|key| {
@@ -501,24 +619,13 @@ impl DataRestoration {
                 let cleaned = cleanup.await;
                 return DeploymentError::cleaned(Err(error), cleaned);
             }
-            progress.phase = Phase::Replacing;
-            record(&progress).await?;
-        } else if progress.phase == Phase::Replacing {
-            record(&progress).await?;
-            replacement::pause_writers(&peers, &progress.writers, claim).await?;
         }
-        if let Some(file) = &incoming
-            && progress.phase == Phase::Replacing
-        {
-            claim.admit().await?;
-            run.bounded(async || source.extract(file, self.bucket.as_ref()).await).await?;
-            progress.phase = Phase::Resuming;
-            record(&progress).await?;
-        }
-        replacement::resume(&peers, &progress.writers, &blocked, claim).await?;
-        self.release(repository, progress.reservation).await?;
-        OptionFuture::from(writers.map(async |_| lost_machine::recovered(claim, repository, &BTreeSet::new(), &[owner.clone()].into()).await)).await.transpose()?;
-        let output = Outputs::default().with("archive", &self.archive)?.with("formerArchive", &self.id)?;
+        run.bounded(async || {
+            resume(&progress).await?;
+            OptionFuture::from(writers.map(async |_| lost_machine::recovered(claim, repository, &BTreeSet::new(), &[owner.clone()].into()).await)).await.transpose().map(drop)
+        })
+        .await?;
+        let output = Outputs::default().with("archive", &self.archive.id)?.with("formerArchive", &self.id)?;
         claim.record(&address, |held| held.complete(output)).await?;
         Ok(claim)
     }
@@ -526,11 +633,28 @@ impl DataRestoration {
     fn address(&self) -> Result<Address, DeploymentError> { Ok(Address::from(Segment::Backup).child(Segment::Snapshot(Name::try_new(format!("restore-{}", self.id))?)).child(Segment::Backup)) }
 
     fn revises(&self, former: &Self) -> bool {
-        self != former
+        let copies = match (self.intervening_archives.as_slice(), former.intervening_archives.as_slice()) {
+            ([], []) => self.keep_until >= former.keep_until,
+            ([history @ .., next], prior) if history == prior =>
+                self.keep_until == former.keep_until
+                    && self.bucket != former.bucket
+                    && next.id != self.id
+                    && prior.iter().all(|copy| copy.id != next.id)
+                    && next.keep_until >= former.preservation().keep_until,
+            ([history @ .., next], [prior @ .., previous]) => self.keep_until == former.keep_until && history == prior && next.id == previous.id && next.keep_until >= previous.keep_until,
+            _ => false,
+        };
+        copies
+            && self.id == former.id
+            && self.backend == former.backend
+            && self.environment == former.environment
+            && self.store == former.store
+            && self.target == former.target
+            && self.machine == former.machine
+            && self.recovery == former.recovery
+            && self.volume == former.volume
+            && self.archive == former.archive
             && self.bucket.is_some() == former.bucket.is_some()
-            && self.keep_until >= former.keep_until
-            && self.intervening_archives.strip_prefix(former.intervening_archives.as_slice()).is_some_and(|extra| matches!(extra, [] | [_]))
-            && *self == Self { keep_until: self.keep_until, bucket: self.bucket.clone(), intervening_archives: self.intervening_archives.clone(), ..former.clone() }
     }
 
     fn activation_address(&self) -> Result<Address, DeploymentError> { Ok(self.address()?.child(Segment::Runtime).child(Segment::Backup)) }
@@ -538,60 +662,72 @@ impl DataRestoration {
     fn unfinished(&self) -> DeploymentError { refused(self.target.owner(), format!("restore {} is unfinished. Repeat the restore or apply its saved plan", self.id)) }
 }
 
-fn resolve(archives: &Archives<'_>, state: &Snapshot, owner: &Address) -> Result<Data, DeploymentError> {
-    let instances = placement(archives.operator.document, archives.named, &state.native())?.resources.instances;
-    let target = super::subjects(&instances, archives.named.volumes.iter().map(|volume| (&volume.id).into())).find(|data| data.owner() == owner);
-    match target {
-        Some(data) if !data.covered(state) => Err(refused(owner, "another resource owns its data or archive history")),
-        Some(Data::Bucket { writable: false, .. }) => Err(refused(owner, "it is an existing bucket. Adopt it before restoring data to it")),
-        Some(target) => Ok(target),
-        None => Err(refused(owner, "choose a declared volume or self-hosted bucket")),
+fn resolve<'state>(archives: &Archives<'_>, state: &'state Snapshot, owner: &Address) -> Result<(Data, &'state Name), DeploymentError> {
+    let resources = placement(archives.operator.document, archives.named, &state.native())?.resources;
+    let volumes = resources.volumes.iter().map(|volume| Address::from(&volume.id));
+    let data = super::subjects(&resources.instances, volumes).find(|data| data.owner() == owner).ok_or_else(|| refused(owner, "choose a declared volume or self-hosted bucket"))?;
+    data.covered(state).ok_or_else(|| refused(owner, "another resource owns its data or archive history"))?;
+    let unapplied = || refused(owner, "apply its current placement before restoring its data");
+    let machine = data.machine(state).ok_or_else(unapplied)?;
+    let candidates = match &data {
+        Data::Bucket { writable: false, .. } => return Err(refused(owner, "it is an existing bucket. Adopt it before restoring data to it")),
+        Data::Bucket { instance, name, .. } => {
+            let server = resources.instances.iter().find(|server| server.name() == instance).ok_or_else(unapplied)?;
+            let engine = state.services.stored(instance)?.ownership()?.engine;
+            (state.services.home(owner) == Some((instance, name.as_str())) && server.placed.engine() == Some(engine)).ok_or_else(unapplied)?;
+            server.placed.machine().ok_or_else(unapplied)?
+        }
+        Data::Volume(_) => {
+            let volume = resources.volumes.iter().find(|volume| Address::from(&volume.id) == *owner).ok_or_else(unapplied)?;
+            let (_, retained) = state.volumes.named(owner)?.ok_or_else(unapplied)?;
+            (volume.disk.as_ref() == retained.backing.as_ref().map(|backing| &backing.disk)).ok_or_else(unapplied)?;
+            &volume.on
+        }
+    };
+    candidates.machines.iter().any(|allowed| allowed.name() == machine).then_some((data, machine)).ok_or_else(unapplied)
+}
+
+// --- [RESERVATIONS]
+
+fn request<T: DeserializeOwned>(state: &Snapshot, tail: &[Segment]) -> Result<Option<(DataRestoration, T)>, DeploymentError> {
+    let open = state.records.iter().find_map(|(address, record)| match address.segments() {
+        [Segment::Backup, Segment::Snapshot(_), Segment::Backup, rest @ ..] if rest == tail => record.open(),
+        _ => None,
+    });
+    open.map(|open| {
+        let plan = serde_path_to_error::deserialize(&open.work)?;
+        let receipt = serde_path_to_error::deserialize(open.receipt.as_ref().unwrap_or(&Value::Null))?;
+        Ok((plan, receipt))
+    })
+    .transpose()
+}
+
+fn pending(state: &Snapshot) -> Result<Option<(DataRestoration, Resume)>, DeploymentError> { request(state, &[]) }
+
+fn activating(state: &Snapshot) -> Result<Option<(DataRestoration, BTreeSet<Address>)>, DeploymentError> { request(state, &[Segment::Runtime, Segment::Backup]) }
+
+fn unfinished(state: &Snapshot) -> Result<Option<(DataRestoration, Option<Resume>)>, DeploymentError> {
+    match pending(state)? {
+        Some((plan, progress)) => Ok(Some((plan, Some(progress)))),
+        None => Ok(activating(state)?.map(|(plan, _)| (plan, None))),
     }
 }
 
-fn pending(state: &Snapshot) -> Result<Option<(DataRestoration, Resume)>, DeploymentError> {
-    let open = state.records.iter().filter(|(address, _)| matches!(address.segments(), [Segment::Backup, Segment::Snapshot(_), Segment::Backup])).find_map(|(_, record)| record.open());
-    open.map(|open| {
-        let plan = serde_path_to_error::deserialize(&open.work)?;
-        let progress = serde_path_to_error::deserialize(open.receipt.as_ref().unwrap_or(&Value::Null))?;
-        Ok((plan, progress))
-    })
-    .transpose()
-}
-
-fn activating(state: &Snapshot) -> Result<Option<(DataRestoration, BTreeSet<Address>)>, DeploymentError> {
-    let open = state
-        .records
-        .iter()
-        .filter(|(address, _)| matches!(address.segments(), [Segment::Backup, Segment::Snapshot(_), Segment::Backup, Segment::Runtime, Segment::Backup]))
-        .find_map(|(_, record)| record.open());
-    open.map(|open| {
-        let plan = serde_path_to_error::deserialize(&open.work)?;
-        let writers = serde_path_to_error::deserialize(open.receipt.as_ref().unwrap_or(&Value::Null))?;
-        Ok((plan, writers))
-    })
-    .transpose()
-}
-
-pub(crate) fn ensure_idle(state: &Snapshot) -> Result<(), DeploymentError> {
-    pending(state)?.map(|(plan, _)| plan).or(activating(state)?.map(|(plan, _)| plan)).map_or(Ok(()), |plan| Err(plan.unfinished()))
-}
+pub(crate) fn ensure_idle(state: &Snapshot) -> Result<(), DeploymentError> { unfinished(state)?.map_or(Ok(()), |(plan, _)| Err(plan.unfinished())) }
 
 pub(in crate::continuity) fn reservation(state: &Snapshot) -> Result<Option<Uuid>, DeploymentError> { Ok(pending(state)?.map(|(_, progress)| progress.reservation)) }
 
 pub(in crate::continuity) fn reserved(state: &Snapshot, owner: &Address, id: Uuid, version: Option<&str>) -> Result<bool, DeploymentError> {
-    let waiting = pending(state)?.map(|(plan, _)| plan);
-    let activating = activating(state)?.map(|(plan, _)| plan);
-    Ok(waiting.into_iter().chain(activating).chain(service_restore::resources(state)?).any(|plan| {
-        plan.owner() == owner && (plan.id == id || plan.intervening_archives.contains(&id) || (plan.archive == id && version.is_none_or(|version| plan.version.as_deref() == Some(version))))
+    let waiting = unfinished(state)?.map(|(plan, _)| plan);
+    Ok(waiting.into_iter().chain(service_restore::resources(state)?).any(|plan| {
+        let source = plan.archive.id == id && (plan.archive.version.is_none() || version.is_none() || plan.archive.version.as_deref() == version);
+        plan.owner() == owner && (plan.id == id || source || plan.intervening_archives.iter().any(|copy| copy.id == id))
     }))
 }
 
-pub(crate) fn affected(state: &Snapshot) -> Result<BTreeSet<Address>, DeploymentError> {
-    let pending = pending(state)?.map(|(plan, _)| plan.owner().clone());
-    let active = activating(state)?.map(|(plan, _)| plan.owner().clone());
-    Ok(pending.into_iter().chain(active).collect())
-}
+pub(crate) fn affected(state: &Snapshot) -> Result<BTreeSet<Address>, DeploymentError> { Ok(unfinished(state)?.into_iter().map(|(plan, _)| plan.owner().clone()).collect()) }
+
+// --- [ARCHIVES]
 
 pub(crate) fn former_until(archive: &Archive) -> Option<Timestamp> { Some(archive.read_description::<Former>().ok()?.retain_until) }
 
@@ -608,12 +744,14 @@ pub(super) async fn select(repository: &Repository, state: &Snapshot, owner: &Ad
     }
 }
 
-pub(super) async fn open(repository: &Repository, data: &Data, held: &Archive) -> Result<(Contents, NamedTempFile), DeploymentError> {
+pub(in crate::continuity) fn contents(owner: &Address, held: &Archive) -> Result<(), DeploymentError> {
     let contents = held.read_description::<Former>().map(|former| former.contents).or_else(|_| held.read_description::<Contents>())?;
-    matches!((data, contents), (Data::Volume(_), Contents::Volume) | (Data::Bucket { .. }, Contents::Bucket(_)))
-        .then_some(())
-        .ok_or_else(|| refused(data.owner(), "the archive holds another kind of resource"))?;
+    matches!((owner.kind(), contents), (Kind::Volume, Contents::Volume) | (Kind::Bucket, Contents::Bucket(_))).ok_or_else(|| refused(owner, "the archive holds another kind of resource"))
+}
+
+pub(super) async fn open(repository: &Repository, data: &Data, held: &Archive) -> Result<NamedTempFile, DeploymentError> {
+    contents(data.owner(), held)?;
     let file = NamedTempFile::new()?;
     repository.open(held, file.reopen()?).await?;
-    Ok((contents, file))
+    Ok(file)
 }

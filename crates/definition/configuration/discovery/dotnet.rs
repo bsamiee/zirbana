@@ -2,13 +2,13 @@ use core::iter;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use futures::future::join_all;
+use futures::{StreamExt, TryStreamExt, future::join_all, stream};
 use globset::GlobBuilder;
 use itertools::Itertools;
 use serde::Deserialize;
 use zirbana_filesystem::existing;
 
-use super::{GeneratedFile, Library, Target, Workspace};
+use super::{GeneratedFile, Library, Target, Workspace, diagnostic};
 use crate::errors::{ProjectError, inaccessible, refused};
 
 // --- [VALUES] --------------------------------------------------------------------------
@@ -74,6 +74,22 @@ struct CompileGlob {
     remove: String,
 }
 
+impl CompileGlob {
+    fn includes(&self, folder: &Path, path: &Path) -> bool {
+        let matches = |list: &str| {
+            list.split(';').map(str::trim).filter(|pattern| !pattern.is_empty()).any(|pattern| {
+                let spec = PathBuf::from(escape_pattern(&pattern.replace('\\', "/")));
+                let glob = spec.normalize_lexically().ok().or_else(|| Path::new(&globset::escape(folder.to_str()?)).join(&spec).normalize_lexically().ok());
+                glob.as_deref().and_then(Path::to_str).is_some_and(|glob| {
+                    let candidate = if Path::new(glob).is_absolute() { path } else { Path::new(FILE) };
+                    GlobBuilder::new(glob).literal_separator(true).case_insensitive(true).build().is_ok_and(|glob| glob.compile_matcher().is_match(candidate))
+                })
+            })
+        };
+        matches(&self.include) && !matches(&self.exclude) && !matches(&self.remove)
+    }
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path, environment: &[(&str, &str)]) -> Result<GeneratedFile, ProjectError> {
@@ -86,15 +102,15 @@ pub(super) async fn locate(workspace: &Workspace<'_>, project: &Path, environmen
     let evaluated = evaluate(workspace, folder, project, None, environment).await?;
     let frameworks = evaluated.properties.frameworks.split(';').map(str::trim).filter(|name| !name.is_empty() && evaluated.properties.framework.trim().is_empty());
     let evaluations = join_all(frameworks.unique().map(|name| evaluate(workspace, folder, project, Some(name), environment))).await;
-    let mut referenced_everywhere = true;
-    for evaluation in evaluations.is_empty().then_some(Ok(evaluated)).into_iter().chain(evaluations) {
-        let evaluation = evaluation?;
-        compiles(&evaluation, folder, &path, actual.as_deref())
-            .await
-            .then_some(())
-            .ok_or_else(|| refused(project, format_args!("excludes `{}` from C# compilation for {}", path.display(), evaluation.properties.framework)))?;
-        referenced_everywhere &= evaluation.items.references_library();
-    }
+    let readings = evaluations.is_empty().then_some(Ok(evaluated)).into_iter().chain(evaluations);
+    let referenced_everywhere = stream::iter(readings)
+        .try_fold(true, async |referenced, evaluation| {
+            compiles(&evaluation, folder, &path, actual.as_deref()).await.then(|| referenced && evaluation.items.references_library()).ok_or_else(|| {
+                let framework = &evaluation.properties.framework;
+                refused(project, format_args!("excludes `{}` from C# compilation {}", path.display(), diagnostic(environment, format_args!("for {framework}"))))
+            })
+        })
+        .await?;
     let library = if referenced_everywhere { Library::Referenced } else { Library::Embedded };
     Ok(GeneratedFile { path, target: Target::CSharp { library } })
 }
@@ -119,26 +135,11 @@ async fn evaluate(workspace: &Workspace<'_>, folder: &Path, project: &Path, fram
 }
 
 async fn compiles(Evaluation { items, .. }: &Evaluation, folder: &Path, path: &Path, actual: Option<&Path>) -> bool {
-    let matches = |list: &str| {
-        list.split(';').map(str::trim).filter(|pattern| !pattern.is_empty()).any(|pattern| {
-            let spec = PathBuf::from(escape_pattern(&pattern.replace('\\', "/")));
-            let glob = spec.normalize_lexically().ok().or_else(|| Path::new(&globset::escape(folder.to_str()?)).join(&spec).normalize_lexically().ok());
-            let matcher = glob.as_deref().and_then(Path::to_str).and_then(|glob| GlobBuilder::new(glob).literal_separator(true).case_insensitive(true).build().ok()).map(|glob| glob.compile_matcher());
-            let absolute = glob.as_deref().is_some_and(Path::is_absolute);
-            let candidates = if absolute { [Some(path), actual] } else { [Some(Path::new(FILE)), None] };
-            matcher.is_some_and(|matcher| candidates.into_iter().flatten().any(|candidate| matcher.is_match(candidate)))
-        })
-    };
-    let globbed = items.globs.iter().any(|glob| matches(&glob.include) && !matches(&glob.exclude) && !matches(&glob.remove));
-    if actual.is_none() && globbed || items.compile.iter().any(|item| item.full_path.normalize_lexically().is_ok_and(|item| item == path)) {
-        return true;
-    }
-    for item in items.compile.iter().filter(|_| actual.is_some()) {
-        if fs_err::tokio::canonicalize(&item.full_path).await.ok().as_deref() == actual {
-            return true;
+    items.compile.iter().any(|item| item.full_path.normalize_lexically().is_ok_and(|item| item == path))
+        || match actual {
+            None => items.globs.iter().any(|glob| glob.includes(folder, path)),
+            Some(actual) => stream::iter(&items.compile).any(async |item| fs_err::tokio::canonicalize(&item.full_path).await.is_ok_and(|resolved| resolved == actual)).await,
         }
-    }
-    false
 }
 
 fn escape_pattern(pattern: &str) -> String {

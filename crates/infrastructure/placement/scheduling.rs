@@ -8,6 +8,7 @@ use zirbana::container::Container;
 use zirbana::daemon::{Daemon, OUTBOX_RELAY};
 use zirbana::environment::Environment;
 use zirbana::errors::{Site, Subject};
+use zirbana::quantities::Size;
 use zirbana::reference::{Address, Id, Kind, Segment};
 use zirbana::values::SettingValue;
 use zirbana::volume::Volume;
@@ -43,6 +44,13 @@ pub struct Allocation<'placement> {
     pub workload: &'placement Address,
     pub copies: usize,
     pub compute: Compute,
+}
+
+#[derive(Debug)]
+pub struct Admission {
+    pub paths: Routes,
+    pub result: Result<(), PlanError>,
+    pub memory: BTreeMap<Address, Size>,
 }
 
 #[derive(Debug)]
@@ -154,37 +162,28 @@ impl Schedule {
 
         let demands = candidates.demands(kept).map(|demand| (demand.workload.clone(), demand));
         let (covered, mut others): (BTreeMap<_, _>, BTreeMap<_, _>) = demands.partition(|(workload, _)| selection.role(workload) == Some(Role::Included));
-        let gateway = self.gateway.iter().filter(|gateway| gateway.machines.keys().any(|machine| evidence.machines.get(machine.name()).is_some_and(|limits| limits.available)));
         let running = evidence.hosts();
-        let required = others.values().filter(|demand| !change.removed && selection.role(&demand.workload) == Some(Role::Required));
-        let misplaced = required.filter_map(|demand| {
-            let workload = &demand.workload;
-            let hosts = running.get(workload)?;
-            let (machine, reason) = match workload.kind() {
-                Kind::Instance | Kind::Volume | Kind::Daemon | Kind::Container if hosts.len() > 1 =>
-                    Some((hosts.keys().next()?, format!("its location is ambiguous across {}", hosts.keys().map(Id::name).format(", ")))),
-                Kind::Volume => {
-                    let machine = hosts.keys().find(|machine| !demand.machines.contains_key(*machine))?;
-                    Some((machine, "its recorded machine is outside the volume's placement. Include the volume and its consumers to move it".to_owned()))
-                }
-                _ => None,
-            }?;
-            Some(PlacementConflict::Unsuitable { workload: workload.clone(), machine: machine.name().clone(), reason })
+        let required = |workload: &Address| !change.removed && selection.role(workload) == Some(Role::Required);
+        let volumes = others.values().filter(|demand| demand.workload.kind() == Kind::Volume && required(&demand.workload));
+        let misplaced = volumes.filter_map(|demand| {
+            let machine = running.get(&demand.workload)?.keys().find(|machine| !demand.machines.contains_key(*machine))?;
+            Some(PlacementConflict::Unsuitable {
+                workload: demand.workload.clone(),
+                machine: machine.name().clone(),
+                reason: "its recorded machine is outside the volume's placement. Include the volume and its consumers to move it".to_owned(),
+            })
         });
         require_empty(misplaced).map_err(PlanError::Conflicts)?;
         let held = running.iter().filter(|(workload, _)| !covered.contains_key(*workload)).map(|(workload, hosts)| {
-            let undeclared = || match evidence.servers.get(workload).filter(|_| evidence.running.contains_key(workload)) {
-                Some(&(category, engine)) if category != ServiceKind::ReverseProxy => Demand::server(workload.clone(), category, engine, Compute::default()),
-                Some(_) | None => Demand { workload: workload.clone(), .. },
-            };
-            let demand = others.remove(workload).unwrap_or_else(undeclared).observed(evidence);
-            (workload.clone(), Demand { compute: Compute { disk_bytes: 0, ..demand.compute }, ..demand }.assigned(hosts.clone()))
+            let demand = Demand::held(workload, others.remove(workload), evidence);
+            (workload.clone(), demand.assigned(hosts.clone()))
         });
-        let held = held.chain(gateway.map(|gateway| (gateway.workload.clone(), gateway.clone()))).collect();
+        let held = held.chain(self.gateway.iter().map(|gateway| (gateway.workload.clone(), gateway.clone()))).collect();
         let (requested, conflicts): (BTreeMap<_, _>, Vec<_>) =
-            covered.into_iter().filter(|_| !change.removed).map(|(workload, demand)| demand.observed(evidence).reviewed(evidence).map(|demand| (workload, demand))).partition_result();
+            covered.into_iter().filter(|_| !change.removed).map(|(workload, demand)| demand.requested(evidence).reviewed(evidence).map(|demand| (workload, demand))).partition_result();
         require_empty(conflicts).map_err(PlanError::Conflicts)?;
-        let workloads = Workloads { requested, held, prerequisites: candidates.prerequisites(kept, brings, &omitted) };
+        let workloads = Workloads { requested, held, inactive: others, prerequisites: candidates.prerequisites(kept, brings, &omitted) };
+        workloads.locate(required)?;
         require_empty(self.outbox_conflicts(&instances, &workloads, brings)).map_err(PlanError::Conflicts)?;
         Ok((workloads.apportion_memory(evidence, &running), instances, omitted))
     }
@@ -244,12 +243,9 @@ impl Schedule {
         Ok(Assignment { change, omitted, candidates, solved, instances, termination })
     }
 
-    fn placement(
-        &self,
-        Assignment { change, omitted, candidates, solved: mut workloads, instances, termination }: Assignment,
-        refused: BTreeMap<Address, NEVec<PlacementConflict>>,
-    ) -> Result<Placement, PlanError> {
-        let choices = self.model(&candidates).choices(&workloads);
+    fn placement(&self, Assignment { change, omitted, candidates, solved, instances, termination }: Assignment, refused: BTreeMap<Address, NEVec<PlacementConflict>>) -> Result<Placement, PlanError> {
+        let choices = self.model(&candidates).choices(&solved);
+        let mut workloads = Workloads { inactive: candidates.inactive, ..solved };
         let proxies = instances.iter().filter(|instance| instance.category == ServiceKind::ReverseProxy).filter_map(|proxy| Some((proxy.address(), proxy.placed.machine()?))).collect_vec();
         workloads.requested.values_mut().chain(workloads.held.values_mut()).for_each(|demand| demand.proxy_bytes = 0);
         for (proxy, on) in &proxies {
@@ -311,15 +307,20 @@ impl Intent {
 
 impl Placement {
     pub fn allocations(&self) -> impl Iterator<Item = Allocation<'_>> {
-        self.workloads.demands().flat_map(|demand| demand.hosts().map(|(machine, copies)| Allocation { machine, workload: &demand.workload, copies, compute: demand.compute }))
+        self.workloads.demands().flat_map(|demand| demand.hosts().map(|(machine, copies)| Allocation { machine, workload: &demand.workload, copies, compute: demand.compute_on(machine) }))
     }
 
-    pub fn admit(&self, document: &Document, environment: &Environment, evidence: &Evidence) -> (Routes, Result<(), PlanError>) {
+    #[must_use]
+    pub fn admit(&self, document: &Document, environment: &Environment, evidence: &Evidence) -> Admission {
         let (paths, ports) = (Routes::new(document, environment, evidence, false), environment.reserved_ports(&self.routes).collect());
-        let requested = self.workloads.requested.iter().map(|(workload, demand)| (workload.clone(), demand.clone().observed(evidence)));
-        let workloads = Workloads { requested: requested.collect(), held: self.workloads.held.clone(), prerequisites: self.workloads.prerequisites.clone() };
-        let admission = Model { workloads: &workloads, evidence, paths: &paths, ports: &ports }.admit();
-        (paths, admission)
+        let workloads = self.workloads.observed(evidence);
+        let required = |address: &Address| self.selection.role(address) == Some(Role::Required);
+        let result = workloads.locate(required).and_then(|()| Model { workloads: &workloads, evidence, paths: &paths, ports: &ports }.admit());
+        let memory = self.resources.instances.iter().filter_map(|instance| {
+            let capacity = evidence.machines.get(instance.placed.machine()?.name())?.service_capacity();
+            Some((instance.address(), self.budget(instance, &workloads, capacity)?))
+        });
+        Admission { paths, result, memory: memory.collect() }
     }
 }
 

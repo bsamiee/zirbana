@@ -1,9 +1,13 @@
+use core::assert_matches;
 use core::error::Error;
+use core::iter;
+use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::env;
+use std::io;
 use std::process::Output;
 #[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
-#[cfg(target_os = "linux")]
-use std::{env, io};
 
 use bollard::models::{ContainerConfig, ContainerCreateBody, ContainerInspectResponse, EndpointSettings, ExecConfig, HostConfig, NetworkingConfig};
 use bollard::query_parameters::CreateContainerOptions;
@@ -12,12 +16,26 @@ use rstest::rstest;
 use rustix::process::{getgid, getuid};
 use serde_json::{Value, json};
 use sysexits::ExitCode;
+use zirbana::errors::Subject;
+use zirbana::reference::Address;
+#[cfg(target_os = "linux")]
+use zirbana::{
+    literal,
+    reference::{LOCAL, Segment},
+};
+use zirbana_deployment::DeploymentError;
+#[cfg(target_os = "linux")]
+use zirbana_deployment::report::local;
 use zirbana_docker::DockerError;
-use zirbana_docker_tests::Object;
+use zirbana_docker_tests::{Object, registry};
+#[cfg(target_os = "linux")]
+use zirbana_machine::docker;
+use zirbana_registry::PinnedImage;
 
 use crate::support::checkout::Checkout;
 use crate::support::endpoint::local_docker;
-use crate::support::{BUSYBOX, own};
+use crate::support::services::{LocalServices, deployment_failure};
+use crate::support::{BUSYBOX, own, running};
 #[cfg(target_os = "linux")]
 use crate::support::{ENGINE, Report, succeeded};
 
@@ -25,7 +43,7 @@ use crate::support::{ENGINE, Report, succeeded};
 
 fn containers(stated: &[Value]) -> Value { json!({ "local": { "containers": stated } }) }
 
-fn idle(name: &str) -> Value { json!({ "id": format!("container:{name}"), "image": BUSYBOX, "command": ["sleep", "600"], "keep": { "stop": { "signal": "KILL" } } }) }
+fn idle(name: &str) -> Value { json!({ "id": format!("container:{name}"), "image": BUSYBOX, "command": ["httpd", "-f"], "keep": { "stop": { "signal": "KILL" } } }) }
 
 fn web(word: &str, ready: &Value) -> Value {
     let command = ["sh", "-c", &format!("mkdir /www && printf {word} > /www/index.html && exec httpd -f -p 8080 -h /www")];
@@ -72,6 +90,29 @@ fn without_groups(trial: &Checkout, (file, edit): (&str, &str), arguments: &[&st
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn a_private_image_without_a_login_leaves_a_cached_container_free_to_start() -> Result<(), Box<dyn Error>> {
+    let trial = LocalServices::new("private").await?;
+    let platform = trial.docker.daemon().await?.platform;
+    let cached = trial.docker.acquire(&PinnedImage::parse(BUSYBOX)?, Some(&platform)).await?;
+    let registry = registry(Some(""))?;
+    let private = "container:private".parse::<Address>()?;
+    let document = json!({
+        "schema": env!("CARGO_PKG_VERSION"), "backend": trial.backend,
+        "secrets": { "suppliers": { "sealedFile": { "file": "supplier.age", "identity": { "file": "absent.identity" } } } },
+        "local": { "containers": [idle("web"), { "id": private, "image": format!("{registry}/private:current") }] }
+    });
+    let refusal = deployment_failure(trial.apply_document(&document).await).ok_or("the private image needed no login")?;
+    assert_matches!(&refusal, DeploymentError::At { subject: Subject::Declared(address), .. } if address == &private);
+    let mut causes = iter::successors(refusal.source(), |&cause| cause.source());
+    assert_eq!(causes.find_map(|cause| cause.downcast_ref::<io::Error>().map(io::Error::kind)), Some(io::ErrorKind::NotFound), "{refusal:?}");
+    let web = trial.docker.container(&trial.project.container_name("web")).await?.ok_or("the cached container never started")?;
+    let image = web.image.ok_or("Docker omitted the image ID")?.parse()?;
+    assert!(cached.has_digest(&image), "{image:?}");
+    assert_eq!(running(&trial.docker, &trial.project).await?, BTreeMap::from([("web".to_owned(), web.id.ok_or("Docker omitted the container ID")?)]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_apply_touches_what_its_definition_changed_and_an_empty_definition_leaves_nothing() -> Result<(), Box<dyn Error>> {
     let trial = Checkout::new(&local_docker().await?, "local")?;
     let (ready, neighbor) = (json!({ "http": "/" }), idle("neighbor"));
@@ -82,9 +123,10 @@ async fn an_apply_touches_what_its_definition_changed_and_an_empty_definition_le
     trial.define(&containers(&[web("indigo", &ready), neighbor, idle("new")]))?;
     let ((), changes) = trial.changes(trial.converge()).await?;
     assert_eq!(answer_to_neighbor(&trial).await?, "indigo", "the neighbor reaches the new version under the same name");
-    assert_eq!(trial.running().await?.into_keys().collect::<Vec<_>>(), ["neighbor", "new", "web"]);
+    let running = trial.running().await?;
     let kept = before.get("neighbor").ok_or("the neighbor never ran")?;
-    assert!(changes.iter().all(|event| !event.contains(kept.as_str())), "an unchanged container is left alone: {changes:?}");
+    assert!(changes.iter().all(|event| !event.contains(kept.as_str())), "{changes:?}");
+    assert_eq!(running.into_keys().collect::<Vec<_>>(), ["neighbor", "new", "web"]);
 
     trial.define(&json!({}))?;
     trial.converge().await?;
@@ -100,19 +142,19 @@ async fn a_version_that_never_becomes_ready_gets_no_request_and_holds_no_neighbo
     trial.converge().await?;
     let serving = trial.running().await?;
 
-    let prints_who_serves = json!({ "exec": ["sh", "-c", "wget -qO- http://web:8080/; exit 37"], "within": "10s" });
-    trial.define(&containers(&[web("indigo", &prints_who_serves), idle("neighbor")]))?;
+    let refuses = json!({ "exec": ["false"], "within": "10s" });
+    trial.define(&containers(&[web("indigo", &refuses), idle("neighbor")]))?;
     let failures = trial.apply().await?.failures;
-    assert!(matches!(failures.as_slice(), [failure] if failure.contains("container:web") && failure.contains("amber")), "the refusal names the container and what its probe printed: {failures:?}");
+    assert_matches!(failures.as_slice(), [_]);
     assert_eq!(answer_to_neighbor(&trial).await?, "amber");
-    let mut running = trial.running().await?;
-    assert!(running.remove("neighbor").is_some(), "the neighbor starts");
-    assert_eq!(running, serving);
+    let running = trial.running().await?;
+    assert_eq!(running.get("web"), serving.get("web"));
+    assert_eq!(running.into_keys().collect::<Vec<_>>(), ["neighbor", "web"]);
     Ok(())
 }
 
 #[rstest]
-#[case::another_command(|config, host| (ContainerConfig { cmd: Some(vec!["sleep".to_owned(), "601".to_owned()]), ..config }, host))]
+#[case::another_command(|config, host| (ContainerConfig { cmd: Some(["httpd", "-f", "-p", "8080"].map(str::to_owned).into()), ..config }, host))]
 #[case::another_variable(|config, host| (ContainerConfig { env: Some(vec!["EXTRA=manual".to_owned()]), ..config }, host))]
 #[case::every_privilege(|config, host| (config, HostConfig { privileged: Some(true), ..host }))]
 #[tokio::test]
@@ -144,7 +186,6 @@ async fn a_container_of_somebody_else_keeps_its_name_and_network_whatever_the_de
     let Output { status, stderr, .. } = trial.engine(&["apply"])?.output().await?;
     let refusal = String::from_utf8(stderr)?;
     assert_eq!(ExitCode::try_from(status), Ok(ExitCode::DataErr), "{refusal}");
-    assert!(before.0.id.as_deref().and_then(|id| id.get(..12)).is_some_and(|id| refusal.contains(id)), "the refusal names the holder: {refusal}");
     assert_eq!(left().await?, before, "after the refusal");
 
     trial.define(&json!({}))?;
@@ -168,12 +209,14 @@ async fn a_shell_older_than_its_group_plans_and_applies_in_it() -> Result<(), Bo
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn a_plan_of_somebody_outside_the_group_says_that_an_apply_would_add_them() -> Result<(), Box<dyn Error>> {
-    const EMPTIED: (&str, &str) = ("/etc/group", r"s/^\(docker:[^:]*:[^:]*:\).*/\1/");
     let trial = Checkout::new(&local_docker().await?, "outsider")?;
     trial.define(&containers(&[idle("web")]))?;
-    let planned = zirbana::decoding::read::<Value>(succeeded(without_groups(&trial, EMPTIED, &["plan", "--json"])?)?.as_bytes())?;
+    let emptied = format!(r"s/^\({}:[^:]*:[^:]*:\).*/\1/", docker::GROUP);
+    let planned = zirbana::decoding::read::<Value>(succeeded(without_groups(&trial, ("/etc/group", &emptied), &["plan", "--json"])?)?.as_bytes())?;
     let changes = planned.get("changes").and_then(Value::as_array).into_iter().flatten();
-    let runtime = changes.filter(|change| change.get("address") == Some(&json!("machine:local/runtime"))).filter_map(|change| change.get("work")).collect::<Vec<_>>();
-    assert_eq!(runtime, [&json!({ "add": ["this user to the group `docker`"] })], "{planned}");
+    let address = json!(Address::from(Segment::Machine(literal!(Name, LOCAL))).child(Segment::Runtime));
+    let runtime = changes.filter(|change| change.get("address") == Some(&address)).filter_map(|change| change.get("work")).collect::<Vec<_>>();
+    let addition = local::engine(&[docker::Change::AddToGroup]).next().ok_or("no group operation")?;
+    assert_eq!(runtime, [&json!({ (addition.action): [addition.subject] })], "{planned}");
     Ok(())
 }

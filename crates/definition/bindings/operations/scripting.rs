@@ -3,7 +3,7 @@ use itertools::Itertools;
 use serde_json::Value;
 use zirbana::names::python_identifier;
 
-use super::{Catalog, Declaration, Field, Shape, quoted};
+use super::{Catalog, Declaration, Field, Presence, Shape, quoted};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -38,7 +38,7 @@ impl Syntax {
             (Self::TypeScript, Shape::String | Shape::Guid) => "string".to_owned(),
             (Self::Python, Shape::String | Shape::Guid) => "str".to_owned(),
             (_, Shape::Parameter) => "T".to_owned(),
-            (_, Shape::Literal(value)) => self.literals([value.clone()]),
+            (_, Shape::Literal(value)) => self.literals([self.literal(value)]),
             (_, Shape::Reference(name)) => self.named(catalog, name),
             (_, Shape::Applied(name, item)) => self.generic(name, &nested(item)),
             (_, Shape::Nullable(item)) => format!("{} | {}", nested(item), nested(&Shape::Null)),
@@ -51,13 +51,17 @@ impl Syntax {
         }
     }
 
-    fn literals(self, values: impl IntoIterator<Item = Value>) -> String {
-        let mut values = values.into_iter().map(|value| match (self, &value) {
+    fn literal(self, value: &Value) -> String {
+        match (self, value) {
             (Self::Python, Value::Bool(true)) => "True".to_owned(),
             (Self::Python, Value::Bool(false)) => "False".to_owned(),
             (Self::Python, Value::Null) => "None".to_owned(),
             _ => value.to_string(),
-        });
+        }
+    }
+
+    fn literals(self, values: impl IntoIterator<Item = String>) -> String {
+        let mut values = values.into_iter();
         match self {
             Self::TypeScript => values.join(" | "),
             Self::Python => {
@@ -80,7 +84,7 @@ impl Syntax {
         let null = options.iter().any(|option| matches!(option, Shape::Nullable(_) | Shape::Null)).then_some(&Shape::Null);
         let (literals, shapes): (Vec<_>, Vec<_>) =
             without_null.filter(|option| !matches!(option, Shape::Null) && (!broad_text || text_width(catalog, option).is_none())).partition_map(|option| match (self, option) {
-                (Self::Python, Shape::Literal(value)) => itertools::Either::Left(value.clone()),
+                (Self::Python, Shape::Literal(value)) => itertools::Either::Left(value),
                 _ => itertools::Either::Right(option),
             });
         broad_text
@@ -88,7 +92,7 @@ impl Syntax {
             .into_iter()
             .chain(shapes)
             .map(|option| self.shape(catalog, option))
-            .chain((!literals.is_empty()).then(|| self.literals(literals.into_iter().unique())))
+            .chain((!literals.is_empty()).then(|| self.literals(literals.into_iter().unique().map(|value| self.literal(value)))))
             .chain(null.map(|option| self.shape(catalog, option)))
             .unique()
             .join(" | ")
@@ -108,7 +112,10 @@ impl Syntax {
                     let properties = members
                         .iter()
                         .map(|field| {
-                            let optional = if field.required { "" } else { "?" };
+                            let optional = match field.presence {
+                                Presence::Required => "",
+                                Presence::Optional | Presence::ExplicitNull => "?",
+                            };
                             format!("    readonly {}{optional}: {};\n", quoted(&field.name), shape(&field.shape))
                         })
                         .join("");
@@ -117,7 +124,7 @@ impl Syntax {
                 (Self::Python, _) => python_record(name, &target, fields, shape),
             },
             Declaration::Union(options) => alias(self.union(catalog, options)),
-            Declaration::Words(words) => alias(self.literals(words.iter().map(|word| Value::from(word.as_str())))),
+            Declaration::Words(words) => alias(self.literals(words.iter().map(|word| quoted(word)))),
         }
     }
 }
@@ -183,7 +190,10 @@ fn text_width(catalog: &Catalog<'_>, shape: &Shape) -> Option<bool> {
 }
 
 fn python_record(name: &str, target: &str, fields: &[Field], shape: impl Fn(&Shape) -> String) -> String {
-    let annotation = |field: &Field| if field.required { shape(&field.shape) } else { format!("NotRequired[{}]", shape(&field.shape)) };
+    let annotation = |field: &Field| match field.presence {
+        Presence::Required => shape(&field.shape),
+        Presence::Optional | Presence::ExplicitNull => format!("NotRequired[{}]", shape(&field.shape)),
+    };
     let (members, keywords): (Vec<&Field>, Vec<&Field>) = fields.iter().partition(|field| python_field(&field.name));
     let dictionary = |class: &str, entries: &[&Field]| {
         let properties = entries.iter().map(|field| format!("    {}: {},", quoted(&field.name), quoted(&annotation(field)))).format("\n");

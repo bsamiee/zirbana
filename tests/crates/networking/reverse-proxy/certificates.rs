@@ -7,7 +7,7 @@ use rstest::rstest;
 use rustls_pki_types::{ServerName, UnixTime};
 use serde_json::{Value, json};
 use webpki::{ALL_VERIFICATION_ALGS, EndEntityCert, KeyUsage, anchor_from_trusted_cert};
-use zirbana_reverse_proxy::traefik::certificates::CertificateMetadata;
+use zirbana_reverse_proxy::traefik::CertificateMetadata;
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 

@@ -57,24 +57,11 @@ impl Sources {
         let (working, queries) = tokio::join!(WorkingTree::read(&host.root), OptionFuture::from(queries));
         let mut working = working?;
         let view = working.checkout(apps.iter().filter_map(|app| app.source.base()).map(ecosystem).collect()).await?;
-        let [view_root, canonical_root] = &[fs_err::tokio::canonicalize(view.path()).await?, fs_err::tokio::canonicalize(&host.root).await?];
-        let packages = apps.iter().filter_map(|app| match app.source.base() {
-            Some(Base::Node(node)) => Some(&*node.package.path),
-            _ => None,
-        });
-        let linking = packages.flat_map(Path::ancestors).unique().map(async |directory| {
-            let (folder, installed) = (view_root.join(directory), canonical_root.join(directory).join("node_modules"));
-            let is_installed =
-                fs_err::tokio::canonicalize(&folder).await.is_ok_and(|target| target.starts_with(view_root)) && fs_err::tokio::metadata(&installed).await.is_ok_and(|entry| entry.is_dir());
-            match OptionFuture::from(is_installed.then(|| fs_err::tokio::symlink(&installed, folder.join("node_modules")))).await.transpose() {
-                Err(present) if present.kind() == ErrorKind::AlreadyExists => Ok(()),
-                linked => linked.inspect_err(|error| tracing::warn!(path = %folder.display(), %error, "could not link node_modules for configuration discovery")).map(drop),
-            }
-        });
+        let view_root = fs_err::tokio::canonicalize(view.path()).await?;
         let secret = |name: &zirbana::names::VariableName| held.get(name.as_ref()).map(ExposeSecret::expose_secret);
         let locating = async {
-            drop(join_all(linking).await);
-            let tree = SourceTree { build_root: Some(view_root), ..crate::configuration::source_tree(host, canonical_root, bound) };
+            link_node_modules(host, &view_root, apps, bound).await;
+            let tree = SourceTree { build_root: Some(&view_root), ..crate::configuration::source_tree(host, bound) };
             tree.locate(apps.iter().copied(), secret).await
         };
         let applications = declared.iter().filter_map(|app| app.source.base()).filter(|base| matches!(base, Base::Dotnet(_) | Base::Rust(_))).filter_map(|base| application(String::new(), base).ok());
@@ -91,16 +78,16 @@ impl Sources {
         let rendering = self.located.get(name).map(|(file, generated)| {
             generated.get_or_try_init(async || {
                 let file = file.as_ref().map_err(|error| (name.clone(), error.clone()))?;
-                let text = Box::pin(crate::configuration::render(&self.host, vec![(app, file.clone())], self.bound)).await?.into_iter().map(|(.., text)| text).collect();
                 let path = file.path.to_str().ok_or_else(|| io::Error::new(ErrorKind::InvalidFilename, file.path.display().to_string()))?;
-                Ok::<_, DeploymentError>((path.to_owned(), text))
+                let render = Box::pin(crate::configuration::renderer(&self.host, [app], self.bound)).await?;
+                Ok::<_, DeploymentError>((path.to_owned(), render(app, file.target)?))
             })
         });
         OptionFuture::from(rendering).await.transpose()
     }
 
     pub(crate) async fn write(&self, declared: &[App], app: &App) -> Result<Vec<PathBuf>, DeploymentError> {
-        let files = self.generated(app).await?.map(|(path, text)| (app, PathBuf::from(path), text.clone()));
+        let files = self.generated(app).await?.map(|(path, text)| (app, Path::new(path), text.clone()));
         Ok(crate::configuration::place(&self.host, declared, files).await?.files)
     }
 
@@ -229,9 +216,8 @@ impl Builds<'_> {
         let capture = source.definition().digest();
         let finding = self.repository.map(async |repository| self.registry.find(&source.definition().published_in(repository)).await);
         let published = OptionFuture::from(finding).await.transpose()?.flatten();
-        if let Some(repository) = self.repository.filter(|_| saves && published.is_none()) {
-            source.publish(&self.registry, repository).await?;
-        }
+        let publishing = self.repository.filter(|_| saves && published.is_none()).map(|repository| source.publish(&self.registry, repository));
+        OptionFuture::from(publishing).await.transpose()?;
         Ok(Some(Planned { capture, artifact: published.map_or_else(|| Artifact::Capture(Box::new(source)), Artifact::Image) }))
     }
 
@@ -304,14 +290,14 @@ impl Builds<'_> {
     }
 
     pub(crate) async fn image(&self, app: &App, engines: &NEVec<Engine<'_>>, held: &BTreeMap<String, SecretString>) -> Result<PinnedImage, DeploymentError> {
-        if let Some(image) = self.restored.get(app.id.name()).and_then(|(_, images)| images.get(engines.first().machine.name())) {
-            return Ok(image.clone());
-        }
-        let (first, platforms) = (engines.first(), engines.nonempty_iter().map(|engine| engine.platform.clone()).collect::<NEVec<_>>());
-        let capture = match self.planned.get(app.id.name()).and_then(Option::as_ref).map(|planned| &planned.artifact) {
-            Some(Artifact::Image(image)) => return Ok(image.clone()),
-            Some(Artifact::Capture(capture)) => capture.on(platforms),
-            None => self.sources.as_ref().ok_or_else(|| missing(&app.id))?.capture(&self.document.backend, app, platforms, Some((first.docker, first.platform)), held).await?,
+        let first = engines.first();
+        let restored = self.restored.get(app.id.name()).and_then(|(_, images)| images.get(first.machine.name()));
+        let planned = self.planned.get(app.id.name()).and_then(Option::as_ref).map(|planned| &planned.artifact);
+        let platforms = || engines.nonempty_iter().map(|engine| engine.platform.clone()).collect::<NEVec<_>>();
+        let capture = match (restored, planned) {
+            (Some(image), _) | (None, Some(Artifact::Image(image))) => return Ok(image.clone()),
+            (None, Some(Artifact::Capture(capture))) => capture.on(platforms()),
+            (None, None) => self.sources.as_ref().ok_or_else(|| missing(&app.id))?.capture(&self.document.backend, app, platforms(), Some((first.docker, first.platform)), held).await?,
         };
         let builders = engines.iter().unique_by(|engine| platforms::display(engine.platform).to_string());
         let _building = stream::iter(builders.clone()).then(|engine| engine.builds.acquire()).try_collect::<Vec<_>>().await.map_err(io::Error::other)?;
@@ -339,6 +325,33 @@ impl From<Image> for Runnable {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 fn missing(subject: &impl ToString) -> DockerError { DockerError::Missing { subject: subject.to_string() } }
+
+// --- [BUILD_INPUTS]
+
+async fn link_node_modules(host: &Host, view: &Path, apps: &[&App], bound: NonZero<usize>) {
+    let packages = apps.iter().filter_map(|app| match app.source.base() {
+        Some(Base::Node(node)) => Some(&*node.package.path),
+        _ => None,
+    });
+    let workspace = host.workspace();
+    let link = async |directory: &Path| {
+        let (folder, original) = (view.join(directory), workspace.join(directory));
+        let installed = original.join("node_modules");
+        let same_package = async {
+            let manifest = |root: &Path| fs_err::tokio::read(root.join("package.json"));
+            matches!(tokio::join!(manifest(&folder), manifest(&original)), (Ok(captured), Ok(current)) if captured == current)
+        };
+        let available = fs_err::tokio::metadata(&installed).await.is_ok_and(|entry| entry.is_dir())
+            && fs_err::tokio::canonicalize(&folder).await.is_ok_and(|target| target.starts_with(view))
+            && (workspace == host.root || same_package.await);
+        let linking = async { fs_err::tokio::symlink(std::path::absolute(&installed)?, folder.join("node_modules")).await };
+        match OptionFuture::from(available.then_some(linking)).await {
+            Some(Err(error)) if error.kind() != ErrorKind::AlreadyExists => tracing::warn!(path = %folder.display(), %error, "could not link node_modules for configuration discovery"),
+            _ => (),
+        }
+    };
+    stream::iter(packages.flat_map(Path::ancestors).unique()).for_each_concurrent(bound.get(), link).await;
+}
 
 fn ecosystem(base: &Base) -> Ecosystem {
     match base {
@@ -370,15 +383,22 @@ fn build_arguments(env: &BTreeMap<zirbana::names::VariableName, String>) -> Resu
 
 fn build_secrets(secrets: &[zirbana::names::VariableName]) -> Result<BTreeSet<zirbana_build::VariableName>, EcosystemError> { secrets.iter().map(|name| name.as_ref().parse()).collect() }
 
-pub(crate) async fn image(
+// --- [IMAGES]
+
+pub(crate) async fn image<'registry>(
     (docker, platform): (&Docker, &Platform),
-    registry: &Client,
+    registry: (&Client, impl Future<Output = Result<&'registry Client, DeploymentError>>),
     (project, app): (&Project, &App),
     capture: Option<Capture>,
     held: &BTreeMap<String, SecretString>,
 ) -> Result<Runnable, DeploymentError> {
     let image = match (&app.source, capture) {
-        (_, Some(capture)) => loaded(&capture, registry, (project, app), &nev![docker], held).await?,
+        (_, Some(capture)) => {
+            let (first, supplied) = registry;
+            let required = crate::accounts::requirements::build_registry(&app.source, false);
+            let client = OptionFuture::from(required.then_some(supplied)).await.transpose()?.unwrap_or(first);
+            loaded(&capture, client, (project, app), &nev![docker], held).await?
+        }
         (Source::Image(source), None) => {
             let reference = &source.reference.reference;
             resolve_images((docker, platform), [reference], registry, NonZero::<usize>::MIN).await?.remove(reference).ok_or_else(|| missing(reference))??

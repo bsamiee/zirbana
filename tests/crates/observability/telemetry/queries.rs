@@ -10,9 +10,11 @@ use proptest::arbitrary::any;
 use proptest::collection::{btree_map, vec};
 use proptest::{option, prop_assert_eq, property_test, sample::select, strategy::Strategy};
 use rstest::rstest;
+use uuid::Uuid;
 use zirbana_faults::ran;
 use zirbana_telemetry::metrics::{Instrument, Series, number};
 use zirbana_telemetry::storage::{Latency, LatencyChange, Query, Severity, StoreError};
+use zirbana_telemetry::{Batch, Signal};
 
 use crate::fixtures::{Failure, INSTRUMENTS, SECOND, at, attributes, empty_store, line, logs, metrics, request, temporary_store, traces};
 
@@ -36,6 +38,24 @@ fn latency(requests: &[(u64, bool)]) -> Option<Latency> {
     let percentile = |percent: usize| sorted.get((sorted.len() * percent).div_ceil(100).checked_sub(1)?).map(|millis| millis * 1_000_000);
     let failed = requests.iter().filter(|(_, is_failed)| *is_failed).count() as u64;
     Some(Latency { requests: sorted.len() as u64, failed, p50_ns: percentile(50)?, p95_ns: percentile(95)?, p99_ns: percentile(99)? })
+}
+
+fn ingress(release: &str, start: u64, samples: &[(u64, &str, u64)]) -> Batch {
+    let data_points = samples
+        .iter()
+        .map(|&(second, code, count)| HistogramDataPoint {
+            attributes: attributes(&[("code", code), ("method", "GET")]),
+            start_time_unix_nano: start * SECOND,
+            time_unix_nano: second * SECOND,
+            count,
+            bucket_counts: vec![count, 0],
+            explicit_bounds: vec![1.0],
+            ..HistogramDataPoint::default()
+        })
+        .collect();
+    let data = Some(metric::Data::Histogram(Histogram { aggregation_temporality: AggregationTemporality::Cumulative.into(), data_points }));
+    let duration = Metric { name: "route.request.duration".to_owned(), unit: "s".to_owned(), data, ..Metric::default() };
+    metrics(&[("http.route", "/cart"), ("server.address", "shop"), ("deployment.id", release)], vec![duration])
 }
 
 #[derive(Debug, Clone)]
@@ -126,27 +146,42 @@ async fn a_distribution_reads_as_its_population_and_quantiles() -> Result<(), Fa
 // --- [REQUESTS]
 
 #[tokio::test]
+async fn ingress_uses_the_latest_measurement_when_the_proxy_start_is_corrected() -> Result<(), Failure> {
+    let (_folder, store) = temporary_store()?;
+    for (release, start, second, count) in [("after", 1, 3, 5), ("after", 1, 4, 12), ("before", 1, 4, 8), ("after", 2, 4, 8)] {
+        store.record(&ingress(release, start, &[(second, "503", count)]), at(5), None, &[]).await?;
+    }
+    let query = Query { deployment: Some("after".to_owned()), baseline: Some("before".to_owned()), ..everything() };
+    let page = store.routes(&query, at(5)).await?;
+    let [route] = page.records.as_slice() else { return Err(format!("{page:?}").into()) };
+    let before = route.baseline.ok_or("missing baseline")?;
+    assert_eq!((before.requests, before.failed, route.latency), (8, 8, Some(before)));
+    let first = store.routes(&Query { limit: Some(NonZero::<u32>::MIN), ..everything() }, at(5)).await?;
+    let [selected] = first.records.as_slice() else { return Err(format!("{first:?}").into()) };
+    assert_eq!((&selected.service.deployment, selected.latency, first.omitted), (&query.deployment, Some(before), NonZero::new(1)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn ingress_orders_overlapping_samples_by_time_after_resolving_corrections() -> Result<(), Failure> {
+    let (_folder, store) = temporary_store()?;
+    let record = async |received, samples: &[(u64, &str, u64)]| store.record(&ingress("live", 1, samples), at(received), None, &[]).await;
+    record(6, &[(5, "200", 12), (2, "200", 10), (3, "200", 14)]).await?;
+    record(8, &[(4, "200", 2), (4, "503", 1)]).await?;
+    record(7, &[(4, "200", 30)]).await?;
+    let query = Query { since: Some(at(2)), ..Query::default() };
+    let page = store.routes(&query, at(8)).await?;
+    let [route] = page.records.as_slice() else { return Err(format!("{page:?}").into()) };
+    assert_eq!(route.latency.map(|latency| (latency.requests, latency.failed)), Some((17, 1)));
+    Ok(())
+}
+
+#[tokio::test]
 async fn ingress_compares_measured_increases_per_release_and_status_code() -> Result<(), Failure> {
     let (_folder, store) = temporary_store()?;
     for (release, ok, failed) in [("before", 6, 2), ("after", 4, 0)] {
-        let point = |second, code, count| HistogramDataPoint {
-            attributes: attributes(&[("code", code), ("method", "GET")]),
-            start_time_unix_nano: SECOND,
-            time_unix_nano: second * SECOND,
-            count,
-            bucket_counts: vec![count, 0],
-            explicit_bounds: vec![1.0],
-            ..HistogramDataPoint::default()
-        };
-        let data_points = vec![point(3, "200", 30 + ok), point(2, "200", 30), point(3, "503", 4 + failed), point(2, "503", 4)];
-        let data = Some(metric::Data::Histogram(Histogram { aggregation_temporality: AggregationTemporality::Cumulative.into(), data_points }));
-        let batch = metrics(&[("http.route", "/cart"), ("server.address", "shop"), ("deployment.id", release)], vec![Metric {
-            name: "route.request.duration".to_owned(),
-            unit: "s".to_owned(),
-            data,
-            ..Metric::default()
-        }]);
-        store.record(&batch, at(4), None, &[]).await?;
+        let samples = [(3, "200", 30 + ok - 1), (2, "200", 30), (4, "200", 1), (3, "503", 4 + failed), (2, "503", 4)];
+        store.record(&ingress(release, 1, &samples), at(4), None, &[]).await?;
     }
     let query = Query { since: Some(at(2)), route: Some("shop/cart".to_owned()), deployment: Some("after".to_owned()), baseline: Some("before".to_owned()), ..Query::default() };
     let page = store.routes(&query, at(4)).await?;
@@ -154,6 +189,10 @@ async fn ingress_compares_measured_increases_per_release_and_status_code() -> Re
     assert_eq!(route.latency.map(|held| (held.requests, held.failed)), Some((4, 0)));
     assert_eq!(route.baseline.map(|held| (held.requests, held.failed)), Some((8, 2)));
     assert_eq!(route.change.map(|change| change.error_rate), Some(-0.25));
+    let same = Query { baseline: query.deployment.clone(), ..query };
+    let repeated = store.routes(&same, at(4)).await?;
+    let [comparison] = repeated.records.as_slice() else { return Err(format!("{repeated:?}").into()) };
+    assert_eq!((comparison.latency, comparison.baseline), (route.latency, route.latency));
     Ok(())
 }
 
@@ -233,6 +272,25 @@ fn exceptions_group_by_kind_beside_every_other_failure(#[strategy = btree_map(1.
 }
 
 // --- [RECORDS]
+
+#[tokio::test]
+async fn refreshing_retention_preserves_the_time_of_an_undated_log() -> Result<(), Failure> {
+    let (_folder, store) = temporary_store()?;
+    let identity = Some(Uuid::from_u128(1));
+    let undated = line(0, "interrupted");
+    let batch = logs(&[], vec![line(4, "started"), undated.clone(), line(12, "resumed")]);
+    let (first, repeated, now) = (at(10), at(20), at(24));
+    store.record(&batch, first, identity, &[]).await?;
+    store.record(&batch, repeated, identity, &[]).await?;
+    store.retain(Signal::Logs, core::time::Duration::from_secs(12), now).await?;
+    let window = async |time| store.batches(&Query { since: Some(time), until: Some(time), ..Query::default() }, now).await;
+    let original = window(first).await?;
+    let retry = window(repeated).await?;
+    let found = original.records.iter().flat_map(|stored| stored.batch.log_records().map(|(_, log)| log)).collect::<Vec<_>>();
+    assert_eq!(found, [&undated]);
+    core::assert_matches!(retry.records.as_slice(), []);
+    Ok(())
+}
 
 #[property_test]
 fn pagination_returns_each_matching_record_once(

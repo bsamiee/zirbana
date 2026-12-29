@@ -9,7 +9,7 @@ use proptest::{prop_assert_eq, prop_assume, prop_oneof, property_test};
 use rstest::rstest;
 use rust_decimal::Decimal;
 use zirbana_monitoring::ServiceLevelObjective;
-use zirbana_monitoring::alerts::{Bound, ThresholdRule};
+use zirbana_monitoring::alerts::{Bound, CaptureSchedule, ThresholdRule};
 use zirbana_monitoring::{objectives::BurnRateRule, probes::CheckResult};
 
 use crate::{Failure, PROBE};
@@ -32,6 +32,33 @@ fn bounds(fresh: u64) -> impl Strategy<Value = Bound> {
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[test]
+fn a_fresh_capture_preserves_a_skipped_run_across_an_incomplete_listing() -> Result<(), Failure> {
+    let at = |second| Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second);
+    let schedule = CaptureSchedule { anchor: at(17), every: MINUTE, within: MINUTE, keep: 2 * MINUTE };
+    let first = schedule.review(None, at(40), [(at(18), at(31))], true)?;
+    let runs = [(at(137), at(138)), (at(18), at(31))];
+    let unread = schedule.review(Some(first), at(140), runs, false)?;
+    let gap = schedule.review(Some(unread), at(141), runs, true)?;
+    let recovered = schedule.review(Some(gap), at(142), runs, true)?;
+    let later = schedule.review(Some(recovered), at(203), [(at(197), at(202)), runs[0]], true)?;
+    assert_eq!((unread.firing, gap.firing, gap.missed, recovered.firing, recovered.missed, later.firing), (None, Some(true), Some(at(77)), Some(false), Some(at(77)), Some(false)));
+    Ok(())
+}
+
+#[test]
+fn only_a_due_run_inside_retention_can_be_missed() -> Result<(), Failure> {
+    let at = |second| Timestamp::UNIX_EPOCH + SignedDuration::from_secs(second);
+    let schedule = CaptureSchedule { anchor: at(0), every: MINUTE, within: Duration::from_secs(20), keep: MINUTE };
+    let first = schedule.review(None, at(5), [(at(0), at(5))], true)?;
+    let recent = [(at(120), at(125))];
+    let pruned = schedule.review(Some(first), at(199), recent, true)?;
+    let late = schedule.review(Some(pruned), at(200), recent, true)?;
+    let changed = CaptureSchedule { every: 2 * MINUTE, ..schedule }.review(Some(pruned), at(200), recent, true)?;
+    assert_eq!((pruned.firing, late.missed, changed.missed), (Some(false), Some(at(180)), None));
+    Ok(())
+}
 
 #[property_test]
 fn a_threshold_is_decided_once_nothing_before_its_samples_can_change_it(

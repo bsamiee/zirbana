@@ -94,6 +94,6 @@ impl MonitoringStore {
 
 // --- [EXPORTS] -------------------------------------------------------------------------
 
-pub use delivery::{DeliveryAttempt, DeliveryFailure, DeliveryReport, DeliveryStatus, Destination};
+pub use delivery::{DeliveryAttempt, DeliveryFailure, DeliveryReport, DeliveryStatus, Destination, SlackRetry};
 pub use receiver::{DeliveryError, Receiver};
 pub use zirbana_telemetry::storage::StoreError;

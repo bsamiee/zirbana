@@ -1,7 +1,7 @@
 use core::num::NonZero;
 use std::collections::{BTreeMap, BTreeSet};
 
-use futures::future::join_all;
+use futures::future::OptionFuture;
 use futures::{StreamExt, stream};
 use itertools::Itertools;
 use zirbana::errors::grouped;
@@ -61,7 +61,7 @@ impl Operations {
     }
 
     fn separated(self) -> Vec<(BTreeSet<Address>, Self)> {
-        let Self { plan, mut prepared, mut instances, units, mut unread } = self;
+        let Self { plan, mut prepared, mut instances, mut units, mut unread } = self;
         let parts = plan.separate(|resource| units.get(resource.name()).cloned());
         let started = parts.iter().flat_map(|(owners, _)| owners).collect::<BTreeSet<_>>();
         let idle = units.values().chain(unread.iter().map(|(owner, _)| owner)).filter(|owner| !started.contains(owner)).cloned().collect::<BTreeSet<_>>();
@@ -71,7 +71,7 @@ impl Operations {
                 plan: part,
                 prepared: prepared.extract_if(.., |address, _| owners.contains(address)).collect(),
                 instances: instances.extract_if(.., |address, _| owners.contains(address)).collect(),
-                units: units.clone(),
+                units: units.extract_if(.., |_, owner| owners.contains(owner)).collect(),
                 unread: unread.extract_if(.., |(owner, _)| owners.contains(owner)).collect(),
             };
             (owners, operations)
@@ -97,7 +97,7 @@ pub(crate) async fn start(
     step: &Step<'_, Address, DeploymentError>,
 ) -> Result<(), DeploymentError> {
     let prepared = prepare(refused, None).await?;
-    let started = join_all(prepared.separated().into_iter().map(async |(owners, mut operations)| {
+    let starting = stream::iter(prepared.separated()).map(async |(owners, mut operations)| {
         let mut taken = refused.clone();
         let Progress { failed, withheld, .. } = loop {
             let progress = docker.advance_plan(project, core::mem::take(&mut operations.plan), bound).await;
@@ -114,7 +114,8 @@ pub(crate) async fn start(
             }
             redrawn.extend(owners.iter().cloned());
             taken.extend(occupied);
-            operations = prepare(&taken, Some(&redrawn)).await?.separated().into_iter().find(|(others, _)| !others.is_disjoint(&owners)).map_or_default(|(_, group)| group);
+            let retry = prepare(&taken, Some(&redrawn)).await?;
+            operations = Operations { plan: retry.plan.without_removals(), ..retry }.of(|owner| owners.contains(owner))?;
         };
         let left = withheld.into_iter().map(|(resource, needs)| {
             let reason = format!("{resource} stays as it was, as it needs {}", needs.iter().format(", "));
@@ -124,9 +125,9 @@ pub(crate) async fn start(
         let unstarted = stopped.map(|(resource, error)| (operations.units.get(resource.name()).cloned(), [error]));
         let unread = operations.unread.into_iter().map(|(owner, error)| (Some(owner), [error]));
         let mut failures = grouped::<_, _, Vec<DeploymentError>>(unstarted.chain(unread));
-        let recording = stream::iter(operations.instances).map(async |(address, instance)| {
-            let owner = Some(address);
-            let recorded = instance.record(docker, project, bound, claim, !failures.contains_key(&owner)).await;
+        let installed = operations.instances.into_iter().map(|(address, instance)| (Some(address), instance)).filter(|(owner, _)| !failures.contains_key(owner));
+        let recording = stream::iter(installed).map(async |(owner, instance)| {
+            let recorded = instance.record(docker, project, bound, claim).await;
             Ok::<_, DeploymentError>((owner, DeploymentError::contained(recorded)?.err()))
         });
         let recorded = recording.buffered(bound.get()).collect::<Vec<_>>().await.into_iter().collect::<Result<Vec<_>, _>>()?;
@@ -136,8 +137,9 @@ pub(crate) async fn start(
             step.settle_part(&part(address), result.map(|()| operations.prepared.remove(address).unwrap_or_default()));
         });
         DeploymentError::all(failures.into_values().flatten())
-    }));
-    DeploymentError::all(started.await.into_iter().filter_map(Result::err))
+    });
+    let started = starting.buffered(bound.get()).collect::<Vec<_>>().await;
+    DeploymentError::all(started.into_iter().filter_map(Result::err))
 }
 
 pub(crate) fn part(owner: &Address) -> Address { if owner.kind() == Kind::Instance { owner.child(Segment::Runtime) } else { owner.clone() } }
@@ -147,11 +149,11 @@ pub(crate) fn settle(step: &Step<'_, Address, DeploymentError>, owner: &Address,
 // --- [RECORDS]
 
 impl Installing {
-    async fn record(self, docker: &Docker, project: &Project, bound: NonZero<usize>, claim: &Claim, is_started: bool) -> Result<(), DeploymentError> {
+    async fn record(self, docker: &Docker, project: &Project, bound: NonZero<usize>, claim: &Claim) -> Result<(), DeploymentError> {
         let Self { name, postgres, volumes } = self;
         let (state, unit) = (claim.state(), project.container_name(&name));
         let stored = state.services.stored(&name)?;
-        let postgres = postgres.filter(|_| is_started).map(async |(server, installation)| {
+        let postgres = postgres.map(async |(server, installation)| {
             ServiceTarget { docker, project, stored, bound }.postgres()?.reload(&server).await?;
             match stored.instance.system_identifier {
                 Some(_) if stored.instance.postgres.as_deref() == Some(&installation) => Ok(()),
@@ -169,11 +171,11 @@ impl Installing {
                 }
             }
         });
-        futures::future::OptionFuture::from(postgres).await.transpose()?;
+        OptionFuture::from(postgres).await.transpose()?;
         let updated = claim.state();
         let current = updated.services.stored(&name)?;
-        let preserve = (is_started && current.instance.keeps_data()).then(|| current.instance.volume.as_ref().or_else(|| volumes.values().next())).flatten();
+        let preserve = current.instance.volume.as_ref().or_else(|| volumes.values().next()).filter(|_| current.instance.keeps_data());
         let saving = preserve.map(async |volume| super::access::keep(docker, project, &updated, &name, volume).await);
-        futures::future::OptionFuture::from(saving).await.transpose().map(drop)
+        OptionFuture::from(saving).await.transpose().map(drop)
     }
 }

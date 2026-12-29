@@ -14,7 +14,7 @@ use zirbana_lima::{Change, Configuration, Instance};
 
 const STARTABLE: [Status; 5] = [Status::Running, Status::Degraded, Status::Outdated, Status::Stopped, Status::Uninitialized];
 
-pub(super) fn configuration() -> impl Strategy<Value = Configuration> {
+fn configuration() -> impl Strategy<Value = Configuration> {
     let text = || prop_oneof!["[ -~\n\té€]{0,12}", select(vec!["null", "~", "on", "0x1F", "1e3", "- a: b", "{{.Home}}"]).prop_map(str::to_owned)];
     let texts = || btree_map("[a-z]{1,4}", text(), 0..3);
     let size = || option::of(any::<NonZero<u64>>());
@@ -24,7 +24,10 @@ pub(super) fn configuration() -> impl Strategy<Value = Configuration> {
         .prop_map(|((images, cpus, memory, disk), parameters, provision, hosts, forwards)| Configuration { images, cpus, memory, disk, parameters, provision, hosts, forwards })
 }
 
-fn stated(held: impl IntoIterator<Item = (String, Value)>) -> Map<String, Value> { held.into_iter().collect::<Map<_, _>>().into_iter().filter(|(_, value)| !value.is_null()).collect() }
+fn stated(mut held: Map<String, Value>) -> Map<String, Value> {
+    held.retain(|_, value| !value.is_null());
+    held
+}
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
@@ -35,17 +38,24 @@ fn a_machine_lima_can_start_is_brought_to_what_is_stated_and_then_needs_no_chang
     #[strategy = select(STARTABLE.to_vec())] status: Status,
 ) {
     let later = later.unwrap_or_else(|| Configuration { images: Image::debian_13(), ..earlier.clone() });
-    let template = earlier.template().into_iter().chain([("mountType".to_owned(), json!("virtiofs"))]).collect::<Map<_, _>>();
+    let original = earlier.template();
+    let decoded: Map<String, Value> = serde_saphyr::from_slice(&serde_json::to_vec(&original)?)?;
+    prop_assert_eq!(&decoded, &original);
+    let template = decoded.into_iter().chain([("mountType".to_owned(), json!("virtiofs"))]).collect();
     let (is_up, has_disk) = (matches!(status, Status::Running | Status::Degraded | Status::Outdated), status != Status::Uninitialized);
-    let want = stated(template.clone().into_iter().chain(later.template().into_iter().filter(|(key, _)| key != "images" || !has_disk)));
-    let is_edited = want != stated(template.clone());
-    let change = later.change(Some(&Instance { status, template: template.clone() }));
+    let instance = Instance { status, template };
+    let change = later.change(Some(&instance));
+    let initial = stated(instance.template);
+    let want = stated(initial.clone().into_iter().chain(later.template().into_iter().filter(|(key, _)| key != "images" || !has_disk)).collect());
+    let is_edited = want != initial;
     let steps = (matches!(change, Change::Restart(_)), matches!(change, Change::Edit(_) | Change::Start));
     prop_assert_eq!(steps, (is_up && (is_edited || status != Status::Running), !is_up), "{:?} of a machine that is {:?}", change, status);
-    let settings = if let Change::Edit(settings) | Change::Restart(settings) = change { settings } else { Map::new() };
-    let edited = template.into_iter().chain(settings).collect::<Map<_, _>>();
-    let kept = stated(edited.clone());
+    let settings = match change {
+        Change::Edit(settings) | Change::Restart(settings) => settings,
+        Change::Create | Change::Start | Change::Unchanged => Map::new(),
+    };
+    let kept = stated(initial.into_iter().chain(settings).collect());
     let sizes = [later.cpus.is_some(), later.memory.is_some(), later.disk.or(earlier.disk).is_some()];
-    prop_assert_eq!((["cpus", "memory", "disk"].map(|size| kept.contains_key(size)), kept), (sizes, want));
-    prop_assert_eq!(later.change(Some(&Instance { status: Status::Running, template: edited })), Change::Unchanged);
+    prop_assert_eq!((["cpus", "memory", "disk"].map(|size| kept.contains_key(size)), &kept), (sizes, &want));
+    prop_assert_eq!(later.change(Some(&Instance { status: Status::Running, template: kept })), Change::Unchanged);
 }

@@ -37,6 +37,8 @@ pub(super) enum ConfigurationIssue {
 }
 
 impl LoadedConfiguration {
+    // --- [ROUTES]
+
     #[must_use]
     pub fn routed_service(&self, name: &str) -> Option<&str> {
         self.routers.get(name).filter(|router| router.errors.is_empty())?.configuration.as_ref().map(|router| without_file_provider(&router.service))
@@ -54,12 +56,21 @@ impl LoadedConfiguration {
 
     #[must_use]
     pub fn healthy(&self, routes: &Routes) -> bool {
-        routes.services.iter().all(|(name, service)| match service {
-            Service::LoadBalancer { servers, health_check: Some(_), .. } =>
-                self.services.get(name).is_some_and(|active| active.errors.is_empty() && servers.iter().all(|server| active.servers.get(&server.url).is_some_and(|status| status == "UP"))),
-            Service::LoadBalancer { health_check: None, .. } | Service::Weighted { .. } => true,
+        routes.services.iter().all(|(name, service)| {
+            let monitored = match service {
+                Service::LoadBalancer { servers, health_check: Some(_), .. } => servers.as_slice(),
+                Service::Weighted { health_check: Some(_), .. } => &[],
+                Service::LoadBalancer { health_check: None, .. } | Service::Weighted { health_check: None, .. } => return true,
+            };
+            self.services.get(name).is_some_and(|active| {
+                active.errors.is_empty()
+                    && active.configuration.as_ref().is_some_and(|held| service.is_loaded_as(held))
+                    && monitored.iter().all(|server| active.servers.get(&server.url).is_some_and(|status| status == "UP"))
+            })
         })
     }
+
+    // --- [CONFIGURATION]
 
     #[must_use]
     pub fn configuration(&self, recorded: &Routes, installed: &Routes) -> Routes {
@@ -81,8 +92,10 @@ impl LoadedConfiguration {
     }
 
     pub(super) fn previous(&self, file: &str, installed: Routes, next: &Routes) -> Routes {
-        match self.services.get(&configuration_file(file)) {
-            Some(_) if !self.serves(file, &installed) => {
+        self.services
+            .get(&configuration_file(file))
+            .filter(|_| !self.serves(file, &installed))
+            .map(|_| {
                 let mut live = self.configuration(next, &installed);
                 let unqualify = |name: &mut String| name.truncate(without_file_provider(name).len());
                 live.routers.values_mut().for_each(|router| {
@@ -98,10 +111,10 @@ impl LoadedConfiguration {
                     Service::LoadBalancer { servers_transport, .. } => servers_transport.iter_mut().for_each(unqualify),
                     Service::Weighted { services, .. } => services.iter_mut().for_each(|child| unqualify(&mut child.name)),
                 });
-                if self.serves(file, &live) { live } else { installed }
-            }
-            _ => installed,
-        }
+                live
+            })
+            .filter(|live| self.serves(file, live))
+            .unwrap_or(installed)
     }
 
     pub(super) fn issues(&self, file: &str, routes: &Routes, revision: Option<&Service>) -> Option<Vec<ConfigurationIssue>> {
@@ -115,6 +128,8 @@ impl LoadedConfiguration {
             issues("router", &self.routers, &routes.routers, Router::is_loaded_as).chain(middlewares).chain(services).collect()
         })
     }
+
+    // --- [BACKENDS]
 
     fn services_of(&self, routers: impl IntoIterator<Item: AsRef<str>>) -> BTreeMap<&str, &Service> {
         let mut pending = routers.into_iter().filter_map(|id| Some(self.routers.get(id.as_ref())?.configuration.as_ref()?.service.as_str())).collect::<Vec<_>>();
@@ -135,6 +150,8 @@ impl LoadedConfiguration {
     pub fn upstreams(&self) -> impl Iterator<Item = SocketAddr> + '_ { self.services.values().filter_map(|service| service.configuration.as_ref()).flat_map(Service::upstreams) }
 
     pub fn endpoints(&self) -> impl Iterator<Item = Endpoint> + '_ { self.services.values().filter_map(|service| service.configuration.as_ref()).flat_map(Service::endpoints) }
+
+    // --- [FILES]
 
     pub fn files(&self) -> impl Iterator<Item = &str> {
         self.services.iter().filter_map(|(name, loaded)| {

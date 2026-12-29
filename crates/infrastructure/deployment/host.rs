@@ -32,7 +32,7 @@ use zirbana_state::Holder;
 use zirbana_terminal::process::wait_for_signal;
 
 use crate::accounts::Secrets;
-use crate::requests::{Phase, Progress};
+use crate::requests::Progress;
 use crate::runs::source::Source;
 use crate::state::Claim;
 use crate::{Cancel, DeploymentError};
@@ -63,9 +63,11 @@ pub struct Engine {
 impl Engine {
     pub fn read(path: PathBuf) -> io::Result<Self> {
         let executable = Arc::new(fs_err::File::open(&path)?);
-        let file = executable.metadata()?;
         let version = match Version::VERSION {
-            source @ "0.0.0" => format!("{source}+{:x}.{:x}.{:x}", file.ino(), file.mtime(), file.mtime_nsec()),
+            source @ "0.0.0" => {
+                let file = executable.metadata()?;
+                format!("{source}+{:x}.{:x}.{:x}", file.ino(), file.mtime(), file.mtime_nsec())
+            }
             released => released.to_owned(),
         };
         Ok(Self { path, version, executable, digest: Arc::default() })
@@ -103,13 +105,9 @@ pub struct Sql(#[debug(skip)] BTreeMap<PathBuf, Result<Arc<BTreeMap<PathBuf, Vec
 
 impl Sql {
     pub(crate) async fn capture<'app>(host: &Host, apps: impl IntoIterator<Item = &'app App>, include: impl Fn(&Postgres) -> bool) -> Self {
-        let databases = apps.into_iter().flat_map(|app| {
-            app.resources.values().filter_map(move |request| match request {
-                Request::Postgres(database) => Some((app, database)),
-                _ => None,
-            })
-        });
-        let folders = databases
+        let folders = apps
+            .into_iter()
+            .flat_map(|app| app.resources.values().filter_map(Request::try_as_postgres_ref).map(move |database| (app, database)))
             .filter(|(_, database)| include(database))
             .flat_map(|(app, database)| {
                 let schema = app.structure(database).map(|source| source.folder);
@@ -121,7 +119,7 @@ impl Sql {
             let files = host.read_sql(&folder).await.map_err(|error| Report::new(error).to_string());
             (folder, files)
         });
-        Self(reading.buffered(processors().get()).collect().await)
+        Self(reading.buffer_unordered(processors().get()).collect().await)
     }
 }
 
@@ -137,7 +135,11 @@ pub struct Host {
 }
 
 impl Host {
-    pub(crate) fn staged(&self, root: PathBuf) -> Self { Self { root, secret_root: Some(self.secret_root.as_ref().unwrap_or(&self.root).clone()), sql: None, ..self.clone() } }
+    pub(crate) fn workspace(&self) -> &Path { self.secret_root.as_deref().unwrap_or(&self.root) }
+
+    pub(crate) fn staged(&self, root: PathBuf) -> Self {
+        Self { root, secret_root: Some(self.workspace().to_owned()), sql: None, home: self.home.clone(), path: self.path.clone(), engine: self.engine.clone(), started: self.started }
+    }
 
     pub(crate) async fn read_sql(&self, folder: &Path) -> Result<Arc<BTreeMap<PathBuf, Vec<u8>>>, PostgresError> {
         let Some(sql) = &self.sql else { return schema::read(&self.root.join(folder)).await.map(Arc::new) };
@@ -255,10 +257,9 @@ impl Run {
     }
 
     pub fn progressed(&self, event: Progress) {
-        match (&self.progress, &event) {
-            (Some(progress), _) => progress(event),
-            (None, Progress::Change { phase: Phase::Failed { .. }, .. }) => tracing::warn!(%event),
-            (None, _) => tracing::info!(%event),
+        match &self.progress {
+            Some(progress) => progress(event),
+            None => event.trace(),
         }
     }
 

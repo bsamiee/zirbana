@@ -17,6 +17,15 @@ use crate::supervision::{Attempts, Field, Limits, Restart, Scope, Start, Stop};
 
 pub(crate) mod bus;
 
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvironmentUpdate {
+    Missing,
+    Unrelated,
+    Updated,
+}
+
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 // --- [UNITS]
@@ -127,14 +136,14 @@ impl ServiceManager {
         program: Option<&Path>,
         key: &str,
         update: impl FnOnce(&str) -> Result<Option<String>, E>,
-    ) -> Result<bool, E> {
+    ) -> Result<EnvironmentUpdate, E> {
         let path = self.state_path(id, "env");
         let privilege = Privilege::from(id.scope);
         let opened = self.machine.read(&path, privilege).await.map_err(ServiceError::from)?;
-        let Some(raw) = opened else { return Ok(false) };
+        let Some(raw) = opened else { return Ok(EnvironmentUpdate::Missing) };
         let mut variables = assignments(&raw).map_err(ServiceError::from)?;
-        let Some(previous) = variables.get_mut(key) else { return Ok(false) };
-        let Some(next) = update(previous)? else { return Ok(false) };
+        let Some(previous) = variables.get_mut(key) else { return Ok(EnvironmentUpdate::Missing) };
+        let Some(next) = update(previous)? else { return Ok(EnvironmentUpdate::Unrelated) };
         if let Some(program) = program {
             self.move_systemd_program(id, program, privilege).await?;
         }
@@ -142,7 +151,7 @@ impl ServiceManager {
             *previous = next;
             self.machine.write(&path, environment_file(variables).as_bytes(), 0o600, privilege).await.map_err(ServiceError::from)?;
         }
-        Ok(true)
+        Ok(EnvironmentUpdate::Updated)
     }
 
     async fn move_systemd_program(&self, id: &ServiceId, program: &Path, privilege: Privilege) -> Result<(), ServiceError> {

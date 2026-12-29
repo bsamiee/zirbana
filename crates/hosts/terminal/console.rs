@@ -89,14 +89,16 @@ impl<Stdout: AsyncWrite + Unpin, Stderr: AsyncWrite + Unpin> OutputStreams<Stdou
 pub(crate) async fn copy_input(input: impl AsyncRead, destination: impl AsyncWrite) -> Result<(), TerminalError> {
     let (mut input, mut destination) = (pin!(input), pin!(destination));
     let mut buffer = Vec::with_capacity(1 << 13);
-    loop {
-        let length = input.read_buf(&mut buffer).await.map_err(during("read standard input"))?;
-        let sent = if length == 0 { destination.shutdown().await } else { write_and_flush(&mut destination, &buffer).await };
-        if length == 0 || sent.is_err() {
-            return sent.or_else(|source| is_closed(&source).ok_or(source)).map_err(during("send input to the attached process"));
+    let sent = loop {
+        match input.read_buf(&mut buffer).await.map_err(during("read standard input"))? {
+            0 => break destination.shutdown().await,
+            _ => match write_and_flush(&mut destination, &buffer).await {
+                Ok(()) => buffer.clear(),
+                failed => break failed,
+            },
         }
-        buffer.clear();
-    }
+    };
+    sent.or_else(|source| is_closed(&source).ok_or(source)).map_err(during("send input to the attached process"))
 }
 
 pub(crate) async fn write_output(destination: &mut Option<impl AsyncWrite + Unpin>, writing: &'static str, bytes: &[u8]) -> Result<(), TerminalError> {

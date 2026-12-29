@@ -3,7 +3,6 @@
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
-from io import DEFAULT_BUFFER_SIZE
 import os
 from pathlib import Path
 from subprocess import CompletedProcess, DEVNULL, PIPE, Popen, TimeoutExpired
@@ -12,8 +11,9 @@ from typing import cast, IO, TypedDict, Unpack
 lazy from asyncio import create_task, gather, StreamReader, StreamWriter
 lazy from asyncio.subprocess import create_subprocess_exec, Process
 lazy from importlib.metadata import distribution, PackageNotFoundError
-lazy from json import dumps, JSONDecodeError, loads
-lazy from zirbana.operations import _PROGRESS_PREFIX, Operation, OperationResult, Progress
+lazy from json import dumps, loads
+lazy from uuid import UUID
+lazy from zirbana.operations import _PROGRESS_PREFIX, Operation, OperationResult, Progress, RUN_CANCEL, RUN_FOLLOW, RUN_RESUME, RunFollowInput
 
 # --- [TYPES] ----------------------------------------------------------------------------
 
@@ -26,6 +26,15 @@ class _Streams(TypedDict, total=False):
 
 class OperationError(RuntimeError):
     """The engine stopped before it returned an operation result."""
+
+    def __init__(self, operation: str, status: int, diagnostics: str, follow: RunFollowInput | None) -> None:
+        """Keep the exit status, diagnostic output and any position from which to follow the run."""
+        self.operation = operation
+        self.status = status
+        self.diagnostics = diagnostics
+        self.follow = follow
+        details = f"\n{diagnostics}" if diagnostics else ""
+        super().__init__(f"Operation {operation} ended with {status} before returning a result{details}")
 
 
 def _executable() -> Path:
@@ -93,17 +102,18 @@ class Engine:
         on_progress: Callable[[Progress], Awaitable[None] | None] | None = None,
     ) -> OperationResult[Output]:
         """Call an operation and deliver its progress while it runs. Cancelling the await ends this invocation."""
-        request = dumps(arguments).encode()
-        child = await self.start_async("--progress", "none" if on_progress is None else "json", "internal", "operation", operation.name, stdin=PIPE, stdout=PIPE, stderr=PIPE)
+        request = dumps(arguments, allow_nan=False).encode()
+        initial = cast("RunFollowInput", arguments).copy() if operation.name in {RUN_FOLLOW.name, RUN_CANCEL.name, RUN_RESUME.name} else None
+        child = await self.start_async("--progress", "none" if on_progress is None else "json", "internal", "operation", operation.name, stdin=PIPE, stdout=PIPE, stderr=PIPE, limit=sys.maxsize)
         writer, output, errors = cast("tuple[StreamWriter, StreamReader, StreamReader]", (child.stdin, child.stdout, child.stderr))
         response = create_task(output.read())
-        progress = create_task(_operations_progress(errors, on_progress))
+        progress = create_task(_operations_progress(errors, on_progress, initial))
         try:
             with suppress(BrokenPipeError, ConnectionResetError):
                 writer.write(request)
                 await writer.drain()
             writer.close()
-            result, diagnostics = await gather(response, progress)
+            result, (diagnostics, follow) = await gather(response, progress)
             status = await child.wait()
         except BaseException:
             with suppress(ProcessLookupError):
@@ -114,31 +124,101 @@ class Engine:
             await child.communicate()
             raise
         try:
-            return cast("OperationResult[Output]", loads(result))
-        except (JSONDecodeError, UnicodeDecodeError) as error:
-            details = f"\n{diagnostics}" if diagnostics else ""
-            raise OperationError(f"Operation {operation.name} ended with {status} before returning a result{details}") from error
+            reply: object = loads(result)
+            _result(reply)
+        except (ValueError, RecursionError) as error:
+            raise OperationError(operation.name, status, diagnostics, follow) from error
+        return cast("OperationResult[Output]", reply)
 
 
-async def _operations_progress(stream: StreamReader, on_progress: Callable[[Progress], Awaitable[None] | None] | None) -> str:
+# --- [OPERATIONS] -----------------------------------------------------------------------
+
+
+def _result(reply: object) -> None:
+    match reply:
+        case {"status": "completed", "result": _}:
+            return
+        case {"status": "failed"}:
+            _phase(reply)
+        case _:
+            raise ValueError
+
+
+async def _operations_progress(stream: StreamReader, on_progress: Callable[[Progress], Awaitable[None] | None] | None, follow: RunFollowInput | None) -> tuple[str, RunFollowInput | None]:
     if on_progress is None:
-        return (await stream.read()).decode(errors="replace").rstrip()
+        return (await stream.read()).decode(errors="replace").rstrip(), follow
     prefix = _PROGRESS_PREFIX.encode()
-    pending = bytearray()
-    diagnostics: list[bytes] = []
-    while chunk := await stream.read(DEFAULT_BUFFER_SIZE):
-        *lines, tail = chunk.split(b"\n")
-        for line in lines:
-            pending.extend(line)
-            if pending.startswith(prefix):
-                action = on_progress(cast("Progress", loads(pending[len(prefix) :])))
-                if action is not None:
-                    await action
-            else:
-                diagnostics.append(bytes(pending))
-            pending.clear()
-        pending.extend(tail)
-    return b"\n".join((*diagnostics, pending)).decode(errors="replace").rstrip()
+    diagnostics = bytearray()
+    async for line in stream:
+        if not line.startswith(prefix):
+            diagnostics.extend(line)
+            continue
+        if on_progress is None:
+            continue
+        try:
+            event: object = loads(line[len(prefix) :])
+            position = _position(event, follow)
+        except ValueError, RecursionError:
+            on_progress = None
+            continue
+        action = on_progress(cast("Progress", event))
+        if action is not None:
+            await action
+        follow = position
+    return diagnostics.decode(errors="replace").rstrip(), follow
+
+
+def _position(event: object, follow: RunFollowInput | None) -> RunFollowInput | None:
+    match event:
+        case {"kind": "session", "value": dict()} | {"kind": "bucketRestore", "address": str(), "conditions": dict()}:
+            return follow
+        case {"kind": "slackRetry", "receiver": str(), "delivery": str(), "occurrence": str(), "part": int(part)} if _counter(part, 0, 2**32):
+            return follow
+        case {"kind": "change", "address": str(), "phase": phase}:
+            _phase(phase)
+            return follow
+        case {"kind": "run" | "runEvent", "id": str(run), "environment": str(environment)}:
+            if follow is None:
+                run = str(UUID(run))
+            elif follow.get("environment", "local") != environment or (follow["id"] != run and UUID(follow["id"]) != UUID(run)):
+                raise ValueError
+            match event:
+                case {"kind": "run"}:
+                    return {**(follow or {}), "id": run, "environment": environment}
+                case {"sequence": int(sequence), "attempt": int(attempt), "at": str(), "address": str(), "phase": phase} if (
+                    _counter(attempt) and _counter(sequence) and (follow is None or sequence == (follow.get("after") or 0) + 1)
+                ):
+                    _phase(phase)
+                    return {"id": run, "environment": environment, "after": sequence}
+                case _:
+                    raise ValueError
+        case _:
+            raise ValueError
+
+
+def _phase(phase: object) -> None:
+    match phase:
+        case {"status": "started", "request": str(request), "resumed": bool()}:
+            UUID(request)
+            return
+        case {"status": "completed"} | {"status": "submitted", "object": str() | None}:
+            return
+        case {"status": "failed", "failure": {"class": str(), "message": str(), "cancelled": bool(), "diagnostics": list(), "next": dict() | None}}:
+            return
+        case {"status": "waiting" | "withheld", "needs": list() as needs} if all(isinstance(address, str) for address in needs):
+            match phase:
+                case {"status": "withheld"} | {"retryIn": None}:
+                    return
+                case {"retryIn": {"secs": int(seconds), "nanos": int(nanos)}} if _counter(seconds, 0) and _counter(nanos, 0, 10**9):
+                    return
+                case _:
+                    raise ValueError
+        case _:
+            raise ValueError
+
+
+def _counter(value: int, minimum: int = 1, limit: int = 2**64) -> bool:
+    return not isinstance(value, bool) and minimum <= value < limit
 
 
 # --- [EXPORTS] --------------------------------------------------------------------------

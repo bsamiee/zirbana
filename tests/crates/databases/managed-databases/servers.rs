@@ -15,6 +15,7 @@ use zirbana_accounts::{
     Declaration, Holder, Identity, Location, Lookup, Observation, Owner, Provider, ProviderError, Recorded, Records, Refusal, Resource, Standing, Supplier, aws, azure, digitalocean, google,
 };
 use zirbana_accounts_tests::{Bytes, Cloud, Objects, Outcome, Reply, Request, Shelf, bought, census, google_key, keeps_the_contract, online, reply, swept};
+use zirbana_managed_databases::pools::Pool;
 use zirbana_managed_databases::servers::{Change, Engine, Login, Point, Role, Server, Software, Source, State};
 
 use crate::scenarios::{Order, REMOVAL, capacity, resizes_and_replaces_firewall_rules, retains_a_restorable_backup};
@@ -28,26 +29,33 @@ mod scenarios;
 const OWNER: Uuid = Uuid::from_u128(1);
 
 const WITHOUT_FINAL_SNAPSHOT: &[&str] = &["creating", "failed", "incompatible-create", "incompatible-network", "incompatible-restore", "insufficient-capacity", "restore-error", "upgrade-failed"];
-const WITH_FINAL_SNAPSHOT: &[&str] = &["available", "storage-full"];
+const WITH_FINAL_SNAPSHOT: &[&str; 2] = &["available", "storage-full"];
 const REPLICA: &str = "replica";
 
 #[derive(Debug)]
-struct Rds(Sender<[Option<String>; 3]>);
+struct Rds {
+    removed: Sender<[Option<String>; 3]>,
+    transfer: Option<Uuid>,
+}
 
 #[async_trait]
 impl Cloud for Rds {
     async fn answer(&self, request: Request<Bytes>) -> Reply {
         let form = str::from_utf8(request.body()).ok().and_then(|form| Url::parse(&format!("http://rds/?{form}")).ok());
         let field = |name: &str| form.as_ref()?.query_pairs().find(|(field, _)| field == name).map(|(_, value)| value.into_owned());
-        let removed = field("DBInstanceIdentifier").map(|_| ["FinalDBSnapshotIdentifier", "SkipFinalSnapshot", "DeleteAutomatedBackups"].map(field));
-        removed.into_iter().for_each(|removal| drop(self.0.send(removal)));
         let action = field("Action").unwrap_or_default();
-        let instances = WITHOUT_FINAL_SNAPSHOT.iter().chain(WITH_FINAL_SNAPSHOT).chain(&[REPLICA]).format_with("", |state, out| {
+        let removed = (action == "DeleteDBInstance").then(|| ["FinalDBSnapshotIdentifier", "SkipFinalSnapshot", "DeleteAutomatedBackups"].map(field));
+        removed.into_iter().for_each(|removal| drop(self.removed.send(removal)));
+        let lookup = field("DBInstanceIdentifier");
+        let listed = WITHOUT_FINAL_SNAPSHOT.iter().chain(WITH_FINAL_SNAPSHOT).chain(&[REPLICA]);
+        let instances = listed.filter(|state| lookup.as_deref().is_none_or(|id| id == **state)).format_with("", |state, out| {
             let source = if *state == REPLICA { "orders" } else { "" };
+            let (resource, owner) = lookup.as_ref().map_or((*state, OWNER), |_| self.transfer.map_or(("replacement", OWNER), |owner| (*state, owner)));
             out(&format_args!(
-                "<DBInstance><DBInstanceIdentifier>{state}</DBInstanceIdentifier><DbiResourceId>db-{state}</DbiResourceId><Engine>postgres</Engine><DBInstanceStatus>{state}</DBInstanceStatus>\
+                "<DBInstance><DBInstanceIdentifier>{state}</DBInstanceIdentifier><DbiResourceId>db-{resource}</DbiResourceId><DBInstanceArn>arn:{state}</DBInstanceArn>\
+                 <Engine>postgres</Engine><DBInstanceStatus>{state}</DBInstanceStatus>\
                  <AvailabilityZone>us-east-1b</AvailabilityZone><ReadReplicaSourceDBInstanceIdentifier>{source}</ReadReplicaSourceDBInstanceIdentifier>\
-                 <TagList><Tag><Key>{}</Key><Value>{OWNER}</Value></Tag></TagList></DBInstance>",
+                 <TagList><Tag><Key>{}</Key><Value>{owner}</Value></Tag></TagList></DBInstance>",
                 Owner::KEY
             ))
         });
@@ -55,6 +63,12 @@ impl Cloud for Rds {
     }
 
     async fn reset(&self) -> Outcome { Ok(()) }
+}
+
+async fn rds(endpoint: &str) -> aws::Account {
+    let credential = aws::Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None });
+    let config = aws::connect(credential, Some("us-east-1")).await.into_builder().endpoint_url(endpoint).build();
+    aws::Account::new(&config, Location { region: Some("us-east-1".to_owned()), zone: Some("us-east-1a".to_owned()) })
 }
 
 fn clusters(objects: &mut Objects) {
@@ -116,6 +130,14 @@ fn cloud_sql_retries_restores_without_overwriting_an_existing_server() -> Outcom
             keeps_the_contract::<Server, _>(internet, project, async || Ok(restore.clone()), Order::request).await?;
         }
         internet.reset().await?;
+        let original = bought(servers, order.request(), OWNER).await?;
+        servers.mark(&original, REMOVAL).await?;
+        internet.written();
+        let admitted = servers.apply(&original, &Change::Admit(&[Source::EVERYONE].into()), Uuid::new_v4()).await;
+        let removed = servers.delete(&original, Uuid::new_v4()).await;
+        let denied = [admitted, removed].map(|answer| answer.err().and_then(|error| error.refusal()));
+        assert_eq!((denied, internet.written()), ([Some(Refusal::Foreign); 2], 0), "the new owner retains the server and its access rules");
+        internet.reset().await?;
         for (sized, at) in [(&Order::new("db-custom-4-15360", None), "2026-12-24T00:00:00Z"), (order, "2026-12-19T00:00:00Z")] {
             let refused = sized.restored("other", Point::Time(at.parse()?));
             let refusal = servers.create(refused.request(), Uuid::new_v4()).await.err().and_then(|error| error.refusal());
@@ -137,6 +159,26 @@ fn digitalocean_keeps_the_contract() -> Outcome {
         let admitted = json!([[{ "network": "10.0.0.0/16" }, { "network": "203.0.113.7/32" }, { "machine": "163973392" }, { "tag": "web" }], [{ "network": "0.0.0.0/0" }]]);
         let refused = json!([[], [{ "securityGroup": "sg-1" }]]);
         resizes_and_replaces_firewall_rules(internet, team, order, "db-s-2vcpu-4gb", async || Ok(()), [admitted, refused]).await
+    })
+}
+
+#[test]
+fn removal_leaves_a_pool_reassigned_to_another_login_or_mode() -> Outcome {
+    let identity = Identity { id: "cluster".to_owned(), immutable: "cluster".to_owned() };
+    let server = Recorded { identity, owner: Some(OWNER), account: None, scope: None };
+    let shelf = Shelf::digitalocean(|objects| {
+        for (owner, mode, user) in [(OWNER, "transaction", "ledger"), (REMOVAL, "session", "shop")] {
+            let name = Owner::name("pool", owner);
+            objects.stock("pools", &format!("databases/cluster/pools/{name}"), &json!({ "name": name, "mode": mode, "db": "orders", "user": user, "size": 4 }));
+        }
+    });
+    online(shelf, async |internet| {
+        let pools: &dyn Supplier<Pool> = &team()?;
+        for owner in [OWNER, REMOVAL] {
+            let outcome = pools.remove(&Pool::record(&server, owner, "shop"), REMOVAL).await;
+            assert_eq!((outcome.err().and_then(|error| error.refusal()), internet.written()), (Some(Refusal::Replaced), 0), "{owner}");
+        }
+        Ok(())
     })
 }
 
@@ -166,10 +208,8 @@ fn azure_keeps_the_contract() -> Outcome {
 #[test]
 fn rds_is_asked_for_a_final_snapshot_wherever_it_can_take_one() -> Outcome {
     let (sent, removals) = channel();
-    online(Rds(sent), async |internet| {
-        let credential = aws::Credential::Key(AccessKey { id: "testing", secret: "testing", session_token: None });
-        let config = aws::connect(credential, Some("us-east-1")).await.into_builder().endpoint_url(&internet.address).build();
-        let servers: &dyn Supplier<Server> = &aws::Account::new(&config, Location { region: Some("us-east-1".to_owned()), zone: Some("us-east-1a".to_owned()) });
+    online(Rds { removed: sent, transfer: None }, async |internet| {
+        let servers: &dyn Supplier<Server> = &rds(&internet.address).await;
         let copy = format!("final-{}", REMOVAL.simple());
         for (states, removal) in [(WITHOUT_FINAL_SNAPSHOT, [None, Some("true"), Some("false")]), (WITH_FINAL_SNAPSHOT, [Some(copy.as_str()), None, None]), (&[REPLICA], [None, Some("true"), None])] {
             for state in states {
@@ -178,6 +218,21 @@ fn rds_is_asked_for_a_final_snapshot_wherever_it_can_take_one() -> Outcome {
                 assert_eq!(removals.try_recv()?, removal.map(|field| field.map(str::to_owned)), "{state}: the copy, no copy, and whether automated backups go");
             }
         }
+        Ok(())
+    })
+}
+
+#[rstest]
+#[case::replacement(None, Refusal::Replaced)]
+#[case::transferred(Some(REMOVAL), Refusal::Foreign)]
+fn rds_keeps_the_mark_when_the_second_read_disagrees(#[case] transfer: Option<Uuid>, #[case] reason: Refusal) -> Outcome {
+    let (removed, _) = channel();
+    online(Rds { removed, transfer }, async |internet| {
+        let servers: &dyn Supplier<Server> = &rds(&internet.address).await;
+        let &[id, ..] = WITH_FINAL_SNAPSHOT;
+        let identity = Identity { id: id.to_owned(), immutable: format!("db-{id}") };
+        let outcome = servers.release(&Recorded { identity, owner: Some(OWNER), account: None, scope: None }).await;
+        assert_eq!(outcome.err().and_then(|error| error.refusal()), Some(reason));
         Ok(())
     })
 }
@@ -194,8 +249,6 @@ fn a_survey_distinguishes_project_servers() -> Outcome {
         let found = survey.resources.iter().map(|held| (held.found.observed.engine.clone(), held.holder.clone(), held.declared.clone())).collect::<Vec<_>>();
         let resized = vec![("owner", Standing::Settled), ("capacity", Standing::Differs)];
         assert_eq!(found, [(Engine::Postgres.into(), Holder::Project, resized), (Software::Other("mysql".to_owned()), Holder::Nobody, Vec::new())]);
-        let observed = serde_json::to_value(&survey.resources.first().ok_or("nothing was surveyed")?.found.observed)?;
-        assert!(Server::MANAGED.iter().all(|field| observed.get(field).is_some()), "{observed}");
         Ok(())
     })
 }

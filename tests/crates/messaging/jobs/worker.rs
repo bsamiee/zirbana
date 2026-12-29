@@ -1,5 +1,5 @@
 use core::cell::{Cell, RefCell};
-use core::{future::pending, num::NonZero, time::Duration};
+use core::{assert_matches, future::pending, num::NonZero, time::Duration};
 use std::panic::resume_unwind;
 
 use opentelemetry::global::set_text_map_propagator;
@@ -12,7 +12,7 @@ use tracing::Span;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use zirbana_faults::abandoned;
-use zirbana_jobs::{CancellationReason, DeadLetterCause, JobsError, MemoryQueue, NewJob, Outcome, PositiveDuration, WorkerConfig, WorkerEvent};
+use zirbana_jobs::{CancellationReason, DeadLetterCause, JobStatus, JobsError, MemoryQueue, NewJob, Outcome, PositiveDuration, WorkerConfig, WorkerEvent};
 use zirbana_jobs_tests::{Failed, work};
 
 use crate::{GRACE, LEASE, ONE_SLOT, queued_job, seconds, worker_config};
@@ -163,6 +163,74 @@ async fn repeated_shutdown_keeps_the_first_grace_deadline(#[case] settles: Optio
     let (settled, ended) = tokio::join!(settling, ending);
     settled?;
     assert_eq!(ended?, ends, "seconds until the worker ended");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_timeout_notice_cannot_restart_handler_grace() -> Result<(), Failed> {
+    let (queue, id) = queued_job()?;
+    let (running, stopped, cancelled) = (Notify::new(), Notify::new(), Cell::new(None));
+    let limit = seconds(1);
+    let worker = queue.worker(WorkerConfig { timeout: Some(limit), ..worker_config() });
+    let started = Instant::now();
+    let run = worker.run(ONE_SLOT, stopped.notified(), async |delivery| {
+        let _handler = core::mem::DropGuard::new(&stopped, Notify::notify_one);
+        running.notify_one();
+        cancelled.set(Some(delivery.cancelled().await));
+        pending::<Outcome>().await
+    });
+    let deadline = limit.get() + GRACE;
+    let delayed = async {
+        running.notified().await;
+        advance(deadline).await;
+    };
+    let (ran, ()) = tokio::join!(run, delayed);
+    ran?;
+    assert_eq!((cancelled.get(), started.elapsed()), (Some(CancellationReason::Timeout), deadline));
+    let next = queue.worker(worker_config());
+    let retry = work(&next).await?.lease;
+    assert_eq!((retry.id, retry.attempt.get()), (id, 2));
+    next.complete(retry.completion(Outcome::Completed)).await?;
+    next.close().await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_timeout_before_the_drain_deadline_consumes_the_attempt() -> Result<(), Failed> {
+    let (queue, _) = queued_job()?;
+    let worker = queue.worker(WorkerConfig { timeout: Some(seconds(1)), ..worker_config() });
+    let first = work(&worker).await?.lease;
+    let mut draining = worker.draining();
+    worker.shutdown();
+    draining.changed().await.map_err(|_| JobsError::WorkerStopped { source: None })?;
+    let ((), late) = tokio::join!(biased; advance(GRACE), worker.complete(first.completion(Outcome::Completed)));
+    assert_matches!(late, Err(JobsError::LeaseLost { id, delivery }) if (id, delivery) == (first.id, first.delivery));
+    worker.close().await?;
+    let next = queue.worker(worker_config());
+    let retried = work(&next).await?.lease;
+    assert_eq!((retried.id, retried.attempt), (first.id, first.attempt.saturating_add(1)));
+    next.complete(retried.completion(Outcome::Completed)).await?;
+    next.close().await?;
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_poll_cannot_hand_out_work_after_shutdown() -> Result<(), Failed> {
+    let (queue, id) = queued_job()?;
+    let worker = queue.worker(worker_config());
+    let mut polling = Box::pin(worker.poll(1));
+    assert_matches!(abandoned(0, polling.as_mut()).await, None);
+    while queue.status(id) == Some(JobStatus::Pending { leased: false }) {
+        tokio::task::yield_now().await;
+    }
+    drop(polling);
+    worker.shutdown();
+    assert_matches!(worker.poll(0).await?, WorkerEvent::Shutdown);
+    let other = queue.worker(worker_config());
+    let returned = work(&other).await?.lease;
+    assert_eq!((returned.id, returned.attempt), (id, NonZero::<u32>::MIN));
+    other.complete(returned.completion(Outcome::Completed)).await?;
+    other.close().await?;
     Ok(())
 }
 

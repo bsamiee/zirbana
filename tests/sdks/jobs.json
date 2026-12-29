@@ -31,7 +31,10 @@
         },
         {
           "engine": [{ "recorded": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "result": { "reserved": 3 } } }],
-          "worker": [{ "complete": { "id": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77", "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "outcome": "completed" } }]
+          "worker": [
+            { "decoded": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1 } },
+            { "complete": { "id": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77", "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "outcome": "completed" } }
+          ]
         },
         { "engine": ["shutdown"], "worker": [] }
       ]
@@ -70,7 +73,10 @@
         },
         {
           "engine": [{ "recorded": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1, "result": { "amount": 7 } } }],
-          "worker": [{ "complete": { "id": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77", "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "outcome": "completed" } }]
+          "worker": [
+            { "decoded": { "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "request": 1 } },
+            { "complete": { "id": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b77", "delivery": "019b4f0e-7a51-7c3e-9d55-1f0a4c1e2b78", "outcome": "completed" } }
+          ]
         },
         { "engine": ["shutdown"], "worker": [] }
       ]
@@ -241,9 +247,18 @@
           "engine": [{ "work": { "id": "a", "delivery": "a1", "attempt": 1, "enqueued": "2026-12-24T08:00:01Z", "headers": {}, "payload": [[{ "step": "quote", "returns": { "amount": 9 } }, { "step": "mail", "returns": null }]] } }],
           "worker": [{ "ask": { "delivery": "a1", "request": 1, "operation": { "kind": "step", "name": "quote" } } }]
         },
-        { "engine": [{ "recorded": { "delivery": "a1", "request": 1, "result": { "amount": 7 } } }], "worker": [{ "ask": { "delivery": "a1", "request": 2, "operation": { "kind": "step", "name": "mail" } } }] },
+        {
+          "engine": [{ "recorded": { "delivery": "a1", "request": 1, "result": { "amount": 7 } } }],
+          "worker": [
+            { "decoded": { "delivery": "a1", "request": 1 } },
+            { "ask": { "delivery": "a1", "request": 2, "operation": { "kind": "step", "name": "mail" } } }
+          ]
+        },
         { "engine": [{ "recorded": { "delivery": "a1", "request": 2, "step": "491ee659-42e2-33f4-9be3-e71601ebe38f" } }], "worker": [{ "ask": { "delivery": "a1", "request": 2, "operation": { "kind": "step", "name": "mail" }, "result": null } }] },
-        { "engine": [{ "recorded": { "delivery": "a1", "request": 2, "result": null } }], "worker": [{ "id": "a", "delivery": "a1", "outcome": "completed" }] },
+        {
+          "engine": [{ "recorded": { "delivery": "a1", "request": 2, "result": null } }],
+          "worker": [{ "decoded": { "delivery": "a1", "request": 2 } }, { "id": "a", "delivery": "a1", "outcome": "completed" }]
+        },
         { "engine": ["shutdown"], "worker": [] }
       ],
       "effects": ["mail"],
@@ -273,13 +288,22 @@
         },
         {
           "engine": [{ "recorded": { "delivery": "a1", "request": 1, "result": { "signal": { "by": "ada" } } } }],
-          "worker": [{ "ask": { "delivery": "a1", "request": 2, "operation": { "kind": "wait", "name": "paid" }, "delay": "3600000000us" } }]
+          "worker": [
+            { "decoded": { "delivery": "a1", "request": 1 } },
+            { "ask": { "delivery": "a1", "request": 2, "operation": { "kind": "wait", "name": "paid" }, "delay": "3600000000us" } }
+          ]
         },
         {
           "engine": [{ "recorded": { "delivery": "a1", "request": 2, "result": "timeout" } }],
-          "worker": [{ "ask": { "delivery": "a1", "request": 3, "operation": { "kind": "sleep", "name": "sleep" }, "delay": "3600000000us" } }]
+          "worker": [
+            { "decoded": { "delivery": "a1", "request": 2 } },
+            { "ask": { "delivery": "a1", "request": 3, "operation": { "kind": "sleep", "name": "sleep" }, "delay": "3600000000us" } }
+          ]
         },
-        { "engine": [{ "recorded": { "delivery": "a1", "request": 3, "result": true } }], "worker": [{ "id": "a", "delivery": "a1", "outcome": "completed" }] },
+        {
+          "engine": [{ "recorded": { "delivery": "a1", "request": 3, "result": true } }],
+          "worker": [{ "decoded": { "delivery": "a1", "request": 3 } }, { "id": "a", "delivery": "a1", "outcome": "completed" }]
+        },
         { "engine": ["shutdown"], "worker": [] }
       ],
       "results": [{ "signal": { "by": "ada" } }, "timeout"]
@@ -325,7 +349,13 @@
         },
         { "engine": [{ "recorded": { "delivery": "a1", "request": 1, "step": "9709db2a-eca9-3e45-a767-da479702f605" } }], "worker": [{ "ask": { "delivery": "a1", "request": 2, "within": 1, "operation": { "kind": "step", "name": "mail" } } }] },
         { "engine": [{ "recorded": { "delivery": "a1", "request": 2, "step": "d43aab62-2428-3cdb-9dad-6736ea55c105" } }], "worker": [{ "ask": { "delivery": "a1", "request": 2, "within": 1, "operation": { "kind": "step", "name": "mail" }, "result": 7 } }] },
-        { "engine": [{ "recorded": { "delivery": "a1", "request": 2, "result": 7 } }], "worker": [{ "ask": { "delivery": "a1", "request": 3, "within": 1, "operation": { "kind": "sleep", "name": "sleep" }, "delay": "3600000000us" } }] },
+        {
+          "engine": [{ "recorded": { "delivery": "a1", "request": 2, "result": 7 } }],
+          "worker": [
+            { "decoded": { "delivery": "a1", "request": 2 } },
+            { "ask": { "delivery": "a1", "request": 3, "within": 1, "operation": { "kind": "sleep", "name": "sleep" }, "delay": "3600000000us" } }
+          ]
+        },
         {
           "engine": [{ "refused": { "delivery": "a1", "request": 3, "reason": "no such upload" } }],
           "worker": [

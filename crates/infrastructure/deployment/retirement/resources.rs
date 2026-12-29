@@ -16,7 +16,7 @@ use zirbana_provisioning::record::Record;
 
 use super::report::{Allocation, Effect, Outcome, ProviderImpact, Reason, Settlement, Target};
 use super::{RemovalError, in_use, protected};
-use super::{data::holds_data, discovery::Inputs, observation::Runtime};
+use super::{data::holds_data, discovery::Inputs, storage::Hosts};
 use crate::accounts::compute::{AssetDetails, provider, retention};
 use crate::ingress::{dns, edge};
 use crate::machines::servers::{SCOPE, provider_scope, standing};
@@ -58,7 +58,7 @@ impl Inputs<'_> {
     pub(super) async fn objects(
         &self,
         state: &Snapshot,
-        hosts: (&BTreeMap<Name, Runtime>, &BTreeSet<Name>),
+        hosts: Hosts<'_>,
         data: &BTreeSet<String>,
         orders: BTreeSet<Address>,
         bound: NonZero<usize>,
@@ -160,26 +160,18 @@ impl Inputs<'_> {
         })
     }
 
-    async fn effect(
-        &self,
-        state: &Snapshot,
-        hosts: (&BTreeMap<Name, Runtime>, &BTreeSet<Name>),
-        target: &Address,
-        data: &BTreeSet<String>,
-        bound: NonZero<usize>,
-    ) -> Result<Result<Effect, Reason>, DeploymentError> {
-        let (server, is_named) = (self.server(state, target), data.contains(&target.to_string()));
+    async fn effect(&self, state: &Snapshot, hosts: Hosts<'_>, target: &Address, data: &BTreeSet<String>, bound: NonZero<usize>) -> Result<Result<Effect, Reason>, DeploymentError> {
+        let is_named = data.contains(&target.to_string());
         let volumes = state.volumes.selected(target).collect::<Vec<_>>();
-        if !volumes.is_empty() {
-            return self.storage(state, target, is_named, &volumes, hosts);
-        }
-        let (machines, _) = hosts;
+        let [] = volumes.as_slice() else { return self.storage(state, target, is_named, &volumes, hosts).await };
+        let server = self.server(state, target);
+        let machines = hosts.machines;
         let is_data = server.is_some() || holds_data(state, target);
         let asking = (server.is_none() && (is_named || !is_data)).then(|| Box::pin(self.unnamed(state, target, data, bound)));
         let looking = async {
             match &server {
                 Some(server) => match server.unread(machines) {
-                    None => Ok(Ok(server.describe(target, data, machines)?)),
+                    None => Ok(Ok(server.describe(target, data, machines).await?)),
                     Some(name) => {
                         let machine = crate::changes::machine_address(name, None);
                         Ok(Err(Reason::Unnamed(format!("{machine} left the definition and was not read. Run `destroy` once it answers, or forget both with `--delete {target} --delete {machine}`"))))
@@ -201,62 +193,6 @@ impl Inputs<'_> {
                 found => found,
             }),
         }
-    }
-
-    fn storage(
-        &self,
-        state: &Snapshot,
-        target: &Address,
-        is_named: bool,
-        volumes: &[(&crate::record::MountPoint, &crate::record::Retained)],
-        (machines, absent): (&BTreeMap<Name, Runtime>, &BTreeSet<Name>),
-    ) -> Result<Result<Effect, Reason>, DeploymentError> {
-        let hosts = volumes.iter().filter_map(|(point, _)| point.replica.machine.as_ref()).collect::<BTreeSet<_>>();
-        let unqualified = matches!(target.segments(), [Segment::App(_), Segment::Process(_), Segment::Replica(_)]);
-        let data = volumes.iter().flat_map(|(_, held)| state.services.occupants(&held.volume)).collect::<BTreeSet<_>>();
-        let fault = match (is_named, hosts.len(), unqualified) {
-            (false, ..) => Some(Reason::Data(BTreeSet::from([target.clone()]))),
-            (true, 2.., true) => Some(Reason::Stated(format!("more than one machine has `{target}`. Insert `/machine:<name>` before the replica number"))),
-            (true, ..) => data.iter().find(|owner| self.declares(owner) && !self.is_abandoned(state, owner)).map(needed_by),
-        };
-        if let Some(reason) = fault {
-            return Ok(Err(reason));
-        }
-        let volumes = volumes
-            .iter()
-            .map(|&(point, held)| {
-                let machine = match &held.backing {
-                    Some(backing) => crate::storage::attached_machine(&(&backing.disk).into(), state)?.map(Name::from),
-                    None => point.replica.machine.clone().filter(|on| {
-                        !absent.contains(on)
-                            && (!self.has_left(on) || state.hosts.contains_key(on) || state.record(&crate::changes::machine_address(on, None)).is_some_and(|record| !record.is_vacant()))
-                    }),
-                };
-                let point = crate::record::MountPoint { replica: crate::record::Replica { machine, ..point.replica.clone() }, ..point.clone() };
-                let directory = held.backing.as_ref().filter(|_| point.replica.machine.is_some()).map(|backing| crate::storage::volume_path(state, &backing.disk, &backing.directory)).transpose()?;
-                Ok::<_, DeploymentError>((point, held, directory))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let volumes = volumes.into_iter().map(|(point, held, directory)| {
-            let Some(on) = &point.replica.machine else {
-                return match &held.backing {
-                    Some(backing) => Err(Reason::Unnamed(format!("attach {} to a reachable machine before deleting {point}", backing.disk))),
-                    None => Ok((point, held.clone())),
-                };
-            };
-            let runtime = machines.get(on).ok_or_else(|| Reason::Unnamed(format!("machine:{on} holds {point} and was not reached")))?;
-            let standing = runtime.view.volumes.iter().find(|volume| volume.name == held.volume);
-            let remade = standing.and_then(|standing| held.refusal(&point, Some(standing))).filter(|_| held.backing.is_none());
-            let is_used = runtime.view.listed.iter().any(|container| container.mounts.iter().flatten().any(|mount| mount.name.as_ref() == Some(&held.volume)));
-            match remade {
-                Some(reason) => Err(Reason::Stated(reason)),
-                None if standing.is_some_and(|volume| !self.operator.project.owns_volume(volume, directory.as_deref())) =>
-                    Err(Reason::Stated(format!("{} no longer matches the storage of {point}", held.volume))),
-                None if is_used && self.declares(&point.replica.owner) => Err(Reason::Stated(format!("a declared workload still mounts {}", held.volume))),
-                None => Ok((point, held.clone())),
-            }
-        });
-        Ok(volumes.collect::<Result<Vec<_>, _>>().map(|volumes| Effect::Storage { volumes, data }))
     }
 
     pub(super) async fn look(&self, state: &Snapshot, target: &Address) -> Result<Result<Option<String>, Reason>, DeploymentError> {
@@ -338,7 +274,7 @@ fn consumers<'state>(state: &'state Snapshot, removed: &Address, leaving: &BTree
     volume.chain(staying)
 }
 
-fn needed_by(consumer: &Address) -> Reason { Reason::Stated(format!("{consumer} needs it")) }
+pub(super) fn needed_by(consumer: &Address) -> Reason { Reason::Stated(format!("{consumer} needs it")) }
 
 // --- [MACHINES]
 

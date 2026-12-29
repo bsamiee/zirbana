@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use rstest::rstest;
 use tempfile::TempDir;
 use zirbana_service_manager::supervision::Scope;
-use zirbana_service_manager::{Field, InstalledService, Manager, Observation, Schedule, Service, ServiceError, Timing};
+use zirbana_service_manager::{EnvironmentUpdate, Field, FileKind, InstalledService, Manager, Observation, Schedule, Service, ServiceError, Timing};
 
 use super::fixtures::{HOURLY, PREFIX, first, home, service, services, sync, unit};
 
@@ -19,6 +19,23 @@ fn within(folder: &str) -> Service { Service { working_directory: Some(PathBuf::
 fn with_variable(name: &str, value: &str) -> Service { Service { environment: [(name.to_owned(), value.to_owned())].into(), ..sync() } }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_retried_environment_update_distinguishes_missing_and_unrelated_entries_from_an_already_updated_one() -> Result<(), Box<dyn Error>> {
+    let folder = TempDir::new()?;
+    let manager = services(Manager::Systemd, folder.path());
+    let stated = with_variable("REGION", "west");
+    let path = manager.owned_paths(&stated.id).into_iter().find(|(_, kind)| *kind == FileKind::Env).ok_or("no environment file")?.0;
+    let refresh = async |key: &str| manager.update_systemd_environment::<ServiceError>(&stated.id, None, key, |current| Ok(Some(current.to_owned()))).await;
+    let absent = refresh("REGION").await?;
+    fs_err::create_dir_all(&manager.user.state)?;
+    fs_err::write(&path, unit(&manager.files(&stated)?, &path)?)?;
+    let missing = refresh("ZONE").await?;
+    let unrelated = manager.update_systemd_environment::<ServiceError>(&stated.id, None, "REGION", |_| Ok(None)).await?;
+    let retried = refresh("REGION").await?;
+    assert_eq!([absent, missing, unrelated, retried], [EnvironmentUpdate::Missing, EnvironmentUpdate::Missing, EnvironmentUpdate::Unrelated, EnvironmentUpdate::Updated]);
+    Ok(())
+}
 
 #[rstest]
 #[case::as_stated(Duration::from_hours(2), "TimeoutStartSec=2h\n")]

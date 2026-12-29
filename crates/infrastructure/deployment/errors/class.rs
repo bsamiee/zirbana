@@ -2,6 +2,7 @@ use std::io::{self, ErrorKind};
 
 use bollard::errors::Error;
 use http::StatusCode;
+use nonempty_collections::NonEmptyIterator;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use zirbana::reference::Address;
@@ -27,7 +28,7 @@ use zirbana_provisioning::execution::Fault;
 use zirbana_provisioning::graph::Invalid;
 use zirbana_registry::RegistryError;
 use zirbana_registry::credentials::InvalidHost;
-use zirbana_reverse_proxy::RouteError;
+use zirbana_reverse_proxy::traefik::RouteError;
 use zirbana_service_manager::ServiceError;
 use zirbana_ssh::SshError;
 use zirbana_state::{KeyFault, StateFailure};
@@ -102,9 +103,14 @@ macro_rules! classified {
 classified! {
     AccountError {
         AccountError::Source(error) => error.as_ref().into(),
-        AccountError::MissingCredential { .. } | AccountError::Unissued { .. } => Self::Forbidden,
+        AccountError::MissingCredential { .. } => Self::Forbidden,
+        error @ AccountError::Unissued { .. } => error.status().into(),
         AccountError::Provider(source) => source.into(),
-        AccountError::Unavailable { .. } | AccountError::Unusable { .. } => Self::Refused,
+        AccountError::Unavailable { .. } => Self::Refused,
+        error @ AccountError::Unusable { source, .. } => match error.status() {
+            None => source.downcast_ref::<StateFailure>().map(Self::from).or_else(|| source.downcast_ref::<io::Error>().map(Self::from)).unwrap_or(Self::Refused),
+            status => status.into(),
+        },
         AccountError::Dns(source) => source.into(),
     }
     BuildError {
@@ -146,7 +152,8 @@ classified! {
         stopped @ DockerError::Unreachable(ConnectionError::Socket { source, .. }) if !stopped.is_stopped() => Self::from(&**source),
         DockerError::Unreachable(ConnectionError::Ssh(source)) => Self::from(&**source),
         DockerError::Registry(source) => source.into(),
-        DockerError::Fenced(_) | DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => Self::Retry,
+        DockerError::Fenced(source) => source.downcast_ref::<StateFailure>().map_or(Self::Retry, Self::from),
+        DockerError::ImageChanged { .. } | DockerError::InputChanged { .. } | DockerError::PortAllocated { .. } | DockerError::TimedOut { .. } => Self::Retry,
         DockerError::Conflict(_)
         | DockerError::Exited { .. }
         | DockerError::ImageStore { .. }
@@ -209,7 +216,7 @@ classified! {
     }
     PathError { _ => Self::Unavailable }
     PostgresError {
-        PostgresError::Independent(errors) => errors.iter().map(Self::from).max().unwrap_or(Self::Unavailable),
+        PostgresError::Independent(errors) => errors.nonempty_iter().map(Self::from).max(),
         PostgresError::Cleanup { failure: source, .. } | PostgresError::SchemaApply { source, .. } => Self::from(&**source),
         PostgresError::Docker(source) => Self::from(&**source),
         PostgresError::Io(source) => source.into(),

@@ -1,16 +1,21 @@
 use core::future::ready;
 use core::net::{Ipv4Addr, SocketAddr};
+use core::pin::pin;
 use std::{io, path::Path, sync::Arc};
 
 use aws_smithy_runtime_api::client::http::{HttpClient, HttpConnector, HttpConnectorFuture, SharedHttpClient, SharedHttpConnector, http_client_fn};
 use aws_smithy_runtime_api::{client::orchestrator::HttpRequest, client::result::ConnectorError};
 use axum::Router;
-use hyper::{Method, Request, Response, StatusCode, Uri, body::Incoming, client::conn::http1::handshake, server::conn::http1::Builder, service::service_fn};
-use hyper_util::rt::TokioIo;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, copy, copy_bidirectional};
+use futures::TryStreamExt;
+use hyper::client::conn::{http1, http2};
+use hyper::{Method, Request, Response, Uri, Version, body::Incoming, service::service_fn, upgrade::OnUpgrade};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::{server::conn::auto, service::TowerToHyperService};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::sync::{Mutex, OnceCell};
 use tokio::task::JoinSet;
-use tokio_util::{net::Listener, task::AbortOnDropHandle};
+use tokio_util::{codec::LengthDelimitedCodec, net::Listener, task::AbortOnDropHandle};
 
 use crate::Line;
 
@@ -24,23 +29,59 @@ struct FaultConnector {
 
 impl HttpConnector for FaultConnector {
     fn call(&self, request: HttpRequest) -> HttpConnectorFuture {
-        let (upstream, line) = (self.upstream.clone(), Arc::clone(&self.line));
-        HttpConnectorFuture::new(async move {
-            match request.method() {
-                "GET" | "HEAD" => upstream.call(request).await,
-                _ => line.call(async { upstream.call(request).await }, || ConnectorError::io(io::Error::from(io::ErrorKind::ConnectionReset).into())).await,
+        match request.method() {
+            "GET" | "HEAD" => self.upstream.call(request),
+            _ => {
+                let (upstream, line) = (self.upstream.clone(), Arc::clone(&self.line));
+                HttpConnectorFuture::new(async move { line.request(async { upstream.call(request).await }, || ConnectorError::io(io::Error::from(io::ErrorKind::ConnectionReset).into())).await })
             }
-        })
+        }
     }
 }
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
+async fn serve<L, F>(mut listener: L, accept: impl Fn(L::Io) -> F) -> io::Result<()>
+where
+    L: Listener,
+    F: Future<Output: Send + 'static> + Send + 'static,
+{
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            Some(done) = connections.join_next() => drop(done.map_err(io::Error::other)?),
+            incoming = listener.accept() => {
+                connections.spawn(accept(incoming?.0));
+            }
+        }
+    }
+}
+
+async fn while_connected(line: Arc<Line>, transfer: impl Future<Output = io::Result<()>>) -> io::Result<()> {
+    if line.lives() { transfer.await } else { line.until_killed(transfer).await.transpose().map(drop) }
+}
+
+// --- [UNIX_SOCKETS]
+
+pub fn relay(socket: &Path, upstream: &Path) -> io::Result<AbortOnDropHandle<io::Result<()>>> {
+    let upstream = upstream.to_owned();
+    let proxy = serve(UnixListener::bind(socket)?, move |mut stream| {
+        let connecting = UnixStream::connect(upstream.clone());
+        async move { copy_bidirectional(&mut stream, &mut connecting.await?).await }
+    });
+    Ok(AbortOnDropHandle::new(tokio::spawn(proxy)))
+}
+
 // --- [HTTP]
 
 pub async fn served(router: Router) -> io::Result<(String, JoinSet<io::Result<()>>)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    Ok((format!("http://{}", listener.local_addr()?), JoinSet::from_iter([axum::serve(listener, router).into_future()])))
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let service = TowerToHyperService::new(router);
+    let server = auto::Builder::new(TokioExecutor::new());
+    let requests = serve(listener, move |stream| server.serve_connection_with_upgrades(TokioIo::new(stream), service.clone()).into_owned());
+    Ok((endpoint, JoinSet::from_iter([requests])))
 }
 
 pub fn sdk(client: SharedHttpClient, line: &Arc<Line>) -> SharedHttpClient {
@@ -50,95 +91,134 @@ pub fn sdk(client: SharedHttpClient, line: &Arc<Line>) -> SharedHttpClient {
 
 pub fn http(socket: &Path, upstream: &Path, line: &Arc<Line>, is_effect: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static) -> io::Result<AbortOnDropHandle<io::Result<()>>> {
     let upstream = upstream.to_owned();
-    Ok(spawn_proxy(UnixListener::bind(socket)?, move || UnixStream::connect(upstream.clone()), line, is_effect))
+    Ok(http_proxy(UnixListener::bind(socket)?, move || UnixStream::connect(upstream.clone()), Arc::clone(line), is_effect))
 }
 
 pub async fn http_over_tcp(upstream: SocketAddr, line: &Arc<Line>, is_effect: fn(&Method, &Uri) -> bool) -> io::Result<(SocketAddr, AbortOnDropHandle<io::Result<()>>)> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    Ok((listener.local_addr()?, spawn_proxy(listener, move || TcpStream::connect(upstream), line, is_effect)))
+    Ok((listener.local_addr()?, http_proxy(listener, move || TcpStream::connect(upstream), Arc::clone(line), is_effect)))
 }
 
-fn spawn_proxy<L, D>(
-    mut listener: L,
+fn http_proxy<L, D>(
+    listener: L,
     connect: impl Fn() -> D + Clone + Send + Sync + 'static,
-    line: &Arc<Line>,
-    is_effect: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static,
+    line: Arc<Line>,
+    intercept: impl Fn(&Method, &Uri) -> bool + Clone + Send + Sync + 'static,
 ) -> AbortOnDropHandle<io::Result<()>>
 where
     L: Listener<Io: Send + Unpin + 'static, Addr: Send> + Send + 'static,
     D: Future<Output = io::Result<L::Io>> + Send + 'static,
 {
-    let line = Arc::clone(line);
-    AbortOnDropHandle::new(tokio::spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            let (stream, _) = listener.accept().await?;
-            let (connect, line, is_effect) = (connect.clone(), Arc::clone(&line), is_effect.clone());
-            connections.spawn(async move {
-                let proxy = service_fn(async |request: Request<Incoming>| {
-                    let is_counted = is_effect(request.method(), request.uri());
-                    let response = async { forward_request(connect().await?, request).await };
-                    if is_counted { line.call(response, || io::Error::from(io::ErrorKind::ConnectionReset)).await } else { response.await }
-                });
-                Builder::new().serve_connection(TokioIo::new(stream), proxy).with_upgrades().await
-            });
+    let mut http = auto::Builder::new(TokioExecutor::new());
+    http.http1().half_close(true);
+    let server = serve(listener, move |stream| {
+        let drivers = Arc::new(Mutex::new(JoinSet::new()));
+        let multiplexed = Arc::new(OnceCell::new());
+        let (connect, line, intercept, active) = (connect.clone(), Arc::clone(&line), intercept.clone(), Arc::clone(&drivers));
+        let proxy = service_fn(move |mut request: Request<Incoming>| {
+            let selected = intercept(request.method(), request.uri());
+            let (connect, line, active) = (connect.clone(), Arc::clone(&line), Arc::clone(&active));
+            let multiplexed = Arc::clone(&multiplexed);
+            async move {
+                let client = request.extensions_mut().remove::<OnUpgrade>();
+                let send = forward_request(connect, request, &multiplexed, &active);
+                let mut response = if selected { line.request(send, || io::Error::from(io::ErrorKind::ConnectionReset)).await } else { send.await }?;
+                let upgrade = client.zip(response.extensions_mut().remove::<OnUpgrade>());
+                active.lock().await.extend(upgrade.map(|ends| while_connected(line, tunnel(ends))));
+                Ok::<_, io::Error>(response)
+            }
+        });
+        let connection = http.serve_connection_with_upgrades(TokioIo::new(stream), proxy).into_owned();
+        async move {
+            connection.await.map_err(io::Error::other)?;
+            let mut drivers = core::mem::take(&mut *drivers.lock().await);
+            while let Some(done) = drivers.join_next().await {
+                done.map_err(io::Error::other)??;
+            }
+            Ok::<_, io::Error>(())
         }
-    }))
+    });
+    AbortOnDropHandle::new(tokio::spawn(server))
 }
 
-async fn forward_request(stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static, mut request: Request<Incoming>) -> io::Result<Response<Incoming>> {
-    let (mut sender, connection) = handshake(TokioIo::new(stream)).await.map_err(io::Error::other)?;
-    tokio::spawn(connection.with_upgrades());
-    let client = hyper::upgrade::on(&mut request);
-    let mut response = sender.send_request(request).await.map_err(io::Error::other)?;
-    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
-        let upstream = hyper::upgrade::on(&mut response);
-        tokio::spawn(async move {
-            let (client, upstream) = tokio::join!(client, upstream);
-            copy_bidirectional(&mut TokioIo::new(client.map_err(io::Error::other)?), &mut TokioIo::new(upstream.map_err(io::Error::other)?)).await
-        });
+async fn forward_request<Stream: AsyncRead + AsyncWrite + Send + Unpin + 'static, D: Future<Output = io::Result<Stream>>>(
+    connect: impl FnOnce() -> D,
+    request: Request<Incoming>,
+    multiplexed: &OnceCell<http2::SendRequest<Incoming>>,
+    drivers: &Mutex<JoinSet<io::Result<()>>>,
+) -> io::Result<Response<Incoming>> {
+    match request.version() {
+        Version::HTTP_2 => {
+            let sender = multiplexed
+                .get_or_try_init(async || {
+                    let stream = TokioIo::new(connect().await?);
+                    let (sender, connection) = http2::handshake(TokioExecutor::new(), stream).await.map_err(io::Error::other)?;
+                    drivers.lock().await.spawn(async move { connection.await.map_err(io::Error::other) });
+                    Ok::<_, io::Error>(sender)
+                })
+                .await?;
+            sender.clone().send_request(request).await
+        }
+        _ => {
+            let stream = TokioIo::new(connect().await?);
+            let (mut sender, connection) = http1::handshake(stream).await.map_err(io::Error::other)?;
+            {
+                let mut active = drivers.lock().await;
+                while let Some(done) = active.try_join_next() {
+                    drop(done.map_err(io::Error::other)?);
+                }
+                active.spawn(async move { connection.with_upgrades().await.map_err(io::Error::other) })
+            };
+            sender.send_request(request).await
+        }
     }
-    Ok(response)
+    .map_err(io::Error::other)
+}
+
+async fn tunnel((client, upstream): (OnUpgrade, OnUpgrade)) -> io::Result<()> {
+    let (client, upstream) = tokio::join!(client, upstream);
+    copy_bidirectional(&mut TokioIo::new(client.map_err(io::Error::other)?), &mut TokioIo::new(upstream.map_err(io::Error::other)?)).await.map(drop)
 }
 
 // --- [POSTGRESQL]
 
 pub async fn postgres(upstream: String, line: &Arc<Line>) -> io::Result<(u16, AbortOnDropHandle<io::Result<()>>)> {
-    let (listener, line) = (TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?, Arc::clone(line));
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = listener.local_addr()?.port();
-    let proxy = tokio::spawn(async move {
-        let mut connections = JoinSet::new();
-        loop {
-            let ((mut client, _), mut server) = (listener.accept().await?, TcpStream::connect(&upstream).await?);
+    let replies = Arc::clone(line);
+    let proxy = serve(listener, move |mut client| {
+        let (replies, upstream) = (Arc::clone(&replies), upstream.clone());
+        async move {
+            let mut server = TcpStream::connect(upstream).await?;
             client.set_nodelay(true)?;
             server.set_nodelay(true)?;
-            let line = Arc::clone(&line);
-            connections.spawn(async move {
-                let ((mut client_read, client_write), (server_read, mut server_write)) = (client.split(), server.split());
-                tokio::select! {
-                    biased;
-                    sent = copy(&mut client_read, &mut server_write) => sent.map(drop),
-                    received = forward_responses(server_read, client_write, &line) => received,
+            let ((mut client_read, client_write), (server_read, mut server_write)) = (client.split(), server.split());
+            let mut responses = pin!(forward_responses(server_read, client_write, &replies));
+            tokio::select! {
+                received = &mut responses => received,
+                sent = copy(&mut client_read, &mut server_write) => {
+                    sent?;
+                    server_write.shutdown().await?;
+                    responses.await
                 }
-            });
+            }
         }
     });
-    Ok((port, AbortOnDropHandle::new(proxy)))
+    Ok((port, AbortOnDropHandle::new(tokio::spawn(while_connected(Arc::clone(line), proxy)))))
 }
 
 async fn forward_responses(server: impl AsyncRead + Unpin, mut client: impl AsyncWrite + Unpin, line: &Line) -> io::Result<()> {
-    let (mut server, mut batch) = (BufReader::new(server), Vec::new());
-    loop {
-        let (kind, length) = (server.read_u8().await?, server.read_u32().await?);
-        batch.push(kind);
-        batch.extend(length.to_be_bytes());
-        (&mut server).take(u64::from(length) - 4).read_to_end(&mut batch).await?;
-        match kind {
-            b'Z' => line.call(ready(Ok(())), || io::ErrorKind::ConnectionReset).await?,
-            b'R' | b'A' => (),
+    let mut messages = LengthDelimitedCodec::builder().length_field_offset(1).length_adjustment(1).num_skip(0).max_frame_length(usize::MAX).new_read(server);
+    let mut batch = Vec::new();
+    while let Some(message) = messages.try_next().await? {
+        batch.extend_from_slice(&message);
+        match message.first() {
+            Some(b'Z') => line.call(ready(Ok(())), || io::ErrorKind::ConnectionReset).await?,
+            Some(b'R' | b'A' | b'G' | b'H' | b'W' | b'd' | b'c') => (),
             _ => continue,
         }
         client.write_all(&batch).await?;
         batch.clear();
     }
+    client.write_all(&batch).await
 }

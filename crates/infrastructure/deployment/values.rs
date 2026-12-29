@@ -2,6 +2,7 @@ use core::{cell::OnceCell, fmt::Display, net::Ipv4Addr};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use http::uri::Scheme;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use zirbana::app::{App, Setting};
@@ -9,7 +10,7 @@ use zirbana::daemon::Daemon;
 use zirbana::environment::Environment;
 use zirbana::errors::{Refusal, Site, Subject};
 use zirbana::hosting::ServiceKind;
-use zirbana::names::{Domain, Key, VariableName};
+use zirbana::names::{Key, Name, VariableName};
 use zirbana::project::Document;
 use zirbana::reference::{Address, Id, Kind, LOCAL, ProcessReference, Segment};
 use zirbana::resource::Request;
@@ -39,19 +40,19 @@ pub(crate) struct Values<'held> {
     pub secrets: &'held BTreeMap<String, SecretString>,
 }
 
-enum Input<'definition, 'expression> {
-    Connection(&'definition App, &'expression Key, Property),
-    Secret(VariableName),
-    Machine(&'expression Id<{ Kind::Machine }>),
-    Text(Cow<'expression, str>),
+enum Input<'value> {
+    Connection(&'value App, &'value Key, Property),
+    Secret(Cow<'value, VariableName>),
+    Machine(&'value Id<{ Kind::Machine }>),
+    Text(Cow<'value, str>),
 }
 
 pub(crate) struct LocalValues<'held> {
     pub values: Values<'held>,
     bindings: Bindings<'held, ServiceEngine>,
-    stored: BTreeMap<zirbana::names::Name, Serving<'held>>,
+    stored: BTreeMap<Name, Serving<'held>>,
     bridge: Option<&'held Project>,
-    proxy: Option<&'held zirbana::names::Name>,
+    proxy: Option<&'held Name>,
     processes: OnceCell<BTreeMap<ProcessReference, url::Host<String>>>,
 }
 
@@ -77,11 +78,11 @@ impl<'held> LocalValues<'held> {
         Ok(self.bindings.connect(self.values.document, app, &self.stored, self.access(), self.processes())?)
     }
 
-    pub(crate) fn environment<'env, Name: Display + Clone + Ord + 'env>(
+    pub(crate) fn environment<'env, Variable: Display + Clone + Ord + 'env>(
         &self,
         owner: &Address,
-        env: impl IntoIterator<Item = (&'env Name, &'env ProgramValue)>,
-    ) -> Result<BTreeMap<Name, SecretString>, DeploymentError> {
+        env: impl IntoIterator<Item = (&'env Variable, &'env ProgramValue)>,
+    ) -> Result<BTreeMap<Variable, SecretString>, DeploymentError> {
         let field = |app: &App, key: &Key, property| Ok(self.bindings.field(self.values.document, app, (key, property), &self.stored, self.access(), self.processes())?);
         let address = |_: &Id<{ Kind::Machine }>| Ok(self.bridge.map_or_else(|| Ipv4Addr::LOCALHOST.to_string(), |_| HOST_ALIAS.to_owned()));
         self.values.resolve(owner, env, field, address)
@@ -89,13 +90,15 @@ impl<'held> LocalValues<'held> {
 }
 
 impl<'held> Values<'held> {
+    // --- [SOURCES]
+
     pub(crate) fn connections<'env>(self, owner: &Address, env: impl IntoIterator<Item = &'env ProgramValue>) -> Result<Vec<(&'held App, &'held Key)>, DeploymentError> {
-        let at = Site::from(owner.clone()).key("env");
+        let at = || Site::from(owner.clone()).key("env");
         env.into_iter()
             .flat_map(ProgramValue::connections)
             .map(|(app, key, _)| {
-                let app = self.app(owner, app).map_err(|reason| at.clone().refuse(reason))?;
-                let (key, _) = app.resources.get_key_value(key).ok_or_else(|| at.clone().refuse(format!("needs undeclared resource `{key}` of `{}`", app.id)))?;
+                let app = self.app(owner, app).map_err(|reason| at().refuse(reason))?;
+                let (key, _) = app.resources.get_key_value(key).ok_or_else(|| at().refuse(format!("needs undeclared resource `{key}` of `{}`", app.id)))?;
                 Ok((app, key))
             })
             .collect()
@@ -106,43 +109,50 @@ impl<'held> Values<'held> {
         self.document.app(name).ok_or_else(|| format!("refers to undeclared `app:{name}`"))
     }
 
-    fn routes(self) -> impl Fn(&Domain) -> Option<String> {
-        let routes = OnceCell::new();
-        move |domain| {
-            let named = self.environment?;
-            let domain = named.preview_routes.get(domain).unwrap_or(domain);
-            let routes = routes.get_or_init(|| named.addressed_routes(&self.document.apps).0);
-            let (_, route) = routes.iter().find(|(_, route)| route.address.fqdn == *domain && route.route.visibility == Visibility::Public && route.route.target.declared().is_some())?;
-            Some(public_url(named, route))
-        }
+    pub(crate) fn has_fixed_port(self, target: &ProcessReference) -> bool {
+        self.document.app(target.app.name()).and_then(|app| app.process(&target.process)).is_some_and(|process| process.port.is_some())
     }
 
-    fn input<'env>(self, owner: &Address, part: &'env ProgramValue, route: impl FnOnce(&Domain) -> Option<String>) -> Result<Input<'held, 'env>, String> {
+    fn input<'value>(&'value self, owner: &Address, part: &'value ProgramValue, routes: &OnceCell<Vec<(Site, Addressed)>>) -> Result<Input<'value>, String> {
+        let addressed = |named: &Environment| routes.get_or_init(|| named.addressed_routes(&self.document.apps).0).iter().map(|(_, route)| route);
         match part {
             ProgramValue::ConnectionField { app, key, field } => {
+                let published = |target: &ProcessReference| {
+                    self.has_fixed_port(target)
+                        && self.environment.is_none_or(|named| {
+                            let address = Address::from(target);
+                            !named.preview && !addressed(named).any(|route| route.route.target.declared() == Some(&address))
+                        })
+                };
                 let found = self.app(owner, app.as_ref())?;
                 let id = &found.id;
-                let runs = self.environment.is_none_or(|named| named.runs(id));
                 let connection = found.connection(key).filter(|connection| connection.fields.iter().any(|held| held.property == *field));
-                match (runs, connection.map(|connection| connection.request)) {
-                    (false, _) => Err(format!("needs `{id}`, which this environment does not run")),
-                    (true, None) => Err(format!("needs {field} of `{id}` resource `{key}`, which declares no such field")),
-                    (true, Some(Request::Process(target))) if matches!(owner.kind(), Kind::App | Kind::Daemon) && !self.published(target) =>
+                match connection.map(|connection| connection.request) {
+                    _ if self.environment.is_some_and(|named| !named.runs(id)) => Err(format!("needs `{id}`, which this environment does not run")),
+                    None => Err(format!("needs {field} of `{id}` resource `{key}`, which declares no such field")),
+                    Some(Request::Process(target)) if matches!(owner.kind(), Kind::App | Kind::Daemon) && !published(target) =>
                         Err(format!("needs `{target}` on a fixed host port, which it does not publish")),
-                    (true, Some(_)) => Ok(Input::Connection(found, key, *field)),
+                    Some(_) => Ok(Input::Connection(found, key, *field)),
                 }
             }
             ProgramValue::AppSetting { app, key } => {
                 let app = self.app(owner, app.as_ref())?;
                 let setting = app.settings.get(key).ok_or_else(|| format!("needs `{}` setting `{key}`, which is not declared", app.id))?;
                 Ok(match setting {
-                    Setting::Secret { name } => Input::Secret(app_secret(&app.id, key, name.as_ref())),
-                    _ => Input::Text(Cow::Owned(self.plain(app, key, setting)?)),
+                    Setting::Secret { name } => Input::Secret(Cow::Owned(app_secret(&app.id, key, name.as_ref()))),
+                    Setting::Plain(_) | Setting::Local { .. } => Input::Text(self.plain(app, key, setting)?),
                 })
             }
-            ProgramValue::NamedSecret { name } => Ok(Input::Secret(name.clone())),
+            ProgramValue::NamedSecret { name } => Ok(Input::Secret(Cow::Borrowed(name))),
             ProgramValue::PublicUrl { domain, local } => {
-                let selected = self.environment.map_or_else(|| local.as_deref().map(Cow::Borrowed), |_| route(domain).map(Cow::Owned));
+                let selected = self.environment.map_or_else(
+                    || local.as_deref().map(Cow::Borrowed),
+                    |named| {
+                        let domain = named.preview_routes.get(domain).unwrap_or(domain);
+                        let route = addressed(named).find(|route| route.address.fqdn == *domain && route.route.visibility == Visibility::Public && route.route.target.declared().is_some())?;
+                        Some(Cow::Owned(public_url(named, route)))
+                    },
+                );
                 selected.map(Input::Text).ok_or_else(|| format!("has no URL for `{domain}` in this environment"))
             }
             ProgramValue::MachineAddress { machine, local } => match (self.environment, local) {
@@ -157,37 +167,38 @@ impl<'held> Values<'held> {
         }
     }
 
-    pub(crate) fn published(self, target: &ProcessReference) -> bool {
-        let port = self.document.app(target.app.name()).and_then(|app| app.process(&target.process)).and_then(|process| process.port);
-        port.is_some() && self.environment.is_none_or(|named| !named.preview && !named.routes.iter().any(|route| route.target.declared() == Some(&Address::from(target))))
-    }
+    // --- [RESOLUTION]
 
-    pub(crate) fn fixed<Name: Display + Clone + Ord>(self, owner: &Address, env: &BTreeMap<Name, ProgramValue>) -> Result<BTreeMap<Name, SecretString>, DeploymentError> {
+    pub(crate) fn fixed<'env, Variable: Display + Clone + Ord + 'env>(
+        self,
+        owner: &Address,
+        env: impl IntoIterator<Item = (&'env Variable, &'env ProgramValue)>,
+    ) -> Result<BTreeMap<Variable, SecretString>, DeploymentError> {
         self.resolve(owner, env, |_, _, _| Err(DeploymentError::Unresolved("a connection field")), |_| Err(DeploymentError::Unresolved("a machine address")))
     }
 
-    pub(crate) fn resolve<'env, Name: Display + Clone + Ord + 'env>(
+    pub(crate) fn resolve<'env, Variable: Display + Clone + Ord + 'env>(
         self,
         owner: &Address,
-        env: impl IntoIterator<Item = (&'env Name, &'env ProgramValue)>,
+        env: impl IntoIterator<Item = (&'env Variable, &'env ProgramValue)>,
         connection: impl Fn(&App, &Key, Property) -> Result<SecretString, DeploymentError>,
         machine: impl Fn(&Id<{ Kind::Machine }>) -> Result<String, DeploymentError>,
-    ) -> Result<BTreeMap<Name, SecretString>, DeploymentError> {
-        let route = self.routes();
+    ) -> Result<BTreeMap<Variable, SecretString>, DeploymentError> {
+        let routes = OnceCell::new();
         env.into_iter()
             .map(|(name, expression)| {
-                let at = Site::from(owner.clone()).key("env").key(name.to_string().as_str());
-                let mut value = String::new();
-                expression.parts().try_for_each(|part| {
-                    match self.input(owner, part, &route).map_err(|reason| at.clone().refuse(reason))? {
-                        Input::Connection(app, key, field) => value.push_str(connection(app, key, field)?.expose_secret()),
-                        Input::Secret(secret) => value.push_str(self.secret(&secret, at.subject.clone())?.expose_secret()),
-                        Input::Machine(target) => value.push_str(&machine(target)?),
-                        Input::Text(text) => value.push_str(&text),
-                    }
-                    Ok::<_, DeploymentError>(())
-                })?;
-                (!value.contains('\0')).then(|| (name.clone(), SecretString::from(value))).ok_or_else(|| at.refuse("the resolved text holds a NUL character").into())
+                let at = || Site::from(owner.clone()).key("env").key(&name.to_string());
+                let parts = expression.parts().map(|part| {
+                    let input = self.input(owner, part, &routes).map_err(|reason| at().refuse(reason))?;
+                    Ok::<_, DeploymentError>(match input {
+                        Input::Connection(app, key, field) => Cow::Owned(connection(app, key, field)?.expose_secret().to_owned()),
+                        Input::Secret(secret) => Cow::Borrowed(self.secret(&secret).ok_or_else(|| unset(&Secret::Named(secret.into_owned()), owner.clone().into()))?),
+                        Input::Machine(target) => Cow::Owned(machine(target)?),
+                        Input::Text(text) => text,
+                    })
+                });
+                let value = parts.collect::<Result<String, _>>()?;
+                (!value.contains('\0')).then(|| (name.clone(), SecretString::from(value))).ok_or_else(|| at().refuse("the resolved text holds a NUL character").into())
             })
             .collect()
     }
@@ -202,56 +213,62 @@ impl<'held> Values<'held> {
                         let input = app_secret(&app.id, key, name.as_ref());
                         secret(&input).ok_or_else(|| unset(&Secret::Named(input), at().into()))?
                     }
-                    _ => self.plain(app, key, setting).map_err(|reason| Site::from(at()).refuse(reason))?.into(),
+                    Setting::Plain(_) | Setting::Local { .. } => self.plain(app, key, setting).map_err(|reason| Site::from(at()).refuse(reason))?.into_owned().into(),
                 };
                 Ok((VariableName::from(key), held))
             })
             .collect()
     }
 
+    fn secret(self, name: &VariableName) -> Option<&'held str> { self.secrets.get(name.as_ref()).map(ExposeSecret::expose_secret) }
+
+    fn plain<'value>(&'value self, app: &App, key: &Key, setting: &'value Setting) -> Result<Cow<'value, str>, String> {
+        let selected = plain(self.environment, app, key, setting).ok_or_else(|| format!("needs a plain value for `{}` setting `{key}`", app.id))?;
+        Ok(match selected {
+            SettingValue::Text(text) => Cow::Borrowed(text),
+            SettingValue::Integer(_) | SettingValue::Boolean(_) => Cow::Owned(selected.to_string()),
+        })
+    }
+
+    // --- [PLANNING]
+
     pub(crate) fn unavailable<'env>(self, expressions: impl IntoIterator<Item = (Address, &'env str, &'env ProgramValue)>) -> Vec<Refusal> {
-        let route = self.routes();
+        let routes = OnceCell::new();
         expressions
             .into_iter()
             .flat_map(|(owner, name, value)| {
-                let site = Site::from(owner.clone()).key("env").key(name);
-                let route = &route;
-                value.parts().filter_map(move |part| Some(site.clone().refuse(self.input(&owner, part, route).err()?)))
+                let routes = &routes;
+                value.parts().filter_map(move |part| self.input(&owner, part, routes).err().map(|reason| Site::from(owner.clone()).key("env").key(name).refuse(reason)))
             })
             .collect()
     }
 
-    fn secret(self, name: &VariableName, at: Subject) -> Result<&'held SecretString, DeploymentError> { self.secrets.get(name.as_ref()).ok_or_else(|| unset(&Secret::Named(name.clone()), at).into()) }
-
-    fn plain(self, app: &App, key: &Key, setting: &Setting) -> Result<String, String> {
-        plain(self.environment, app, key, setting).map(ToString::to_string).ok_or_else(|| format!("needs a plain value for `{}` setting `{key}`", app.id))
-    }
-
-    pub(crate) fn specification<'env, Name: Display + 'env>(
+    pub(crate) fn specification<'env, Variable: AsRef<str> + 'env>(
         self,
         owner: &Address,
         key: &SecretString,
-        env: impl IntoIterator<Item = (&'env Name, &'env ProgramValue)>,
+        env: impl IntoIterator<Item = (&'env Variable, &'env ProgramValue)>,
     ) -> Result<Value, serde_json::Error> {
-        let env = env.into_iter().map(|(name, value)| (name.to_string(), value)).collect::<BTreeMap<_, _>>();
-        env.first_key_value().map_or(Ok(Value::Null), |_| {
-            let route = self.routes();
-            let inputs = env
-                .values()
-                .flat_map(|value| value.parts())
-                .map(|part| {
-                    self.input(owner, part, &route).map(|input| match input {
-                        Input::Connection(..) | Input::Machine(_) => None,
-                        Input::Text(text) => Some(text),
-                        Input::Secret(name) => self.secrets.get(name.as_ref()).map(|value| Cow::Borrowed(value.expose_secret())),
-                    })
+        let env = env.into_iter().map(|(name, value)| (name.as_ref(), value)).collect::<BTreeMap<_, _>>();
+        let Some(_) = env.first_key_value() else { return Ok(Value::Null) };
+        let routes = OnceCell::new();
+        let inputs = env
+            .values()
+            .flat_map(|value| value.parts())
+            .map(|part| {
+                self.input(owner, part, &routes).map(|input| match input {
+                    Input::Connection(..) | Input::Machine(_) => None,
+                    Input::Text(text) => Some(text),
+                    Input::Secret(name) => self.secret(&name).map(Cow::Borrowed),
                 })
-                .collect::<Vec<_>>();
-            let identity = sealed(key, &(&env, inputs))?;
-            Ok(json!({ "environment": identity, "valueSources": descriptions(env.iter().map(|(name, value)| (name, *value))) }))
-        })
+            })
+            .collect::<Vec<_>>();
+        let identity = sealed(key, &(&env, inputs))?;
+        Ok(json!({ "environment": identity, "valueSources": descriptions(env) }))
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn plain<'held>(environment: Option<&'held Environment>, app: &App, key: &Key, setting: &'held Setting) -> Option<&'held SettingValue> {
     let named = environment.and_then(|environment| environment.overrides.iter().find(|stated| stated.app == app.id)?.settings.get(key));
@@ -259,8 +276,10 @@ pub(crate) fn plain<'held>(environment: Option<&'held Environment>, app: &App, k
 }
 
 pub(crate) fn public_url(environment: &Environment, route: &Addressed) -> String {
-    let tls = route.route.edge.is_some() || environment.ingress.as_ref().is_some_and(|ingress| ingress.certificates.is_some());
-    let scheme = if tls { "https" } else { "http" };
+    let scheme = match (&route.route.edge, environment.ingress.as_ref().and_then(|ingress| ingress.certificates.as_ref())) {
+        (None, None) => Scheme::HTTP,
+        _ => Scheme::HTTPS,
+    };
     format!("{scheme}://{}", route.address.fqdn)
 }
 
@@ -299,13 +318,17 @@ pub(crate) fn programs<'held>(document: &'held Document, environment: Option<&'h
             app.environment(Some(process)).map(move |(name, value)| (address.clone(), name.as_ref(), value))
         })
     });
+    programs.chain(services(document, environment))
+}
+
+pub(crate) fn services<'held>(document: &'held Document, environment: Option<&'held Environment>) -> impl Iterator<Item = (Address, &'held str, &'held ProgramValue)> {
     let (containers, daemons) = environment.map_or((&document.local.containers, &document.local.daemons), |named| (&named.containers, &named.daemons));
     let containers = containers.iter().flat_map(|container| container.env.iter().map(move |(name, value)| (Address::from(&container.id), name.as_ref(), value)));
     let daemons = daemons.iter().flat_map(|daemon| daemon.env.iter().map(move |(name, value)| (Address::from(&daemon.id), name.as_ref(), value)));
-    programs.chain(containers).chain(daemons)
+    containers.chain(daemons)
 }
 
-pub(crate) fn descriptions<'env, Name: Display + 'env>(env: impl IntoIterator<Item = (&'env Name, &'env ProgramValue)>) -> BTreeMap<String, String> {
+pub(crate) fn descriptions<'env, Variable: Display + ?Sized + 'env>(env: impl IntoIterator<Item = (&'env Variable, &'env ProgramValue)>) -> BTreeMap<String, String> {
     env.into_iter().map(|(name, value)| (name.to_string(), value.to_string())).collect()
 }
 
@@ -315,6 +338,6 @@ pub(crate) fn deferred<'env>(env: impl IntoIterator<Item = &'env ProgramValue>) 
 
 pub(crate) fn daemon_deferred<K, S, O>(daemon: &Daemon<K, S, O>) -> bool { !daemon.after.is_empty() || deferred(daemon.env.values()) }
 
-pub(crate) fn environment<Key: Display>(values: BTreeMap<Key, SecretString>) -> BTreeMap<String, String> {
+pub(crate) fn environment<Variable: Display>(values: BTreeMap<Variable, SecretString>) -> BTreeMap<String, String> {
     values.into_iter().map(|(key, value)| (key.to_string(), value.expose_secret().to_owned())).collect()
 }

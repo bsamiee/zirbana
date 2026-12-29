@@ -5,6 +5,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zirbana::{errors::grouped, names::Name, project::Document, reference::Address};
+use zirbana_placement::placement::{Intent, Placement};
+use zirbana_placement::selection::Selection;
 
 use crate::DeploymentError;
 use crate::disclosure::Disclose;
@@ -136,8 +138,8 @@ impl Report {
     pub(crate) async fn read(
         &mut self,
         planner: &crate::plan::Planner<'_>,
-        intent: &zirbana_placement::placement::Intent,
-        placement: Option<&zirbana_placement::placement::Placement>,
+        intent: &Intent,
+        (placement, selected): (Option<&Placement>, &Selection),
         inventory: &crate::inventory::Inventory,
         machines: &std::collections::BTreeMap<Name, crate::inventory::Reached>,
         state: Option<&crate::state::Snapshot>,
@@ -145,7 +147,8 @@ impl Report {
         self.release = state.and_then(crate::state::Snapshot::whole_release).map(|release| release.revision.id);
         self.unread.extend(inventory.unscheduled.iter().map(accounts::failure));
         self.unread.extend(inventory.unresolved().map(|(address, reason)| Unread { address, reason }));
-        let read = futures::future::OptionFuture::from(state.map(|snapshot| resources::read(planner, intent, placement, inventory, machines, snapshot)));
+        let reached = placement.map_or(selected, |placed| &placed.selection);
+        let read = futures::future::OptionFuture::from(state.map(|snapshot| resources::read(planner, intent, (placement, reached), inventory, machines, snapshot)));
         self.extend(read.await.into_iter().flatten());
         self.sort();
     }
@@ -162,9 +165,12 @@ impl Report {
 
         let changes = graph.iter().filter(|change| !matches!(change.address.kind(), zirbana::reference::Kind::Artifacts | zirbana::reference::Kind::Release)).filter_map(|change| {
             let recorded = state.record(&change.address).and_then(|record| record.standing.as_ref());
-            let work = recorded.map(|request| &request.work);
             let fields: Vec<Field> = match &change.reason {
-                Reason::Declared(_) => fields("settings", [Some(&change.work), work, work]).into_iter().map(|field| Field { observed: Reading::Unknown, ..field }).collect(),
+                Reason::Declared(_) => {
+                    let declared = change.work.clone().disclosed();
+                    let prior = recorded.map(|request| request.work.clone().disclosed());
+                    fields("settings", [Some(&declared), prior.as_ref(), prior.as_ref()]).into_iter().map(|field| Field { observed: Reading::Unknown, ..field }).collect()
+                }
                 Reason::Undeclared if change.recorded => Field::compared("resource", [Reading::Absent, Reading::from(Value::Bool(true)), Reading::Unknown]).into_iter().collect(),
                 Reason::Missing if recorded.is_none() && change.recorded => Field::compared("resource", [Reading::from(Value::Bool(true)), Reading::Absent, Reading::Unknown]).into_iter().collect(),
                 _ => Vec::new(),
@@ -205,6 +211,15 @@ pub(crate) async fn tick(run: &Run, document: &Document, environment: &Name, hos
         crate::monitoring::drift(run, document, environment, host, report).await
     });
     futures::future::OptionFuture::from(observing).await.transpose().map(|healthy| healthy.unwrap_or(true))
+}
+
+pub(crate) fn private_readings<T: PartialEq>(declared: Option<&T>, recorded: Option<&T>, missing: Reading, observed: Option<&T>, absent: Reading) -> [Reading; 3] {
+    let label = |value: &T| match Some(value) {
+        current if current == declared => Value::from("declared"),
+        prior if prior == recorded => Value::from("recorded"),
+        _ => Value::from("changed"),
+    };
+    [declared.map(label).into(), recorded.map_or(missing, |value| label(value).into()), observed.map_or(absent, |value| label(value).into())]
 }
 
 pub(crate) fn fields(field: &str, values: [Option<&Value>; 3]) -> Vec<Field> {

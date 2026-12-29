@@ -87,7 +87,7 @@ impl Supplier<Server> for Account {
     }
 
     async fn mark(&self, found: &Observation<Server>, owner: Uuid) -> Result<Option<Operation>, ProviderError> {
-        let arn = read_instance(self, &found.location, &found.identity.id).await?.db_instance_arn.ok_or_else(|| ProviderError::incomplete(Provider::Aws, &found.identity.id))?;
+        let arn = current_instance(self, found).await?.db_instance_arn.ok_or_else(|| ProviderError::incomplete(Provider::Aws, &found.identity.id))?;
         write_client(self, &found.location).add_tags_to_resource().resource_name(arn).tags(ownership_tag(owner)).send().await.map(|_| None).map_err(write_error("tag the RDS instance with its owner"))
     }
 
@@ -96,7 +96,7 @@ impl Supplier<Server> for Account {
         let call = match change {
             Change::Resize(capacity) => {
                 let (standby, grown) = capacity.resize_settings(found.observed.capacity.as_ref(), Provider::Aws)?;
-                let native = read_instance(self, &found.location, &found.identity.id).await?;
+                let native = current_instance(self, found).await?;
                 let iops = native.iops.filter(|iops| matches!((native.storage_type(), iops), (Some("io1" | "io2"), _) | (Some("gp3"), 3001..)));
                 call.db_instance_class(&capacity.size).set_multi_az(standby).set_allocated_storage(grown).set_iops(grown.and(iops))
             }
@@ -121,7 +121,7 @@ impl Supplier<Server> for Account {
 #[async_trait]
 impl Access for Account {
     async fn sign_in(&self, server: &Observation<Server>, connection: Connection) -> Result<Connection, ProviderError> {
-        let (config, native) = (self.at(&server.location), read_instance(self, &server.location, &server.identity.id).await?);
+        let (config, native) = (self.at(&server.location), current_instance(self, server).await?);
         let login = match native.master_user_secret() {
             None => None,
             Some(_) => {
@@ -155,6 +155,8 @@ fn write_client(account: &Account, location: &Location) -> Client { Client::from
 
 fn ownership_tag(owner: Uuid) -> Tag { Tag::builder().key(Owner::KEY).value(owner).build() }
 
+fn owner(native: &DbInstance) -> Option<Owner> { Owner::among(native.tag_list().iter().filter_map(|tag| tag.key().zip(tag.value()))) }
+
 fn administrator(native: &DbInstance) -> Option<(&str, &str)> {
     let secret = native.master_user_secret()?;
     let arn = secret.secret_arn().filter(|arn| !arn.is_empty())?;
@@ -170,7 +172,14 @@ fn security_groups(sources: &BTreeSet<Source>) -> Result<Vec<String>, ProviderEr
 async fn read_instance(account: &Account, location: &Location, id: &str) -> Result<DbInstance, ProviderError> {
     let request = Client::new(&account.at(location)).describe_db_instances().db_instance_identifier(id);
     let answer = request.send().await.map_err(read_error("read the RDS instance"))?;
-    answer.db_instances.into_iter().flatten().next().ok_or_else(|| Provider::Aws.refuse(id, Refusal::Absent))
+    answer.db_instances.into_iter().flatten().find(|native| native.db_instance_identifier() == Some(id)).ok_or_else(|| Provider::Aws.refuse(id, Refusal::Absent))
+}
+
+async fn current_instance(account: &Account, found: &Observation<Server>) -> Result<DbInstance, ProviderError> {
+    let native = read_instance(account, &found.location, &found.identity.id).await?;
+    let refuse = |reason: Refusal| Provider::Aws.refuse(&found.identity.id, reason);
+    (native.dbi_resource_id() == Some(found.identity.immutable.as_str())).ok_or_else(|| refuse(Refusal::Replaced))?;
+    (owner(&native).filter(|mark| !mark.is_nobody()) == found.owner).then_some(native).ok_or_else(|| refuse(Refusal::Foreign))
 }
 
 async fn certificate_bundle(region: &str) -> Result<String, ProviderError> {
@@ -216,8 +225,7 @@ fn observe_instance(native: &DbInstance) -> Result<Observation<Server>, Provider
         managed_administrator: native.master_user_secret().is_some(),
         ..
     };
-    let owner = Owner::among(native.tag_list().iter().filter_map(|tag| tag.key().zip(tag.value())));
     let failure = (is_inoperable || FAILED_STATES.contains(&status)).then(|| format!("the server is {status}"));
     let ready = matches!(status, "available" | "storage-initialization" | "storage-optimization") && (!observed.managed_administrator || administrator(native).is_some());
-    Ok(Observation { name: Some(id.to_owned()), failure, ..Observation::new(id, immutable, owner, ready, observed) })
+    Ok(Observation { name: Some(id.to_owned()), failure, ..Observation::new(id, immutable, owner(native), ready, observed) })
 }

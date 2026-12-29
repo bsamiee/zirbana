@@ -7,7 +7,7 @@ use rstest::rstest;
 use serde::{Deserialize, Serialize};
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
-use zirbana_accounts::{Observation, Recorded, Replay};
+use zirbana_accounts::{Observation, Recorded, Replay, Submission};
 use zirbana_faults::{Broken, Fault, interleaved, order, paused, sweep};
 use zirbana_provisioning::execution::{self, ChangeError, Execution, Failure, Outputs, Run};
 use zirbana_provisioning::graph::{Action, Change, Graph, Input, Output};
@@ -19,6 +19,11 @@ use crate::servers::{Server, Servers, Update};
 use crate::{TestError, change};
 
 // --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct Reply {
+    submission: Submission,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 enum Stage {
@@ -178,8 +183,12 @@ async fn cancellation_stops_submissions_and_records_late_replies(#[values(Stage:
         let result = result?;
         assert!(servers.sent().iter().all(|at| *at < stopped), "stopped after {seconds} s: {result:?}");
         let records = environment.inspect::<String, Record<String>>().await?.state;
-        let serialized = records.iter().map(|(_, record)| serde_json::to_string(record)).collect::<Result<String, _>>()?;
-        assert!(servers.objects().iter().all(|found| serialized.contains(&found.identity.id)), "stopped after {seconds} s, an answer is missing in {serialized}");
+        let replies = records.iter().flat_map(|(_, record)| record.live()).map(|request| {
+            let reply = Reply::deserialize(request.receipt.as_ref().ok_or(TestError::Fixture)?)?;
+            reply.submission.id.ok_or(TestError::Fixture)
+        });
+        let recorded = replies.collect::<Result<BTreeSet<_>, _>>()?;
+        assert!(servers.objects().iter().all(|found| recorded.contains(&found.identity.id)), "stopped after {seconds} s, an answer is missing in {recorded:?}");
         let is_done = result.failed.is_empty() && result.withheld.is_empty();
         recover(&environment, &slow, &graph).await?;
         assert_eq!((observed(&servers), is_done || servers.sent().len() > before), (stage.expected_servers(), true), "stopped after {seconds} s");

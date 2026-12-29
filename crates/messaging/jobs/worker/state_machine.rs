@@ -1,6 +1,6 @@
 use core::{iter, mem, num::NonZero, ops::ControlFlow, time::Duration};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use jiff::{SignedDuration, Timestamp};
 use tokio::{sync::oneshot, time::Instant};
@@ -10,7 +10,7 @@ use super::{Draining, RetryPolicy, WorkerConfig, WorkerEvent};
 use crate::errors::{ErrorCode, JobsError};
 use crate::job::{Cancellation, CancellationReason, DeadLetterCause, Envelope, Lease, Outcome};
 use crate::schedule::{MissedTimes, PositiveDuration, Schedule};
-use crate::workflow::{Answer, Ask, AttemptSteps, Call, StepRequest};
+use crate::workflow::{Answer, Ask, AttemptSteps, Call, Question, StepRequest};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -19,10 +19,16 @@ use crate::workflow::{Answer, Ask, AttemptSteps, Call, StepRequest};
 pub(crate) type Recorded = Result<Answer, JobsError>;
 pub(crate) type Reply = oneshot::Sender<Recorded>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct LeaseRequest {
-    pub(crate) deliveries: Vec<Uuid>,
-    pub(crate) is_repeated: bool,
+    slots: NonZero<u16>,
+    submitted: OnceLock<Vec<Uuid>>,
+}
+
+impl LeaseRequest {
+    pub(crate) fn submit(&self) -> &[Uuid] { self.submitted.get_or_init(|| iter::repeat_with(Uuid::now_v7).take(NonZero::<usize>::from(self.slots).get()).collect()) }
+
+    pub(crate) fn submitted(&self) -> Option<&[Uuid]> { self.submitted.get().map(Vec::as_slice) }
 }
 
 #[derive(Debug)]
@@ -84,21 +90,19 @@ pub(crate) enum Input {
     Changed,
     ShutdownRequested,
     Abandoned,
-    Polled(Option<u16>),
-    Called { id: Uuid, delivery: Uuid, call: Call, reply: Reply },
+    Called { id: Uuid, delivery: Uuid, call: Call },
     StepRecorded { step: StepRequest, recorded: Recorded, reply: Reply },
-    Leased { request: LeaseRequest, result: Result<Leased, JobsError> },
+    Leased(Result<Leased, JobsError>),
     Updated { changes: Vec<(Lease, DeliveryChange)>, result: Result<Vec<LeaseStatus>, JobsError> },
     Scheduled { schedule: usize, result: Result<ScheduleState, JobsError> },
 }
 
 #[derive(Debug)]
 pub(crate) enum Command {
-    Deliver(Result<WorkerEvent, JobsError>),
+    Ready,
     Answer(Reply, Result<Answer, JobsError>),
     RecordStep(StepRequest, Reply),
-    Lease(NonZero<u16>),
-    RepeatLease(LeaseRequest),
+    Lease(Arc<LeaseRequest>),
     Update(Vec<(Lease, DeliveryChange)>),
     EnqueueScheduled { schedule: usize, name: String, due: Option<Timestamp> },
 }
@@ -127,10 +131,11 @@ struct HeldJob {
 impl HeldJob {
     const fn is_running(&self) -> bool { matches!(self.stage, Stage::Running { .. } | Stage::Cancelled { .. }) }
 
-    fn wakes(&self) -> Instant {
+    const fn deadline(&self) -> Option<Instant> {
         match self.stage {
-            Stage::Running { until: Some(until) } | Stage::Cancelled { until } => until.min(self.next_update),
-            Stage::Unread(_) | Stage::Running { until: None } | Stage::Settling { .. } => self.next_update,
+            Stage::Running { until } => until,
+            Stage::Cancelled { until } => Some(until),
+            Stage::Unread(_) | Stage::Settling { .. } => None,
         }
     }
 
@@ -138,42 +143,45 @@ impl HeldJob {
         (self.stage, self.steps, self.next_update, self.refusals) = (Stage::Settling { change, reply }, AttemptSteps::default(), now, 0);
     }
 
-    fn give_back(&mut self, config: &WorkerConfig, now: Instant) {
-        let change = match self.stage {
-            Stage::Cancelled { .. } => DeliveryChange::settling(Outcome::Retry { delay: None, reason: config.timeout_reason() }, &self.lease, &config.retry),
-            Stage::Unread(_) | Stage::Running { .. } | Stage::Settling { .. } => DeliveryChange::Release,
-        };
-        self.settle(change, None, now);
+    fn give_back(&mut self, config: &WorkerConfig, stopped: Instant) {
+        let timed_out = matches!(self.stage, Stage::Cancelled { .. }) || self.deadline().is_some_and(|until| until <= stopped);
+        let change =
+            timed_out.then(|| Outcome::Retry { delay: None, reason: config.timeout_reason() }).map_or(DeliveryChange::Release, |outcome| DeliveryChange::settling(outcome, &self.lease, &config.retry));
+        self.settle(change, None, stopped);
     }
 
-    fn expire(&mut self, now: Instant, stopping: Option<Instant>, config: &WorkerConfig) -> Option<CancellationReason> {
-        match self.stage {
-            Stage::Unread(_) if stopping.is_some() => {
-                self.give_back(config, now);
-                None
+    fn expire(&mut self, now: Instant, stopping: Option<Instant>, config: &WorkerConfig) -> Option<Cancellation> {
+        let (stopped, reason) = match self.stage {
+            Stage::Running { .. } | Stage::Cancelled { .. } if let Some(deadline) = stopping.filter(|until| *until <= now) => (deadline, Some(CancellationReason::Shutdown)),
+            Stage::Cancelled { until } if until <= now => (until, None),
+            Stage::Running { until: Some(timeout) } if timeout <= now => {
+                let until = timeout + config.grace_period.get();
+                self.stage = Stage::Cancelled { until };
+                (until, Some(CancellationReason::Timeout))
             }
-            Stage::Running { .. } | Stage::Cancelled { .. } if stopping.is_some_and(|until| until <= now) => {
-                self.give_back(config, now);
-                Some(CancellationReason::Shutdown)
-            }
-            Stage::Cancelled { until } if until <= now => {
-                self.give_back(config, now);
-                None
-            }
-            Stage::Running { until: Some(until) } if until <= now => {
-                self.stage = Stage::Cancelled { until: now + config.grace_period.get() };
-                Some(CancellationReason::Timeout)
-            }
-            Stage::Unread(_) | Stage::Running { .. } | Stage::Cancelled { .. } | Stage::Settling { .. } => None,
+            Stage::Unread(_) | Stage::Running { .. } | Stage::Cancelled { .. } | Stage::Settling { .. } => return None,
+        };
+        if stopped <= now {
+            self.give_back(config, stopped);
         }
+        reason.map(|reason| Cancellation { lease: self.lease, reason })
     }
 }
 
 #[derive(Debug)]
 enum Leasing {
     Idle,
-    Asked,
-    Unanswered(LeaseRequest),
+    Asked(Arc<LeaseRequest>),
+    Unanswered(Arc<LeaseRequest>),
+}
+
+impl Leasing {
+    fn submitted(&self) -> Option<&[Uuid]> {
+        match self {
+            Self::Idle => None,
+            Self::Asked(request) | Self::Unanswered(request) => request.submitted(),
+        }
+    }
 }
 
 // --- [SCHEDULES]
@@ -204,7 +212,7 @@ impl ScheduleCursor {
 // --- [STATE]
 
 #[derive(Debug)]
-pub(crate) struct WorkerState {
+pub(super) struct WorkerState {
     config: Arc<WorkerConfig>,
     next_lease: Option<Instant>,
     cursors: Vec<ScheduleCursor>,
@@ -212,7 +220,6 @@ pub(crate) struct WorkerState {
     held: BTreeMap<Uuid, HeldJob> = BTreeMap::new(),
     notices: VecDeque<Cancellation> = VecDeque::new(),
     failure: Option<JobsError> = None,
-    slots: Option<u16> = None,
     leasing: Leasing = Leasing::Idle,
     next_update: Option<Instant> = None,
     is_updating: bool = false,
@@ -222,16 +229,19 @@ pub(crate) struct WorkerState {
 }
 
 impl WorkerState {
-    pub(crate) fn new(config: Arc<WorkerConfig>, now: Instant) -> Self {
+    pub(super) fn new(config: Arc<WorkerConfig>, now: Instant) -> Self {
         let cursors = config.schedules.iter().map(|_| ScheduleCursor { next: Some(now), .. }).collect();
         Self { config, next_lease: Some(now), cursors, .. }
     }
 
-    pub(crate) fn step(&mut self, input: Input, now: Instant, wall: Timestamp, can_deliver: bool) -> (Vec<Command>, ControlFlow<Result<(), JobsError>, Option<Instant>>) {
+    pub(super) fn step(&mut self, input: Input, now: Instant, wall: Timestamp, slots: Option<u16>) -> (Vec<Command>, ControlFlow<Result<(), JobsError>, Option<Instant>>) {
+        if self.next_update.is_some_and(|at| at <= now) {
+            self.notices.extend(self.held.values_mut().filter_map(|held| held.expire(now, self.stopping, &self.config)));
+        }
         self.apply(input, now, wall);
         let update = self.update(now);
-        let event = can_deliver.then(|| self.next_event(now)).flatten().map(Command::Deliver);
-        let requests = [update, event, self.request_leases(now)];
+        let ready = slots.is_some_and(|count| self.has_event(count));
+        let requests = [update, ready.then_some(Command::Ready), self.request_leases(now, slots.filter(|_| !ready))];
         self.commands.extend(requests.into_iter().flatten());
         let schedules = iter::zip(&mut self.cursors, &self.config.schedules).enumerate().filter(|_| self.stopping.is_none());
         self.commands.extend(schedules.filter_map(|(schedule, (cursor, stated))| {
@@ -241,13 +251,13 @@ impl WorkerState {
         (mem::take(&mut self.commands), self.next(now))
     }
 
-    pub(crate) fn draining(&self, now: Instant) -> Option<Draining> {
+    pub(super) fn draining(&self) -> Option<Draining> {
         let (handling_until, shutdown_until) = self.stopping.zip(self.cutoff)?;
         let jobs = |running| self.held.values().filter(|held| held.is_running() == running).map(|held| held.lease.id).collect();
         Some(Draining {
             handling: jobs(true),
             settling: jobs(false),
-            leasing: !matches!(self.leasing, Leasing::Idle) && handling_until > now,
+            leasing: self.leasing.submitted().is_some(),
             cancellations: self.notices.len(),
             handling_until: handling_until.min(shutdown_until),
             shutdown_until,
@@ -255,14 +265,12 @@ impl WorkerState {
     }
 
     fn next(&mut self, now: Instant) -> ControlFlow<Result<(), JobsError>, Option<Instant>> {
-        let is_leasing = !matches!(self.leasing, Leasing::Idle) && self.stopping > Some(now);
-        let is_settled = self.held.is_empty() && self.notices.is_empty() && !is_leasing;
+        let submitted = self.leasing.submitted();
+        let is_settled = self.held.is_empty() && submitted.is_none();
         match self.cutoff {
-            Some(cutoff) if is_settled || cutoff <= now => ControlFlow::Break(if self.held.is_empty() {
-                self.failure.take().map_or(Ok(()), Err)
-            } else {
-                Err(JobsError::IncompleteShutdown { leases: self.held.values().map(|held| held.lease).collect() })
-            }),
+            Some(cutoff) if cutoff <= now && !is_settled =>
+                ControlFlow::Break(Err(JobsError::IncompleteShutdown { leases: self.held.values().map(|held| held.lease).collect(), unconfirmed: submitted.unwrap_or_default().to_vec() })),
+            Some(cutoff) if is_settled && self.notices.is_empty() || cutoff <= now => ControlFlow::Break(self.failure.take().map_or(Ok(()), Err)),
             Some(_) | None => {
                 let times = [self.next_lease, self.next_update, self.stopping, self.cutoff].into_iter().chain(self.cursors.iter().map(|cursor| cursor.next));
                 ControlFlow::Continue(times.flatten().filter(|at| *at > now).min())
@@ -277,66 +285,74 @@ impl WorkerState {
         match input {
             Input::Tick => {}
             Input::Changed => self.lease_by(Some(now)),
-            Input::Polled(slots) => self.slots = slots,
             Input::ShutdownRequested => {
                 let until = now + self.config.grace_period.get();
                 (self.stopping, self.cutoff, self.next_update) = (Some(until), Some(until + self.config.lease.get()), Some(now));
+                self.held.values_mut().filter(|held| matches!(held.stage, Stage::Unread(_))).for_each(|held| held.give_back(&self.config, now));
             }
             Input::Abandoned => {
-                self.stopping.get_or_insert(now + self.config.grace_period.get());
+                let stopped = now.min(*self.stopping.get_or_insert(now + self.config.grace_period.get()));
                 self.cutoff = [self.cutoff, Some(now + self.config.lease.get())].into_iter().flatten().min();
-                (self.slots, self.next_update) = (None, Some(now));
+                self.next_update = Some(now);
                 self.notices.clear();
-                self.held.values_mut().filter(|held| held.is_running()).for_each(|held| held.give_back(&self.config, now));
+                self.held.values_mut().filter(|held| !matches!(held.stage, Stage::Settling { .. })).for_each(|held| held.give_back(&self.config, stopped));
             }
-            Input::Called { id, delivery, call, reply } =>
-                if let Some(held) = active_delivery(&mut self.held, id, delivery) {
-                    match call {
-                        Call::Ask(ask, number) => self.commands.extend(held.steps.request(held.lease, Ask { delay: ask.delay.map(truncate_interval), ..ask }, number, reply)),
-                        Call::Fail { request, reason } => held.steps.fail(request, reason),
-                        Call::Check { within } => self.commands.push(Command::Answer(reply, held.steps.check(within))),
-                        Call::Complete(Outcome::Completed) if held.steps.completing => {
-                            drop(self.held.remove(&delivery));
-                            self.lease_by(Some(now));
-                            self.commands.push(Command::Answer(reply, Ok(Answer::Settled)));
-                            return;
-                        }
-                        Call::Complete(outcome) => {
-                            let outcome = if held.steps.diverged { Outcome::Diverged } else { outcome };
-                            let (outcome, reply) = match held.steps.unfinished(None).filter(|_| outcome == Outcome::Completed) {
-                                None => (outcome, Some(reply)),
-                                Some(unfinished) => {
-                                    let reason = Some(unfinished.to_string());
-                                    self.commands.push(Command::Answer(reply, Err(unfinished)));
-                                    (Outcome::Retry { delay: None, reason }, None)
-                                }
-                            };
-                            held.settle(DeliveryChange::settling(outcome, &held.lease, &self.config.retry), reply, now);
-                            self.next_update = Some(now);
-                        }
+            Input::Called { id, delivery, call } => {
+                let Some(held) = self.held.get_mut(&delivery).filter(|held| held.lease.id == id && held.is_running()) else { return };
+                match call {
+                    Call::Query(Question::Ask(ask, mode), reply) => self.commands.extend(held.steps.request(held.lease, Ask { delay: ask.delay.map(truncate_interval), ..ask }, mode, reply)),
+                    Call::Decoded(request) => held.steps.decoded(request),
+                    Call::Fail { request, reason } => held.steps.fail(request, reason),
+                    Call::Query(Question::Check { within }, reply) => self.commands.push(Command::Answer(reply, held.steps.check(within))),
+                    Call::Query(Question::Complete(Outcome::Completed), reply) if held.steps.completing => {
+                        drop(self.held.remove(&delivery));
+                        self.lease_by(Some(now));
+                        self.commands.push(Command::Answer(reply, Ok(Answer::Settled)));
+                        return;
                     }
-                    self.commands.extend(held.steps.advance());
-                },
-            Input::StepRecorded { step, recorded, reply } =>
-                if let Some(held) = active_delivery(&mut self.held, step.lease.id, step.lease.delivery) {
-                    match &recorded {
-                        Ok(Answer::Settled) => drop(self.held.remove(&step.lease.delivery)),
-                        Err(failure) if failure.code() == Some(ErrorCode::LeaseExpired) => self.end(step.lease, Err(step.lease.lost()), now),
-                        _ => self.commands.extend(held.steps.record(step.id, &recorded)),
+                    Call::Query(Question::Complete(outcome), reply) => {
+                        let (outcome, reply) = match outcome {
+                            _ if held.steps.diverged => (Outcome::Diverged, Some(reply)),
+                            Outcome::Completed if let Some(unfinished) = held.steps.unfinished(None) => {
+                                let reason = Some(unfinished.to_string());
+                                self.commands.push(Command::Answer(reply, Err(unfinished)));
+                                (Outcome::Retry { delay: None, reason }, None)
+                            }
+                            outcome => (outcome, Some(reply)),
+                        };
+                        held.settle(DeliveryChange::settling(outcome, &held.lease, &self.config.retry), reply, now);
+                        self.next_update = Some(now);
+                        return;
                     }
-                    self.commands.push(Command::Answer(reply, recorded));
-                },
-            Input::Leased { result: Ok(Leased { envelopes, deadline, next_poll }), .. } => {
+                }
+                self.commands.extend(held.steps.advance());
+            }
+            Input::StepRecorded { step, recorded, reply } => {
+                let Some(held) = self.held.get_mut(&step.lease.delivery).filter(|held| held.lease == step.lease && held.is_running()) else { return };
+                match &recorded {
+                    Ok(Answer::Settled) => drop(self.held.remove(&step.lease.delivery)),
+                    Err(failure) if failure.code() == Some(ErrorCode::LeaseExpired) => self.end(step.lease, Err(step.lease.lost()), now),
+                    _ => self.commands.extend(held.steps.record(step.id, &recorded)),
+                }
+                self.commands.push(Command::Answer(reply, recorded));
+            }
+            Input::Leased(Ok(Leased { envelopes, deadline, next_poll })) => {
                 (self.leasing, self.next_update) = (Leasing::Idle, Some(now));
-                self.lease_by(if envelopes.is_empty() { next_poll } else { Some(now) });
+                self.lease_by(envelopes.first().map(|_| now).or(next_poll));
                 self.held.extend(envelopes.into_iter().map(|envelope| {
                     let (lease, is_streamed) = (envelope.lease, envelope.position.is_some());
-                    (lease.delivery, HeldJob { lease, is_streamed, stage: Stage::Unread(envelope), next_update: deadline - self.config.lease.get() / 2, steps: AttemptSteps::default(), .. })
+                    let (stage, next_update) = match self.stopping {
+                        Some(_) => (Stage::Settling { change: DeliveryChange::Release, reply: None }, now),
+                        None => (Stage::Unread(envelope), deadline - self.config.lease.get() / 2),
+                    };
+                    (lease.delivery, HeldJob { lease, is_streamed, stage, next_update, steps: AttemptSteps::default(), .. })
                 }));
             }
-            Input::Leased { request, result: Err(failure) } => {
-                let is_worth_asking = failure.is_transient() && !(request.is_repeated && self.stopping.is_some());
-                self.leasing = if is_worth_asking { Leasing::Unanswered(LeaseRequest { is_repeated: true, ..request }) } else { Leasing::Idle };
+            Input::Leased(Err(failure)) => {
+                self.leasing = match mem::replace(&mut self.leasing, Leasing::Idle) {
+                    Leasing::Asked(request) if failure.is_transient() && request.submitted().is_some() => Leasing::Unanswered(request),
+                    Leasing::Asked(_) | Leasing::Unanswered(_) | Leasing::Idle => Leasing::Idle,
+                };
                 self.next_lease = Some(retry);
                 self.fail(failure);
             }
@@ -400,7 +416,10 @@ impl WorkerState {
     fn end(&mut self, lease: Lease, answer: Result<Answer, JobsError>, now: Instant) {
         match self.held.remove(&lease.delivery) {
             Some(HeldJob { stage: Stage::Settling { change, reply }, is_streamed, .. }) => {
-                self.lease_by(if let DeliveryChange::Retry { delay, .. } = change { Some(now + delay) } else { is_streamed.then_some(now) });
+                self.lease_by(match change {
+                    DeliveryChange::Retry { delay, .. } => Some(now + delay),
+                    DeliveryChange::Dead { .. } | DeliveryChange::Done | DeliveryChange::Release | DeliveryChange::Renew => is_streamed.then_some(now),
+                });
                 self.commands.extend(reply.map(|reply| Command::Answer(reply, answer)));
             }
             Some(HeldJob { stage: Stage::Running { .. } | Stage::Cancelled { .. }, .. }) => self.notices.push_back(Cancellation { lease, reason: CancellationReason::Lost }),
@@ -410,11 +429,17 @@ impl WorkerState {
 
     // --- [EVENTS]
 
-    fn next_event(&mut self, now: Instant) -> Option<Result<WorkerEvent, JobsError>> {
-        let slots = self.slots?;
+    pub(super) fn cancellation_deadline(&self, delivery: Uuid) -> Option<Instant> {
+        let Stage::Cancelled { until } = self.held.get(&delivery)?.stage else { return None };
+        Some(until)
+    }
+
+    fn has_event(&self, slots: u16) -> bool { !self.notices.is_empty() || self.failure.is_some() || slots > 0 && self.held.values().any(|held| matches!(held.stage, Stage::Unread(_))) }
+
+    pub(super) fn next_event(&mut self, now: Instant, available: Option<NonZero<u16>>) -> Option<Result<WorkerEvent, JobsError>> {
         let told = self.notices.pop_front().map(|notice| Ok(WorkerEvent::Cancel(notice))).or_else(|| self.failure.take().map(Err));
-        let event = told.or_else(|| {
-            NonZero::new(slots)?;
+        told.or_else(|| {
+            available?;
             let held = self.held.values_mut().find(|held| matches!(held.stage, Stage::Unread(_)))?;
             let until = self.config.timeout.map(|limit| now + limit.get());
             self.next_update = [self.next_update, until].into_iter().flatten().min();
@@ -422,50 +447,39 @@ impl WorkerState {
                 Stage::Unread(envelope) => Some(Ok(WorkerEvent::Work(envelope))),
                 Stage::Running { .. } | Stage::Cancelled { .. } | Stage::Settling { .. } => None,
             }
-        })?;
-        self.slots = None;
-        Some(event)
+        })
     }
 
     // --- [REQUESTS]
 
     fn update(&mut self, now: Instant) -> Option<Command> {
-        [self.next_update, self.stopping].into_iter().flatten().min().filter(|at| *at <= now)?;
-        let expired = self.held.values_mut().filter_map(|held| held.expire(now, self.stopping, &self.config).map(|reason| Cancellation { lease: held.lease, reason }));
-        self.notices.extend(expired);
-        let mut due = self.held.values_mut().filter(|held| !self.is_updating && held.wakes() <= now).collect::<Vec<_>>();
+        self.next_update.filter(|at| *at <= now)?;
+        let mut due = self.held.values_mut().filter(|held| !self.is_updating && held.next_update <= now).collect::<Vec<_>>();
         due.sort_by_key(|held| held.next_update);
         let changes = due.into_iter().take(self.batch).map(|held| {
             held.next_update = now + self.config.lease.get() / 2;
             (held.lease, if let Stage::Settling { change, .. } = &held.stage { change.clone() } else { DeliveryChange::Renew })
         });
         let changes = changes.collect::<Vec<_>>();
-        self.next_update = self.held.values().map(HeldJob::wakes).min();
-        (!changes.is_empty()).then(|| {
-            self.is_updating = true;
-            Command::Update(changes)
-        })
+        self.is_updating |= !changes.is_empty();
+        let deadlines = self.held.values().flat_map(|held| [held.deadline(), (!self.is_updating).then_some(held.next_update)]);
+        self.next_update = deadlines.flatten().chain(self.stopping.filter(|deadline| *deadline > now)).min();
+        (!changes.is_empty()).then_some(Command::Update(changes))
     }
 
-    fn request_leases(&mut self, now: Instant) -> Option<Command> {
+    fn request_leases(&mut self, now: Instant, slots: Option<u16>) -> Option<Command> {
         self.next_lease.filter(|at| *at <= now)?;
         let request = match &self.leasing {
-            Leasing::Asked => None,
-            Leasing::Unanswered(request) => Some(Command::RepeatLease(request.clone())),
-            Leasing::Idle => {
-                let slots = self.slots.filter(|_| self.stopping.is_none())?;
-                let unread = self.held.values().filter(|held| matches!(held.stage, Stage::Unread(_))).count();
-                NonZero::new(slots.saturating_sub(u16::try_from(unread).unwrap_or(u16::MAX))).map(Command::Lease)
-            }
-        }?;
-        (self.leasing, self.next_lease) = (Leasing::Asked, None);
-        Some(request)
+            Leasing::Asked(_) => return None,
+            Leasing::Unanswered(request) => Arc::clone(request),
+            Leasing::Idle => Arc::new(LeaseRequest { slots: NonZero::new(slots?).filter(|_| self.stopping.is_none())?, submitted: OnceLock::new() }),
+        };
+        (self.leasing, self.next_lease) = (Leasing::Asked(Arc::clone(&request)), None);
+        Some(Command::Lease(request))
     }
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn active_delivery(held: &mut BTreeMap<Uuid, HeldJob>, id: Uuid, delivery: Uuid) -> Option<&mut HeldJob> { held.get_mut(&delivery).filter(|held| held.lease.id == id && held.is_running()) }
 
 pub(crate) fn truncate_interval(length: Duration) -> Duration {
     let length = length.min(PositiveDuration::MAX.get());

@@ -185,7 +185,7 @@ fn body(row: Option<&Observation<Record>>, (set, value): (&RecordSet, &RData), o
         "id": row.map(|row| &row.identity.id),
         "name": bare_name(name),
         "type": kind,
-        "ttl": if let Ttl::Seconds(seconds) = set.ttl() { seconds } else { 1 },
+        "ttl": set.ttl().seconds().unwrap_or(1),
         "proxied": matches!(kind, RecordType::A | RecordType::AAAA | RecordType::CNAME).then_some(set.is_proxied()),
         "comment": row.is_none_or(|row| !row.is_owned_by(owner)).then(|| Owner::inscribe(row.and_then(|row| row.observed.native.as_str()), owner)),
         "content": fields.get("content"),

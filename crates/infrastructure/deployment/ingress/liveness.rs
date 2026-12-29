@@ -5,6 +5,7 @@ use std::path::Path;
 use bollard::models::{ContainerInspectResponse, ContainerStateStatusEnum, ContainerSummaryStateEnum};
 use futures::future::{OptionFuture, join_all};
 use futures::{StreamExt, stream};
+use http::StatusCode;
 use itertools::Itertools;
 use jiff::Timestamp;
 use reqwest::{Client, redirect::Policy};
@@ -45,28 +46,53 @@ pub(super) struct Probe {
     routes: Vec<Target>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
-pub(crate) struct Target {
-    hostname: String,
-    path: String,
-}
-
-struct Response {
-    id: String,
-    started: String,
-    name: String,
-    timeouts: BTreeMap<usize, u8>,
-}
-
 impl Probe {
     pub(super) fn recorded(held: &ContainerInspectResponse) -> Result<Option<Self>, DeploymentError> {
         Ok(labelled(labels(held), WorkloadLabel::Liveness).map(|recorded| zirbana::decoding::read(recorded.as_bytes())).transpose()?)
     }
 
     pub(super) fn on(&self, port: NonZero<u16>) -> Option<&str> { self.path.as_deref().filter(|_| self.port == port) }
+
+    async fn sample(&self, http: &Client, socket: SocketAddr, previous: Option<&BTreeMap<usize, u8>>) -> BTreeMap<usize, u8> {
+        let probing = self.routes.iter().enumerate().map(async |(index, target)| {
+            let response = target.probe(http, socket, self.path.is_none()).await;
+            response.is_err_and(|error| error.is_timeout() && !error.is_connect()).then(|| {
+                let count = previous.and_then(|counts| counts.get(&index)).copied().unwrap_or_default();
+                (index, count.saturating_add(1))
+            })
+        });
+        join_all(probing).await.into_iter().flatten().collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+pub(crate) struct Target {
+    hostname: String,
+    path: String,
+}
+
+impl Target {
+    async fn probe(&self, client: &Client, socket: SocketAddr, fallback: bool) -> Result<(), reqwest::Error> {
+        let Self { hostname, path } = self;
+        let mut response = client.get(format!("http://{socket}{path}")).header(http::header::HOST, hostname.as_str()).send().await?;
+        let status = response.status();
+        if !accepts(status, fallback) {
+            tracing::debug!(%socket, %hostname, %path, %status, "routed backend returned an unsuccessful liveness response");
+            return Ok(());
+        }
+        while response.chunk().await?.is_some() {}
+        Ok(())
+    }
+}
+
+struct Failures {
+    started: Timestamp,
+    timeouts: BTreeMap<usize, u8>,
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+// --- [ROUTES]
 
 pub(crate) fn mark<'route>(spec: &mut ContainerSpec, port: NonZero<u16>, keep: &Lifecycle<NonZero<u16>>, routes: impl Iterator<Item = &'route Addressed>) -> Result<(), DeploymentError> {
     let path = path(keep, Some(port));
@@ -91,7 +117,11 @@ pub(crate) fn targets<'route>(routes: impl Iterator<Item = &'route Addressed>, p
 
 pub(super) fn fallback(route: &Addressed) -> &str { route.route.path.as_ref().map_or("/", AsRef::as_ref) }
 
-pub(super) const fn accepts(status: u16, fallback: bool) -> bool { matches!(status, 200..=399) || fallback && matches!(status, 400..=499) && !matches!(status, 408 | 429) }
+pub(super) fn accepts(status: StatusCode, fallback: bool) -> bool {
+    status.is_success() || status.is_redirection() || fallback && status.is_client_error() && !matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS)
+}
+
+// --- [SUPERVISION]
 
 pub(crate) fn required(placement: &Placement, machine: &Id<{ Kind::Machine }>) -> bool {
     placement.ingress.as_ref() == Some(machine) && !placement.routes.is_empty()
@@ -129,30 +159,10 @@ pub(crate) async fn watch(run: &Run, project_name: String) -> Result<(), Deploym
     run.held(async || {
         let monitoring = stream::unfold((timer, BTreeMap::new()), async |(mut ticks, previous)| {
             ticks.tick().await;
-            let history = match inspect(&docker, &project, &http, &previous).await {
-                Ok(seen) => {
-                    let advancing = stream::iter(seen).map(async |Response { id, started, name, timeouts }| {
-                        let still_hung = timeouts.values().any(|&count| count >= 3)
-                            && docker
-                                .container(&name)
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_some_and(|held| held.id.as_ref() == Some(&id) && is_running(&held) && held.state.as_ref().and_then(|state| state.started_at.as_ref()) == Some(&started));
-                        let restarted = OptionFuture::from(still_hung.then(|| docker.restart(&id))).await;
-                        restarted.as_ref().into_iter().for_each(|result| match result {
-                            Ok(()) => tracing::warn!(container = name, "restarted after repeated liveness failures"),
-                            Err(error) => tracing::warn!(container = name, %error, "could not restart an unresponsive container"),
-                        });
-                        (!timeouts.is_empty() && !matches!(restarted, Some(Ok(())))).then_some((id, (started, timeouts)))
-                    });
-                    advancing.buffer_unordered(crate::host::processors().get()).filter_map(core::future::ready).collect().await
-                }
-                Err(error) => {
-                    tracing::warn!(%error, "could not observe routed containers");
-                    BTreeMap::new()
-                }
-            };
+            let history = inspect(&docker, &project, &http, &previous).await.unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not observe routed containers");
+                BTreeMap::new()
+            });
             Some(((), (ticks, history)))
         });
         monitoring.for_each(async |()| ()).await;
@@ -161,7 +171,9 @@ pub(crate) async fn watch(run: &Run, project_name: String) -> Result<(), Deploym
     .await
 }
 
-async fn inspect(docker: &Docker, project: &Project, http: &Client, history: &BTreeMap<String, (String, BTreeMap<usize, u8>)>) -> Result<Vec<Response>, DeploymentError> {
+// --- [PROBES]
+
+async fn inspect(docker: &Docker, project: &Project, http: &Client, history: &BTreeMap<String, Failures>) -> Result<BTreeMap<String, Failures>, DeploymentError> {
     let network = project.network().name;
     let frontend = ingress_project(project);
     let shared = (frontend.name != project.name).then_some(frontend.as_ref());
@@ -177,48 +189,33 @@ async fn inspect(docker: &Docker, project: &Project, http: &Client, history: &BT
     let probes = stream::iter(current.filter_map(|held| Some((held.id.as_deref()?, names(held).next()?)))).map(async |(id, name)| {
         let observed = async {
             let container = docker.container(name).await?.filter(|held| held.id.as_deref() == Some(id) && name_of(held) == Some(name));
-            let known = container.as_ref().and_then(|inspected| Some((inspected, inspected.state.as_ref()?)));
-            let settled = async |(held, state): (&ContainerInspectResponse, &bollard::models::ContainerState)| {
-                if matches!(state.status, Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::STOPPED))
-                    && (crate::storage::filesystems::retry(held, state)
-                        || state.error.as_ref().is_some_and(|said| said.contains("failed to set up container networking"))
-                            && [WorkloadLabel::Liveness, WorkloadLabel::Ingress].into_iter().any(|label| labelled(labels(held), label).is_some()))
-                {
-                    docker.launch(id).await?;
-                }
-                let configured = Probe::recorded(held)?;
-                let live = state.started_at.as_deref().filter(|_| is_running(held));
-                let startup = live.and_then(|started| started.parse::<Timestamp>().ok().map(|time| (started, time)));
-                let target = configured.zip(startup).zip(networks::addresses(held, &network).next());
-                match target {
-                    Some(((probe, (started, since)), ip)) => {
-                        let warmed = Duration::try_from(Timestamp::now().duration_since(since)).is_ok_and(|elapsed| elapsed >= probe.grace);
-                        if !warmed {
-                            return Ok(None);
-                        }
-                        let socket = SocketAddr::new(ip, probe.port.get());
-                        let previous = history.get(id).filter(|(sampled, _)| sampled == started).map(|(_, counts)| counts);
-                        let probing = probe.routes.iter().enumerate().map(async |(index, Target { hostname, path })| {
-                            let request = http.get(format!("http://{socket}{path}")).header(http::header::HOST, hostname.as_str());
-                            match request.send().await {
-                                Err(error) if error.is_timeout() && !error.is_connect() => {
-                                    let count = previous.and_then(|counts| counts.get(&index)).copied().unwrap_or_default();
-                                    Some((index, count.saturating_add(1)))
-                                }
-                                Ok(response) if !accepts(response.status().as_u16(), probe.path.is_none()) => {
-                                    tracing::debug!(container = id, %hostname, %path, status = %response.status(), "routed backend returned an unsuccessful liveness response");
-                                    None
-                                }
-                                Ok(_) | Err(_) => None,
-                            }
-                        });
-                        let timeouts = join_all(probing).await.into_iter().flatten().collect::<BTreeMap<_, _>>();
-                        Ok::<_, DeploymentError>((!timeouts.is_empty()).then(|| Response { id: id.to_owned(), started: started.to_owned(), name: name.to_owned(), timeouts }))
-                    }
-                    None => Ok(None),
-                }
-            };
-            OptionFuture::from(known.map(settled)).await.transpose().map(Option::flatten)
+            let Some(held) = container.as_ref() else { return Ok(None) };
+            let Some(state) = held.state.as_ref() else { return Ok(None) };
+            if matches!(state.status, Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::STOPPED))
+                && (crate::storage::filesystems::retry(held, state)
+                    || state.error.as_ref().is_some_and(|said| said.contains("failed to set up container networking"))
+                        && [WorkloadLabel::Liveness, WorkloadLabel::Ingress].into_iter().any(|label| labelled(labels(held), label).is_some()))
+            {
+                docker.launch(id).await?;
+                return Ok(None);
+            }
+            let live = state.started_at.as_deref().filter(|_| is_running(held)).and_then(|at| at.parse::<Timestamp>().ok());
+            let warmed = Probe::recorded(held)?.zip(live).filter(|(probe, since)| Duration::try_from(Timestamp::now().duration_since(*since)).is_ok_and(|elapsed| elapsed >= probe.grace));
+            let Some(((probe, started), ip)) = warmed.zip(networks::addresses(held, &network).next()) else { return Ok(None) };
+            let previous = history.get(id).filter(|seen| seen.started == started).map(|seen| &seen.timeouts);
+            let timeouts = probe.sample(http, SocketAddr::new(ip, probe.port.get()), previous).await;
+            let still_hung = timeouts.values().any(|&count| count >= 3)
+                && docker
+                    .container(name)
+                    .await?
+                    .is_some_and(|latest| latest.id.as_deref() == Some(id) && is_running(&latest) && latest.state.as_ref().and_then(|run| run.started_at.as_ref()) == state.started_at.as_ref());
+            let restarted = OptionFuture::from(still_hung.then(|| docker.restart(id))).await;
+            let restarted = restarted.map(|result| {
+                result
+                    .inspect(|()| tracing::warn!(container = name, "restarted after repeated liveness failures"))
+                    .inspect_err(|error| tracing::warn!(container = name, %error, "could not restart an unresponsive container"))
+            });
+            Ok::<_, DeploymentError>((!timeouts.is_empty() && !matches!(restarted, Some(Ok(())))).then(|| (id.to_owned(), Failures { started, timeouts })))
         };
         observed.await.unwrap_or_else(|error| {
             tracing::warn!(container = id, %error, "could not observe container liveness");

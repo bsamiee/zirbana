@@ -17,6 +17,8 @@ use crate::{environment::Environment, errors::StateFailure};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
+// --- [OWNERSHIP]
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, derive_more::Display, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[display("since {started} by {user} on {host}, running `{command}` in {program}")]
@@ -70,20 +72,25 @@ impl Scope {
 
 #[derive(Debug)]
 pub(crate) struct ClaimGuard {
+    released: watch::Sender<bool>,
     _held: Box<dyn Any + Send + Sync>,
     renewed: Option<watch::Sender<Option<Instant>>>,
 }
 
 impl ClaimGuard {
-    pub(crate) fn new(held: Box<dyn Any + Send + Sync>, renewed: Option<watch::Sender<Option<Instant>>>) -> Self { Self { _held: held, renewed } }
+    pub(crate) fn new(held: Box<dyn Any + Send + Sync>, renewed: Option<watch::Sender<Option<Instant>>>) -> Self { Self { released: watch::Sender::new(false), _held: held, renewed } }
 
-    fn end(&self) { self.renewed.iter().for_each(|renewed| renewed.send_modify(|last| *last = None)); }
+    fn end(&self) {
+        self.released.send_replace(true);
+        self.renewed.iter().for_each(|renewed| renewed.send_modify(|last| *last = None));
+    }
 }
+
+// --- [WRITES]
 
 #[derive(Debug)]
 struct Journal<A, V> {
     next_sequence: u64,
-    is_released: bool,
     written: Vec<Change<A, V>>,
     pending: Option<PendingWrite<A, V>>,
 }
@@ -94,6 +101,8 @@ struct PendingWrite<A, V> {
     changes: Vec<Change<A, V>>,
     state: Snapshot<A, V>,
 }
+
+// --- [CLAIMS]
 
 #[derive(Debug)]
 #[must_use]
@@ -111,7 +120,7 @@ pub struct Claim<A, V> {
 impl<A: Address, V: Value> Claim<A, V> {
     pub(crate) fn new(environment: Environment, id: Uuid, scope: Scope, (found, seal): (Snapshot<A, V>, Seal), guard: ClaimGuard) -> Self {
         let state = watch::Sender::new(found.within(&scope));
-        let journal = Mutex::new(Journal { next_sequence: 1, is_released: false, written: Vec::new(), pending: None });
+        let journal = Mutex::new(Journal { next_sequence: 1, written: Vec::new(), pending: None });
         Self { environment, id, scope, seal, found, state, journal, guard }
     }
 
@@ -129,7 +138,7 @@ impl<A: Address, V: Value> Claim<A, V> {
     pub async fn update<T, E>(&self, change: impl FnOnce(&mut Draft<'_, A, V>) -> Result<T, E>) -> Result<T, E>
     where E: From<StateFailure> {
         let mut journal = self.journal.lock().await;
-        (!journal.is_released).ok_or_else(|| self.environment.ended())?;
+        self.require_open()?;
         self.environment.require_live(self.guard.renewed.as_ref())?;
         self.append(&mut journal).await?;
         let mut draft = Draft { state: self.state(), changes: Vec::new(), scope: &self.scope };
@@ -146,28 +155,41 @@ impl<A: Address, V: Value> Claim<A, V> {
         Ok(output)
     }
 
-    pub async fn require_current(&self) -> Result<(), StateFailure> { self.environment.require_held(self.id, self.guard.renewed.as_ref()).await }
+    fn require_open(&self) -> Result<(), StateFailure> { (!*self.guard.released.borrow()).ok_or_else(|| self.environment.ended()) }
+
+    pub async fn require_current(&self) -> Result<(), StateFailure> {
+        self.require_open()?;
+        self.environment.require_held(self.id, self.guard.renewed.as_ref()).await?;
+        self.require_open()
+    }
 
     pub fn fence(&self) -> impl Fn() -> BoxFuture<'static, Result<(), StateFailure>> + Send + Sync + use<A, V> {
         let (environment, id, renewed) = (self.environment.clone(), self.id, self.guard.renewed.clone());
+        let released = self.guard.released.subscribe();
         move || {
-            let (environment, renewed) = (environment.clone(), renewed.clone());
+            let (environment, renewed, mut released) = (environment.clone(), renewed.clone(), released.clone());
             Box::pin(async move {
-                let current = environment.require_held(id, renewed.as_ref());
-                match &renewed {
-                    None => current.await,
-                    Some(_) => match timeout(environment.lease / 6, current).await {
-                        Ok(Err(StateFailure::Store(_))) | Err(_) => environment.require_live(renewed.as_ref()),
+                let checking = async {
+                    let current = environment.require_held(id, renewed.as_ref());
+                    let Some(last) = &renewed else { return current.await };
+                    match timeout(environment.lease / 6, current).await {
+                        Ok(Err(StateFailure::Store(_))) | Err(_) => environment.require_live(Some(last)),
                         Ok(answer) => answer,
-                    },
-                }
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = released.wait_for(|ended| *ended) => Err(environment.ended()),
+                    result = checking => result,
+                }?;
+                (!*released.borrow() && !released.is_closed()).ok_or_else(|| environment.ended())
             })
         }
     }
 
     pub async fn require_basis(&self, planned: &BTreeMap<A, Fingerprint>, accepted: impl Fn(&A, &V) -> bool) -> Result<(), StateFailure> {
         let mut journal = self.journal.lock().await;
-        (!journal.is_released).ok_or_else(|| self.environment.ended())?;
+        self.require_open()?;
         self.append(&mut journal).await?;
         self.require_current().await?;
         let state = self.state();
@@ -184,7 +206,7 @@ impl<A: Address, V: Value> Claim<A, V> {
             self.scope.writes(&"").ok_or_else(|| StateFailure::conflict(&self.environment, "requires a claim on the entire environment"))?;
             self.require_current().await?;
             let mut journal = self.journal.lock().await;
-            (!journal.is_released).ok_or_else(|| self.environment.ended())?;
+            self.require_open()?;
             self.append(&mut journal).await?;
             drop(journal);
             change.await
@@ -202,8 +224,8 @@ impl<A: Address, V: Value> Claim<A, V> {
     }
 
     pub(crate) async fn release_with_readers(&self, readers: Option<&Readers>) -> Result<bool, StateFailure> {
+        self.guard.released.send_replace(true);
         let mut journal = self.journal.lock().await;
-        journal.is_released = true;
         self.environment.require_live(self.guard.renewed.as_ref())?;
         self.append(&mut journal).await?;
         let released = Box::pin(self.environment.release_claim(self.id, &journal.written, readers, self.guard.renewed.as_ref())).await?;
@@ -214,7 +236,11 @@ impl<A: Address, V: Value> Claim<A, V> {
     async fn append(&self, journal: &mut Journal<A, V>) -> Result<(), StateFailure> {
         let Some(PendingWrite { entry, .. }) = &journal.pending else { return Ok(()) };
         self.environment.require_live(self.guard.renewed.as_ref())?;
-        write_confirmed(&*self.environment.store, &self.environment.log_entry(self.id, journal.next_sequence), None, entry).await?.ok_or_else(|| self.environment.ended())?;
+        let stored = write_confirmed(&*self.environment.store, &self.environment.log_entry(self.id, journal.next_sequence), None, entry).await?;
+        stored.ok_or_else(|| {
+            self.guard.end();
+            self.environment.ended()
+        })?;
         if let Some(PendingWrite { changes, state, .. }) = journal.pending.take() {
             self.state.send_replace(state);
             journal.written.extend(changes);

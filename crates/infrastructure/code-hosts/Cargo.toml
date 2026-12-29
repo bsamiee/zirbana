@@ -19,17 +19,19 @@ name = "code_hosts"
 path = "../../../tests/crates/infrastructure/code-hosts/main.rs"
 
 [dependencies]
+backon.workspace = true
 base64.workspace = true
 gix.workspace = true
 http.workspace = true
 jiff = { workspace = true, features = ["serde", "std"] }
+parse-net.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_with.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "process"] }
+tokio = { workspace = true, features = ["io-util", "process", "time"] }
 url = { workspace = true, features = ["serde"] }
 zirbana-accounts.workspace = true
 zirbana-terminal.workspace = true

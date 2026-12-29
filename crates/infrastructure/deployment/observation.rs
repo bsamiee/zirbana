@@ -69,7 +69,7 @@ pub async fn import_releases<'document>(
     .await
 }
 
-pub async fn publish(run: &Run, report: &mut Collection, document: &Document, target: &Target, host: &Host, file: PathBuf, otlp: bool) -> Result<(), DeploymentError> {
+pub async fn publish(run: &Run, report: &Collection, document: &Document, target: &Target, host: &Host, file: PathBuf, otlp: bool) -> Result<(), DeploymentError> {
     run.bounded(async || {
         let store = TelemetryStore::new(&file);
         let destination = report.subject();
@@ -78,10 +78,9 @@ pub async fn publish(run: &Run, report: &mut Collection, document: &Document, ta
         let retained = report.retain(&store, received, outgoing.as_slice()).await;
         let exported = async {
             let Export { failures, refused, pending, .. } = deliver(&store, document, target.environment(document)?, host, &destination).await?;
-            let failures = failures
-                .into_iter()
-                .map(|ExportFailure { error, .. }| error.into())
-                .chain(refused.into_iter().map(|batch| DeploymentError::Reported(format!("the collector refused {} records of {}: {}", batch.records, batch.signal, batch.reason))));
+            let failures = failures.into_iter().map(|ExportFailure { signal, error }| DeploymentError::from(error).during(format!("export {signal} to {destination}"))).chain(
+                refused.into_iter().map(|batch| DeploymentError::Reported(format!("{destination} refused {} records of {} batch {}: {}", batch.records, batch.signal, batch.sequence, batch.reason))),
+            );
             DeploymentError::all(failures)?;
             (pending == 0).then_some(()).ok_or_else(|| DeploymentError::Reported(format!("{pending} telemetry batches still await export to {destination}")))
         };

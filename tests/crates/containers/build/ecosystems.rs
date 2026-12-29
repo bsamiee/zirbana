@@ -2,15 +2,18 @@ use core::assert_matches;
 use core::error::Error;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 use nodejs_semver::Version;
+use nonempty_collections::nev;
 use oci_spec::distribution::Reference;
 use rstest::rstest;
 use tempfile::TempDir;
 use zirbana_build::ecosystems::PackageManager;
+use zirbana_build::ecosystems::discovery::Candidate;
 use zirbana_build::ecosystems::evaluation::Evaluation;
-use zirbana_build::{Application, BuildError, BuildInputs, Ecosystem, EcosystemError, VariableName, WorkingTree};
+use zirbana_build::{Application, BuildError, BuildInputs, Content, Ecosystem, EcosystemError, VariableName, WorkingTree};
 
 use crate::shell;
 
@@ -35,7 +38,9 @@ importers:
       foo: {specifier: 'file:../../vendor/foo', version: 'file:vendor/foo'}
       left-pad: {specifier: 1.3.0, version: 1.3.0}
   packages/tokens: {}
-  packages/ui: {}
+  packages/ui:
+    devDependencies:
+      '@studio/tokens': {specifier: 1.0.0, version: 1.0.0}
   packages/unrelated:
     dependencies:
       '@studio/ui': {specifier: 'workspace:*', version: 'link:../ui'}
@@ -50,6 +55,9 @@ snapshots:
   foo@file:vendor/foo:
     dependencies:
       '@studio/tokens': link:packages/tokens
+  foo@file:vendor/foo(peer@1.0.0):
+    dependencies:
+      '@studio/unrelated': link:packages/unrelated
 ",
 );
 
@@ -117,6 +125,124 @@ async fn wrote(folder: &Path, path: &str, bytes: &[u8]) -> io::Result<()> {
 // --- [TESTS] ---------------------------------------------------------------------------
 
 #[rstest]
+#[tokio::test]
+async fn an_explicit_relative_manifest_selects_the_app_beside_a_dockerfile(#[values("pyproject.toml", "requirements.txt")] selected: &str) -> Result<(), Box<dyn Error>> {
+    let home = TempDir::new()?;
+    let manifest = b"[project]\nname = 'web'\n[project.scripts]\nserve = 'web:main'\n[build-system]\nrequires = ['setuptools']";
+    wrote(home.path(), "api/pyproject.toml", manifest).await?;
+    wrote(home.path(), "api/requirements.txt", b"").await?;
+    wrote(home.path(), "api/Dockerfile", b"FROM scratch").await?;
+    let path = Path::new("api").join(selected);
+    let found = WorkingTree::read(home.path()).await?.discover(Some(&Path::new(".").join(&path))).await?;
+    let candidates = found.into_iter().map(|(file, candidate)| candidate.map(|app| (file, app))).collect::<Result<Vec<_>, _>>()?;
+    let app = Application { project: "web".to_owned(), ecosystem: Ecosystem::Python { folder: "api".into() }, .. };
+    let want = Candidate { content: Content::Application(app), entry: Some(nev!["serve".to_owned()]) };
+    assert_eq!(candidates, [(path, want)], "explicit {selected}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_workspace_app_keeps_its_sources_and_dependencies_without_its_siblings() -> Result<(), Read> {
+    let root = r#"{"packageManager":"pnpm@12.23.0","dependencies":{"@studio/ui":"workspace:*"}}"#;
+    let files = [("package.json", root), ("server.js", ""), ("packages/ui/index.ts", ""), ("packages/unrelated/index.ts", "")];
+    let inputs = node("web", V9, &files).await?;
+    let held = files.map(|(name, _)| Path::new("web").join(name));
+    let asset = Path::new(std::ffi::OsStr::from_bytes(b"web/media-\xff"));
+    let sources = inputs.source_paths(held.iter().map(PathBuf::as_path).chain([asset]));
+    let included = |path: &Path| sources.iter().any(|source| path.starts_with(source));
+    assert!(included(Path::new("web/server.js")) && included(Path::new("web/packages/ui/index.ts")) && included(asset));
+    assert!(!included(Path::new("web/packages/unrelated/index.ts")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_members_install_does_not_capture_private_copies_of_workspace_configuration() -> Result<(), Read> {
+    let app = "web/apps/portfolio";
+    let regular = node(app, V9, &[]).await?;
+    let private = node(app, V9, &[(".npmrc.local", "personal login"), ("package.json.orig", "previous manifest")]).await?;
+    assert_eq!(private, regular);
+    Ok(())
+}
+
+#[rstest]
+#[case::alias("pnpm@12.23.0", "npm:ui@1.0.0", ("pnpm-lock.yaml", "importers: {.: {}, apps/portfolio: {dependencies: {'@studio/ui': 'ui@1.0.0'}}, packages/ui: {name: '@studio/ui'}}"))]
+#[case::pnpm("pnpm@12.23.0", "1.0.0", ("pnpm-lock.yaml", "importers: {.: {}, apps/portfolio: {dependencies: {'@studio/ui': '1.0.0'}}, packages/ui: {name: '@studio/ui'}}"))]
+#[case::npm(
+    "npm@12.2.3",
+    "1.0.0",
+    ("package-lock.json", r#"{"packages":{"":{},"apps/portfolio":{},"packages/ui":{},
+        "node_modules/@studio/ui":{"link":true,"resolved":"packages/ui"},
+        "apps/portfolio/node_modules/@studio/ui":{"version":"1.0.0"}}}"#)
+)]
+#[case::bun(
+    "bun@1.5.0",
+    "1.0.0",
+    ("bun.lock", r#"{"workspaces":{"":{},"apps/portfolio":{"name":"portfolio"},"packages/ui":{"name":"@studio/ui"}},
+        "packages":{"@studio/ui":["@studio/ui@workspace:packages/ui"],"portfolio/@studio/ui":["@studio/ui@1.0.0","",{}]}}"#)
+)]
+#[case::yarn(
+    "yarn@4.19.0",
+    "1.0.0",
+    ("yarn.lock", r#"
+"studio@workspace:.":
+  resolution: "studio@workspace:."
+"portfolio@workspace:apps/portfolio":
+  resolution: "portfolio@workspace:apps/portfolio"
+"@studio/ui@workspace:packages/ui":
+  resolution: "@studio/ui@workspace:packages/ui"
+"@studio/ui@npm:1.0.0":
+  resolution: "@studio/ui@npm:1.0.0"
+"#)
+)]
+#[tokio::test]
+async fn a_registry_resolution_does_not_read_the_workspace_package_it_shadows(#[case] manager: &str, #[case] specifier: &str, #[case] lock: (&str, &str)) -> Result<(), Read> {
+    let root = format!(r#"{{"packageManager":"{manager}"}}"#);
+    let app = format!(r#"{{"name":"portfolio","dependencies":{{"@studio/ui":"{specifier}"}}}}"#);
+    let inputs = node("web/apps/portfolio", lock, &[("package.json", &root), ("apps/portfolio/package.json", &app), ("packages/ui/package.json", "")]).await?;
+    assert_eq!(inputs.sources, BTreeSet::from(["web/apps/portfolio".to_owned()]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_relative_workspace_dependency_requires_its_transitive_manifest() {
+    let lock = ("package-lock.json", include_str!("fixtures/node/package-lock.json"));
+    let app = r#"{"name":"portfolio","dependencies":{"@studio/ui":"../../packages/ui"}}"#;
+    let missing = "packages/tokens/package.json";
+    let inputs = node("web/apps/portfolio", lock, &[("apps/portfolio/package.json", app), (missing, "")]).await;
+    assert_matches!(inputs, Err(Read::Ecosystem(EcosystemError::Malformed { input, .. })) if Path::new(&input) == Path::new("web").join(missing));
+}
+
+#[tokio::test]
+async fn a_uv_member_only_needs_local_wheels_in_its_dependency_graph() -> Result<(), Read> {
+    let lock = r#"
+[[package]]
+name = "api"
+source = { virtual = "apps/api" }
+dependencies = [{ name = "client", version = "1.0", source = { path = "vendor/client.whl" } }]
+
+[[package]]
+name = "client"
+version = "1.0"
+source = { path = "vendor/client.whl" }
+
+[[package]]
+name = "tools"
+source = { virtual = "apps/tools" }
+dependencies = [{ name = "client", version = "2.0", source = { path = "../external/other.whl" } }]
+
+[[package]]
+name = "client"
+version = "2.0"
+source = { path = "../external/other.whl" }
+"#;
+    let files = BTreeMap::from([("uv.lock".to_owned(), lock.as_bytes().to_vec())]);
+    let inputs = read(Ecosystem::Python { folder: "apps/api".into() }, &files).await?;
+    assert_eq!(inputs.sources, BTreeSet::from(["apps/api", "vendor/client.whl"].map(str::to_owned)));
+    assert_matches!(read(Ecosystem::Python { folder: "apps/tools".into() }, &files).await, Err(Read::Ecosystem(EcosystemError::Outside { path })) if path == Path::new("../external/other.whl"));
+    Ok(())
+}
+
+#[rstest]
 #[case::pnpm_9(
     "pnpm@12.23.0",
     V9,
@@ -136,7 +262,7 @@ async fn wrote(folder: &Path, path: &str, bytes: &[u8]) -> io::Result<()> {
 #[case::npm(
     "npm@12.2.3",
     ("package-lock.json", include_str!("fixtures/node/package-lock.json")),
-    r#""dependencies": { "@studio/ui": "1.0.0", "bar": "file:../../vendor/bar-1.0.0.tgz", "foo": "file:../../vendor/foo", "left-pad": "1.3.0" }"#,
+    r#""dependencies": { "@studio/ui": "../../packages/ui", "bar": "../../vendor/bar-1.0.0.tgz", "foo": "file:../../vendor/foo", "left-pad": "1.3.0" }"#,
     &[],
     &["vendor/foo/package.json"],
     &["vendor/foo"]
@@ -144,7 +270,7 @@ async fn wrote(folder: &Path, path: &str, bytes: &[u8]) -> io::Result<()> {
 #[case::yarn(
     "yarn@4.19.0",
     ("yarn.lock", include_str!("fixtures/node/yarn.lock")),
-    r#""dependencies": { "@studio/ui": "1.0.0", "bar": "file:../../vendor/bar-1.0.0.tgz", "foo": "portal:../../vendor/foo", "left-pad": "patch:left-pad@npm%3A1.3.0#~/patches/left-pad.patch" }"#,
+    r#""dependencies": { "@studio/ui": "npm:1.0.0", "bar": "file:../../vendor/bar-1.0.0.tgz", "foo": "portal:../../vendor/foo", "left-pad": "patch:left-pad@npm%3A1.3.0#~/patches/left-pad.patch" }"#,
     &["vendor/foo"],
     &[],
     &["vendor/foo"]
@@ -194,6 +320,7 @@ async fn a_crate_is_built_from_what_cargo_links_and_its_files_load_alone_with_ev
         ("crates/geo/src/lib.rs", String::new()),
         ("crates/other/Cargo.toml", package("other", "[lib]\npath = \"lib/other.rs\"\n[dependencies]\ngeo.workspace = true\n")),
         ("crates/other/lib/other.rs", String::new()),
+        ("crates/other/asset.txt", String::new()),
         ("crates/other/src/bin/probe.rs", String::new()),
         ("crates/other/tests/it.rs", String::new()),
         ("tools/codes/Cargo.toml", package("codes", "")),
@@ -221,13 +348,17 @@ async fn a_crate_is_built_from_what_cargo_links_and_its_files_load_alone_with_ev
         Ok::<_, BuildError>(printed.replace(&asked.display().to_string(), "/repo").into_bytes())
     };
     let ecosystem = Ecosystem::Rust { folder: "./apps/tiler".into(), binary: None };
-    let read = Application { project: String::new(), ecosystem, .. }.inputs(held, run).await?;
+    let read = Application { project: String::new(), ecosystem, .. }.inputs(held, &run).await?;
     assert_eq!(read.sources, ["apps/tiler", "crates/geo", "tools/codes"].map(str::to_owned).into(), "through workspace and build tables, without what tests alone use");
     let is_kept = |path: &String| [&read.files, &read.manifests, &read.placeholders].iter().any(|kept| kept.contains(path)) || read.sources.iter().any(|source| Path::new(path).starts_with(source));
     for (path, bytes) in held.iter().filter(|(path, _)| is_kept(path)) {
         wrote(&part, path, bytes).await?;
     }
     assert_eq!(resolved(&part, &["--locked"]).await?, want, "the reduced tree keeps its configuration, each member and its targets under the same lockfile");
+    let root = Application { project: String::new(), ecosystem: Ecosystem::Rust { folder: ".".into(), binary: None }, .. }.inputs(held, run).await?;
+    let sources = root.source_paths(working.paths());
+    let included = |path: &str| sources.iter().any(|source| Path::new(path).starts_with(source));
+    assert!(included("src/lib.rs") && !included("crates/other/asset.txt"), "the root crate excludes a nested member it does not build");
     Ok(())
 }
 

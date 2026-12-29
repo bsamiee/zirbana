@@ -26,7 +26,11 @@ pub struct Container {
 }
 
 impl Container {
-    pub async fn start() -> Result<(Self, Client), Box<dyn Error>> {
+    pub async fn start() -> Result<(Self, Client), Box<dyn Error>> { Self::launch(&[]).await }
+
+    pub async fn sharing_mounts(path: &str) -> Result<(Self, Client), Box<dyn Error>> { Self::launch(&["--mount", &format!("type=bind,src={path},dst={path},bind-propagation=rshared")]).await }
+
+    async fn launch(mounts: &[&str]) -> Result<(Self, Client), Box<dyn Error>> {
         const ENROLL: &str = "
             until systemctl is-active --quiet multi-user.target; do sleep 0.1; done
             install -d -m 700 -o trial /home/trial/.ssh
@@ -34,7 +38,8 @@ impl Container {
             cat /etc/ssh/ssh_host_ed25519_key.pub";
         let name = named("zirbana-ssh")?;
         docker(&["build", "--progress=plain", "--label", &name, "--tag", &name, "-"], IMAGE)?;
-        docker(&["run", "--detach", "--name", &name, "--privileged", "--cgroupns=private", "--tmpfs=/run", "--tmpfs=/run/lock", "--tmpfs=/tmp", "--publish=127.0.0.1::22", &name], "")?;
+        let run = ["run", "--detach", "--name", &name, "--privileged", "--cgroupns=private", "--tmpfs=/run", "--tmpfs=/run/lock", "--tmpfs=/tmp", "--publish=127.0.0.1::22"];
+        docker(&[run.as_slice(), mounts, &[name.as_str()]].concat(), "")?;
         let login = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
         let host_key = PublicKey::from_openssh(&docker(&["exec", "--interactive", &name, "sh", "-c", ENROLL], &login.public_key().to_openssh()?)?)?;
         let address = docker(&["port", &name, "22/tcp"], "")?.parse::<SocketAddr>()?;
@@ -46,6 +51,15 @@ impl Container {
     }
 
     pub async fn connect(&self) -> Result<Client, SshError> { Client::open(self.options.clone()).await }
+
+    pub fn mount_ext4(&self, image: &str, path: &str) -> io::Result<String> {
+        const MOUNT: &str = r#"
+            truncate -s 32M "$1"
+            mkfs.ext4 -q -F "$1"
+            mount -o loop "$1" "$2"
+            blkid -p -s UUID -o value "$1""#;
+        self.exec(&["sh", "-ec", MOUNT, "sh", image, path])
+    }
 
     pub fn configure(&self, setting: &str, authority: &str) -> io::Result<()> {
         const CONFIGURE: &str = r#"printf '%s\n' "$1" > /etc/ssh/sshd_config.d/trial.conf && printf '%s\n' "$2" > /etc/ssh/authority.pub && systemctl restart ssh.service"#;

@@ -290,29 +290,35 @@ fn slot(project: &Project, container: &ContainerInspectResponse) -> Option<Id<{ 
     labelled(labels, Label::Name).filter(|_| project.owns(labels) && !is_other)?.parse().ok()
 }
 
-pub(crate) async fn resolve_images<'read>(
+pub(crate) async fn resolve_images<'read, 'registry>(
     (docker, platform): (&Docker, &Platform),
     references: impl IntoIterator<Item = &'read Reference>,
-    registry: &Client,
+    (registry, supplied): (&Client, impl Future<Output = Result<&'registry Client, DeploymentError>>),
     bound: NonZero<usize>,
-) -> Result<HashMap<&'read Reference, Result<PinnedImage, RegistryError>>, DeploymentError> {
-    let (mut images, missing): (HashMap<_, _>, Vec<_>) = stream::iter(references.into_iter().unique())
-        .map(async |reference| {
-            if reference.digest().is_some() {
-                let pinned = PinnedImage::parse(&reference.whole())?;
-                if docker.image(pinned.digest.as_ref(), Some(platform)).await?.is_some() {
-                    return Ok(Either::Left((reference, Ok(pinned))));
-                }
-            }
-            Ok::<_, DeploymentError>(Either::Right(reference))
+) -> Result<HashMap<&'read Reference, Result<PinnedImage, Arc<DeploymentError>>>, DeploymentError> {
+    use futures::{FutureExt, TryFutureExt};
+
+    let supplied = supplied.map_err(Arc::new).shared();
+    let failure = |error: RegistryError| Arc::new(DeploymentError::from(error));
+    let published = async |reference: &Reference| {
+        let first = registry.resolve(reference).await;
+        let retry = first.as_ref().is_err_and(RegistryError::can_retry_with_credentials).then(|| supplied.clone());
+        let other = OptionFuture::from(retry).await.transpose()?.filter(|client| !core::ptr::eq(*client, registry));
+        let resolved = OptionFuture::from(other.map(|client| client.resolve(reference))).await.unwrap_or(first);
+        resolved.map(|(image, _)| image).map_err(failure)
+    };
+    stream::iter(references.into_iter().unique())
+        .map(async |reference: &'read Reference| {
+            let cached = reference.digest().map(|digest| docker.image(digest, Some(platform)));
+            let resolved = match OptionFuture::from(cached).await.transpose()?.flatten() {
+                Some(_) => PinnedImage::parse(&reference.whole()).map_err(failure),
+                None => published(reference).await,
+            };
+            Ok::<_, DeploymentError>((reference, resolved))
         })
         .buffer_unordered(bound.get())
-        .try_collect::<Vec<_>>()
-        .await?
-        .into_iter()
-        .partition_map(core::convert::identity);
-    images.extend(registry.resolve_all(missing).await.into_iter().map(|(reference, result)| (reference, result.map(|(image, _)| image))));
-    Ok(images)
+        .try_collect()
+        .await
 }
 
 fn log_limits(Logs { max_size: Size(size), max_files }: Logs<Size>) -> HostConfigLogConfig {

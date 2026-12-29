@@ -101,9 +101,7 @@ impl Recurrence {
     }
 
     fn fixed_interval(name: &str, period: Period) -> Vec<Self> {
-        let step = period.minutes();
-        let [first, second, ..] = Sha256::digest(name.as_bytes()).0;
-        let slots = (u16::from_be_bytes([first, second]) % step..Period::WEEK).step_by(step.into());
+        let slots = (period.first_minute(name)..Period::WEEK).step_by(period.minutes().into());
         let clocks = grouped::<_, _, Vec<_>>(slots.map(|slot| ((slot / Period::DAY, slot % Period::DAY / Period::HOUR), [slot % Period::HOUR])));
         let daily = grouped::<_, _, Vec<_>>(clocks.into_iter().map(|((weekday, hour), minutes)| ((weekday, minutes), [hour])));
         let weekly = grouped::<_, _, Vec<_>>(daily.into_iter().map(|((weekday, minutes), hours)| ((hours, minutes), [weekday])));
@@ -126,5 +124,15 @@ struct DayOfMonthRule {
 }
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
+
+impl Period {
+    #[must_use]
+    pub fn offset(self, name: &str) -> Duration { Duration::from_mins(self.first_minute(name).into()) }
+
+    fn first_minute(self, name: &str) -> u16 {
+        let [first, second, ..] = Sha256::digest(name.as_bytes()).0;
+        u16::from_be_bytes([first, second]) % self.minutes()
+    }
+}
 
 fn restricted(values: Vec<u16>, every: impl IntoIterator<Item = u16>) -> Vec<u16> { Some(values).filter(|values| !values.iter().copied().eq(every)).unwrap_or_default() }

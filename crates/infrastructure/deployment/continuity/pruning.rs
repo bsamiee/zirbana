@@ -1,7 +1,7 @@
 use core::{fmt, num::NonZero};
 use std::collections::BTreeSet;
 
-use futures::{StreamExt, TryStreamExt, future::OptionFuture, stream};
+use futures::{StreamExt, future::OptionFuture, stream};
 use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -10,7 +10,7 @@ use zirbana::environment::{BackupSchedule, Environment};
 use zirbana::names::Name;
 use zirbana::project::Document;
 use zirbana::quantities::Duration;
-use zirbana::reference::Address;
+use zirbana::reference::{Address, Segment};
 use zirbana_backup::{Archive, Repository, RepositoryError, Subject, Unread};
 use zirbana_placement::services::{Instance, ServicePlacement};
 
@@ -19,7 +19,7 @@ use crate::{
     DeploymentError,
     accounts::requirements::Scope,
     host::{Host, Run},
-    state::Snapshot,
+    state::{Claim, Snapshot},
 };
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -70,10 +70,13 @@ impl fmt::Display for Pruned {
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn subjects(instances: &[Instance<impl ServicePlacement>], named: &Environment, state: &Snapshot, pending: &BTreeSet<Address>) -> BTreeSet<Subject> {
-    let paused = databases(instances).filter(|(_, share)| pending.contains(&share.owner)).map(|(database, _)| database).collect::<BTreeSet<_>>();
-    let databases = databases(instances).filter(|(database, _)| !paused.contains(database) && removal::protection(state, database).is_none()).map(|(database, _)| database.subject());
+    let scheduled = zirbana::errors::grouped::<_, _, BTreeSet<_>>(databases(instances).map(|(database, share)| (database, [&share.owner])));
+    let databases = scheduled
+        .into_iter()
+        .filter(|(database, owners)| owners.iter().all(|owner| !pending.contains(*owner)) && removal::protection(state, &database.instance, &database.name).is_none())
+        .map(|(database, _)| database.subject());
     let data = data::subjects(instances, named.volumes.iter().map(|volume| (&volume.id).into()))
-        .filter(|data| !pending.contains(data.owner()) && data.covered(state) && state.protection(data.owner()).is_none())
+        .filter(|data| !pending.contains(data.owner()) && data.covered(state) && removal::resource_protection(state, data.owner()).is_none())
         .map(|data| data::subject(&data::archived_owner(state, data.owner())));
     databases.chain(data).collect()
 }
@@ -81,31 +84,35 @@ pub(crate) fn subjects(instances: &[Instance<impl ServicePlacement>], named: &En
 pub(crate) async fn prune(run: &Run, document: &Document, environment: &Name, host: &Host, apply: bool) -> Result<Pruned, DeploymentError> {
     let archives = Archives::open_for(run, document, environment, host, Scope::Prune).await?;
     let schedule = archives.policy.schedule.ok_or_else(|| zirbana::errors::Site::from(&archives.named.id).key("backup").refuse("archive retention needs a schedule with a retention period"))?;
-    let read = async |state: &Snapshot| {
+    let read = async |state: &Snapshot, claim: Option<&Claim>| {
         let instances = crate::plan::placement(document, archives.named, &state.native())?.resources.instances;
         let pending = service_restore::affected(state)?.into_iter().chain(data::affected(state)?).chain(lost_machine::awaiting(state)?).collect();
         let subjects = subjects(&instances, archives.named, state, &pending);
         let deletion = run.bounded(async || archives.deletion().await).await?;
-        let retiring = (apply && state.declared.is_some()).then(async || {
+        let mut report = expire(run, &deletion, &subjects, schedule, claim.is_some()).await?;
+        let retiring = claim.filter(|_| state.declared.is_some()).map(async |held| {
             let active = [service_restore::reservation(state)?, data::reservation(state)?].into_iter().flatten().chain(lost_machine::reservations(state)?).collect::<BTreeSet<_>>();
             let retiring = stream::iter(&subjects).map(async |subject| {
                 run.bounded(async || {
                     let reservations = deletion.pending(subject).await?;
-                    stream::iter(reservations.difference(&active)).then(async |&request| deletion.discard_reservation(subject, request).await).try_collect::<()>().await?;
-                    Ok::<_, DeploymentError>(())
+                    let abandoned = stream::iter(reservations.difference(&active)).then(async |&request| {
+                        held.admit().await?;
+                        Ok::<_, DeploymentError>(deletion.discard_reservation(subject, request).await?)
+                    });
+                    DeploymentError::all(abandoned.filter_map(async |result| result.err()).collect::<Vec<_>>().await)
                 })
                 .await
             });
-            retiring.buffer_unordered(run.parallel.get()).try_collect::<()>().await
+            DeploymentError::all(retiring.buffer_unordered(run.parallel.get()).filter_map(async |result| result.err()).collect::<Vec<_>>().await)
         });
-        let mut report = expire(run, &deletion, &subjects, schedule, apply).await?;
         report.failures.extend(OptionFuture::from(retiring).await.transpose().err().map(|error| error.to_string()));
         Ok(report)
     };
     if apply {
-        archives.operator.claimed(run, zirbana_state::Scope::default().reading([""]), format!("backup prune {environment}"), async |claim| read(&claim.state()).await).await
+        let scope = zirbana_state::Scope::write([Address::from(Segment::Backup)]).reading([""]);
+        archives.operator.claimed(run, scope, format_args!("backup prune {environment}"), async |claim| read(&claim.state(), Some(claim)).await).await
     } else {
-        read(&run.bounded(async || archives.operator.state().await).await?).await
+        read(&run.bounded(async || archives.operator.state().await).await?, None).await
     }
 }
 

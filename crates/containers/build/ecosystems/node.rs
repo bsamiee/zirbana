@@ -5,14 +5,14 @@ pub(super) mod lockfile;
 use core::iter;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
-use itertools::{Either, Itertools};
+use itertools::Itertools;
 use nodejs_semver::{Range, Version};
 use serde::Deserialize;
 use serde_with::{MapSkipError, OneOrMany, serde_as};
 
-use self::lockfile::{Lockfile, PackageManager};
+use self::lockfile::{Locations, Lockfile, PackageManager, Target};
 use crate::ecosystems::{Application, BaseImages, BuildInputs, Ecosystem, EcosystemError, IMAGES, Workspace, decode, in_repository, join, join_within, reachable_from, releases};
 use crate::image::dockerfile::{Steps, cache_mount, copy, escaped, gather};
 
@@ -103,7 +103,7 @@ struct Project<'held> {
     unavailable: BTreeSet<String>,
     members_by_name: BTreeMap<String, String>,
     yarn_workspace_names: BTreeMap<String, String>,
-    locations: BTreeMap<String, BTreeMap<String, String>>,
+    locations: Locations,
     installs_root: bool,
 }
 
@@ -111,20 +111,18 @@ impl<'held> Project<'held> {
     fn new(application: &Application, folder: &Path, held: &'held BTreeMap<String, Vec<u8>>) -> Result<Self, EcosystemError> {
         let (workspace, lock) = Workspace::locked(folder, &PackageManager::LOCKFILES, held)?;
         let (manager, Lockfile { members, names, overrides, manager_version, locations }) = (lock.tool, Lockfile::read(&lock)?);
-        let installs_root = manager != PackageManager::Pnpm || workspace.member.is_empty() || matches!(application.ecosystem, Ecosystem::Node { include_workspace_root: true, .. });
+        let installs_root = manager != PackageManager::Pnpm || workspace.member().is_none() || matches!(application.ecosystem, Ecosystem::Node { include_workspace_root: true, .. });
         let member = |at: String| {
             let at = join_within(&workspace.root, at)?;
             let path = join(&at, MANIFEST);
             let manifest = held.get(&path).ok_or_else(|| EcosystemError::malformed(&path)("package manifest is absent from the source")).and_then(|bytes| decode::<Manifest>(&path, bytes));
-            Ok::<_, EcosystemError>((at, manifest))
+            match manifest {
+                Ok(manifest) => Ok(Ok((at, manifest))),
+                Err(fault) if at == workspace.folder || at == workspace.root => Err(fault),
+                Err(fault) => Ok(Err((at, fault))),
+            }
         };
-        let (mut members, mut faults): (BTreeMap<_, _>, BTreeMap<_, _>) = members.into_iter().map(member).process_results(|entries| {
-            entries.partition_map(|(at, manifest)| match manifest {
-                Ok(manifest) => Either::Left((at, manifest)),
-                Err(fault) => Either::Right((at, fault)),
-            })
-        })?;
-        [workspace.folder.as_str(), workspace.root.as_str()].into_iter().find_map(|at| faults.remove(at)).map_or(Ok(()), Err)?;
+        let (mut members, faults): (BTreeMap<_, _>, BTreeMap<_, _>) = members.into_iter().map(member).process_results(|entries| entries.partition_result())?;
         members.contains_key(&workspace.folder).ok_or_else(|| workspace.unlisted())?;
         let locked_names = names.iter().map(|(at, name)| Ok((name.clone(), join_within(&workspace.root, at)?)));
         let declared = members.iter().map(|(at, manifest)| Ok((manifest.name.clone(), at.clone())));
@@ -139,23 +137,38 @@ impl<'held> Project<'held> {
         })?;
         let root = members.entry(workspace.root.clone()).or_default();
         root.overrides.extend(overrides);
-        let release = root.release(manager, manager_version.as_deref());
-        let release = release.map_err(|field| EcosystemError::Unmanaged { path: PathBuf::from(join(&workspace.root, MANIFEST)), manager, field });
-        let release = if manager == PackageManager::Npm { release.ok() } else { Some(release?) };
+        let release = match root.release(manager, manager_version.as_deref()) {
+            Ok(version) => Some(version),
+            Err(_) if manager == PackageManager::Npm => None,
+            Err(field) => return Err(EcosystemError::Unmanaged { path: PathBuf::from(join(&workspace.root, MANIFEST)), manager, field }),
+        };
         let unavailable = faults.keys().cloned().collect();
         let project = Self { workspace, manager, release, images, members, unavailable, members_by_name, yarn_workspace_names: names, locations, installs_root };
         let reached = (!faults.is_empty()).then(|| project.reachable_members(false)).transpose()?;
         faults.into_iter().find_map(|(at, fault)| reached.as_ref().is_some_and(|reached| reached.contains(&at)).then_some(fault)).map_or(Ok(project), Err)
     }
 
-    fn locked_paths(&self, at: &str) -> impl Iterator<Item = Result<String, EcosystemError>> {
-        let relative = Path::new(at).strip_prefix(&self.workspace.root).ok().and_then(Path::to_str).filter(|path| !path.is_empty()).unwrap_or(".");
-        self.locations.get(relative).into_iter().flatten().filter_map(move |(name, location)| {
+    fn relative<'path>(&self, at: &'path str) -> Option<&'path str> {
+        Some(match Path::new(at).strip_prefix(&self.workspace.root).ok()?.to_str()? {
+            "" => ".",
+            member => member,
+        })
+    }
+
+    fn locked_paths<'project>(&'project self, at: &'project str) -> impl Iterator<Item = Result<String, EcosystemError>> + 'project {
+        let direct = self.relative(at).and_then(|path| self.locations.importer(path)).into_iter().flatten().map(|(name, location)| (at, name, location));
+        let root = self.workspace.root.as_str();
+        let dependencies = reachable_from(direct, |&(_, name, location)| {
+            let snapshot = self.locations.snapshot(name, location);
+            Ok::<_, !>(snapshot.into_iter().flatten().map(|(dependency, resolution)| (root, dependency, resolution)).collect())
+        })
+        .into_ok();
+        dependencies.into_iter().filter_map(move |(base, name, location)| {
             let (scheme, path) = location.split_once(':')?;
             match scheme {
-                "link" => Some(join_within(at, path)),
-                "file" => Some(join_within(&self.workspace.root, path.split_once('(').map_or(path, |(path, _)| path))),
-                "workspace" => self.workspace_path(at, name, path),
+                "link" => Some(join_within(base, path)),
+                "file" => Some(join_within(root, path.split_once('(').map_or(path, |(path, _)| path))),
+                "workspace" => self.workspace_path(base, name, path),
                 _ => None,
             }
         })
@@ -169,24 +182,31 @@ impl<'held> Project<'held> {
     }
 
     fn local_dependencies(&self, at: &str, production_only: bool) -> Result<Vec<String>, EcosystemError> {
-        let folder = |(name, stated): (&String, &String)| match stated.split_once(':') {
-            Some(("link" | "portal", path)) => Some(join_within(at, path)),
-            Some(("file", path)) if let Some(folder) = join_within(at, path).ok().filter(|folder| self.members.contains_key(folder) || self.unavailable.contains(folder)) => Some(Ok(folder)),
-            Some(("workspace", path)) => self.workspace_path(at, name, path),
-            _ => self.members_by_name.get(name).cloned().map(Ok),
+        let member = |path: Result<String, EcosystemError>| path.map(|path| (self.members.contains_key(&path) || self.unavailable.contains(&path)).then_some(path)).transpose();
+        let (Some(manifest), Some(relative)) = (self.members.get(at), self.relative(at)) else { return Ok(Vec::new()) };
+        let locked = self.locations.importer(relative);
+        let folder = |(name, stated): (&String, &String)| {
+            let spec = dependency(stated);
+            let named = |specifier: &str| match self.locations.named(relative, &manifest.name, name, specifier) {
+                Some(Target::Workspace(path)) => Some(join_within(&self.workspace.root, path)),
+                None if spec.is_none() => self.members_by_name.get(name).cloned().map(Ok),
+                Some(Target::External) | None => None,
+            };
+            match spec {
+                Some(("link" | "portal", path)) => Some(join_within(at, path)),
+                Some(("file", path)) => member(join_within(at, path)),
+                Some(("workspace", path)) => self.workspace_path(at, name, path),
+                Some(("npm", range)) if self.manager == PackageManager::Yarn => named(range),
+                None if !stated.contains('/') && locked.is_none_or(|entries| !entries.contains_key(name)) => named(stated),
+                _ => None,
+            }
         };
         let actual = (!production_only).then(|| self.locked_paths(at));
-        self.members
-            .get(at)
-            .into_iter()
-            .flat_map(|manifest| manifest.dependency_specs(production_only))
-            .filter_map(folder)
-            .chain(actual.into_iter().flatten().filter(|path| path.as_ref().map_or(true, |path| self.members.contains_key(path) || self.unavailable.contains(path))))
-            .collect()
+        manifest.dependency_specs(production_only).filter_map(folder).chain(actual.into_iter().flatten().filter_map(member)).collect()
     }
 
     fn reachable_members(&self, production_only: bool) -> Result<BTreeSet<String>, EcosystemError> {
-        let tools = self.installs_root && !self.workspace.member.is_empty();
+        let tools = self.installs_root && self.workspace.member().is_some();
         let root = tools.then(|| self.local_dependencies(&self.workspace.root, production_only)).transpose()?.into_iter().flatten();
         let start = iter::chain([self.workspace.folder.clone()], root);
         reachable_from(start, |at| self.local_dependencies(at, production_only))
@@ -201,44 +221,51 @@ impl<'held> Project<'held> {
 
     fn copy_runtime(&self) -> Result<String, EcosystemError> {
         let (root, released) = (&self.workspace.root, self.reachable_members(true)?);
-        Ok(if released.contains(root) {
-            copy("build", &in_repository(root), &join("/app", root))
-        } else {
-            let kept = released.into_iter().chain([MANIFEST, "node_modules"].map(|name| join(root, name))).collect::<Vec<_>>();
-            gather("build", &in_repository(""), &kept, "/app")
-        })
+        if released.contains(root) {
+            return Ok(copy("build", &in_repository(root), &join("/app", root)));
+        }
+        let common = [MANIFEST, "node_modules"].map(|name| join(root, name));
+        Ok(gather("build", &in_repository(""), released.iter().chain(&common), "/app"))
     }
 
     fn steps(&self, application: &Application) -> Result<Steps, EcosystemError> {
         let (workspace, manager) = (&self.workspace, self.manager);
-        let Workspace { root, folder, member, .. } = workspace;
-        let is_root = member.is_empty();
-        let package = if manager == PackageManager::Yarn { "@yarnpkg/cli-dist".to_owned() } else { manager.to_string() };
-        let mount = cache_mount("/root/.npm", &self.images.builder.digest, false);
-        let installed = self.release.as_ref().map(|release| format!("RUN {mount} npm install --global --force --allow-scripts={package} {package}@{release}"));
+        let Workspace { root, folder, .. } = workspace;
+        let member = workspace.member();
+        let installed = self.release.as_ref().map(|release| {
+            let package = match manager {
+                PackageManager::Yarn => "@yarnpkg/cli-dist".to_owned(),
+                _ => manager.to_string(),
+            };
+            let mount = cache_mount("/root/.npm", &self.images.builder.digest, false);
+            format!("RUN {mount} npm install --global --force --allow-scripts={package} {package}@{release}")
+        });
         let without_scripts = |install: &str| Some(format!("{{ npm pkg delete scripts --include-workspace-root --workspaces 2>/dev/null || npm pkg delete scripts; }} && {install}"));
         let build_each = |folders: &[String], option: &str| folders.iter().map(|at| format!("{manager} {option}{at} run --if-present build")).join(" && ");
         let placed = |copying: &str| format!("WORKDIR {}\n{copying}", escaped(&join("/app", folder)));
         let steps = match manager {
             PackageManager::Pnpm => {
-                let filter = format!("./{member}");
+                let filter = format!("./{}", member.unwrap_or_default());
                 let scope = shlex::try_quote(&format!("{{{filter}}}"))?.into_owned();
-                let tools = self.installs_root && !is_root && self.local_dependencies(root, false)?.iter().any(|path| self.members.contains_key(path));
-                let root_filter = if self.installs_root { "--filter '{.}' " } else { "" };
-                let dependencies = if tools { "--filter '{.}^...' " } else { "" };
-                let selected = format!("{root_filter}{dependencies}--filter {scope}...");
-                let build = if tools {
-                    let exclude = shlex::try_quote(&format!("!{{{filter}}}"))?.into_owned();
-                    format!("pnpm {dependencies}--filter {scope}^... --filter {exclude} run --if-present build && pnpm --filter {scope} run --if-present build")
-                } else {
-                    format!("pnpm --filter {scope}... run --if-present build")
+                let has_root_dependencies = self.installs_root && member.is_some() && self.local_dependencies(root, false)?.iter().any(|path| self.members.contains_key(path));
+                let dependencies = has_root_dependencies.then_some("--filter '{.}^...'");
+                let selectors = self.installs_root.then_some("--filter '{.}'").into_iter().chain(dependencies);
+                let filter_app = format!("--filter {scope}...");
+                let selected = selectors.chain([filter_app.as_str()]).join(" ");
+                let build = match dependencies {
+                    Some(tools) => {
+                        let exclude = shlex::try_quote(&format!("!{{{filter}}}"))?.into_owned();
+                        format!("pnpm {tools} --filter {scope}^... --filter {exclude} run --if-present build && pnpm --filter {scope} run --if-present build")
+                    }
+                    None => format!("pnpm {filter_app} run --if-present build"),
                 };
                 let trusted = escaped(&join(&in_repository(root), ".npmrc"));
-                let (packing, packaged) = if is_root {
-                    ("pnpm prune --prod --ignore-scripts --config.confirm-modules-purge=false".to_owned(), in_repository(folder))
-                } else {
-                    let deploy = "--prod --config.deploy-all-files=true --config.inject-workspace-packages=true deploy /out --prefer-offline";
-                    (format!("pnpm --filter {} {deploy}", shlex::try_quote(&filter)?), "/out".to_owned())
+                let (packing, packaged) = match member {
+                    None => ("pnpm prune --prod --ignore-scripts --config.confirm-modules-purge=false".to_owned(), in_repository(folder)),
+                    Some(_) => {
+                        let deploy = "--prod --config.deploy-all-files=true --config.inject-workspace-packages=true deploy /out --prefer-offline";
+                        (format!("pnpm --filter {} {deploy}", shlex::try_quote(&filter)?), "/out".to_owned())
+                    }
                 };
                 Steps {
                     lockfile_only: true,
@@ -268,7 +295,7 @@ impl<'held> Project<'held> {
             }
             PackageManager::Yarn => {
                 let quoted = |at: &str| Ok::<_, EcosystemError>(shlex::try_quote(self.yarn_workspace_names.get(at).ok_or_else(|| workspace.unlisted())?)?);
-                let focused = quoted(if is_root { "." } else { member })?;
+                let focused = quoted(member.unwrap_or("."))?;
                 Steps {
                     prelude: Some("ENV YARN_ENABLE_GLOBAL_CACHE=1 YARN_ENABLE_TELEMETRY=0 YARN_NODE_LINKER=node-modules".to_owned()),
                     install: Some("yarn install --immutable --mode=skip-build".to_owned()),
@@ -281,7 +308,7 @@ impl<'held> Project<'held> {
                 }
             }
             PackageManager::Npm => {
-                let focused = if is_root { String::new() } else { format!(" --workspace {}", workspace.quoted()?) };
+                let focused = member.map(shlex::try_quote).transpose()?.map_or_default(|at| format!(" --workspace {at}"));
                 let selected = format!("--no-audit --no-fund --include-workspace-root{focused}");
                 let folders = self.dependencies_first()?;
                 Steps {
@@ -302,14 +329,25 @@ impl<'held> Project<'held> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
+fn dependency(stated: &str) -> Option<(&str, &str)> {
+    match Path::new(stated).components().next() {
+        Some(Component::CurDir | Component::ParentDir | Component::RootDir) => Some(("file", stated)),
+        _ => stated.split_once(':'),
+    }
+}
+
 pub(super) fn is_source(path: &Path) -> bool { matches!(path.extension().and_then(OsStr::to_str), Some("json" | "jsonc" | "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "jsx")) }
 
 fn is_vendored(path: &Path) -> bool { path.extension().is_some_and(|extension| extension == "patch" || extension == "cjs" && path.iter().any(|folder| folder == ".yarn")) }
 
 pub(super) fn is_input(path: &Path) -> bool {
-    let configuration = [MANIFEST, "pnpm-workspace.yaml", ".pnpmfile.", ".npm-extension.", ".npmrc", ".yarnrc.yml", "bunfig.toml", "tsconfig"];
-    let is_named = |name: &str| PackageManager::LOCKFILES.iter().any(|(lockfile, _)| *lockfile == name) || configuration.iter().any(|start| name.starts_with(start));
-    is_vendored(path) || path.file_name().and_then(OsStr::to_str).is_some_and(is_named)
+    is_vendored(path)
+        || path.file_name().and_then(OsStr::to_str).is_some_and(|name| {
+            matches!(name, MANIFEST | "pnpm-workspace.yaml" | ".npmrc" | ".yarnrc.yml" | "bunfig.toml")
+                || PackageManager::LOCKFILES.iter().any(|(lockfile, _)| *lockfile == name)
+                || name.starts_with("tsconfig.") && matches!(path.extension().and_then(OsStr::to_str), Some("json" | "jsonc"))
+                || matches!(path.file_stem().and_then(OsStr::to_str), Some(".pnpmfile" | ".npm-extension")) && is_source(path)
+        })
 }
 
 pub(super) fn runnable(path: &str, folder: &Path, bytes: &[u8], held: &BTreeMap<String, Vec<u8>>) -> Result<Option<Application>, EcosystemError> {
@@ -334,12 +372,13 @@ pub(super) fn read(application: &Application, folder: &Path, held: &BTreeMap<Str
     let sources = project.reachable_members(false)?;
     let affected = sources.iter().chain(project.installs_root.then_some(root)).unique();
     let stated = affected.clone().filter_map(|at| Some((at, members.get(at)?))).flat_map(|(at, manifest)| manifest.dependency_specs(false).map(move |(_, stated)| (at, stated)));
-    let local = stated.filter_map(|(at, stated)| {
-        let path = ["file:", "portal:"].into_iter().find_map(|scheme| stated.strip_prefix(scheme));
-        Some(join_within(at, path.or_else(|| stated.starts_with('.').then_some(stated))?))
+    let local = stated.filter_map(|(at, stated)| match dependency(stated) {
+        Some(("file" | "portal", path)) => Some(join_within(at, path)),
+        _ => None,
     });
-    let local = local.chain(affected.flat_map(|at| project.locked_paths(at))).collect::<Result<Vec<_>, _>>()?.into_iter().filter(|path| !members.contains_key(path));
-    let files = iter::chain(early, local).collect();
+    let local = local.chain(affected.flat_map(|at| project.locked_paths(at)));
+    let files = local.process_results(|paths| early.chain(paths.filter(|path| !members.contains_key(path))).collect())?;
     let manifests = members.keys().filter(|at| *at != root).map(|at| join(at, MANIFEST)).collect();
-    Ok(BuildInputs { root: root.clone(), files, manifests, sources, images: project.images, package_manager: project.release, steps, .. })
+    let omitted = BuildInputs::omitted(members.keys().chain(&project.unavailable).map(String::as_str), &sources);
+    Ok(BuildInputs { root: root.clone(), files, manifests, sources, omitted, images: project.images, package_manager: project.release, steps, .. })
 }

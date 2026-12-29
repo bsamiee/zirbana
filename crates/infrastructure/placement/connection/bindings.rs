@@ -1,15 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use itertools::Itertools;
 use zirbana::app::App;
 use zirbana::names::Key;
-use zirbana::reference::{Address, ProcessReference};
+use zirbana::reference::{Address, Kind, ProcessReference};
 use zirbana::resource::Request;
 use zirbana::resource::connection::Connection;
 use zirbana::resource::queue::Role;
 
 use crate::PlanError;
-use crate::services::{Instance, MessageBinding, Share, owned, sender_role};
+use crate::services::{Instance, MessageBinding, Share, owned};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -24,29 +24,28 @@ pub struct ServiceBinding<'instance, P> {
     pub instance: &'instance Instance<P>,
     pub share: &'instance Share,
     pub message: Option<&'instance MessageBinding>,
-    sender: Option<String>,
+    credential: (&'instance Address, &'instance str),
 }
 
-impl<P> ServiceBinding<'_, P> {
+impl<'instance, P> ServiceBinding<'instance, P> {
     #[must_use]
-    pub fn credential_name(&self) -> &str { self.sender.as_deref().unwrap_or(&self.share.native_name) }
+    pub const fn credential_owner(&self) -> &'instance Address { self.credential.0 }
+
+    #[must_use]
+    pub const fn credential_name(&self) -> &'instance str { self.credential.1 }
 }
 
 #[derive(Debug)]
 pub struct Bindings<'definition, P> {
-    served: BTreeMap<&'definition Address, Option<(&'definition Instance<P>, &'definition Share)>>,
+    served: HashMap<&'definition Address, Option<(&'definition Instance<P>, &'definition Share)>>,
 }
 
 impl<'definition, P> Bindings<'definition, P> {
     #[must_use]
     pub fn new(instances: impl IntoIterator<Item = &'definition Instance<P>>) -> Self {
         let shares = instances.into_iter().flat_map(|instance| instance.shares.iter().map(move |share| (instance, share)));
-        let served = shares.flat_map(|held @ (_, share)| share.sources().unique().map(move |address| (address, held)));
-        let mut homes = BTreeMap::new();
-        for (address, held) in served {
-            homes.entry(address).and_modify(|home| *home = None).or_insert(Some(held));
-        }
-        Self { served: homes }
+        let served = shares.flat_map(|held @ (_, share)| share.sources().unique().map(move |address| (address, Some(held))));
+        Self { served: served.into_grouping_map().reduce(|_, _, _| None) }
     }
 
     #[must_use]
@@ -71,18 +70,30 @@ impl<'definition, P> Bindings<'definition, P> {
     }
 
     fn service(&self, app: &App, key: &Key, request: &Request) -> Result<ServiceBinding<'definition, P>, PlanError> {
-        let address = request.address(&app.id, key);
         let owner = source(app, key, request);
-        let sender = (request.queue_role() == Some(Role::Sender) && owner == address).then(|| sender_role(&owned(app, key, request)));
         let (instance, share) = match self.served.get(&owner) {
-            Some(Some(held)) => Ok(*held),
-            Some(None) => Err(PlanError::unconnected(owner.into(), "has more than one service binding")),
-            None => Err(PlanError::Unbound { owner }),
-        }?;
-        let message = share.kind.messages().find(|message| message.name == address);
-        Ok(ServiceBinding { instance, share, message, sender })
+            Some(Some(held)) => *held,
+            Some(None) => return Err(PlanError::unconnected(owner.into(), "has more than one service binding")),
+            None => return Err(PlanError::Unbound { owner }),
+        };
+        let message = |address| share.kind.messages().find(|message| message.name == address).ok_or(PlanError::Unbound { owner: address });
+        let login = (&share.owner, share.native_name.as_str());
+        let (message, credential) = match (request.queue_role(), owner.kind()) {
+            (Some(Role::Sender), Kind::Database) => (Some(message(request.address(&app.id, key))?), login),
+            (Some(Role::Sender), _) => {
+                let queue = message(owner)?;
+                let publisher = owned(app, key, request);
+                let (address, sender) = queue.delivery.senders().and_then(|senders| senders.get_key_value(&publisher)).ok_or(PlanError::Unbound { owner: publisher })?;
+                (Some(queue), (address, sender.role.as_str()))
+            }
+            (_, Kind::Queue | Kind::Stream) => (Some(message(owner)?), login),
+            _ => (None, login),
+        };
+        Ok(ServiceBinding { instance, share, message, credential })
     }
 }
+
+// --- [OPERATIONS] ----------------------------------------------------------------------
 
 pub(crate) fn source(app: &App, key: &Key, request: &Request) -> Address {
     let outbox = request.queue_role().filter(|role| *role == Role::Sender).and_then(|_| app.publishing_database(key));

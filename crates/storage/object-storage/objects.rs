@@ -1,6 +1,6 @@
 use core::{future::ready, num::NonZero};
 
-use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
+use aws_sdk_s3::error::ProvideErrorMetadata;
 use aws_sdk_s3::types::{DeleteMarkerEntry, MultipartUpload, Object, ObjectVersion};
 use aws_sdk_s3::{operation::head_object::HeadObjectOutput, primitives::DateTime};
 use futures::{
@@ -139,7 +139,7 @@ impl ObjectStorage {
                     self.head_object(bucket, key, version).await.and_then(|held| held.is_none().ok_or_else(|| ProviderError::incomplete(self.provider, key))).map_err(ProviderError::unconfirmed),
                 answer => answer.map_err(ProviderError::unconfirmed),
             },
-            Err(error) if is_missing_object(&error) => Ok(()),
+            Err(error) if is_missing_object(error.code()) => Ok(()),
             Err(error) if error.code() == Some("ObjectLockedByBucketPolicy") => Err(self.provider.refuse(key, Refusal::State("a lock rule of the bucket keeps it"))),
             Err(error) => Err(self.write_error("delete the object")(with_subject(key, error))),
         }
@@ -162,7 +162,7 @@ impl ObjectStorage {
     }
 }
 
-pub(crate) fn is_missing_object<E: ProvideErrorMetadata>(error: &SdkError<E>) -> bool { matches!(error.code(), Some("NoSuchKey" | "NoSuchVersion")) }
+pub(crate) fn is_missing_object(code: Option<&str>) -> bool { matches!(code, Some("NoSuchKey" | "NoSuchVersion")) }
 
 pub(crate) async fn write_objects<T, E>(writes: impl Iterator<Item = impl Future<Output = Result<T, E>>>, concurrency: NonZero<usize>) -> Result<Vec<T>, E> {
     let bound = writes.size_hint().1.unwrap_or(concurrency.get()).clamp(1, concurrency.get());

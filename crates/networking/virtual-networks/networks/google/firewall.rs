@@ -41,7 +41,7 @@ impl Supplier<Firewall> for Project {
 async fn write(project: &Project, network: &str, owner: Uuid, wanted: Option<&FirewallRequest<'_>>) -> Result<Option<Operation>, ProviderError> {
     let natives = list_in_network::<model::Firewall>(project, network).await?;
     let held = firewall(network, &natives, Some(owner), const { &BTreeSet::new() }).observed;
-    let stated = parts(network, owner, wanted.map_or_default(|wanted| &(&held.ingress - &held.closes(wanted)) | &held.opens(wanted)));
+    let stated = parts(network, owner, wanted.map_or_default(|wanted| held.managed(wanted)));
     let own = natives
         .iter()
         .filter_map(|native| {
@@ -95,10 +95,10 @@ fn firewall(network: &str, natives: &[model::Firewall], asked: Option<Uuid>, wan
     let owner = natives.iter().filter_map(ingress_owner).find(|owner| asked.is_none_or(|asked| asked == *owner));
     let priorities =
         natives.iter().filter(|native| owner.is_some() && ingress_owner(native) == owner).filter_map(|native| Some((native.name.as_deref()?, native.priority?))).collect::<BTreeMap<_, _>>();
-    let planned = wanted.iter().map(|rule| {
+    let precedence = |rule: &IngressRule| {
         let priority = owner.and_then(|owner| priorities.get(rule_name(owner, rule.protocol, rule.source.addr().is_ipv4()).as_str()));
-        (*rule, priority.copied().unwrap_or(DEFAULT_PRIORITY))
-    });
+        Some(priority.copied().unwrap_or(DEFAULT_PRIORITY))
+    };
     let enforced = natives.iter().filter(|native| native.disabled != Some(true) && native.direction != Some(Direction::Egress));
     let rules = enforced.map(|native| NativeRule {
         mark: mark(native.description.as_deref()),
@@ -108,7 +108,7 @@ fn firewall(network: &str, natives: &[model::Firewall], asked: Option<Uuid>, wan
         text: summary(native),
         ..
     });
-    let firewall = Firewall::new(owner, None, rules, planned);
+    let firewall = Firewall::new(owner, None, rules, wanted, precedence);
     Observation { failure: firewall.obstacle(wanted), ..Observation::new(network, network, owner.map(Owner::Request), true, firewall) }
 }
 

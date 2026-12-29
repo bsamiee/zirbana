@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Report;
+use std::sync::Arc;
 
 use futures::{StreamExt, future::OptionFuture, stream};
 use jiff::{SignedDuration, Timestamp};
@@ -21,6 +21,7 @@ use zirbana_telemetry::{Batch, ServiceIdentity};
 
 use super::{Reading, Sampling};
 use crate::ingress::{self, Entry, ProxyContainer, Publication, running_proxy};
+use crate::{DeploymentError, FailureClass};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -61,18 +62,18 @@ impl Route {
 struct Traffic {
     started: Option<Timestamp>,
     routers: BTreeMap<String, BTreeMap<String, Vec<HistogramDataPoint>>>,
-    failure: Option<String>,
+    failure: Option<Arc<DeploymentError>>,
 }
 
 impl Traffic {
     fn from_scrape(prometheus::Scrape { batch, refused }: prometheus::Scrape) -> Self {
-        let failure = (!refused.is_empty()).then(|| refused.iter().map(|error| Report::new(error).to_string()).collect::<Vec<_>>().join("\n"));
+        let failure = DeploymentError::all(refused.into_iter().map(|source| DeploymentError::foreign(FailureClass::Unavailable, source))).err();
         let process = batch.metrics().find(|(_, metric)| metric.name == "process_start_time_seconds");
         let started = process.and_then(|(_, metric)| {
             let seconds = points(metric).flat_map(Point::readings).find_map(|reading| reading.value)?;
             Timestamp::UNIX_EPOCH.checked_add(SignedDuration::try_from_secs_f64(seconds).ok()?).ok()
         });
-        let failure = failure.or_else(|| started.is_none().then(|| "the proxy did not report when it started".to_owned()));
+        let failure = failure.or_else(|| started.is_none().then(|| DeploymentError::Reported("the proxy did not report when it started".to_owned()))).map(Arc::new);
         let mut observations = Self { started, failure, ..Self::default() };
         let Batch::Metrics(response) = batch else { return observations };
         let all = response.resource_metrics.into_iter().flat_map(|held| held.scope_metrics).flat_map(|held| held.metrics);
@@ -80,13 +81,13 @@ impl Traffic {
             Data::Histogram(histogram) => Some(histogram.data_points),
             _ => None,
         });
-        for mut point in requests.flatten() {
+        let readings = requests.flatten().filter_map(|mut point| {
             let label = |name| text(&point.attributes, name)?.strip_suffix("@file").map(str::to_owned);
-            if let Some((router, service)) = label("router").zip(label("service")) {
-                point.attributes.retain(|attribute| !["router", "service"].contains(&attribute.key.as_str()));
-                observations.routers.entry(router).or_default().entry(service).or_default().push(point);
-            }
-        }
+            let (router, service) = (label("router")?, label("service")?);
+            point.attributes.retain(|attribute| !["router", "service"].contains(&attribute.key.as_str()));
+            Some((router, service, point))
+        });
+        readings.for_each(|(router, service, point)| observations.routers.entry(router).or_default().entry(service).or_default().push(point));
         observations
     }
 }
@@ -101,23 +102,18 @@ pub(super) async fn observe(docker: &Docker, project: &Project, stated: &[Route]
         let proxy = sampling.within("locate the ingress proxy", running_proxy(docker, project)).await;
         match proxy {
             Ok(Some(proxy)) => reading(&proxy, stated, &local, &ingress, sampling).await,
-            Ok(None) => {
+            unavailable => {
                 let observed = Timestamp::now();
-                let failure = "the route has no running ingress proxy";
+                let reason = unavailable.err().map(Arc::new);
+                let failure = reason.clone().unwrap_or_else(|| Arc::new(DeploymentError::Reported("the route has no running ingress proxy".to_owned())));
                 let routes = stated.iter().flat_map(|route| {
+                    let status = reason.clone().map_or_else(|| Ok(available(observed, false)), Err);
                     [
-                        Reading::new(ingress.clone(), "route", observed, route.attributes(route.entry), Ok(available(observed, false))),
-                        Reading::new(ingress.clone(), "route-traffic", observed, route.attributes(route.entry), Err(failure.to_owned())),
+                        Reading::new(ingress.clone(), "route", observed, route.attributes(route.entry), status),
+                        Reading::new(ingress.clone(), "route-traffic", observed, route.attributes(route.entry), Err(Arc::clone(&failure))),
                     ]
                 });
-                let certificates = local.iter().map(|host| certificate(&ingress, host, observed, Err(failure.to_owned())));
-                routes.chain(certificates).collect()
-            }
-            Err(source) => {
-                let observed = Timestamp::now();
-                let error = Report::new(&source).to_string();
-                let routes = stated.iter().flat_map(|route| ["route", "route-traffic"].map(|kind| Reading::new(ingress.clone(), kind, observed, route.attributes(route.entry), Err(error.clone()))));
-                let certificates = local.iter().map(|host| certificate(&ingress, host, observed, Err(error.clone())));
+                let certificates = local.iter().map(|host| certificate(&ingress, host, observed, Err(Arc::clone(&failure))));
                 routes.chain(certificates).collect()
             }
         }
@@ -132,18 +128,18 @@ async fn reading(proxy: &Proxy<ProxyContainer<'_>>, stated: &[Route], names: &BT
     let reads = OptionFuture::from((!names.is_empty()).then(|| sampling.within("read ingress certificates", proxy.certificate_expirations(names))));
     let (loaded, exposition, certificates) = tokio::join!(sampling.within("read live ingress routes", proxy.loaded()), sampling.within("scrape ingress metrics", proxy.metrics()), reads,);
     let at = Timestamp::now();
-    let loaded = loaded.map_err(|error| Report::new(&error).to_string());
+    let loaded = loaded.map_err(Arc::new);
     let status = stated.iter().map(|route| {
         let active = loaded.as_ref().map(|held| held.routed_service(&route.router(route.entry))).map_err(Clone::clone);
         let deployment = active.as_ref().ok().copied().flatten().and_then(Publication::revision).map(|revision| revision.id.to_string());
         Reading::new(ServiceIdentity { deployment, ..identity.clone() }, "route", at, route.attributes(route.entry), active.map(|service| available(at, service.is_some())))
     });
-    let batches = exposition.map_err(|error| Report::new(&error).to_string());
-    let scraped = match batches {
-        Ok(text) => tokio::task::spawn_blocking(move || Traffic::from_scrape(prometheus::parse(&text, at, &Resource::default()))).await.map_err(|error| Report::new(&error).to_string()),
+    let scraped = match exposition {
+        Ok(text) =>
+            tokio::task::spawn_blocking(move || Traffic::from_scrape(prometheus::parse(&text, at, &Resource::default()))).await.map_err(|error| DeploymentError::foreign(FailureClass::Defect, error)),
         Err(error) => Err(error),
     };
-    let Traffic { mut routers, started, failure } = scraped.unwrap_or_else(|error| Traffic { failure: Some(error), ..Traffic::default() });
+    let Traffic { mut routers, started, failure } = scraped.unwrap_or_else(|error| Traffic { failure: Some(Arc::new(error)), ..Traffic::default() });
     let traffic = stated.iter().flat_map(|route| {
         let entries: &[Entry] = match route.entry {
             Entry::Private => &[Entry::Private],
@@ -153,17 +149,15 @@ async fn reading(proxy: &Proxy<ProxyContainer<'_>>, stated: &[Route], names: &BT
             .iter()
             .flat_map(|&entry| {
                 let id = route.router(entry);
-                let mut services = routers.remove(&id).unwrap_or_default();
+                let services = routers.remove(&id).unwrap_or_default();
                 let current = loaded.as_ref().ok().and_then(|held| held.routed_service(&id));
-                if let Some(service) = current {
-                    services.entry(service.to_owned()).or_default();
-                }
-                let missing = (entry == route.entry && services.is_empty()).then(|| {
-                    let reason = failure.as_ref().or_else(|| loaded.as_ref().err()).cloned().unwrap_or_else(|| "the route is not loaded".to_owned());
+                let idle = current.filter(|service| !services.contains_key(*service)).map(|service| (service.to_owned(), Vec::new()));
+                let missing = (entry == route.entry && current.is_none() && services.is_empty()).then(|| {
+                    let reason = failure.as_ref().or_else(|| loaded.as_ref().err()).cloned().unwrap_or_else(|| Arc::new(DeploymentError::Reported("the route is not loaded".to_owned())));
                     Reading::new(identity.clone(), "route-traffic", at, route.attributes(entry), Err(reason))
                 });
                 let failure = &failure;
-                let reported = services.into_iter().map(move |(service, points)| {
+                let reported = services.into_iter().chain(idle).map(move |(service, points)| {
                     let release = Publication::revision(&service);
                     let deployment = release.map(|revision| revision.id.to_string());
                     let attributes = route.attributes(entry).into_iter().chain([KeyValue::new(CONTAINER_ID, proxy.host.container.clone())]);
@@ -177,9 +171,13 @@ async fn reading(proxy: &Proxy<ProxyContainer<'_>>, stated: &[Route], names: &BT
             })
             .collect::<Vec<_>>()
     });
-    let expirations = certificates.map(|certificates| certificates.map_err(|error| Report::new(&error).to_string()));
+    let expirations = certificates.map(|certificates| certificates.map_err(Arc::new));
     let validity = names.iter().filter_map(|name| {
-        let result = expirations.as_ref()?.as_ref().map_err(Clone::clone).and_then(|held| held.get(name).copied().ok_or_else(|| format!("the ingress proxy reports no certificate for {name}")));
+        let result = expirations
+            .as_ref()?
+            .as_ref()
+            .map_err(Arc::clone)
+            .and_then(|held| held.get(name).copied().ok_or_else(|| Arc::new(DeploymentError::Reported(format!("the ingress proxy reports no certificate for {name}")))));
         Some(certificate(identity, name, at, result))
     });
     status.chain(traffic).chain(validity).collect()
@@ -191,9 +189,7 @@ fn requests(time: Timestamp, start: Option<Timestamp>, mut data_points: Vec<Hist
     let errors = data_points.iter().filter(|point| text(&point.attributes, "code").is_some_and(|code| code.starts_with('5'))).map(|point| point.count).sum();
     let mut recorded = metrics([count("route.requests", requests), count("route.errors", errors)]);
     let began = start.filter(|start| *start <= time).map_or_default(unix_nanos);
-    if data_points.is_empty() {
-        data_points.push(HistogramDataPoint { time_unix_nano: unix_nanos(time), ..HistogramDataPoint::default() });
-    }
+    data_points.resize_with(data_points.len().max(1), || HistogramDataPoint { time_unix_nano: unix_nanos(time), ..HistogramDataPoint::default() });
     data_points.iter_mut().for_each(|point| point.start_time_unix_nano = point.start_time_unix_nano.max(began));
     recorded.push(Metric {
         name: "route.request.duration".to_owned(),
@@ -212,8 +208,8 @@ fn available(at: Timestamp, available: bool) -> Vec<Metric> {
 async fn edge_certificate(identity: &ServiceIdentity, host: &str, sampling: &Sampling) -> Reading {
     let at = Timestamp::now();
     let reading = async {
-        let endpoint = format!("tls://{host}").parse::<reqwest::Url>().map_err(|source| source.to_string())?;
-        let target = Target::try_from(endpoint).map_err(|source| source.to_string())?;
+        let endpoint = format!("tls://{host}").parse::<reqwest::Url>().map_err(|source| DeploymentError::foreign(FailureClass::Refused, source))?;
+        let target = Target::try_from(endpoint)?;
         let probe = ProbeIdentity {
             namespace: identity.namespace.as_deref().unwrap_or_default(),
             environment: identity.environment.as_deref().unwrap_or_default(),
@@ -221,13 +217,13 @@ async fn edge_certificate(identity: &ServiceIdentity, host: &str, sampling: &Sam
             location: identity.host.as_deref().unwrap_or_default(),
         };
         let within = sampling.deadline().saturating_duration_since(tokio::time::Instant::now());
-        let checked = Probe::new(probe, target, &[], within).map_err(|source| source.to_string())?.check().await;
-        checked.certificate_expires.ok_or_else(|| checked.failure.map_or_else(|| "the endpoint returned no certificate expiry".to_owned(), |failure| failure.message))
+        let checked = Probe::new(probe, target, &[], within)?.check().await;
+        checked.certificate_expires.ok_or_else(|| DeploymentError::Reported(checked.failure.map_or_else(|| "the endpoint returned no certificate expiry".to_owned(), |failure| failure.message)))
     };
-    certificate(identity, host, at, reading.await)
+    certificate(identity, host, at, reading.await.map_err(Arc::new))
 }
 
-fn certificate(identity: &ServiceIdentity, host: &str, at: Timestamp, expiry: Result<Timestamp, String>) -> Reading {
+fn certificate(identity: &ServiceIdentity, host: &str, at: Timestamp, expiry: Result<Timestamp, Arc<DeploymentError>>) -> Reading {
     let validity = Series { time: at, start: None, name: "route.certificate.validity", unit: "s", instrument: Instrument::Gauge };
     let value = expiry.map(|expires| metrics([validity.point(Value::AsDouble(expires.duration_since(at).as_secs_f64()), [])]));
     Reading::new(identity.clone(), "certificate", at, [KeyValue::new(SERVER_ADDRESS, host.to_owned())], value)

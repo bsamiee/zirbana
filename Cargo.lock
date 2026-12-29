@@ -6251,6 +6251,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "parse-net"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46af72ca542875f3c639b2130d9b19436de7796b7e156155d8ef11cc7dea25bc"
+
+[[package]]
 name = "password-hash"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10029,7 +10035,6 @@ dependencies = [
  "serde-untagged",
  "serde_json",
  "serde_path_to_error",
- "strum 0.28.0",
  "tempfile",
  "thiserror 2.0.24",
  "zirbana",
@@ -10136,7 +10141,6 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tokio-util",
- "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -10148,6 +10152,7 @@ dependencies = [
  "zirbana-backup",
  "zirbana-backup-tests",
  "zirbana-build",
+ "zirbana-code-hosts",
  "zirbana-code-hosts-tests",
  "zirbana-configuration",
  "zirbana-deployment",
@@ -10160,6 +10165,7 @@ dependencies = [
  "zirbana-leases",
  "zirbana-lima",
  "zirbana-machine",
+ "zirbana-managed-databases",
  "zirbana-mcp",
  "zirbana-monitoring",
  "zirbana-object-storage",
@@ -10169,7 +10175,6 @@ dependencies = [
  "zirbana-project-tests",
  "zirbana-provisioning",
  "zirbana-registry",
- "zirbana-reverse-proxy",
  "zirbana-service-manager",
  "zirbana-ssh",
  "zirbana-ssh-tests",
@@ -10184,11 +10189,13 @@ dependencies = [
 name = "zirbana-code-hosts"
 version = "0.0.0"
 dependencies = [
+ "backon",
  "base64 0.23.1",
  "fs-err",
  "gix",
  "http",
  "jiff 1.1.1",
+ "parse-net",
  "rstest",
  "secrecy",
  "serde",
@@ -10217,6 +10224,8 @@ dependencies = [
  "percent-encoding",
  "serde_json",
  "tokio",
+ "url",
+ "zirbana-accounts",
  "zirbana-accounts-tests",
 ]
 
@@ -10578,6 +10587,7 @@ dependencies = [
  "croner",
  "derive_more",
  "futures",
+ "itertools 0.16.0",
  "jiff 1.1.1",
  "jiff-sqlx",
  "md-5",
@@ -10662,10 +10672,12 @@ dependencies = [
  "hex-literal",
  "proptest",
  "rstest",
+ "rustix",
  "serde",
  "serde-saphyr",
  "serde_json",
  "serde_path_to_error",
+ "sysinfo",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
@@ -10828,6 +10840,7 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
+ "tracing",
  "url",
  "x509-cert",
  "zirbana-faults",
@@ -10859,6 +10872,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "sha2 0.11.3",
+ "strum 0.28.0",
  "tar",
  "tempfile",
  "thiserror 2.0.24",
@@ -11300,6 +11314,7 @@ dependencies = [
  "derive_more",
  "fs-err",
  "futures",
+ "libc",
  "proptest",
  "rlimit",
  "rstest",
@@ -11308,7 +11323,6 @@ dependencies = [
  "serde",
  "shlex",
  "sysexits",
- "sysinfo",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",

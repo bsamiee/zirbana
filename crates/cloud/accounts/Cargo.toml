@@ -70,7 +70,7 @@ google-cloud-sql-v1 = { workspace = true, optional = true }
 async-trait.workspace = true
 backon.workspace = true
 bytes.workspace = true
-derive_more = { workspace = true, features = ["display", "from"] }
+derive_more = { workspace = true, features = ["debug", "display", "from"] }
 futures = { workspace = true, features = ["alloc"] }
 http = { workspace = true, optional = true }
 hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }

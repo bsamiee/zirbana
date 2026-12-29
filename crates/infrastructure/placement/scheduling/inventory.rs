@@ -28,7 +28,7 @@ pub struct Evidence {
     pub servers: BTreeMap<Address, (ServiceKind, ServiceEngine)>,
     pub messages: BTreeMap<Address, BTreeSet<String>>,
     pub installed: BTreeMap<Name, Installation>,
-    pub compute: BTreeMap<Address, Compute>,
+    pub compute: BTreeMap<Address, BTreeMap<Name, Compute>>,
     pub addresses: BTreeMap<Name, BTreeSet<IpAddr>>,
     pub overlay_addresses: BTreeMap<Name, BTreeSet<IpAddr>>,
     pub allocating: BTreeSet<Name>,
@@ -36,12 +36,16 @@ pub struct Evidence {
 }
 
 impl Evidence {
+    pub(crate) fn is_available(&self, machine: &Id<{ Kind::Machine }>) -> bool { self.machines.get(machine.name()).is_some_and(|limits| limits.available) }
+
     pub(crate) fn lists(&self, address: &Address) -> bool {
         match address.segments() {
             [Segment::Machine(machine)] => !self.allocating.contains(machine),
-            _ => self.present.contains(address) || self.running.get(address).is_some_and(|hosts| hosts.values().any(|&copies| copies > 0)),
+            _ => self.present.contains(address) || self.runs(address),
         }
     }
+
+    pub(super) fn runs(&self, workload: &Address) -> bool { self.running.get(workload).is_some_and(|hosts| hosts.values().any(|&copies| copies > 0)) }
 
     pub(super) fn reviews(&self, unit: &Address) -> bool { self.reviewed.keys().any(|workload| unit.contains(workload)) }
 
@@ -64,7 +68,10 @@ pub struct Quota {
 impl Quota {
     pub(super) fn required<'machine>(&self, evidence: &'machine Evidence, used: impl IntoIterator<Item = &'machine Name>) -> u128 {
         let used = used.into_iter().chain(&evidence.allocating).collect::<BTreeSet<_>>();
-        let is_ordered = |order: &Address| if let [Segment::Machine(machine)] = order.segments() { used.contains(machine) } else { true };
+        let is_ordered = |order: &Address| match order.segments() {
+            [Segment::Machine(machine)] => used.contains(machine),
+            _ => true,
+        };
         self.orders.iter().filter(|(order, _)| is_ordered(order)).map(|(_, &required)| u128::from(required)).sum()
     }
 
@@ -79,6 +86,7 @@ pub struct Limits {
     pub cpus: Option<u32>,
     pub memory_bytes: Option<u64>,
     pub reserved_bytes: u64,
+    pub unreserved_bytes: u64,
     pub gpus: Option<u32>,
     pub disk_bytes: Option<u64>,
     pub listeners: BTreeSet<SocketAddr>,
@@ -88,10 +96,16 @@ pub struct Limits {
 }
 
 impl Limits {
+    #[must_use]
+    pub fn service_capacity(&self) -> Option<Size> { self.memory_bytes?.checked_sub(self.reserved_bytes).and_then(NonZero::new).map(Size) }
+
+    #[must_use]
+    pub const fn occupied_bytes(&self) -> u64 { self.reserved_bytes.saturating_add(self.unreserved_bytes) }
+
     pub(super) fn capacity(&self, resource: Resource) -> Option<u64> {
         match resource {
             Resource::Cpu => self.cpus.map(|count| u64::from(count) * 1000),
-            Resource::Memory => self.memory_bytes.map(|bytes| bytes.saturating_sub(self.reserved_bytes)),
+            Resource::Memory => self.memory_bytes.map(|bytes| bytes.saturating_sub(self.occupied_bytes())),
             Resource::Gpu => self.gpus.map(u64::from),
             Resource::Disk => self.disk_bytes,
         }
@@ -142,7 +156,8 @@ pub struct Compute {
 }
 
 impl Compute {
-    pub(super) fn reserve(self, other: Self) -> Self {
+    #[must_use]
+    pub fn reserve(self, other: Self) -> Self {
         Self { cpus: self.cpus.max(other.cpus), memory: self.memory.max(other.memory), gpus: self.gpus.max(other.gpus), disk_bytes: self.disk_bytes.max(other.disk_bytes) }
     }
 

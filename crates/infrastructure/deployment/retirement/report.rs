@@ -85,7 +85,11 @@ pub enum Effect {
     },
     Units,
     Machine(ProviderImpact),
-    Host(Emptying),
+    Host {
+        emptying: Emptying,
+        firewall: bool,
+        sysctls: bool,
+    },
     Records(BTreeSet<RecordSet>),
     Object(Option<String>),
     Order {
@@ -109,7 +113,8 @@ impl Effect {
         match (self, found) {
             (Self::Records(reviewed), Self::Records(found)) => found.is_subset(reviewed),
             (Self::Machine(reviewed), Self::Machine(found)) => reviewed.confirms(found),
-            (Self::Host(reviewed), Self::Host(found)) => reviewed.is_confirmed(found),
+            (Self::Host { emptying, firewall, sysctls }, Self::Host { emptying: found, firewall: rules, sysctls: profile }) =>
+                (!rules || *firewall) && (!profile || *sysctls) && emptying.is_confirmed(found),
             (Self::Object(_), Self::Object(None)) => true,
             (Self::Order { object: reviewed, found: expected, machine: planned }, Self::Order { object, found, machine }) =>
                 reviewed == object
@@ -120,6 +125,7 @@ impl Effect {
                         _ => false,
                     },
             (Self::Network { before }, Self::Network { before: left }) => left.is_subset(before),
+            (Self::Storage { volumes, data }, Self::Storage { volumes: held, data: left }) => volumes == held && left.is_subset(data),
             (Self::Container { owner, stage, status, before, volumes }, Self::Container { owner: held, stage: level, status: now, before: left, volumes: stored }) =>
                 owner == held && stage == level && (status == now || *now != Some(ContainerStateStatusEnum::RUNNING)) && left.is_subset(before) && stored.is_subset(volumes),
             (reviewed, found) => reviewed == found,
@@ -265,7 +271,11 @@ impl fmt::Display for Effect {
                     kept => write!(out, ". It leaves {}, which can cost money", kept.iter().format(", ")),
                 }
             }
-            Self::Host(emptying) => emptying.fmt(out),
+            Self::Host { emptying, firewall, sysctls } => {
+                emptying.fmt(out)?;
+                let mut changes = firewall.then_some("firewall rules").into_iter().chain(sysctls.then_some("kernel settings at boot"));
+                changes.try_for_each(|field| write!(out, ". Remove this environment's {field}"))
+            }
             Self::Records(records) if records.is_empty() => out.write_str("forget it, as its zone holds no record of it"),
             Self::Records(records) => write!(out, "withdraw {}", records.iter().map(RecordSet::key).format(", ")),
             Self::Object(Some(object)) => write!(out, "delete {object}"),
@@ -279,11 +289,12 @@ impl fmt::Display for Effect {
                 object.account.iter().try_for_each(|account| write!(out, " in account {account}"))
             }
             Self::Storage { volumes, data } => {
-                let actions = volumes.iter().map(|(point, held)| match &point.replica.machine {
-                    Some(_) => format!("delete volume {} holding {point}", held.volume),
-                    None => format!("forget volume {} holding {point} and leave its files on the machine", held.volume),
+                let actions = volumes.iter().format_with(", ", |(point, held), emit| match (&held.backing, &point.replica.machine) {
+                    (Some(backing), _) => emit(&format_args!("delete volume {} holding {point} and its directory {} on {}", held.volume, backing.directory, backing.disk)),
+                    (None, Some(_)) => emit(&format_args!("delete volume {} holding {point}", held.volume)),
+                    (None, None) => emit(&format_args!("forget volume {} holding {point} and leave its files on the machine", held.volume)),
                 });
-                write!(out, "{}", actions.format(", "))?;
+                write!(out, "{actions}")?;
                 data.iter().try_for_each(|owner| write!(out, ", including {owner}"))
             }
             Self::Abandoned(machine) => write!(out, "forget it, as {machine} left the definition. What is on that server stays there"),

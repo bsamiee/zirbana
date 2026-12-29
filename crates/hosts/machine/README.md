@@ -36,7 +36,7 @@ async fn prepare(mut machine: Machine) -> Result<Host, Box<dyn Error>> {
 |  [06]   | `docker::prepare`                     | Linux distribution that Docker's install script supports, with systemd |
 |  [07]   | `Interface`, `Route`, `BlockDevice`   | `ip` from iproute2, `lsblk` from util-linux 2.37                       |
 |  [08]   | `firewall::reconcile`                 | Linux with systemd and nftables                                        |
-|  [09]   | `Machine::start_updates`              | Debian, Ubuntu or a Fedora or RHEL-family host with systemd and DNF    |
+|  [09]   | `Machine::start_updates`              | Debian or Ubuntu with APT, or a Fedora or RHEL-family host with DNF    |
 
 These writes need a `dd` that reads whole blocks (`iflag=fullblock`), which macOS has from 12.3. macOS before 15 has `shasum` alone. Tests run on Debian 13 and macOS 27.
 
@@ -62,11 +62,32 @@ When a step fails, `PreparationError` names it and earlier steps stay. Observe a
 
 ### [02.1]-[UPKEEP]
 
-`firewall::reconcile` combines each owner's policy in one nftables table on the host. Give it a stable owner UUID, the SSH port and operator ranges, public ports and private endpoints. `Change::Open` adds those entries alongside the owner's current entries during a rollout. When it returns `true`, finish the rollout with `Change::Set` to keep only the new entries for that owner. `Change::Remove` withdraws one owner and removes the table and its systemd boot unit when the last owner leaves. The live rules keep established traffic and the SSH session that installed them. The boot rules omit the session.
+`firewall::reconcile` combines each owner's policy in one nftables table on the host. Give it a stable owner UUID, the SSH port and operator ranges, public ports and private endpoints. It returns that owner's policies as a `BTreeSet<Firewall>`. `Change::Open` adds a policy alongside the owner's current policies during a rollout. When the set includes older policies, finish the rollout with `Change::Set` to keep only the new one. `Change::Remove` withdraws one owner and returns an empty set. It removes the table and its systemd boot unit when the last owner leaves. The live rules keep established traffic and the SSH session that installed them. The boot rules omit the session.
 
-`Machine::start_updates` starts systemd work that continues if SSH ends. Call `update_progress` with the same unit name to follow it, `end_updates` after success or `reset_updates` after failure. It installs security updates from the distribution's configured repositories and upgrades installed Docker packages. On exit, even after a package failure, it tries to restore the Docker and containerd services that were active when it started.
+Before installing rules, `firewall::reconcile` uses `unshare --net` from util-linux to load them in a private network namespace. The host must allow root to create that namespace. If the live table differs from those rules after installation, reconciliation fails.
 
-`maintenance_system` reads the boot ID, installed kernel packages and a pending reboot. Pass that boot ID to `reboot` when ready. A machine that has already rebooted skips the request. The caller waits for another boot ID and its workloads.
+`firewall::observe` reads this owner's policies, the combined boot rules and service, and the live table. The live rules match with the applying SSH session or without it after boot. If the owners file is lost while the table, boot rules or service remain, restore that file before reconciling to preserve the other owners' policies.
+
+`Machine::start_updates` installs security updates and upgrades installed Docker packages. It needs systemd, `flock`, GNU `find`, `cmp` and GNU `sync` on the host.
+
+Call `machine.boot().await?` to read the machine ID (`boot.host`) and current boot ID (`boot.id`). Create a `maintenance::Attempt { host: boot.host, id }` with a fresh UUID for each update. Save the attempt before calling `start_updates` and reuse it across reconnects, reboots and retries. Updates stop if the machine ID changes.
+
+Systemd runs `attempt.unit()` even after SSH disconnects. Before each package command starts, the host records its invocation in `/var/lib/zirbana-machine/updates/<unit>/result`. It writes the outcome before starting the next command. Each attempt keeps its final record so a late dispatch skips completed work.
+
+Call `update_progress(attempt)` to decide what to do next.
+
+- `Absent` means the attempt can start. Wait while it is `Running`
+- On `Finished`, call `end_updates(attempt)`. It accepts a collected unit and refuses to stop a running command
+- On `Failed` or `Interrupted`, call `reset_updates(attempt)`, correct any failure and resume with `start_updates(attempt)`
+- On `Uncertain(command)`, call `reset_updates(attempt)` to restore services. The command's exit status remains unknown
+
+For an uncertain command, compare the journal invocation shown by `command` with APT and dpkg logs or DNF history. When the command succeeded, call `resolve_update(&command, Resolution::Completed)`. When it is safe to run again, use `Resolution::Retry`. Otherwise leave the attempt pending. The host accepts a decision only for that machine, attempt, command and invocation. Read `update_progress` again before continuing.
+
+`Failure::Package` identifies the command and its exit code even after the unit disappears. `Failure::Unit` gives the systemd result. Retries resume at the unfinished command. APT repairs pending dpkg changes before retrying an upgrade. If a repair stops midway, retrying it runs `dpkg --configure -a` even if the pending files are gone.
+
+Update units and `reset_updates` restore the Docker and containerd services active when the attempt began. Recovery stops if the result is unreadable or belongs to another host or attempt.
+
+`maintenance_system` reads the same boot information, installed kernel packages and any pending reboot. Pass `system.boot` to `reboot` when ready. It refuses a different machine ID. If the host already rebooted, the call succeeds without requesting another reboot. Wait for a new boot ID and the return of the workloads.
 
 ## [03]-[COMMANDS]
 
@@ -112,6 +133,17 @@ Feature `opentelemetry` adds `Host::metrics`, with names of the semantic convent
 
 Call `mounts::Format::install` before locating the device so that the machine has the filesystem tools. Pass the supplier's `BlockDevice` to `mounts::Mount::prepare`. It mounts Ext4 or XFS on a writable whole disk and grows the filesystem to the device's capacity. To format a blank new disk, supply the UUID for that filesystem. On later calls pass the recorded `Mount` to keep its filesystem UUID and path.
 
-Systemd starts the mount at boot using the device links from udev. If formatting succeeded before an interruption, repeat `prepare` with the same UUID to recover the device link and mount. An automount directs directory access to the backing filesystem. `Mount::directory` reads, creates or removes a named child only when the mounted device is the sole device with that UUID. It reports whether it created the directory.
+Systemd starts the mount at boot using the device links from udev. If formatting succeeded before an interruption, repeat `prepare` with the same UUID to recover the device link and mount. An automount directs directory access to the backing filesystem.
+
+Use `Mount::directories` to manage child directories on the sole device with the recorded filesystem UUID. Pass a machine, a hidden catalog name such as `Path::new(".owners")` and an async closure. The closure borrows a `BTreeMap<String, T>` of records by directory name and a `BTreeSet<OsString>` of visible names without records, including files and symlinks.
+
+Decide ownership in the closure and return `Ok((result, change))` with one `mounts::DirectoryChange<T>`. The mount stays locked through the decision and the change. The call returns `result` after the change succeeds. Use a record type that implements `Serialize` and `DeserializeOwned` and an error type that implements `From<MachineError>`.
+
+- `Inspect` reads the catalog. A record can survive an interrupted change. Use `Read` to require the recorded directory at its published path
+- `Create` records ownership before publishing the directory. Retry with `Create` only if both the record and the visible name are absent
+- `Keep` finishes creation when the expected record exists. It can also update a record or claim an existing directory
+- `PreviewRemoval` leaves the directory intact. `Remove` moves it before deleting files. Repeat `Remove` after an interruption
+
+Give each managed directory one UTF-8 name without a leading dot, slash, newline or NUL. The filesystem must report creation times. The catalog records each directory's inode and creation time so a replacement at the same path blocks reuse and removal.
 
 `Mount::disable` stops the boot configuration from starting again. Use `Mount::release` after writers stop to unmount the filesystem and remove its systemd units. Both keep the data on disk.

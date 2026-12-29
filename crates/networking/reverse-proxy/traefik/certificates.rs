@@ -8,10 +8,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use super::configuration::{Router, Tls, host_rule, normalize_hostname};
+use super::configuration::{Router, Routes, Tls, host_rule, normalize_hostname};
 use super::proxy::{Host, Proxy, poll_until};
 use super::runtime::{render_revision, revision_service, without_file_provider};
-use super::{Administration, RouteError, Routes};
+use super::{Administration, RouteError};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

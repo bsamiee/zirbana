@@ -46,6 +46,7 @@ class Delivery(Declaration):
     __slots__ = ()
 
 
+
 def delivery(
     production: zirbana.Environment,
     /,

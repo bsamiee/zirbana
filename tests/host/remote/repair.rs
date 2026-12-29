@@ -1,3 +1,4 @@
+use core::assert_matches;
 use core::error::Error;
 use core::pin::pin;
 use std::collections::BTreeMap;
@@ -5,21 +6,28 @@ use std::io;
 use std::process::Output;
 use std::sync::Arc;
 
+use bollard::models::{ContainerUpdateBody, ExecConfig};
 use hyper::Method;
 use rstest::rstest;
 use rustix::process::Signal;
+use secrecy::ExposeSecret;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio::process::Command;
 use tokio::time::timeout;
+use zirbana::reference::Address;
+use zirbana_deployment::drift::{Field, Reading};
 use zirbana_deployment::host::paths::{EngineHome, Location};
+use zirbana_deployment::inspection::RepairReport;
 use zirbana_deployment::machines::daemons::service_prefix;
-use zirbana_deployment::state::DeploymentIdentity;
 use zirbana_faults::{Fault, Line};
+use zirbana_placement::catalog::Generated;
 use zirbana_state::Holder;
+use zirbana_valkey::{ADMINISTRATOR, container::Engine};
 
-use crate::support::machine::{Machine, WITHIN, answering, app, with};
+use crate::support::machine::{Machine, WITHIN, answering, app, field, unrouted, with};
+use crate::support::services::secret;
 use crate::support::{BUSYBOX, interrupt_worker};
 
 // --- [TYPES] ---------------------------------------------------------------------------
@@ -27,12 +35,6 @@ use crate::support::{BUSYBOX, interrupt_worker};
 #[derive(Debug, Deserialize)]
 struct Unlocked {
     removed: Vec<Holder>,
-}
-
-#[derive(Debug, Deserialize)]
-struct Repaired {
-    pending: Option<DeploymentIdentity>,
-    resources: BTreeMap<String, Result<(), String>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -75,7 +77,7 @@ impl Ending {
     }
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
+// --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn answered<T: DeserializeOwned>(mut command: Command) -> Result<(bool, T), Box<dyn Error>> {
     let Output { status, stdout, stderr } = timeout(WITHIN, command.output()).await??;
@@ -90,6 +92,59 @@ fn release(machine: &Machine, word: &str) -> io::Result<()> {
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn drift_reports_a_limit_added_to_an_unlimited_service() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("limits").await?;
+    let instance = json!({ "id": "instance:store", "service": "kv", "serves": ["app:web"] });
+    let web = app("web", &json!({ "keys": { "kv": {} } }), &json!({ "serve": unrouted("ready") }));
+    machine.define(&json!([web]), &json!({ "instances": [instance] }))?;
+    machine.converge().await?;
+    let server = machine.project.container_name("store");
+    let held = machine.state().await?;
+    let store = held.services.instances.get("store").ok_or("missing service record")?;
+    let engine = Engine::Valkey;
+    let original = engine.sample(&machine.docker, &server).await?.info.get("maxmemory").ok_or("missing server limit")?.parse::<u64>()?;
+    let reduced = original / 4;
+    let env = vec![format!("{}={}", Engine::PASSWORD_VARIABLE, secret(store, Generated::Password)?.expose_secret())];
+    let command = [format!("{engine}-cli"), "-e".into(), "--user".into(), ADMINISTRATOR.into(), "CONFIG".into(), "SET".into(), "maxmemory".into(), reduced.to_string()];
+    machine.docker.output(&server, ExecConfig { env: Some(env), cmd: Some(command.into()), ..ExecConfig::default() }).await?;
+    let memory = 512_i64 << 20;
+    machine.docker.api().update_container(&server, ContainerUpdateBody { memory: Some(memory), memory_swap: Some(memory), ..ContainerUpdateBody::default() }).await?;
+
+    let report = machine.drift().await?;
+    let runtime = "instance:store/runtime".parse::<Address>()?;
+    let changes = report.differences.into_iter().filter(|change| change.address == runtime).flat_map(|change| change.fields).filter(Field::is_drifted);
+    let limits = changes.map(|field| (field.name, (field.declared, field.recorded, field.observed))).collect::<BTreeMap<_, _>>();
+    let before = Reading::Value(original.into());
+    let expected = BTreeMap::from([
+        ("HostConfig.Memory".to_owned(), (Reading::Absent, Reading::Absent, Reading::Value(memory.into()))),
+        ("maxmemory".to_owned(), (before.clone(), before, Reading::Value(reduced.into()))),
+    ]);
+    assert_eq!(limits, expected, "{:?}", report.unread);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_withdrawn_kernel_profile_is_removed_after_preparation_loses_its_worker() -> Result<(), Box<dyn Error>> {
+    let machine = Machine::start("interrupted-upkeep").await?;
+    let hostname = machine.exec(&["cat", "/proc/sys/kernel/hostname"])?;
+    let upkeep = json!({ "upkeep": { "sysctls": { "kernel.hostname": hostname } } });
+    let apps = json!([app("web", &json!({}), &json!({ "serve": unrouted("ready") }))]);
+    machine.define(&apps, &json!({ "machines": [with(machine.named("machine:web"), &upkeep)] }))?;
+    let line = Arc::new(Line::new(Fault::KilledBefore, 0));
+    machine.through(&line, |method, uri| *method == Method::POST && uri.path().ends_with("/networks/create"))?;
+    assert!(interrupt_worker(&line, &mut machine.engine(&["apply", "production"]), Signal::KILL).await?);
+    let profile = machine.exec(&["grep", "-rlFx", &format!("kernel.hostname = {hostname}"), "/etc/sysctl.d"])?;
+    machine.reconnect()?;
+    machine.define(&apps, &json!({}))?;
+    let report = machine.drift().await?;
+    let installed = field(&report, &"machine:web/runtime".parse()?, "upkeep.sysctlProfile");
+    assert_matches!(installed, Some(Field { declared: Reading::Absent, recorded: Reading::Unknown, observed: Reading::Value(_), .. }));
+    machine.converge().await?;
+    machine.exec(&["test", "!", "-e", &profile])?;
+    Ok(())
+}
 
 #[rstest]
 #[case::by_a_killed_controller(Ending::Killed)]
@@ -106,12 +161,15 @@ async fn a_release_left_open_is_named_by_a_repair_that_creates_nothing_and_finis
     let during = machine.served("example.org").await?;
     machine.reconnect()?;
 
-    let pending = machine.state().await?.pending().cloned().ok_or("the interrupted release has no pending revision")?;
+    let interrupted = machine.state().await?;
+    let pending = interrupted.pending().ok_or("the interrupted release has no pending revision")?;
+    let release = "app:web/release".parse::<Address>()?;
+    let open = interrupted.record(&release).and_then(|record| record.open()).map(|_| &release);
     let (unlocked, Unlocked { removed }) = answered(machine.engine(&["state", "unlock", "--json", "production"])).await?;
     assert_eq!((unlocked, removed.iter().map(|holder| holder.command.as_str()).collect::<Vec<_>>().as_slice()), (true, ending.claims()), "the claims that were left");
-    let ((is_settled, repaired), changed) = machine.changes(answered::<Repaired>(machine.engine(&["state", "repair", "--json", "production"]))).await?;
-    let unsettled = repaired.resources.iter().filter(|(address, outcome)| outcome.is_err() && *address != "app:web/release").collect::<Vec<_>>();
-    assert_eq!((is_settled, repaired.pending.as_ref(), unsettled), (false, Some(&pending), Vec::new()), "the release alone is left to the next apply: {repaired:?}");
+    let ((is_settled, repaired), changed) = machine.changes(answered::<RepairReport>(machine.engine(&["state", "repair", "--json", "production"]))).await?;
+    let unsettled = repaired.resources.iter().filter_map(|(address, outcome)| outcome.is_err().then_some(address)).collect::<Vec<_>>();
+    assert_eq!((is_settled, repaired.pending.as_ref(), unsettled.as_slice()), (false, Some(pending), open.as_slice()), "the release alone is left to the next apply: {repaired:?}");
     assert!(!changed.iter().any(|event| event.starts_with("create ")), "a repair creates no container: {changed:?}");
     let served = [during, machine.served("example.org").await?];
     assert!(served.iter().all(|word| ["former", "next"].contains(&word.as_str())), "the route answers {served:?} before and after the repair");

@@ -1,6 +1,6 @@
 # [CODE_HOSTS]
 
-`zirbana-code-hosts` reads GitHub branches and pull requests, checks out commits and records deployments. Use nightly Rust, a Tokio runtime with I/O enabled and Git 2.49 or later for [`clone --revision`](https://git-scm.com/docs/git-clone).
+`zirbana-code-hosts` reads GitHub branches and pull requests, checks out commits and records deployments. Use nightly Rust, a Tokio runtime with I/O and time enabled and Git 2.49 or later for [`clone --revision`](https://git-scm.com/docs/git-clone).
 
 ```rust
 use secrecy::{ExposeSecret, SecretString};
@@ -37,11 +37,17 @@ Tokens need to read contents and, for `pull`, pull requests. Public repositories
 
 `GitHub::merged_pull` finds a merge by commit and base branch across all pages. `GitHub::comment` returns an existing comment ID for matching text or posts a new comment. Include a run URL in each plan to distinguish separate runs. Comments need write access to pull requests.
 
-`GitHub::deployment` records a commit for an environment. Pass a unique task per deployment and reuse it on retries to recover its ID. With `None`, each call creates a deployment. Pass that ID to `deployment_status` with a state and optional log and environment URLs. An inactive deployment stays inactive. Both calls need write access to deployments.
+`GitHub::deployment` records a commit for an environment. Pass a unique task per deployment and reuse it on retries to recover its ID. With `None`, each call creates a deployment and recovery is unavailable. Pass the ID to `deployment_status` with a state and optional log and environment URLs. The latest status must match both URLs, including their absence. An inactive deployment stays inactive. Both calls need write access to deployments.
 
 `commit_status` compares the latest status for a context by state, description and log URL. It needs write access to commit statuses. `workflow_finished` reads a run's conclusion with read access to Actions.
 
-After a lost reply, the client looks for a matching record when possible. An inconclusive lookup preserves `GitHubError::GitHub(ProviderError::Unconfirmed(_))`. Concurrent writers or delayed visibility can still cause duplicates. Serialize writes per subject and confirm an uncertain outcome before repeating it. `GitHubError::Limited` gives GitHub's retry time.
+When a writer holds a claim, use `github.clone().fenced(claim.fence())` for its publications. The client asks the claim immediately before each write attempt, including retries after a lookup. A refusal returns `GitHubError::GitHub(ProviderError::NotSent(_))`. Reads can still find an existing publication after the claim ends.
+
+Save the repository ID and the arguments before sending a comment, a deployment or a status. Record the submission and pass `PublicationAttempt::Initial` as the first argument on the first call. The client searches once before posting. After a lost reply, it looks for the record up to four times with exponential backoff. Each search, including all its pages and retries, has a 30-second limit. A partial response, ambiguous page numbers or a missing, repeated or skipped page leaves the search incomplete. If recovery fails or finds nothing, the call returns the original `GitHubError::GitHub(ProviderError::Unconfirmed(_))` without posting again.
+
+If a full page has no next link and GitHub has given no last page, the client reads one more page. An empty reply confirms the end. A match recovers the publication. Other results leave the search incomplete.
+
+To resume a recorded submission after an interruption, reopen the repository with `GitHub::by_id` and repeat the saved call with `PublicationAttempt::Recovery`, for example `github.comment(PublicationAttempt::Recovery, pull, &body).await?`. Only four complete misses allow another post. A failed or timed out search leaves the operation pending. `GitHubError::Limited` gives GitHub's retry time. Serialize writes per subject. Concurrent writers and records that stay hidden beyond the search can still cause duplicates.
 
 ## [03]-[CHECKOUTS]
 

@@ -81,7 +81,8 @@ impl ServiceStatus {
     #[must_use]
     pub fn is_active(&self) -> bool { self.active.map_or(self.process != ProcessState::NotLoaded, |state| matches!(state, ActiveState::Active | ActiveState::Activating | ActiveState::Reloading)) }
 
-    pub(crate) fn needs_stop(&self) -> bool { self.is_active() || matches!(self.process, ProcessState::Running { .. }) }
+    #[must_use]
+    pub fn needs_stop(&self) -> bool { self.is_active() || matches!(self.process, ProcessState::Running { .. }) }
 }
 
 #[derive(Debug, Default)]

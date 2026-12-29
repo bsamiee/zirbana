@@ -72,7 +72,9 @@ Account types are in [`zirbana-accounts`](../../cloud/accounts/README.md). Witho
 
 `ZoneClient::open` takes the domain of the zone, not a hostname in it, and the ID if the account has more than one.
 
-`RecordSet::parse` reads `A`, `AAAA`, `CAA`, `CNAME`, `HTTPS`, `MX`, `NS`, `PTR`, `SRV`, `SVCB` and `TXT` values as a zone file writes them. DNSSEC records are not supported.
+`RecordSet::parse` reads `A`, `AAAA`, `CAA`, `CNAME`, `HTTPS`, `MX`, `NS`, `PTR`, `SRV`, `SVCB` and `TXT` values as a zone file writes them. `zone_values` gives each value in that form. DNSSEC records are not supported.
+
+Before an address is known, call `ZoneClient::check_ttl` to find out whether the provider can serve the requested lifetime. Cloudflare and DigitalOcean require at least 30 seconds for an explicit TTL. Cloudflare also accepts `Ttl::Automatic`. A TTL above 2147483647 seconds is invalid for any provider.
 
 ## [03]-[OTHER_RECORDS]
 
@@ -88,7 +90,7 @@ Pass `resumed` as `true` only if a request for this publication may have been se
 
 Cloudflare can answer a `CNAME` with addresses. `settle` then resolves the target and accepts only addresses found there. Targets that answer by location, as a CDN does, can give Cloudflare others than your program, and `settle` ends with `Unconfirmed`. The record stands, and the error names both answers.
 
-Behind its proxy, Cloudflare answers with addresses of its own. `settle` accepts any that `previous` and `desired` do not hold.
+Behind its proxy, Cloudflare answers with addresses of its own. `settle` accepts any that `previous` and `desired` do not hold. When a name leaves the proxy for IPv4 alone, `confirm` and `settle` wait for the old IPv6 answer to disappear. The same applies to IPv4 when moving to IPv6 alone. `Expectation::Absent` names the record that must disappear. Use `Expectation::key` to identify the name and type in any propagation result.
 
 After `settle`, every name server is right, but resolvers can keep the old answer until its TTL has passed. Keep the old address serving until `cached_until` of the returned publication, or visitors get no response. For a record that leaves Cloudflare's proxy this is five minutes, in which your server has to stay reachable through the proxy.
 
@@ -96,14 +98,16 @@ If you lower the TTL before a move, wait until the old, longer one has passed. A
 
 ## [05]-[FAILURES]
 
+`ZoneClient::settle` uses one deadline to reread managed records, submit changes and confirm propagation. A zero budget returns `Refused` without sending a request. If the deadline passes after `apply` starts, submitted changes may still take effect. `settle` returns the last confirmation error if available, otherwise `Unconfirmed`.
+
 If `is_rejected()` is true, nothing was written. After any other error, some records can be written, so plan again with `resumed`:
-- `Unconfirmed` names the servers that do not serve the change yet. The records stay
+- `Unconfirmed` lists the records still awaiting proof and any objections from name servers
 - `Partial` names in `standing` the records that are written
 - `Stale` means that a record changed after `plan`. Read the new plan before you send it
 
 Changing a name between `CNAME` and another type leaves it empty for a moment at Azure and DigitalOcean. If the program dies then, the name stays empty until you call again.
 
-Before writing, `apply`, `publish` and `settle` reread the planned records and report `Stale` on a change. Azure DNS also compares revisions during writes. Route 53 and Cloud DNS require exact deletions. At Cloudflare and DigitalOcean, another writer can change a row between read and write.
+`apply`, `publish` and `settle` reread the planned records at the provider and report `Stale` on a change, even when a resumed plan has no writes left. Azure DNS also compares revisions during writes. Route 53 and Cloud DNS require exact deletions. At Cloudflare and DigitalOcean, another writer can change a row between read and write.
 
 To delete a stored change that is unfinished, plan its `withdrawn()` with `resumed`. It takes away the earlier and the new records, whichever stand.
 

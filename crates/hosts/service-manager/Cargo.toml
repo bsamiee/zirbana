@@ -91,7 +91,7 @@ validated = { workspace = true, optional = true }
 zbus = { workspace = true, optional = true }
 zbus_systemd = { workspace = true, features = ["systemd1"], optional = true }
 zirbana-filesystem = { workspace = true, optional = true }
-zirbana-machine = { workspace = true, optional = true }
+zirbana-machine = { workspace = true, features = ["ssh"], optional = true }
 zirbana-terminal = { workspace = true, features = ["serde"], optional = true }
 
 [dev-dependencies]

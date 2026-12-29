@@ -5,6 +5,7 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use futures::future::OptionFuture;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -48,9 +49,52 @@ pub enum Change<'policy> {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Policies {
-    live: Option<[u8; 32]>,
-    #[serde(flatten)]
+    live: Option<Fingerprints>,
     owners: BTreeMap<Uuid, BTreeSet<Firewall>>,
+}
+
+impl Policies {
+    fn changes(&self, machine: &Machine, path: &Path, prior: Option<&[u8]>) -> Result<Vec<Placement>, MachineError> {
+        let bytes = serde_json::to_vec(self).map_err(|source| machine.failed("encode host firewall policies", Some(source.into())))?;
+        let placement = (prior != Some(bytes.as_slice())).then(|| Placement { path: path.to_owned(), content: Content::File { bytes, mode: 0o644 } });
+        Ok(placement.into_iter().collect())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Fingerprints {
+    installed: [u8; 32],
+    boot: [u8; 32],
+}
+
+#[derive(Deserialize)]
+struct Rules {
+    nftables: Vec<Value>,
+}
+
+impl Rules {
+    fn contains(&self, name: &str) -> bool {
+        self.nftables.iter().filter_map(|entry| entry.get("table")).any(|table| {
+            let field = |key: &str| table.get(key).and_then(Value::as_str);
+            (field("family"), field("name")) == (Some("inet"), Some(name))
+        })
+    }
+
+    fn fingerprint(&self, machine: &Machine) -> Result<[u8; 32], MachineError> {
+        let rules = serde_json::to_vec(&self.nftables).map_err(|source| machine.failed("encode live firewall rules", Some(source.into())))?;
+        Ok(digest(rules.as_slice())?)
+    }
+
+    fn fingerprints(mut self, machine: &Machine, session: bool) -> Result<Fingerprints, MachineError> {
+        let installed = self.fingerprint(machine)?;
+        let exceptions = self.nftables.extract_if(.., |item| item.pointer("/rule/comment").and_then(Value::as_str) == Some(SESSION)).count();
+        let boot = match exceptions {
+            0 if !session => installed,
+            1 if session => self.fingerprint(machine)?,
+            _ => return Err(machine.malformed("firewall rule for the applying SSH session", None)),
+        };
+        Ok(Fingerprints { installed, boot })
+    }
 }
 
 struct Configuration {
@@ -58,60 +102,93 @@ struct Configuration {
     owners: PathBuf,
     rules: PathBuf,
     unit: PathBuf,
+    link: PathBuf,
 }
 
 impl Configuration {
+    const TARGET: &str = "multi-user.target";
+    const LIST: &str = r#"exec nft --json --stateless --numeric list table inet "$1""#;
+
     fn new() -> Self {
         let name = env!("CARGO_PKG_NAME").replace('-', "_");
         let rules = Path::new("/etc/nftables.d").join(format!("{name}.nft"));
-        let unit = Path::new("/etc/systemd/system").join(format!("{name}.service"));
-        Self { name, owners: rules.with_extension("json"), rules, unit }
+        let units = Path::new("/etc/systemd/system");
+        let service = format!("{name}.service");
+        let link = units.join(format!("{}.wants", Self::TARGET)).join(&service);
+        Self { name, owners: rules.with_extension("json"), rules, unit: units.join(service), link }
     }
 
     async fn read(&self, machine: &Machine) -> Result<(BTreeMap<PathBuf, Vec<u8>>, Policies), MachineError> {
         let files = machine.read_all([self.owners.as_path(), self.rules.as_path(), self.unit.as_path()], Privilege::Root).await?;
-        let policies = files.get(&self.owners).map(|bytes| machine.decode("host firewall policies", bytes)).transpose()?.unwrap_or_default();
+        let policies = match files.get(&self.owners) {
+            None if files.is_empty() => Policies::default(),
+            None => return Err(machine.malformed("host firewall policies", None)),
+            Some(bytes) => {
+                let policies: Policies = machine.decode("host firewall policies", bytes)?;
+                (!policies.owners.is_empty() && policies.owners.values().all(|entries| !entries.is_empty())).then_some(policies).ok_or_else(|| machine.malformed("host firewall policies", None))?
+            }
+        };
         Ok((files, policies))
     }
 
     fn program(&self) -> String {
         format!(
             "[Unit]\nDefaultDependencies=no\nWants=network-pre.target\nBefore=network-pre.target\nAfter=local-fs.target nftables.service\
-                \n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=nft --file {}\n\n[Install]\nWantedBy=multi-user.target\n",
-            self.rules.display()
+                \n\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=nft --file {}\n\n[Install]\nWantedBy={}\n",
+            self.rules.display(),
+            Self::TARGET
         )
     }
 
     async fn enabled(&self, machine: &Machine) -> Result<bool, MachineError> {
-        let unit = format!("{}.service", self.name);
-        let reply = machine.run(["systemctl", "is-enabled", &unit], &[], Privilege::Root).await?;
-        match reply.stdout.trim_ascii() {
-            b"enabled" => Ok(true),
-            b"enabled-runtime" | b"linked" | b"linked-runtime" | b"alias" | b"masked" | b"masked-runtime" | b"static" | b"indirect" | b"disabled" | b"generated" | b"transient" | b"not-found" =>
-                Ok(false),
-            _ => machine.require_success(reply, || format!("read current enablement of `{unit}`")).and_then(|_| Err(machine.malformed("firewall unit enablement", None))),
-        }
+        const SHOW: &str = r#"
+            test -L "$2" && test "$2" -ef "$1" || exit 66
+            exec systemctl show --all --property=LoadState,UnitFileState,FragmentPath,DropInPaths,NeedDaemonReload "${1##*/}""#;
+        let reply = machine.run(shell(SHOW, [&self.unit, &self.link]), &[], Privilege::Root).await?;
+        let reply = match reply.status {
+            ExitStatus::Exited(66) => return Ok(false),
+            _ => machine.require_success(reply, || format!("read firewall boot unit `{}`", self.unit.display()))?,
+        };
+        let text = str::from_utf8(&reply).map_err(|source| machine.malformed("firewall boot unit", Some(source.into())))?;
+        let property = |key: &str| text.lines().find_map(|line| line.strip_prefix(key)).ok_or_else(|| machine.malformed(format!("firewall boot unit {key}"), None));
+        let global = |path: &str| Path::new(path).parent().and_then(Path::file_stem) == self.unit.extension();
+        Ok(property("LoadState=")? == "loaded"
+            && property("UnitFileState=")? == "enabled"
+            && Path::new(property("FragmentPath=")?) == self.unit
+            && property("NeedDaemonReload=")? == "no"
+            && property("DropInPaths=")?.split_ascii_whitespace().all(global))
     }
 
-    async fn live(&self, machine: &Machine) -> Result<Option<[u8; 32]>, MachineError> {
-        const LIST: &str = r#"command -v nft >/dev/null || exit 66; exec nft --json --stateless --numeric list table inet "$1""#;
-        let reply = machine.run(shell(LIST, [&self.name]), &[], Privilege::Root).await?;
+    fn table(&self, machine: &Machine, bytes: &[u8]) -> Result<Rules, MachineError> {
+        let mut rules: Rules = machine.decode("host firewall rules", bytes)?;
+        rules.contains(&self.name).ok_or_else(|| machine.malformed("host firewall table", None))?;
+        rules.nftables.retain(|entry| entry.get("metainfo").is_none());
+        rules.nftables.iter_mut().filter_map(Value::as_object_mut).flat_map(serde_json::Map::values_mut).filter_map(Value::as_object_mut).for_each(|item| drop(item.remove("handle")));
+        Ok(rules)
+    }
+
+    async fn expected(&self, machine: &Machine, rules: &[u8], session: bool) -> Result<Fingerprints, MachineError> {
+        let install = format!("nft -f - && {}", Self::LIST);
+        let private = ["unshare", "--net", "sh", "-c", &install, "sh", &self.name];
+        let bytes = machine.exec(private, rules, Privilege::Root).await?;
+        self.table(machine, &bytes)?.fingerprints(machine, session)
+    }
+
+    async fn live(&self, machine: &Machine, required: bool) -> Result<Option<Rules>, MachineError> {
+        let list = format!("command -v nft >/dev/null || exit 66; {}", Self::LIST);
+        let reply = machine.run(shell(&list, [&self.name]), &[], Privilege::Root).await?;
         match reply.status {
-            ExitStatus::Exited(66) => Ok(None),
-            ExitStatus::Exited(1) if String::from_utf8_lossy(&reply.stderr).contains("No such file or directory") => Ok(None),
-            _ => {
-                #[derive(Deserialize)]
-                struct Rules {
-                    nftables: Vec<Value>,
+            ExitStatus::Exited(66) if !required => return Ok(None),
+            ExitStatus::Exited(1) => {
+                let tables = machine.exec(["nft", "--json", "list", "tables"], &[], Privilege::Root).await?;
+                if !machine.decode::<Rules>("nftables tables", &tables)?.contains(&self.name) {
+                    return Ok(None);
                 }
-                let bytes = machine.require_success(reply, || format!("read nftables table `{}`", self.name))?;
-                let Rules { mut nftables } = machine.decode("host firewall rules", &bytes)?;
-                nftables.retain(|entry| entry.get("metainfo").is_none() && entry.pointer("/rule/comment").and_then(Value::as_str) != Some(SESSION));
-                nftables.iter_mut().filter_map(Value::as_object_mut).flat_map(serde_json::Map::values_mut).filter_map(Value::as_object_mut).for_each(|item| drop(item.remove("handle")));
-                let rules = serde_json::to_vec(&nftables).map_err(|source| machine.failed("encode live firewall rules", Some(source.into())))?;
-                Ok(Some(digest(rules.as_slice())?))
             }
+            _ => {}
         }
+        let bytes = machine.require_success(reply, || format!("read nftables table `{}`", self.name))?;
+        self.table(machine, &bytes).map(Some)
     }
 }
 
@@ -132,66 +209,89 @@ pub struct Live {
 
 pub async fn observe(machine: &Machine, owner: Uuid) -> Result<Observation, MachineError> {
     let configuration = Configuration::new();
-    let (files, live) = tokio::join!(configuration.read(machine), configuration.live(machine));
-    let (files, mut policies) = files?;
+    let (files, mut policies) = configuration.read(machine).await?;
     let persistent_rules = files.get(&configuration.rules).is_some_and(|actual| actual.as_slice() == render(&configuration.name, &policies.owners, None).to_string().as_bytes());
     let policy = policies.owners.remove(&owner).unwrap_or_default();
-    let boot_unit = match files.get(&configuration.unit) {
-        Some(actual) if !policy.is_empty() && actual.as_slice() == configuration.program().as_bytes() => configuration.enabled(machine).await,
-        _ => Ok(false),
+    let boot = async {
+        match files.get(&configuration.unit) {
+            Some(actual) if actual.as_slice() == configuration.program().as_bytes() => configuration.enabled(machine).await,
+            _ => Ok(false),
+        }
     };
-    let live = live.map(|live| live.map(|observed| Live { matches: policies.live.map(|prior| prior == observed) }));
+    let (boot_unit, live) = tokio::join!(boot, configuration.live(machine, !files.is_empty()));
+    let live = match live {
+        Ok(Some(_)) if files.is_empty() => return Err(machine.malformed("host firewall policies", None)),
+        Err(error) if files.is_empty() => return Err(error),
+        Ok(Some(table)) => table.fingerprint(machine).map(|observed| Some(Live { matches: policies.live.map(|prior| prior.installed == observed || prior.boot == observed) })),
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+    };
     Ok(Observation { policy, persistent_rules, boot_unit, live })
 }
 
-pub async fn reconcile(machine: &Machine, owner: Uuid, change: Change<'_>, within: Duration) -> Result<bool, MachineError> {
+pub async fn reconcile(machine: &Machine, owner: Uuid, change: Change<'_>, within: Duration) -> Result<BTreeSet<Firewall>, MachineError> {
     let configuration = Configuration::new();
-    let Configuration { name, owners, rules, unit } = &configuration;
+    let Configuration { name, owners, rules, unit, link } = &configuration;
     let lock = Path::new("/run/lock").join(format!("{name}.lock"));
-    let unit_name = format!("{name}.service");
     let update = async {
         let (files, mut policies) = configuration.read(machine).await?;
-        let pending = match change {
+        let required = !matches!(change, Change::Remove);
+        OptionFuture::from(required.then(|| machine.ensure_program("nft", "nftables", within))).await.transpose()?;
+        if files.is_empty() && configuration.live(machine, required).await?.is_some() {
+            return Err(machine.malformed("host firewall policies", None));
+        }
+        let opening = match change {
+            Change::Open(request) | Change::Set(request) if policies.owners.get(&owner).is_some_and(|active| active.contains(request)) => Vec::new(),
             Change::Open(request) | Change::Set(request) => {
-                machine.ensure_program("nft", "nftables", within).await?;
-                let entries = policies.owners.entry(owner).or_default();
-                if matches!(change, Change::Set(_)) {
-                    entries.clear();
-                }
-                entries.insert(request.clone());
-                entries.len() > 1
+                policies.owners.entry(owner).or_default().insert(request.clone());
+                policies.live = None;
+                policies.changes(machine, owners, None)?
             }
-            Change::Remove if files.is_empty() => return Ok(false),
             Change::Remove => {
-                policies.owners.remove(&owner);
-                false
+                let Some(_) = policies.owners.remove(&owner) else { return Ok(BTreeSet::new()) };
+                Vec::new()
             }
         };
+        if let Change::Set(request) = change {
+            policies.owners.entry(owner).or_default().retain(|policy| policy == request);
+        }
         let session = machine.ssh_connection().await?;
         let live = render(name, &policies.owners, session).to_string();
+        let expected = policies.owners.first_key_value().map(|_| configuration.expected(machine, live.as_bytes(), session.is_some()));
+        let expected = OptionFuture::from(expected).await.transpose()?;
+        machine.place(opening, Privilege::Root).await?;
         machine.exec(["nft", "--file", "-"], live.as_bytes(), Privilege::Root).await?;
-        match policies.owners.first_key_value() {
+        match expected {
             None => {
-                if files.contains_key(unit) {
-                    machine.exec(["systemctl", "disable", "--now", &unit_name], &[], Privilege::Root).await?;
-                }
-                machine.place(files.into_keys().map(|path| Placement { path, content: Content::Absent }).collect(), Privilege::Root).await?;
-                machine.exec(["systemctl", "daemon-reload"], &[], Privilege::Root).await.map(drop)
+                const DISABLE: &str = r#"
+                    test ! -f "$1" || exec systemctl disable --now "${1##*/}"
+                    test -L "$2" || exit 0
+                    target=$(readlink -- "$2") || exit
+                    case $target in "$1"|"../${1##*/}") exec unlink -- "$2";; esac"#;
+                machine.exec(shell(DISABLE, [unit, link]), &[], Privilege::Root).await?;
+                let retired = [unit, rules].into_iter().filter(|path| files.contains_key(*path)).cloned();
+                machine.place(retired.map(|path| Placement { path, content: Content::Absent }).collect(), Privilege::Root).await?;
+                machine.exec(["systemctl", "daemon-reload"], &[], Privilege::Root).await?;
+                machine.remove(owners, Privilege::Root).await?;
             }
-            Some(_) => {
-                policies.live = configuration.live(machine).await?;
+            Some(expected) => {
+                let observed = configuration.live(machine, true).await?.ok_or_else(|| machine.malformed("installed firewall table", None))?;
+                (observed.fingerprint(machine)? == expected.installed).ok_or_else(|| machine.failed("keep the requested firewall rules installed", None))?;
+                policies.live = Some(expected);
                 let program = configuration.program();
                 let persistent = render(name, &policies.owners, None).to_string();
-                let encoded = serde_json::to_vec(&policies).map_err(|source| machine.failed("encode host firewall policies", Some(source.into())))?;
                 let reload = files.get(unit).is_none_or(|bytes| bytes != program.as_bytes());
-                let desired = [(owners.clone(), encoded), (rules.clone(), persistent.into_bytes()), (unit.clone(), program.into_bytes())];
+                let desired = [(rules.clone(), persistent.into_bytes()), (unit.clone(), program.into_bytes())];
                 let changed = desired.into_iter().filter(|(path, bytes)| files.get(path) != Some(bytes));
                 machine.place(changed.map(|(path, bytes)| Placement { path, content: Content::File { bytes, mode: 0o644 } }).collect(), Privilege::Root).await?;
-                let enable = r#"test "$2" = false && test "$(systemctl is-enabled "$1")" = enabled || exec systemctl enable "$1""#;
-                machine.exec(shell(enable, [&unit_name, &reload.to_string()]), &[], Privilege::Root).await.map(drop)
+                if reload || !configuration.enabled(machine).await? {
+                    machine.exec(["systemctl".as_ref(), "enable".as_ref(), unit.file_name().unwrap_or_default()], &[], Privilege::Root).await?;
+                    configuration.enabled(machine).await?.ok_or_else(|| machine.failed(format!("enable the installed firewall unit `{}`", unit.display()), None))?;
+                }
+                machine.place(policies.changes(machine, owners, files.get(owners).map(Vec::as_slice))?, Privilege::Root).await?;
             }
-        }?;
-        Ok(pending)
+        }
+        Ok(policies.owners.remove(&owner).unwrap_or_default())
     };
     machine.while_locked(&lock, Privilege::Root, update, core::convert::identity).await
 }
@@ -225,15 +325,13 @@ fn render(name: &str, policies: &BTreeMap<Uuid, BTreeSet<Firewall>>, session: Op
         })?;
         let entries = policies.values().flatten();
         let public = entries.clone().flat_map(|policy| &policy.public).collect::<BTreeSet<_>>();
-        for policy in entries.clone() {
-            for source in &policy.operators {
-                writeln!(rules, "{} saddr {source} tcp dport {} accept", family(source.addr()), policy.ssh)?;
-            }
-            for (source, ip, port) in policy.destinations().filter_map(|(source, ip)| Some((source, ip, policy.private_port?))) {
+        entries.clone().try_for_each(|policy| {
+            policy.operators.iter().try_for_each(|source| writeln!(rules, "{} saddr {source} tcp dport {} accept", family(source.addr()), policy.ssh))?;
+            policy.destinations().filter_map(|(source, ip)| Some((source, ip, policy.private_port?))).try_for_each(|(source, ip, port)| {
                 let family = family(source.addr());
-                writeln!(rules, "{family} saddr {source} {family} daddr {ip} tcp dport {port} accept")?;
-            }
-        }
+                writeln!(rules, "{family} saddr {source} {family} daddr {ip} tcp dport {port} accept")
+            })
+        })?;
         public.iter().try_for_each(|port| writeln!(rules, "tcp dport {port} accept"))?;
         rules.write_str("}\nchain forward {\ntype filter hook forward priority filter - 1; policy accept;\nct state established,related accept\n")?;
         public.iter().try_for_each(|port| writeln!(rules, "ct status dnat meta l4proto tcp ct original proto-dst {port} accept"))?;

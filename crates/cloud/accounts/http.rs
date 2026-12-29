@@ -1,4 +1,4 @@
-use core::{cell::RefCell, convert::identity, fmt::Debug, time::Duration};
+use core::{cell::RefCell, convert::identity, error::Error, fmt, time::Duration};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use backon::{ExponentialBuilder, Retryable};
 use bytes::Bytes;
 use futures::future::{BoxFuture, OptionFuture};
-use futures::{FutureExt, Stream, TryStreamExt, stream};
+use futures::{FutureExt, Stream, TryFutureExt, TryStreamExt, stream};
 use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, LOCATION};
 use reqwest::{ClientBuilder, Method, Request, RequestBuilder, StatusCode, Url, redirect::Policy};
@@ -44,7 +44,7 @@ impl Grant {
 }
 
 #[async_trait]
-pub trait Issuer: Debug + Send + Sync {
+pub trait Issuer: fmt::Debug + Send + Sync {
     async fn issue(&self) -> Result<Grant, ProviderError>;
 }
 
@@ -75,24 +75,35 @@ impl Login {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(derive_more::Debug, Clone)]
 pub struct Client {
     provider: Provider,
     http: reqwest::Client,
     pub(crate) host: String,
     pub(crate) endpoint: Url,
     login: Arc<Login>,
+    #[debug(skip)]
+    fence: Option<Arc<dyn Fn() -> BoxFuture<'static, Result<(), Box<dyn Error + Send + Sync>>> + Send + Sync>>,
 }
 
 impl Client {
     pub fn new(provider: Provider, http: reqwest::Client, endpoint: Url) -> Result<Self, ProviderError> {
         (!endpoint.cannot_be_a_base() && endpoint.has_host()).ok_or_else(|| provider.refuse(&endpoint, "the API needs a hierarchical URL"))?;
-        Ok(Self { provider, http, host: endpoint.authority().to_owned(), endpoint, login: Arc::new(Login::Fixed(None)) })
+        Ok(Self { provider, http, host: endpoint.authority().to_owned(), endpoint, login: Arc::new(Login::Fixed(None)), fence: None })
     }
 
     pub fn hosted(provider: Provider, endpoint: &str) -> Result<Self, ProviderError> { Self::new(provider, client()?, Url::parse(endpoint).map_err(ProviderError::sdk(provider, "address the API"))?) }
 
     pub fn authorized(self, scheme: &str, token: &str) -> Result<Self, ProviderError> { Ok(Self { login: Arc::new(Login::Fixed(Some(Grant::new(self.provider, scheme, token, None)?))), ..self }) }
+
+    #[must_use]
+    pub fn fenced<F, E>(self, fence: impl Fn() -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = Result<(), E>> + Send + 'static,
+        E: Into<Box<dyn Error + Send + Sync>>,
+    {
+        Self { fence: Some(Arc::new(move || fence().err_into().boxed())), ..self }
+    }
 
     #[must_use]
     pub fn issued(self, issuer: Arc<dyn Issuer>) -> Self {
@@ -145,6 +156,7 @@ impl Client {
     async fn exchanged(&self, client: &reqwest::Client, request: &Request, authorization: Option<&HeaderValue>, is_query: bool) -> Result<Response, ProviderError> {
         let is_safe = matches!(*request.method(), Method::GET | Method::HEAD) && request.body().is_none();
         let is_read = is_query || is_safe;
+        let fence = self.fence.as_deref().filter(|_| !is_read);
         reachability(&self.host).transpose()?;
         let hop = async |address: &Url| {
             let mut copy = request.try_clone().ok_or_else(|| self.provider.refuse(address, "a streamed body cannot be sent again"))?;
@@ -152,6 +164,11 @@ impl Client {
             copy.headers_mut().extend(authorization.map(|held| (AUTHORIZATION, held.clone())));
             let call = || Call { provider: self.provider, endpoint: Box::new(address.clone()) };
             let exchange_error = |source| ProviderError::Exchange { call: call(), source };
+            if let Some(admit) = fence {
+                admit().await.map_err(ProviderError::NotSent)?;
+                let single_use = reqwest::Body::wrap(copy.body_mut().take().unwrap_or_default());
+                *copy.body_mut() = Some(single_use);
+            }
             let mut response = client.execute(copy).await.map_err(exchange_error)?;
             let (status, headers) = (response.status(), core::mem::take(response.headers_mut()));
             let body = response.bytes().await.or_else(|broken| status.is_client_error().then(Bytes::new).ok_or(broken)).map_err(exchange_error)?;
@@ -238,6 +255,11 @@ impl Response {
     where T: DeserializeOwned {
         let Self { call, body, .. } = self.accepted()?;
         parse(&body).map_err(|source| ProviderError::Undecoded { call, source })
+    }
+
+    #[cfg(any(feature = "doppler", feature = "openbao"))]
+    pub(crate) fn secret_payload<T: DeserializeOwned>(&self, resource: impl fmt::Display) -> Result<T, ProviderError> {
+        parse(&self.body).map_err(|_| ProviderError::Unusable { provider: self.call.provider, defect: "malformed secret data", resource: resource.to_string() })
     }
 
     pub(crate) fn refused(self) -> ProviderError {

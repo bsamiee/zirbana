@@ -16,9 +16,11 @@ For resource `db`, [generated access](../SHAPE.md#03-app_access) reads the follo
 
 PgBouncer lends a connection for one transaction and supports statements prepared through the PostgreSQL protocol. The read URL reaches the primary with a reader login.
 
-Writer and reader each get one direct session per running copy and `limits.reservedConnections` extra, one by default. The engine divides capacity in proportion to each database's copy count plus one. Direct writer sessions can consume the pool's share. PostgreSQL refuses sessions above a login's limit. If no pooled connection fits, `apply` refuses the database. Raise `max_connections` or give it a separate server.
+Zirbana budgets one direct session per app copy for each of the writer and reader logins, with `limits.reservedConnections` extra sessions each (one by default). Each [direct queue sender](jobs-and-streams.md#01-declaration) gets a separate producer role on the receiver's database. Its direct budget is one connection per sender copy, with a minimum of one per role. PgBouncer counts the sender's clients separately from the receiver's.
 
-Releases reserve direct sessions for extra copies where capacity permits. The plan counts copies short of a direct session and reports the required `max_connections` when known. Those copies can start and then fail when they connect.
+PostgreSQL's `max_connections` and PgBouncer's file descriptor budget both limit capacity. The engine accounts for server reservations, administration, readers, schema owners, queue producers and relays before dividing the remaining sessions in proportion to each database's copy count plus one. Each share covers direct writer sessions, extra copies during release and pooling. The database needs at least one pooled connection or planning refuses it.
+
+During a release the engine budgets extra direct sessions for writers first, then readers. For an existing database the plan reports shortfalls by login and the required `max_connections` when known. Direct and pooled sessions share a login's PostgreSQL limit. Extra copies can start and then fail to connect. When the pooler's file descriptor budget limits capacity, raising `max_connections` alone cannot help. Give new requests a separate server.
 
 ## [02]-[LOGINS]
 
@@ -33,7 +35,13 @@ App `shop` with resource `db` gets database `shop_db`. Run `zirbana connect app:
 
 Without `structure`, the writer owns the database, can create tables and normally bypasses row security on its own tables. With `structure`, policies bind the writer, which can create temporary tables but cannot create permanent tables or `TRUNCATE` them. [`existing`](definition.md#031-databases_and_buckets) grants access to another owner's tables. Use `adopt` to take ownership.
 
-`apply` restores managed grants and passwords. [Local sessions](development.md#02-what_stays) leave credentials and data with the checkout. If deployment state is lost, [recover access](backup-and-movement.md#051-databases) from the surviving server.
+After rotation, plans report the issued login separately from the original role. A replacement login needs a direct grant to inherit and assume its role without administering it. A missing grant or a password mismatch makes the login appear inactive. Plans report other restrictions separately.
+
+`apply` restores managed grants and passwords. Replacement logins receive their role's connection limit and session defaults. The engine removes other memberships, direct database grants and obsolete settings from those logins. It asks PgBouncer to reconnect affected sessions.
+
+On a self-hosted server, the recorded PostgreSQL system identifier binds database inspection, changes, removal and login rotation to that cluster. Queue administration uses the same identity on the session that runs the operation. [Recovery](backup-and-movement.md#051-databases) also identifies the reviewed destination by cluster and database OID. Recreating a database under the same name can invalidate the plan. The archive can come from a different cluster.
+
+[Local sessions](development.md#02-what_stays) leave credentials and data with the checkout. If deployment state is lost, [recover access](backup-and-movement.md#051-databases) from the surviving server.
 
 In a named environment, removing a request and applying the whole definition retires its logins and ends their sessions on a shared server. An unused self-hosted server stops and retains its volume. Restoring the request reopens the database.
 
@@ -151,7 +159,7 @@ To resume a saved plan for a live schema, the remaining groups must match the en
 
 ### [04.1]-[MEMORY]
 
-Placement reserves 512 MiB for a PostgreSQL instance without a memory declaration. On a named machine, those instances divide the memory left after declared workloads. Processes without a declared limit, other projects and host programs can compete for the same memory.
+Placement reserves 512 MiB for each PostgreSQL instance without a memory declaration. On a named machine, these instances divide the remaining memory after workload reservations and the memory limits of other projects' containers. Placement uses current memory pressure to decide whether the workloads fit. Changes in free memory alone leave PostgreSQL settings unchanged.
 
 Set `memory` and `cpus` on an instance to limit its server container. The engine rounds the budget down to avoid restarts for small changes. It sets `shared_buffers` to 25%, `effective_cache_size` to 75% and `maintenance_work_mem` to one sixteenth of the budget, bounded between 64 MiB and 2 GiB. Explicit settings take precedence. Local servers without a memory budget keep PostgreSQL's defaults.
 
@@ -203,16 +211,17 @@ DigitalOcean supplies an administrator login. RDS supplies one when it manages t
 
 ### [06.1]-[ADMISSION]
 
-For suppliers with `admits`, the engine admits machines of the apps and releases kept for rollback. DigitalOcean accepts Droplet IDs in the same account. Other machines use public IPv4 addresses.
+For suppliers with `admits`, the engine allows connections from machines used by apps and releases kept for rollback. DigitalOcean accepts Droplet IDs in the same account. Other machines use public IPv4 addresses.
 
 `admits: ['203.0.113.0/24', 'runner']` adds a range and keeps the applying computer's public address between runs.
 
-- Plans report source changes as `accepts` and `closes`. Adoption can remove sources at the supplier outside the declared set
-- Database work can admit the operator temporarily, even during a deletion plan. Interrupted cleanup can leave that address until the next apply
+- Plans name the sources that gain or lose access. Before adoption, include every outside source that still needs access in `admits`
 - For a machine without public IPv4, declare the range it connects from, for example its gateway's address
-- DigitalOcean lists keep one source to prevent an empty list from opening the server to everyone
-- `0.0.0.0/0` opens the server to every IPv4 address and appears in the plan
+- For an otherwise empty DigitalOcean list, the engine keeps the operator's address to avoid opening the server to everyone
+- Plans flag access from every IPv4 address (`0.0.0.0/0`), even when the rule stays unchanged
 - `existing` leaves access rules in place and refuses a declared range they exclude
+
+Database work can add the operator's address temporarily, even during a deletion plan. The engine requests the previous rules again after success, failure, cancellation or timeout. Cleanup can outlast the command deadline. If cleanup fails, the command reports it alongside any database error. An interruption can leave the temporary address until the next apply.
 
 RDS uses `securityGroups`. Supply groups that grant access to the apps' machines and to the operator. Omitting the field uses the default group of the VPC.
 

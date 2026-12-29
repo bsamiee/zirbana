@@ -25,7 +25,7 @@ use crate::route::{Addressed, Edge, Ingress, Route};
 use crate::schema::{builder, record};
 use crate::secrets::Sources;
 use crate::telemetry::{Alert, AlertReceiver, Collection, Scrape, Telemetry};
-use crate::values::SettingValue;
+use crate::values::{ProgramValue, SettingValue};
 use crate::volume::{self, Volume};
 use crate::{app::process::Process, app::source::ImageRepository};
 use crate::{hosting, network, route};
@@ -441,9 +441,17 @@ pub(crate) fn check_workloads(root: &Site, containers: &[Container], daemons: &[
         };
         let reserved = reserved.filter(|_| root.subject != Subject::Local || id.name().as_ref() == WORKLOADS);
         let reserved = reserved.map(|purpose| at.key("id").refuse(format!("the engine installs a `{id}` of its own to {purpose}. Choose another name")));
-        ordered.chain(daemon.check(&at)).chain(reserved).collect_vec()
+        ordered.chain(daemon.check(&at)).chain(reserved).chain(check_selectors(&at, &daemon.env)).collect_vec()
     });
-    root.rows("containers", containers).flat_map(|(at, container)| container.check(&at)).chain(daemons)
+    root.rows("containers", containers).flat_map(|(at, container)| container.check(&at).chain(check_selectors(&at, &container.env))).chain(daemons)
+}
+
+fn check_selectors(at: &Site, env: &BTreeMap<impl AsRef<str>, ProgramValue>) -> Vec<Refusal> {
+    let missing = |part: &ProgramValue| match part {
+        ProgramValue::ConnectionField { app, .. } | ProgramValue::AppSetting { app, .. } => app.is_none().then_some("name the app that supplies this value with `app`"),
+        ProgramValue::NamedSecret { .. } | ProgramValue::PublicUrl { .. } | ProgramValue::MachineAddress { .. } | ProgramValue::Text(_) | ProgramValue::Join { .. } => None,
+    };
+    env.iter().flat_map(|(name, value)| value.located(move || at.keys(&["env", name.as_ref()]), missing)).map(|(site, reason)| site.refuse(reason)).collect()
 }
 
 // --- [MACHINES]

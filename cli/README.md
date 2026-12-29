@@ -67,7 +67,15 @@ zirbana run cancel <id> production
 zirbana run resume <id> production
 ```
 
-Read `status.state` in a follow report for the outcome. Each page includes up to 128 events with the worker attempt on each one. Use `--after <cursor>` until `cursor` reaches `end`. Cancellation can take time while a step finishes. [Resuming a run](../docs/design/releases.md#03-interruption) keeps its ID, definition and event sequence. The `supersedes` field names a newer release that the retained definition can replace.
+`run follow` waits for the run to finish. It exits with status 0 when it delivers the report, even if the deployment failed. Read `status.state` for the outcome and `status.failure` for the cause when available.
+
+Each report includes up to 128 events after the requested sequence. Each event identifies the worker attempt. Pass the page's `cursor` as `--after` until it reaches the final sequence in `end`.
+
+Failed or cancelled runs can report `end: null` when the final sequence is unknown. Once the event pages are readable and their claims have ended, repeat `run follow` with the last cursor you processed. This recovers the sequence without starting another attempt.
+
+With `--progress json`, the event stream continues beyond the page. To reconnect after consuming the stream, pass the last processed `runEvent.sequence` as `--after`.
+
+Cancellation can take time while a step finishes. [Resuming a run](../docs/design/releases.md#03-interruption) keeps its ID, definition and event sequence. When present, `supersedes` names a newer release that the retained definition can replace.
 
 ### [01.3]-[RUNNING_SYSTEM]
 
@@ -128,17 +136,20 @@ End `up` with Ctrl+C and run `zirbana apply production` to deploy.
 - Set `ZIRBANA_MACHINE_SERVER_KEY` for the generated machine or declare its SSH agent in the definition
 - Point the DNS record for `--domain` at the deployment machine before applying
 - `--language` selects `typescript` or `python`. Python-only projects default to Python
-- `-C` or `ZIRBANA_DIR` selects a starting folder. `init` writes there. Project commands resolve paths from the nearest definition
 
 Choose a supported lockfile for your package manager. [Build inputs](../docs/design/builds.md)
 
 ## [02]-[OPTIONS]
 
+Choose a starting folder with `-C`, `--directory` or `ZIRBANA_DIR`. For a name beginning with a hyphen, attach the value with `=`, as in `zirbana --directory="-team's checkout" apply production`. `init` writes in that folder. Project commands resolve paths from the nearest definition.
+
 - Commands use the shorter of `--timeout` and the declared `timeout`. Deployment workers get their limit from the request
 - Time limits cover startup for `up`, `exec`, `connect`, `logs --follow` and `telemetry probe --watch`. These run until you stop them
 - `--parallel` limits concurrent deployment operations
-- `--progress text` shows when changes start, wait, reach suppliers and finish. Terminals show progress by default. Use `-q` to suppress it
-- `--progress json` writes one event per line to standard error. `--progress none` hides progress
+- When standard error is a terminal, progress defaults to text. When redirected, most events go through the log filter
+- Use `--progress text` or `--progress json` even when redirecting. JSON writes one event per line and suppresses tracing
+- Use `--progress none` or `-q` to hide progress. Explicit `--progress` settings take precedence over `-q`
+- Invalid `--log` or `ZIRBANA_LOG` filters stop the CLI before definition evaluation, even with `--progress json`. SDK operations ignore both
 - Use an absolute `--history` path to share telemetry across folders
 - Relative `--history` paths start in the definition's folder for project commands and the starting folder for standalone commands
 
@@ -166,9 +177,15 @@ Commands use the [declared secret sources](../docs/design/security.md#011-source
 
 ## [03]-[RESULTS]
 
-Reports go to standard output, errors and progress to standard error. Commands that fail halfway still print their report. After `error:` with the causes, a line with `next:` can name the command that helps. Read the situation below before you run it.
+Reports go to standard output, errors and progress to standard error. Commands can print partial reports before failing. After `error:` with the causes, a line with `next:` can suggest a command. Run it from the same working directory so relative paths in `--directory` still select the same project.
+
+Before `backup restore --apply` or `apply --plan` submits a bucket restore, standard error lists each bucket's write conditions and what its ETag can miss, even when redirected. Before resending an unconfirmed Slack message part, `telemetry alert` warns of a possible duplicate. With redirected standard error, the log filter controls that warning by default.
+
+Select `--progress json` for `bucketRestore` and `slackRetry` events. These warnings precede the action and stay outside the numbered events that `run follow` replays. Errors can still appear as text on standard error.
 
 Use `--json` for a report as JSON. `config` prints the evaluated definition and `config --json` includes the defaults the engine applies. For a typed result, failure and progress events, use the [TypeScript](../sdks/typescript/zirbana/README.md), [Python](../sdks/python/zirbana/README.md) or [.NET](../sdks/dotnet/Zirbana.Engine/README.md) SDK.
+
+SDK operation timeouts start before the engine reads the arguments. If the deadline expires during that read, the SDK receives a failure of class `retry` without a run ID or partial result.
 
 | [INDEX] | [STATUS] | [MEANING]                                                                         |
 | :-----: | :------: | :-------------------------------------------------------------------------------- |
@@ -180,7 +197,7 @@ Use `--json` for a report as JSON. `config` prints the evaluated definition and 
 |  [06]   |   `75`   | Stopped, out of time or in conflict with another run. Repeating it later can help |
 |  [07]   |   `77`   | Login or permission missing, or a machine shows another host key                  |
 
-`connect` and `exec` return the status of your command, or 128 plus the number of the signal that ended it.
+`connect` and `exec` return the status of your command, or 128 plus the number of the signal that ended it. Use the table for failures of the CLI itself.
 
 ## [04]-[SITUATIONS]
 
@@ -210,13 +227,15 @@ error: app:shop in `production` is claimed since 2026-12-24T10:12:07Z by 1000 on
 next: zirbana state inspect production
 ```
 
-Another run works on that address. Your command changed nothing and does not wait. The error names no address when both runs need the whole environment. `state inspect` lists each holder and ends nothing.
+Another run holds a conflicting claim. The error names no address when both runs need the whole environment. `state inspect` lists each holder and leaves the claims in place. Retry your command once the conflict ends.
 
-- It works -> wait for its end and repeat your command
-- It was killed, and state lies in a store -> its claim ends within a minute. Repeat your command then
-- You cannot wait -> make sure that the program has ended, then run `state unlock production app:shop`
+- Active holder -> wait for it to finish
+- Stopped holder in shared state -> its claim expires within a minute of its last renewal
+- To end a claim sooner, wait for the holder to stop, then run `zirbana state unlock production app:shop --json`
 
-Never unlock a run that still works. It learns of the loss at its next write, and until then both change the same containers. Without an address, `state unlock` ends all claims of the environment.
+`state unlock` targets conflicting claims from its first read. Naming `app:shop` can end a claim on the whole environment. Omitting addresses targets every claim in that environment at the time of the read. Work a former holder already started can still change the same resources.
+
+Read `removed` in the JSON report for the holders whose claims the command ended. Another run can already hold the same scope, even when `removed` is empty. Use `state inspect production` to see who holds it now.
 
 ### [04.3]-[ORDER_WITHOUT_ANSWER]
 

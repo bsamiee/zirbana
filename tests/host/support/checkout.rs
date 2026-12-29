@@ -1,16 +1,19 @@
 use core::error::Error;
+use core::future::ready;
 use core::net::SocketAddr;
 use core::time::Duration;
 use std::collections::BTreeMap;
 use std::io;
 use std::process::Stdio;
 
+use futures::TryStreamExt;
 use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, Lines};
+use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStdout, Command};
 use tokio::time::timeout;
+use tokio_util::codec::{FramedRead, LinesCodec};
 use zirbana::literal;
 use zirbana::names::Name;
 use zirbana_deployment::host::paths::{EngineHome, Location};
@@ -19,7 +22,7 @@ use zirbana_deployment::state::{ClaimStore, Snapshot};
 use zirbana_docker::{Docker, Project};
 use zirbana_state::Files;
 
-use super::{ENGINE, Report, changes, endpoint, home, own_home, own_project, running, session, unique};
+use super::{ENGINE, Report, changes, endpoint, home, own_home, own_project, running, session_on, unique};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
@@ -77,9 +80,9 @@ impl Checkout {
     }
 
     pub(crate) async fn up(&self) -> Result<Up, Box<dyn Error>> {
-        let session = session(self.home.path()).await?;
+        let session = session_on(self.home.path(), &self.docker, true).await?;
         let mut child = self.engine(&["up"])?.spawn()?;
-        let mut lines = BufReader::new(child.stdout.take().ok_or("up has no output")?).lines();
+        let mut lines = FramedRead::new(child.stdout.take().ok_or("up has no output")?, LinesCodec::new());
         let Some(address) = printed(&mut lines, served).await? else {
             let mut refusal = String::new();
             child.stderr.take().ok_or("up has no diagnostics")?.read_to_string(&mut refusal).await?;
@@ -91,7 +94,7 @@ impl Checkout {
 
 pub(crate) struct Up {
     pub(crate) address: SocketAddr,
-    lines: Lines<BufReader<ChildStdout>>,
+    lines: FramedRead<ChildStdout, LinesCodec>,
     child: Child,
     session: Child,
 }
@@ -121,14 +124,7 @@ impl Up {
 
 pub(crate) fn served(line: &str) -> Option<SocketAddr> { line.split_once(" ready at ")?.1.split_once(" (")?.0.parse().ok() }
 
-async fn printed<T>(lines: &mut Lines<BufReader<ChildStdout>>, found: impl Fn(&str) -> Option<T>) -> Result<Option<T>, Box<dyn Error>> {
-    let reading = async {
-        while let Some(line) = lines.next_line().await? {
-            if let Some(value) = found(&line) {
-                return Ok::<_, io::Error>(Some(value));
-            }
-        }
-        Ok(None)
-    };
-    Ok(timeout(Duration::from_mins(5), reading).await??)
+async fn printed<T>(lines: &mut FramedRead<ChildStdout, LinesCodec>, found: impl Fn(&str) -> Option<T>) -> Result<Option<T>, Box<dyn Error>> {
+    let mut matches = lines.try_filter_map(|line| ready(Ok(found(&line))));
+    Ok(timeout(Duration::from_mins(5), matches.try_next()).await??)
 }

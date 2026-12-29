@@ -79,13 +79,18 @@
         {
             "id": "app:left",
             "source": { "node": { "path": "./left" } },
-            "resources": { "refused": { "right": { "refused": { "process": "app:right/process:web" } } } },
-            "processes": { "web": { "port": 3001 } }
+            "resources": { "right": { "refused": { "refused": { "process": "app:right/process:web" } } } },
+            "processes": { "web": { "port": 3001 }, "jobs": { "port": 3010 } }
         },
         {
             "id": "app:right",
             "source": { "node": { "path": "./right" } },
-            "resources": { "refused": { "left": { "process": "app:left/process:web" }, "mail": { "receive": { "queue": { "name": "mail" } } }, "own": { "refused": { "process": "app:right/process:web" } } } },
+            "resources": {
+                "left": { "refused": { "process": "app:left/process:web" } },
+                "jobs": { "refused": { "process": "app:left/process:jobs" } },
+                "mail": { "receive": { "queue": { "name": "mail" } } },
+                "own": { "refused": { "process": "app:right/process:web" } }
+            },
             "processes": { "web": { "port": 3002 } }
         },
         {
@@ -104,6 +109,38 @@
             "source": { "node": { "path": "./release" } },
             "resources": { "api": { "refused": { "process": "app:release/process:api" } } },
             "processes": { "api": { "port": 3005 }, "publish": { "run": "release" } }
+        },
+        {
+            "id": "app:directory",
+            "source": { "node": { "path": "./directory" } },
+            "resources": {
+                "api": { "process": "app:store/process:api" },
+                "web": { "process": "app:store/process:web" },
+                "worker": { "refused": { "process": "app:store/process:worker" } }
+            }
+        },
+        {
+            "id": "app:store",
+            "source": { "node": { "path": "./store" } },
+            "env": { "WORKER_URL": { "connectionField": { "app": "app:directory", "key": "worker", "field": "url" } } },
+            "processes": {
+                "api": { "port": 3006 },
+                "web": { "port": 3007 },
+                "worker": {},
+                "publish": {
+                    "run": "release",
+                    "env": {
+                        "ENDPOINTS": {
+                            "join": {
+                                "parts": [
+                                    { "refused": { "connectionField": { "app": "app:directory", "key": "api", "field": "url" } } },
+                                    { "join": { "parts": [",", { "refused": { "connectionField": { "app": "app:directory", "key": "web", "field": "url" } } }] } }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
         }
     ],
     "environments": [

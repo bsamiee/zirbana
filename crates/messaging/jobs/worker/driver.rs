@@ -1,10 +1,10 @@
-use core::{future::ready, iter::repeat_with, num::NonZero, ops::ControlFlow, pin::pin, sync::atomic::AtomicU32};
-use std::sync::Arc;
+use core::{future::ready, ops::ControlFlow, pin::pin, sync::atomic::AtomicU32};
+use std::sync::{Arc, nonpoison::Mutex};
 
 use futures::future::{BoxFuture, FutureExt, OptionFuture};
 use futures::stream::{self, FuturesUnordered, StreamExt};
 use jiff::Timestamp;
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{self, mpsc, watch};
 use tokio::time::{self, Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -33,8 +33,10 @@ impl Worker {
     pub(crate) fn spawn(store: impl Store, mut notified: watch::Receiver<impl Send + Sync + 'static>, config: WorkerConfig) -> Self {
         let (config, stopping) = (Arc::new(config), CancellationToken::new());
         let (inputs, mut received) = mpsc::unbounded_channel();
-        let (delivered, events) = mpsc::channel(1);
+        let (wake_poll, readiness) = mpsc::channel(1);
         let (slots, mut polls) = watch::channel(None);
+        let shared = Arc::new(Mutex::new(WorkerState::new(Arc::clone(&config), Instant::now())));
+        let state = Arc::downgrade(&shared);
         let (id, (reports, draining)) = (Uuid::now_v7(), watch::channel(None));
         let statuses = draining.clone();
         let (settings, stopped) = (Arc::clone(&config), stopping.clone());
@@ -42,23 +44,18 @@ impl Worker {
             let (store, settings) = (&store, &settings);
             let driving = async move {
                 let worker_config = settings.as_ref();
-                let lease = move |request: LeaseRequest| {
-                    async move {
-                        let result = store.lease(&request, worker_config).await;
-                        Input::Leased { request, result }
-                    }
-                    .boxed()
-                };
-                let mut state = WorkerState::new(Arc::clone(settings), Instant::now());
                 let mut requests = FuturesUnordered::<BoxFuture<'_, Input>>::new();
                 let mut sent = stream::poll_fn(move |context| received.poll_recv(context)).chain(stream::once(ready(Input::Abandoned)));
                 let mut stop_requested = pin!(stopped.cancelled().fuse());
-                let mut input = Input::Tick;
+                let mut input = stop_requested.as_mut().now_or_never().map_or(Input::Tick, |()| Input::ShutdownRequested);
                 loop {
-                    let can_deliver = delivered.capacity() > 0;
-                    let now = Instant::now();
-                    let (commands, next) = state.step(input, now, Timestamp::now(), can_deliver);
-                    if let Some(status) = state.draining(now) {
+                    let (commands, next, report) = {
+                        let mut worker = shared.lock();
+                        let now = Instant::now();
+                        let (commands, next) = worker.step(input, now, Timestamp::now(), *polls.borrow_and_update());
+                        (commands, next, worker.draining())
+                    };
+                    if let Some(status) = report {
                         let current = next.is_continue().then_some(status);
                         reports.send_if_modified(|held| {
                             let changed = *held != current;
@@ -68,13 +65,9 @@ impl Worker {
                     }
                     for command in commands {
                         match command {
-                            Command::Deliver(event) => drop(delivered.try_send(event)),
+                            Command::Ready => _ = wake_poll.try_send(()),
                             Command::Answer(reply, answer) => drop(reply.send(answer)),
-                            Command::Lease(count) => {
-                                let deliveries = repeat_with(Uuid::now_v7).take(NonZero::<usize>::from(count).get()).collect();
-                                requests.push(lease(LeaseRequest { deliveries, is_repeated: false }));
-                            }
-                            Command::RepeatLease(request) => requests.push(lease(request)),
+                            Command::Lease(request) => requests.push(Box::pin(async move { Input::Leased(store.lease(&request, worker_config).await) })),
                             Command::Update(changes) => requests.push(Box::pin(async move {
                                 let result = store.update(&changes, worker_config).await;
                                 Input::Updated { changes, result }
@@ -96,8 +89,7 @@ impl Worker {
                         () = &mut stop_requested => Input::ShutdownRequested,
                         Some(answered) = requests.next() => answered,
                         Some(asked) = sent.next() => asked,
-                        Ok(()) = polls.changed() => Input::Polled(*polls.borrow_and_update()),
-                        Ok(_permit) = delivered.reserve(), if !can_deliver => Input::Tick,
+                        Ok(()) = polls.changed() => Input::Tick,
                         Ok(()) = notified.changed() => Input::Changed,
                         Some(()) = OptionFuture::from(wake.map(time::sleep_until)) => Input::Tick,
                     };
@@ -112,7 +104,8 @@ impl Worker {
             inputs,
             request_sequence: AtomicU32::new(1),
             slots,
-            events: Mutex::new(events),
+            state,
+            readiness: sync::Mutex::new(readiness),
             stopping,
             config,
             stopped: task.map(|joined| joined.unwrap_or_else(|source| Err(JobsError::WorkerStopped { source: Some(Arc::new(source)) }))).boxed().shared(),

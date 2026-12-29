@@ -7,7 +7,7 @@ namespace Zirbana;
 
 // --- [TYPES] ---------------------------------------------------------------------------
 
-public sealed class EngineException(string message, Exception? source = null) : Exception(message, source);
+public class EngineException(string message, Exception? source = null) : Exception(message, source);
 
 public sealed partial class Engine
 {
@@ -35,15 +35,16 @@ public sealed partial class Engine
         ProcessStartInfo command = Command(arguments);
         (command.StandardInputHandle, command.RedirectStandardOutput, command.RedirectStandardError) = (input, true, true);
         using Process engine = Process.Start(command)!;
-        using CancellationTokenRegistration interruption = cancellationToken.Register(() => engine.Signal(PosixSignal.SIGTERM));
+        await using CancellationTokenRegistration interruption = cancellationToken.Register(() => engine.Signal(PosixSignal.SIGTERM));
         using CancellationTokenSource stopped = new();
         Task<string> output = ReadOutputAsync(engine.StandardOutput, stopped.Token);
         Task<string> error = ReadOutputAsync(engine.StandardError, stopped.Token);
         ProcessExitStatus ended = await engine.WaitForExitStatusAsync(CancellationToken.None).ConfigureAwait(false);
         stopped.CancelAfter(cancellationToken.IsCancellationRequested ? TimeSpan.FromSeconds(1) : Timeout.InfiniteTimeSpan);
+        string returned = await output.ConfigureAwait(false);
         string reported = await error.ConfigureAwait(false);
         return ended.ExitCode is 0 || !cancellationToken.IsCancellationRequested
-            ? new ProcessTextOutput(ended, await output.ConfigureAwait(false), reported, engine.Id)
+            ? new ProcessTextOutput(ended, returned, reported, engine.Id)
             : throw new OperationCanceledException(reported, cancellationToken);
     }
 

@@ -4,31 +4,32 @@ use core::time::Duration;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
-use std::process::{Output, Stdio};
+use std::process::{ExitStatus, Output, Stdio};
 
 use bollard::models::ContainerSummaryStateEnum::RUNNING;
-use bollard::models::EventMessageTypeEnum::CONTAINER;
-use bollard::models::{EventMessage, VolumeCreateRequest};
+use bollard::models::EventMessageTypeEnum::{CONTAINER, VOLUME};
+use bollard::models::VolumeCreateRequest;
 use bollard::query_parameters::{EventsOptions, RemoveVolumeOptions};
-use futures::TryStreamExt;
-use futures::future::join;
-use jiff::Timestamp;
+use futures::{StreamExt, TryStreamExt};
 use rand::RngExt;
 use rand::rand_core::UnwrapErr;
 use rand::rngs::SysRng;
 use rustix::process::{Pid, Signal, kill_process, kill_process_group};
 use serde::Deserialize;
+use sysexits::ExitCode;
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
 use tokio::time;
 use zirbana_deployment::host::paths::EngineHome;
-use zirbana_deployment::ownership::{NAMESPACE, home_identity, labelled};
+use zirbana_deployment::ownership::{NAMESPACE, home_identity};
 #[cfg(target_os = "linux")]
 use zirbana_deployment::state::DeploymentIdentity;
 use zirbana_docker::{Docker, Host, Label, Project};
 use zirbana_docker_tests::Object;
 use zirbana_faults::Line;
 use zirbana_leases::server::wait_ready;
+
+// --- [MODULES] -------------------------------------------------------------------------
 
 pub(crate) mod checkout;
 pub(crate) mod container;
@@ -52,6 +53,8 @@ pub(crate) const ENGINE: &str = env!("CARGO_BIN_EXE_zirbana");
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Report {
+    #[serde(skip)]
+    pub(crate) status: Option<ExitStatus>,
     #[cfg(target_os = "linux")]
     pub(crate) release: Option<DeploymentIdentity>,
     #[cfg(target_os = "linux")]
@@ -63,13 +66,16 @@ pub(crate) struct Report {
 }
 
 impl Report {
-    pub(crate) fn read(Output { stdout, stderr, .. }: &Output) -> Result<Self, Box<dyn Error>> {
-        Ok(zirbana::decoding::read(stdout).map_err(|error| format!("{error}: {}{}", String::from_utf8_lossy(stderr), String::from_utf8_lossy(stdout)))?)
+    pub(crate) fn read(output: &Output) -> Result<Self, Box<dyn Error>> {
+        let report = zirbana::decoding::read::<Self>(&output.stdout).map_err(|error| format!("{error}: {output:?}"))?;
+        match (ExitCode::try_from(output.status), report.failures.as_slice()) {
+            (Ok(ExitCode::Ok), []) | (Ok(ExitCode::DataErr | ExitCode::Unavailable | ExitCode::TempFail | ExitCode::NoPerm), [_, ..]) => Ok(Self { status: Some(output.status), ..report }),
+            _ => Err(format!("the exit disagrees with the deployment report: {output:?}").into()),
+        }
     }
 
     pub(crate) fn whole(self) -> Result<(), Box<dyn Error>> {
-        let Self { withheld, failures, .. } = self;
-        (failures.is_empty() && withheld.is_empty()).ok_or_else(|| format!("{failures:?} hold back {withheld:?}").into())
+        (self.status.is_none_or(|status| status.success()) && self.failures.is_empty() && self.withheld.is_empty()).ok_or_else(|| format!("incomplete deployment: {self:?}").into())
     }
 }
 
@@ -77,8 +83,10 @@ impl Report {
 
 pub(crate) fn home() -> io::Result<TempDir> { TempDir::new_in("/tmp") }
 
-pub(crate) fn signal_worker(follower: &Child, signal: Signal) -> io::Result<()> {
-    let parent = follower.id().ok_or_else(|| io::Error::other("the client exited before its worker"))?;
+pub(crate) fn signal_worker(follower: &Child, signal: Signal) -> io::Result<()> { signal_child(follower.id(), signal) }
+
+fn signal_child(parent: Option<u32>, signal: Signal) -> io::Result<()> {
+    let parent = parent.ok_or_else(|| io::Error::other("the client exited before its worker"))?;
     let children = cfg_select! {
         target_os = "linux" => fs_err::read_to_string(format!("/proc/{parent}/task/{parent}/children"))?,
         _ => String::from_utf8(std::process::Command::new("pgrep").args(["-P", &parent.to_string(), "."]).output()?.stdout).map_err(io::Error::other)?,
@@ -92,13 +100,17 @@ pub(crate) fn signal_worker(follower: &Child, signal: Signal) -> io::Result<()> 
 }
 
 pub(crate) async fn interrupt_worker(line: &Line, command: &mut Command, signal: Signal) -> io::Result<bool> {
-    let mut follower = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
-    match line.until_killed(follower.wait()).await.transpose()? {
-        Some(_) => Ok(false),
-        None => {
-            signal_worker(&follower, signal)?;
-            follower.wait().await.map(|status| !status.success())
-        }
+    let follower = command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let parent = follower.id();
+    let mut ending = pin!(follower.wait_with_output());
+    let (output, sent) = match line.interrupt(&mut ending, || signal_child(parent, signal)).await?.transpose()? {
+        Some(output) => (output, None),
+        None => (ending.await?, Some(signal)),
+    };
+    match (sent, ExitCode::try_from(output.status)) {
+        (None, Ok(ExitCode::Ok)) if !line.intercepted() => Ok(false),
+        (Some(_), Ok(ExitCode::Unavailable)) | (Some(Signal::INT), Ok(ExitCode::TempFail)) => Ok(true),
+        _ => Err(io::Error::other(format!("{line}, intercepted {}, signal {sent:?}, {output:?}", line.intercepted()))),
     }
 }
 
@@ -129,8 +141,8 @@ pub(crate) fn own_home(docker: &Docker, home: &Path) -> io::Result<String> {
 // --- [OBSERVATION]
 
 pub(crate) fn succeeded(Output { status, stdout, stderr }: Output) -> Result<String, Box<dyn Error>> {
-    let printed = String::from_utf8(stdout)?;
-    if status.success() { Ok(printed) } else { Err(format!("{status}\n{printed}\n{}", String::from_utf8_lossy(&stderr)).into()) }
+    status.exit_ok().map_err(|error| format!("{error}\n{}\n{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr)))?;
+    Ok(String::from_utf8(stdout)?)
 }
 
 pub(crate) async fn running(docker: &Docker, project: &Project) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
@@ -141,34 +153,56 @@ pub(crate) async fn running(docker: &Docker, project: &Project) -> Result<BTreeM
 }
 
 pub(crate) async fn changes<T>(docker: &Docker, project: &Project, work: impl Future<Output = Result<T, Box<dyn Error>>>) -> Result<(T, Vec<String>), Box<dyn Error>> {
+    let marker = unique("events");
+    own(docker, &[Object::Named(&marker)])?;
     let filters = HashMap::from([("type".to_owned(), ["container", "volume"].map(str::to_owned).into())]);
-    let mut events = pin!(docker.api().events(Some(EventsOptions { since: Some(Timestamp::now().as_second().to_string()), until: None, filters: Some(filters) })));
-    let mut until = async |marker: &str| -> Result<Vec<EventMessage>, Box<dyn Error>> {
+    let options = EventsOptions { since: Some("0".to_owned()), until: None, filters: Some(filters) };
+    let mut events = pin!(docker.api().events(Some(options)).fuse());
+    let mut until_marker = async |boundary: &str| -> Result<Vec<String>, Box<dyn Error>> {
         let mut read = Vec::new();
         while let Some(event) = events.try_next().await? {
-            if event.actor.as_ref().and_then(|actor| actor.id.as_deref()) == Some(marker) {
-                return Ok(read);
+            let Some(actor) = event.actor else { continue };
+            match (event.typ, actor.id, event.action) {
+                (Some(VOLUME), Some(id), Some(action)) if id == marker && action == boundary => return Ok(read),
+                _ if boundary == "create" => (),
+                (Some(CONTAINER), _, Some(action)) if action.starts_with("exec_") || action.starts_with("health_status") => (),
+                (Some(CONTAINER), id, action) if project.owns(actor.attributes.as_ref()) => {
+                    let id = id.ok_or("Docker omitted the container ID")?;
+                    let action = action.ok_or_else(|| format!("Docker omitted the action for {id}"))?;
+                    let name = actor.attributes.as_ref().and_then(|fields| fields.get("name")).ok_or_else(|| format!("Docker omitted the name of {id} during {action}"))?;
+                    read.push(format!("{action} {id} {name}"));
+                }
+                _ => (),
             }
-            read.push(event);
         }
         Err("Docker ended its events".into())
     };
-    let mark = async |marker: &str| -> Result<(), Box<dyn Error>> {
-        let volume = VolumeCreateRequest { name: Some(marker.to_owned()), labels: Some(project.labels()), ..VolumeCreateRequest::default() };
+    let open = async {
+        let volume = VolumeCreateRequest { name: Some(marker.clone()), ..VolumeCreateRequest::default() };
         docker.api().create_volume(volume).await?;
-        Ok(docker.api().remove_volume(marker, None::<RemoveVolumeOptions>).await?)
+        Ok::<_, Box<dyn Error>>(())
     };
-    let [opened, closed] = ["opened", "closed"].map(unique);
-    let (before, marked_open) = join(until(&opened), mark(&opened)).await;
-    before.and(marked_open)?;
-    let (read, (done, marked)) = join(until(&closed), async { (work.await, mark(&closed).await) }).await;
-    let (done, read) = marked.and(done).and_then(|done| Ok((done, read?)))?;
-    let ours = read.into_iter().filter(|event| event.typ == Some(CONTAINER)).filter_map(|event| {
-        let (action, actor) = (event.action?, event.actor?);
-        let is_change = !["exec_", "health_status"].iter().any(|looked| action.starts_with(looked));
-        (is_change && labelled(actor.attributes.as_ref(), Label::Project) == Some(&project.name)).then(|| Some(format!("{action} {} {}", actor.id?, actor.attributes?.get("name")?)))?
-    });
-    Ok((done, ours.collect()))
+    let opened = marked(open, until_marker("create")).await.map(drop);
+    let run = async {
+        let result = match opened {
+            Ok(()) => work.await,
+            Err(error) => Err(error),
+        };
+        let closed = docker.api().remove_volume(&marker, None::<RemoveVolumeOptions>).await;
+        let value = result?;
+        closed?;
+        Ok(value)
+    };
+    marked(run, until_marker("destroy")).await
+}
+
+async fn marked<T>(operation: impl Future<Output = Result<T, Box<dyn Error>>>, events: impl Future<Output = Result<Vec<String>, Box<dyn Error>>>) -> Result<(T, Vec<String>), Box<dyn Error>> {
+    let (mut operation, mut events) = (pin!(operation), pin!(events));
+    tokio::select! {
+        biased;
+        received = &mut events => Ok((operation.await?, received?)),
+        result = &mut operation => Ok((result?, time::timeout(Duration::from_secs(30), events).await??)),
+    }
 }
 
 // --- [SESSION]
@@ -181,7 +215,7 @@ pub(crate) async fn session_on(home: &Path, docker: &Docker, reaper: bool) -> io
     let mut child = Command::new(ENGINE)
         .args(["internal", "leases", "--docker-socket"])
         .arg(socket)
-        .args(["--daemon", &daemon, "--grace", "2s", "--idle", "5s", "--reaper", &reaper.to_string()])
+        .args(["--daemon", &daemon, "--grace", "0s", "--idle", "5s", "--reaper", &reaper.to_string()])
         .env("HOME", home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

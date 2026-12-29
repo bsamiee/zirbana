@@ -1,3 +1,4 @@
+use core::assert_matches;
 use core::cell::Cell;
 use core::error::Error;
 use core::future::ready;
@@ -21,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zirbana_jobs::bindings::protocol;
 use zirbana_jobs::postgres::schema::Schema;
-use zirbana_jobs::{DeadLetterCause, EffectOutcome, JobsError, NewJob, Outcome, PositiveDuration, StepError, WorkerConfig};
+use zirbana_jobs::{DeadLetterCause, EffectOutcome, JobStatus, JobsError, NewJob, Outcome, PositiveDuration, StepError, WorkerConfig};
 
 use super::queue::{installed, local};
 use crate::support::shared;
@@ -60,6 +61,10 @@ enum Event {
     Recorded {
         effect: Option<Reservation>,
         result: Option<Uuid>,
+    },
+    Refused {
+        delivery: String,
+        request: u32,
     },
     Shutdown,
 }
@@ -109,6 +114,8 @@ impl Worker {
         write(&mut self.child, &json!({ "ask": fields })).await?;
         read(&mut self.output).await
     }
+
+    async fn decoded(&mut self, request: u32) -> io::Result<()> { write(&mut self.child, &json!({ "decoded": { "delivery": self.lease.delivery, "request": request } })).await }
 
     async fn complete(&mut self) -> io::Result<()> { write(&mut self.child, &json!({ "complete": { "id": self.lease.id, "delivery": self.lease.delivery, "outcome": "completed" } })).await }
 
@@ -271,6 +278,7 @@ async fn a_replacement_worker_finds_an_accepted_charge_before_sending_again(
             let receipt = charge(key).await?;
             drop(ask.as_object_mut().ok_or("reservation call is not an object")?.insert("result".to_owned(), json!(receipt)));
             assert_eq!(first.ask(&ask).await?, Event::Recorded { effect: None, result: Some(receipt) });
+            first.decoded(1).await?;
             None
         }
     };
@@ -313,6 +321,56 @@ async fn a_replacement_worker_finds_an_accepted_charge_before_sending_again(
     assert_eq!(job.state().await?, (outcome.to_owned(), 2, None));
     server.dropped(&supplier).await?;
     Ok(server.dropped(&pool).await?)
+}
+
+#[rstest]
+#[case::missing(|delivery: &str| vec![json!({ "check": { "delivery": delivery, "request": 2 } })])]
+#[case::failed(|delivery: &str| vec![
+    json!({ "ask": { "delivery": delivery, "request": 2, "operation": { "kind": "sleep", "name": "sleep" }, "delay": "1h" } }),
+    json!({ "failed": { "delivery": delivery, "request": 1 } }),
+])]
+#[tokio::test]
+async fn an_undecoded_replay_cannot_suspend_or_complete(#[case] calls: fn(&str) -> Vec<Value>) -> Result<(), Box<dyn Error>> {
+    queued("failed-replay", 2, "8s", async |job, mut first| {
+        let receipt = Uuid::new_v4();
+        let operation = json!({ "kind": "step", "name": "charge" });
+        let opening = |lease: &Lease| json!({ "delivery": lease.delivery, "request": 1, "operation": operation });
+        let recorded = Event::Recorded { effect: None, result: Some(receipt) };
+        assert_matches!(first.ask(&opening(&first.lease)).await?, Event::Recorded { result: None, .. });
+        let save = json!({ "delivery": first.lease.delivery, "request": 1, "operation": operation, "result": receipt });
+        assert_eq!(first.ask(&save).await?, recorded);
+        first.decoded(1).await?;
+        first.interrupt(Interruption::Disconnect).await?;
+        assert_eq!(first.exit().await?, (vec![], ExitCode::Ok));
+
+        let mut replay = job.worker(2).await?;
+        assert_eq!(replay.ask(&opening(&replay.lease)).await?, recorded);
+        let delivery = &replay.lease.delivery;
+        for call in calls(delivery) {
+            write(&mut replay.child, &call).await?;
+        }
+        assert_eq!(read(&mut replay.output).await?, Event::Refused { delivery: delivery.clone(), request: 2 });
+        replay.complete().await?;
+        replay.interrupt(Interruption::Request).await?;
+        assert_eq!(replay.exit().await?, (vec![Event::Shutdown], ExitCode::Ok));
+        assert_matches!(Schema::default().status(job.pool, QUEUE, job.id.parse()?).await?, Some(JobStatus::Failed { cause: DeadLetterCause::Attempts, .. }));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_completion_for_another_job_cannot_settle_the_delivery() -> Result<(), Box<dyn Error>> {
+    queued("wrong-job", 1, "8s", async |job, mut worker| {
+        let unrelated = json!({ "complete": { "id": Uuid::new_v4(), "delivery": worker.lease.delivery, "outcome": { "failed": {} } } });
+        write(&mut worker.child, &unrelated).await?;
+        worker.complete().await?;
+        worker.interrupt(Interruption::Request).await?;
+        assert_eq!(worker.exit().await?, (vec![Event::Shutdown], ExitCode::Ok));
+        assert_matches!(Schema::default().status(job.pool, QUEUE, job.id.parse()?).await?, Some(JobStatus::Completed { .. }));
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

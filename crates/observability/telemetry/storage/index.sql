@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS telemetry_record (
     route TEXT,
     server TEXT,
     method TEXT,
-    failed INTEGER
+    failed INTEGER,
+    histogram BLOB
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS telemetry_record_span
@@ -55,6 +56,9 @@ CREATE INDEX IF NOT EXISTS telemetry_record_span
 
 CREATE INDEX IF NOT EXISTS telemetry_record_request
     ON telemetry_record (last) WHERE kind IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS telemetry_record_histogram
+    ON telemetry_record (first) WHERE histogram IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS telemetry_error (
     id INTEGER PRIMARY KEY,

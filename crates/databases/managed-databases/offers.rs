@@ -9,7 +9,7 @@ use serde::Serialize;
 use zirbana_accounts::{ProviderError, Refusal, Scope};
 use zirbana_costs::prices::Price;
 
-use crate::servers::Engine;
+use crate::servers::{Engine, major_version};
 
 // --- [MODULES] -------------------------------------------------------------------------
 
@@ -43,11 +43,12 @@ pub trait Catalog: Scope {
 impl dyn Catalog + '_ {
     pub async fn offer(&self, terms: &Terms<'_>) -> Result<Offer, ProviderError> {
         let Terms { engine, size, major, .. } = terms;
-        let listed = if self.engines().contains(engine) { self.lookup(terms).await? } else { None };
-        let offer = listed.ok_or_else(|| {
+        let unavailable = || {
             let region = self.location().region.as_deref().unwrap_or("the account");
             self.provider().refuse(format_args!("{engine} {size} in {region}"), Refusal::Unsupported("the provider lists no offer of this size there"))
-        })?;
+        };
+        self.engines().contains(engine).ok_or_else(unavailable)?;
+        let offer = self.lookup(terms).await?.ok_or_else(unavailable)?;
         let version_restriction = offer.versions.as_ref().and_then(|versions| match major {
             _ if versions.is_empty() => Some(Restriction::Unversioned),
             Some(major) if !versions.iter().any(|version| major_version(version) == Some(*major)) => Some(Restriction::Unlisted { major: *major }),
@@ -115,7 +116,3 @@ impl fmt::Display for Offer {
         self.restrictions.iter().try_for_each(|restriction| write!(formatter, "\n  restriction: {restriction}"))
     }
 }
-
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
-fn major_version(name: &str) -> Option<NonZero<u16>> { name.split(['.', '_', '-']).next()?.parse().ok() }

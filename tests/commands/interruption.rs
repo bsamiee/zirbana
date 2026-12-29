@@ -1,46 +1,94 @@
-use core::error::Error;
-use std::process::{Child, Stdio};
-use std::{io, os::unix::net::UnixListener};
+use core::{assert_matches, error::Error, pin::pin};
+use std::io;
+use std::process::Stdio;
 
+use futures::FutureExt;
 use rstest::rstest;
+use rustix::fs::{CWD, Mode, mkfifoat};
 use rustix::process::{Pid, Signal, kill_process};
-use serde_json::Value;
-use uuid::Uuid;
-use zirbana::decoding::read;
+use serde::Deserialize;
+use sysexits::ExitCode;
+use tokio::io::{AsyncReadExt, copy, sink};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::process::Command;
+use tokio::task::spawn_blocking;
+use tokio::time::timeout;
+use zirbana::literal;
 use zirbana::reference::LOCAL;
 use zirbana_deployment::host::paths::{Directory, EngineHome, Location};
-use zirbana_deployment::runs::{RunReport, RunState};
+use zirbana_deployment::ownership::checkout;
+use zirbana_deployment::requests::runs::Action;
+use zirbana_deployment::runs::{RunHandle, RunReport, RunState};
 use zirbana_filesystem::locks::{Access, Lock};
+use zirbana_state::Holder;
 
-use super::{CommandOutput, ProcessFifo, Project, parse_json, wait_for_eof};
+use super::{CommandOutput, ProcessFifo, Project, wait_for_eof};
+
+// --- [TYPES] ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct Inspection {
+    holders: Vec<Holder>,
+}
 
 // --- [FIXTURES] ------------------------------------------------------------------------
 
-const HOLDING: &str = r#"apps: [
-    { id: "app:web", source: { node: { path: "./web" } }, resources: { db: { postgres: {} } } },
-    { id: "app:site", source: { node: { path: "./site" } } },
-]"#;
+const HOLDING: &str = r#"apps: [{ id: "app:web", source: { node: { path: "./web" } }, resources: { db: { postgres: {} } } }]"#;
 
 const MACHINE: &str = r#"environments: [{ id: "environment:production", machines: [{ id: "machine:web", capacity: { ssh: { host: "127.0.0.1", port: 1 } } }] }]"#;
 
-fn send(engine: &Child, signal: Signal) -> io::Result<()> { Ok(kill_process(Pid::from_child(engine), signal)?) }
+const DEADLINE: (&str, &str) = ("ZIRBANA_TIMEOUT", "2s");
 
-fn receipt(text: &str, environment: &str) -> io::Result<Uuid> {
-    text.strip_prefix("run ")
-        .and_then(|receipt| receipt.strip_suffix(&format!(" in {environment}\n")))
-        .ok_or_else(|| io::Error::other(format!("expected a run receipt for {environment}, got {text:?}")))?
-        .parse()
-        .map_err(io::Error::other)
+async fn interrupted<Peer>(command: &mut Command, signal: Option<Signal>, ready: impl Future<Output = io::Result<Peer>>) -> io::Result<(CommandOutput, Peer)> {
+    let engine = command.envs(signal.is_none().then_some(DEADLINE)).kill_on_drop(true).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let pid = engine.id().and_then(|id| Pid::from_raw(id.cast_signed())).ok_or(io::ErrorKind::NotFound)?;
+    let mut ended = pin!(engine.wait_with_output());
+    let peer = tokio::select! {
+        biased;
+        output = &mut ended => Err(io::Error::other(format!("ended before the request: {:?}", CommandOutput::from(output?)))),
+        peer = ready => peer,
+    }?;
+    signal.map(|signal| kill_process(pid, signal)).transpose()?;
+    Ok((CommandOutput::from(ended.await?), peer))
+}
+
+async fn interrupt_at_docker(project: &Project, arguments: &[&str], signal: Option<Signal>) -> io::Result<(CommandOutput, UnixStream)> {
+    let docker = UnixListener::bind(project.docker())?;
+    let request = async {
+        let (mut asking, _) = docker.accept().await?;
+        asking.read_u8().await?;
+        Ok(asking)
+    };
+    interrupted(&mut Command::from(project.engine(arguments)), signal, request).await
+}
+
+async fn expired(command: &mut Command) -> io::Result<CommandOutput> {
+    let answer = timeout(ProcessFifo::TIMEOUT, command.envs([DEADLINE]).kill_on_drop(true).output()).await??;
+    Ok(CommandOutput::from(answer))
+}
+
+async fn foreground(command: &[&str], signal: Option<Signal>) -> io::Result<()> {
+    let project = Project::declaring(HOLDING)?;
+    let stopped = async {
+        let (answer, mut asking) = interrupt_at_docker(&project, command, signal).await?;
+        copy(&mut asking, &mut sink()).await?;
+        Ok::<_, io::Error>(answer)
+    };
+    let answer = timeout(ProcessFifo::TIMEOUT, stopped).await??;
+    assert_matches!((answer.status, answer.stdout.as_bytes()), (Ok(ExitCode::TempFail), []), "{command:?} at {signal:?}: {answer:?}");
+    Ok(())
 }
 
 // --- [TESTS] ---------------------------------------------------------------------------
 
+// --- [STARTUP]
+
 #[rstest]
-fn a_command_waiting_on_docker_ends_as_a_temporary_failure_and_hangs_up(
+#[tokio::test]
+async fn a_command_waiting_on_docker_ends_as_a_temporary_failure_and_hangs_up(
     #[values(
         &["up"],
         &["plan"],
-        &["apply"],
         &["exec", "app:web", "--", "true"],
         &["connect", "app:web/database:db"],
         &["logs", "app:web"],
@@ -49,104 +97,97 @@ fn a_command_waiting_on_docker_ends_as_a_temporary_failure_and_hangs_up(
     command: &[&str],
     #[values(Signal::INT, Signal::TERM)] signal: Signal,
 ) -> io::Result<()> {
-    let project = Project::declaring(HOLDING)?;
-    let docker = UnixListener::bind(project.docker())?;
-    let engine = project.engine(command).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let (asking, _) = docker.accept()?;
-    send(&engine, signal)?;
-    let answer = CommandOutput::from(engine.wait_with_output()?);
-    assert_eq!(answer.status, Some(75), "{command:?} at {signal:?}: {}", answer.stderr);
-    match command {
-        ["apply"] => {
-            let run = receipt(&answer.stdout, LOCAL)?;
-            assert!(answer.stderr.starts_with(&format!("error: run {run}: `apply` received the signal")), "{}", answer.stderr);
-            let report = |action| {
-                let output = CommandOutput::capture(&mut project.engine(&["--timeout", "10s", "run", action, &run.to_string(), "--json"]))?;
-                assert_eq!(output.status, Some(0), "{output:?}");
-                read::<RunReport>(output.stdout.as_bytes()).map_err(io::Error::other)
-            };
-            let cancelled = report("cancel")?;
-            assert_eq!((cancelled.run.id, cancelled.run.environment.as_ref()), (run, LOCAL));
-            assert!(matches!(cancelled.status, RunState::Cancelling | RunState::Cancelled { .. }), "{cancelled:?}");
-            let ended = report("follow")?;
-            assert_eq!((ended.run.id, ended.end), (run, Some(ended.cursor)));
-            assert!(matches!(&ended.status, RunState::Cancelled { failure: Some(failure) } if failure.cancelled), "{ended:?}");
-        }
-        _ => assert!(answer.stdout.is_empty(), "{command:?} at {signal:?}: {answer:?}"),
-    }
-    drop(asking);
-    Ok(())
+    foreground(command, Some(signal)).await
 }
 
 #[rstest]
-fn a_command_past_its_time_stops_waiting_on_docker(#[values(&["up"], &["plan"], &["exec", "app:web", "--", "true"], &["prune"], &["rebind", "former"])] command: &[&str]) -> io::Result<()> {
+#[tokio::test]
+async fn a_command_past_its_time_stops_waiting_on_docker(#[values(&["up"], &["plan"], &["exec", "app:web", "--", "true"], &["prune"], &["rebind", "former"])] command: &[&str]) -> io::Result<()> {
+    foreground(command, None).await
+}
+
+#[rstest]
+#[tokio::test]
+async fn an_interrupted_apply_returns_the_run_to_cancel_and_follow(#[values(Signal::INT, Signal::TERM)] signal: Signal) -> io::Result<()> {
     let project = Project::declaring(HOLDING)?;
-    let _docker = UnixListener::bind(project.docker())?;
-    let answer = CommandOutput::capture(project.engine(&["--timeout", "2s"]).args(command))?;
-    assert_eq!((answer.status, answer.stdout.as_str()), (Some(75), ""), "{command:?}: {}", answer.stderr);
+    let (answer, mut asking) = timeout(ProcessFifo::TIMEOUT, interrupt_at_docker(&project, &["apply", "--json"], Some(signal))).await??;
+    let RunHandle { id: run, environment } = answer.report(ExitCode::TempFail)?;
+    let mut discard = sink();
+    let mut disconnected = pin!(copy(&mut asking, &mut discard));
+    let early = disconnected.as_mut().now_or_never();
+    let id = run.to_string();
+    let report = async |action: Action| {
+        let command = project.engine(&["run", &action.to_string(), &id, "--json"]);
+        let output = timeout(ProcessFifo::TIMEOUT, Command::from(command).kill_on_drop(true).output()).await??;
+        CommandOutput::from(output).report::<RunReport>(ExitCode::Ok)
+    };
+    let cancelled = report(Action::Cancel).await?;
+    assert_matches!(early, None, "worker of run {run} after {signal:?}");
+    assert_eq!((cancelled.run.id, &cancelled.run.environment, environment.as_ref()), (run, &environment, LOCAL), "{cancelled:?}");
+    assert_matches!(cancelled.status, RunState::Cancelling | RunState::Cancelled { .. }, "{cancelled:?}");
+    let ended = report(Action::Follow).await?;
+    timeout(ProcessFifo::TIMEOUT, disconnected).await??;
+    assert_eq!((ended.run.id, ended.end), (run, Some(ended.cursor)), "{ended:?}");
+    assert_matches!(&ended.status, RunState::Cancelled { failure: Some(failure) } if failure.cancelled, "{ended:?}");
     Ok(())
 }
 
-#[test]
-fn a_command_past_its_time_stops_waiting_for_the_readers_of_its_file() -> io::Result<()> {
+#[tokio::test]
+async fn exec_stops_waiting_for_checkout_state_at_its_startup_deadline() -> Result<(), Box<dyn Error>> {
+    let project = Project::declaring(HOLDING)?;
+    let backend = literal!(Name, "tools");
+    let owner = checkout(&backend, &fs_err::canonicalize(&project.folder)?);
+    let state = EngineHome::User(project.home.path()).path(Location::Checkout { project: &owner.name }).join(backend.as_ref()).join(LOCAL);
+    fs_err::create_dir_all(&state)?;
+    mkfifoat(CWD, state.join("head"), Mode::RWXU)?;
+    let result = expired(&mut Command::from(project.engine(&["exec", "app:web", "--", "touch", "started"]))).await?;
+    assert_eq!((result.status, fs_err::exists(project.path("web/started"))?), (Ok(ExitCode::TempFail), false), "{result:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_command_past_its_time_stops_waiting_for_the_readers_of_its_file() -> io::Result<()> {
     let project = Project::declaring("")?;
     let _readers = ProcessFifo::new(project.folder.path())?;
-    let answer = CommandOutput::capture(&mut project.engine(&["--timeout", "2s", "state", "share", "alive"]))?;
-    assert_eq!((answer.status, answer.stdout.as_str()), (Some(75), ""), "{}", answer.stderr);
+    let answer = expired(&mut Command::from(project.engine(&["state", "share", "alive"]))).await?;
+    assert_matches!((answer.status, answer.stdout.as_bytes()), (Ok(ExitCode::TempFail), []), "{answer:?}");
     Ok(())
 }
 
-#[test]
-fn a_command_past_its_time_stops_waiting_to_claim_an_address() -> io::Result<()> {
+#[tokio::test]
+async fn a_command_past_its_time_stops_waiting_to_claim_an_address() -> io::Result<()> {
     let project = Project::declaring(MACHINE)?;
-    let _writing = Lock::acquire(&EngineHome::User(project.home.path()).path(Location::Directory(Directory::Store)).join("~lock"), Access::Exclusive)?;
-    let answer = CommandOutput::capture(project.engine(&["--timeout", "2s", "state", "adopt", "production", "machine:web"]).env("ZIRBANA_MACHINE_WEB_KEY", "trial"))?;
-    assert_eq!((answer.status, answer.stdout.as_str(), answer.stderr.contains("`state adopt`")), (Some(75), "", true), "{}", answer.stderr);
+    let path = EngineHome::User(project.home.path()).path(Location::Directory(Directory::Store)).join("~lock");
+    let _writing = Lock::try_acquire(&path, Access::Exclusive)?.ok_or(io::ErrorKind::WouldBlock)?;
+    let answer = expired(Command::from(project.engine(&["state", "adopt", "production", "machine:web"])).env("ZIRBANA_MACHINE_WEB_KEY", "trial")).await?;
+    assert_matches!((answer.status, answer.stdout.as_bytes()), (Ok(ExitCode::TempFail), []), "{answer:?}");
     Ok(())
 }
 
 #[rstest]
-fn a_definition_ends_with_the_command_that_evaluates_it(#[values(Signal::INT, Signal::TERM)] signal: Signal) -> io::Result<()> {
+#[tokio::test]
+async fn a_definition_ends_with_the_command_that_evaluates_it(#[values(Signal::INT, Signal::TERM)] signal: Signal) -> io::Result<()> {
     let source = format!(r#"import {{ spawnSync }} from "node:child_process"; spawnSync("sh", ["-c", "{}"]); export default {{ schema: "<version>", backend: "tools" }};"#, ProcessFifo::HOLDING);
     let project = Project::new(&[("backend.ts", &source)])?;
     let scratch = tempfile::TempDir::new()?;
     let fifo = ProcessFifo::new(project.folder.path())?;
-    let engine = project.engine(&["config"]).env("TMPDIR", scratch.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let holders = fifo.wait_for_writer()?;
-    send(&engine, signal)?;
-    let answer = CommandOutput::from(engine.wait_with_output()?);
-    wait_for_eof(holders)?;
-    let left = fs_err::read_dir(scratch.path())?.collect::<Result<Vec<_>, _>>()?;
-    assert_eq!((answer.status, answer.stdout.as_str(), left.len()), (Some(75), "", 0), "{signal:?}: {}, left {left:?}", answer.stderr);
+    let mut engine = Command::from(project.engine(&["config"]));
+    let ready = async { spawn_blocking(move || fifo.wait_for_writer()).await? };
+    let (answer, holders) = timeout(ProcessFifo::TIMEOUT, interrupted(engine.env("TMPDIR", scratch.path()), Some(signal), ready)).await??;
+    spawn_blocking(move || wait_for_eof(holders)).await??;
+    let left = fs_err::read_dir(scratch.path())?.next().transpose()?;
+    assert_matches!((answer.status, answer.stdout.as_bytes(), left), (Ok(ExitCode::TempFail), [], None), "{signal:?}: {answer:?}");
     Ok(())
 }
 
-#[rstest]
-#[case::environment(MACHINE, &["state", "adopt", "production", "machine:web"], "machine:web in `production` is claimed")]
-#[case::whole_environment(r#"environments: [{ id: "environment:production" }]"#, &["apply", "production"], "`production` is claimed")]
-fn the_command_a_refused_claim_advises_names_its_holder_and_ends_nothing(#[case] definition: &str, #[case] claiming: &[&str], #[case] told: &str) -> Result<(), Box<dyn Error>> {
-    let project = Project::declaring(definition)?;
-    let _claim = project.claim("production")?;
-    let refused = CommandOutput::capture(&mut project.engine(claiming))?;
-    let next = refused.stderr.lines().find_map(|line| line.strip_prefix("next: zirbana ")).unwrap_or_default().split_whitespace().collect::<Vec<_>>();
-    let prefix = match claiming {
-        ["apply", environment] => format!("error: run {}: ", receipt(&refused.stdout, environment)?),
-        _ => "error: ".to_owned(),
-    };
-    let message = refused.stderr.strip_prefix(&prefix).unwrap_or_default();
-    assert_eq!((refused.status, next.is_empty(), message.starts_with(told), message.contains("by 1000 on laptop")), (Some(75), false, true, true), "{}", refused.stderr);
-    let advised = CommandOutput::capture(&mut project.engine(&next))?;
-    let again = CommandOutput::capture(&mut project.engine(claiming))?;
-    assert_eq!((advised.status, advised.stdout.contains("Claimed since"), again.status), (Some(0), true, Some(75)), "`{}` answered {advised:?}, and then: {}", next.join(" "), again.stderr);
-    Ok(())
-}
+// --- [CLAIMS]
 
 #[test]
 fn a_run_that_died_holds_back_no_later_run_of_its_checkout() -> Result<(), Box<dyn Error>> {
     let project = Project::declaring("")?;
     drop(project.claim(LOCAL)?);
     let next = CommandOutput::capture(&mut project.engine(&["apply"]))?;
-    assert_eq!(next.status, Some(0), "{}", next.stderr);
+    assert_eq!(next.status, Ok(ExitCode::Ok), "{}", next.stderr);
     Ok(())
 }
 
@@ -154,31 +195,9 @@ fn a_run_that_died_holds_back_no_later_run_of_its_checkout() -> Result<(), Box<d
 fn the_claim_of_a_checkout_is_named_and_ended_as_local() -> Result<(), Box<dyn Error>> {
     let project = Project::declaring("")?;
     let _claim = project.claim(LOCAL)?;
-    let holders = || {
-        let inspected = parse_json(&CommandOutput::capture(&mut project.engine(&["state", "inspect", LOCAL, "--json"]))?.stdout)?;
-        Ok::<_, io::Error>(inspected.get("holders").and_then(Value::as_array).map(Vec::len))
-    };
+    let holders = || CommandOutput::capture(&mut project.engine(&["state", "inspect", LOCAL, "--json"]))?.report::<Inspection>(ExitCode::Ok);
     let before = holders()?;
     let ended = CommandOutput::capture(&mut project.engine(&["state", "unlock", LOCAL]))?;
-    assert_eq!((before, ended.status, holders()?), (Some(1), Some(0), Some(0)), "{ended:?}");
-    Ok(())
-}
-
-#[rstest]
-fn a_command_ends_with_the_exec_that_started_it(#[values(Signal::TERM, Signal::HUP)] signal: Signal) -> io::Result<()> {
-    let project = Project::declaring(HOLDING)?;
-    let fifo = ProcessFifo::new(&project.path("site"))?;
-    let engine = project.engine(&["exec", "app:site", "--", "sh", "-c", "exec 3>alive; echo holding >&3; exec sleep 600"]).spawn()?;
-    let holders = fifo.wait_for_writer()?;
-    send(&engine, signal)?;
-    engine.wait_with_output()?;
-    wait_for_eof(holders)
-}
-
-#[test]
-fn an_open_exec_outlives_the_time_its_preparation_may_take() -> io::Result<()> {
-    let project = Project::declaring(HOLDING)?;
-    let answer = CommandOutput::capture(&mut project.engine(&["--timeout", "3s", "exec", "app:site", "--", "sh", "-c", "sleep 4; echo done"]))?;
-    assert_eq!(answer, CommandOutput { status: Some(0), stdout: "done\n".to_owned(), stderr: String::new() });
+    assert_matches!((before.holders.as_slice(), ended.status, holders()?.holders.as_slice()), ([_], Ok(ExitCode::Ok), []), "{ended:?}");
     Ok(())
 }

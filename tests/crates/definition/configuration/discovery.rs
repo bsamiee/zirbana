@@ -1,4 +1,6 @@
 use core::{assert_matches, iter, slice};
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{collections::BTreeSet, ffi::OsStr, io};
@@ -196,6 +198,34 @@ async fn an_app_shares_the_connection_types_it_can_always_import(#[case] project
 }
 
 // --- [REFUSALS]
+
+#[rstest]
+#[case::failed_evaluation(r#"echo "${feed%%;*}"; echo "$password" >&2; exit 7"#)]
+#[case::malformed_reply(r#"echo "{\"$password\":0,\"$password\":1}""#)]
+#[case::excluded_reader(r#"echo "{\"Properties\":{\"TargetFramework\":\"$password\",\"TargetFrameworks\":\"\"},\"Items\":{}}""#)]
+#[tokio::test]
+async fn private_feed_components_cannot_change_a_discovery_diagnostic(#[case] reply: &str) -> Result<(), Failure> {
+    let script = format!("#!/bin/sh\nfeed=$NuGetPackageSourceCredentials_feed\npassword=${{feed##*=}}\n: > \"$password\"\n{reply}\n");
+    let (_temp, root) = tree(&[("Api.csproj", "<Project/>"), ("dotnet", &script)])?;
+    let folder = root.join(FOLDER);
+    fs_err::set_permissions(folder.join("dotnet"), Permissions::from_mode(0o700))?;
+    let path = Path::new(FOLDER).join("Api.csproj");
+    let app = app("portfolio", &json!({ "dotnet": { "path": path, "secrets": ["NuGetPackageSourceCredentials_feed"] } }))?;
+    let tree = SourceTree { root: &root, toolchain: Toolchain { path: Some(folder.as_os_str()), .. }, .. };
+    let diagnostic = async |user: &str, password: &str| {
+        let feed = format!("Username={user};Password={password}");
+        let result = tree.locate([&app], |_| Some(&feed)).await?;
+        fs_err::remove_file(folder.join(password))?;
+        match result.into_iter().next() {
+            Some((_, Err(ProjectError::Refused { project, reason }))) if project == path => Ok((None, reason)),
+            Some((_, Err(ProjectError::Unavailable { project, tool, reason }))) if project == path => Ok((Some(tool), reason)),
+            Some((_, Err(error))) => Err(Failure::Placed(error)),
+            _ => Err(Failure::Unplaced { project: path.clone() }),
+        }
+    };
+    assert_eq!(diagnostic("alice", "first").await?, diagnostic("bob", "second").await?);
+    Ok(())
+}
 
 #[rstest]
 #[case::circular_base(&[("tsconfig.json", r#"{ "extends": "./a.json" }"#), ("a.json", r#"{ "extends": "./tsconfig.json" }"#)], &["Circular"])]

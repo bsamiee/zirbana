@@ -16,6 +16,7 @@ class Network(Declaration):
     __slots__ = ()
 
 
+
 def network(endpoint: str, /, *, credential: str | None = None) -> Network:
     """NetBird network that already connects the machines.
 

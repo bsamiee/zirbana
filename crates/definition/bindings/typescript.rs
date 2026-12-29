@@ -4,11 +4,9 @@ use genco::{lang::js, quote, tokens::quoted};
 use heck::{ToLowerCamelCase, ToUpperCamelCase};
 use itertools::{Either, Itertools};
 use serde_json::{Value, json};
-use strum::VariantArray;
-use zirbana::resource::connection::{Encoding, Interface};
 use zirbana::{names::javascript_identifier, schema::Annotation};
 
-use crate::bindings::{Builder, Conversion, Language, Parameter, RenderContext, formatted, function_name, is_identifier, split_qualified};
+use crate::bindings::{Builder, Conversion, Language, Parameter, ProgramInput, RenderContext, formatted, function_name, is_identifier, split_qualified};
 use crate::schema::{SchemaNode, SchemaType};
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
@@ -40,36 +38,21 @@ fn files(context: RenderContext<'_, '_>) -> Vec<(PathBuf, String)> {
         Some(Annotation::Program(properties)) => Some((name, properties)),
         _ => None,
     });
-    let fields = program.map(|(name, properties)| -> js::Tokens {
-        let secrets = Interface::VARIANTS
-            .iter()
-            .flat_map(|interface| interface.properties().iter().filter(move |&&field| interface.encoding(field) == Encoding::Secret))
-            .map(|field| field.to_string().to_lower_camel_case())
-            .sorted()
-            .dedup()
-            .collect_vec();
-        let rows = properties
-            .iter()
-            .map(|(kind, fields)| {
-                let fields = fields.iter().map(|field| quoted(field.as_str()));
-                quote!(readonly $(property(kind)): $(for field in fields join ($[' ']|$[' ']) => $field);)
-            })
-            .collect::<Vec<js::Tokens>>();
-        let connection: js::Tokens = quote!({ readonly app?: never; readonly key: Key; readonly field: Fields<Available<Input>, Resources[Key], Input> });
-        let input: js::Tokens = quote!(ProgramInput<NoInfer<Resources>, NoInfer<Settings>, NoInfer<Input>>);
+    let fields = program.map(|(program_type, properties)| -> js::Tokens {
+        let rows = properties.iter().map(|(kind, fields)| -> js::Tokens {
+            let names = fields.iter().map(|(field, encoding)| -> js::Tokens {
+                let name = quoted(field.as_str());
+                quote!($(if encoding.is_public() { $name } else { Private<Input, $name> }))
+            });
+            quote!(readonly $(property(kind)): Record<$(for name in names join ($[' ']|$[' ']) => $name), unknown>;)
+        });
         quote! {
-            type ConnectionFields = {
+            type Private<Input, Field> = Extract<Input, { readonly files: unknown }> extends never ? Field : never;
+            type ConnectionFields<Input> = {
                 $(for row in rows join ($['\r']) => $row)
             };
-            type SecretField = $(words(&secrets));
-            type Available<Input> = Input extends { readonly files: unknown } ? {
-                readonly [Kind in keyof ConnectionFields]: Kind extends "process" ? ConnectionFields[Kind] : Exclude<ConnectionFields[Kind], SecretField>
-            } : ConnectionFields;
-            type ProgramInput<Resources, Settings, Input> =
-                | Exclude<Scoped<$name, App, ConnectionFields, Record<never, never>, Settings, Input>, { readonly join: unknown }>
-                | { readonly connectionField: { [Key in keyof Resources]: $connection }[keyof Resources] }
-                | { readonly join: { readonly parts: ReadonlyArray<ProgramInput<Resources, Settings, Input>> } };
-            type ProgramEnvironment<Resources = Record<never, never>, Settings = Record<never, never>, Input = never> = Readonly<Record<string, $input>>;
+            type ProgramEnvironment<Resources = Record<never, never>, Settings = Record<never, never>, Input = never> =
+                Readonly<Record<string, Scoped<$program_type, ConnectionFields<NoInfer<Input>>, NoInfer<Resources>, NoInfer<Settings>, NoInfer<Input>>>>;
             $['\n']
         }
     });
@@ -122,8 +105,9 @@ fn declared(context: RenderContext<'_, '_>, shape: &str) -> Option<String> {
 fn keyed_maps<'description>(context: RenderContext<'_, 'description>, name: &str) -> BTreeMap<&'description str, SchemaNode<'description>> {
     let fields = context.bindings.resolve_definition(name).into_iter().filter_map(|node| if let SchemaType::Record(fields) = node.schema_type { Some(fields) } else { None }).flatten();
     let maps = fields
+        .filter(|(_, field)| context.bindings.environment(field).is_none())
         .filter_map(|(key, field)| match field.schema_type {
-            SchemaType::Map(row) if !is_program(context, row.schema_type.reference()) => Some((key, *row)),
+            SchemaType::Map(row) => Some((key, *row)),
             _ => None,
         })
         .collect::<BTreeMap<_, _>>();
@@ -138,12 +122,9 @@ fn keyed(key: &str, kept: &SchemaNode<'_>, row: &js::Tokens) -> js::Tokens {
     if let SchemaType::Handle(_) = kept.schema_type { quote!({ readonly [Key in $(generic_identifier(key))]: $row }) } else { quote!($(generic_identifier(key))) }
 }
 
-fn is_program(context: RenderContext<'_, '_>, name: Option<&str>) -> bool {
-    matches!(name.and_then(|name| context.bindings.definitions.get(name)).and_then(|node| node.annotation.as_ref()), Some(Annotation::Program(_)))
-}
-
 fn type_declaration(context: RenderContext<'_, '_>, local: &str, name: &str, node: &SchemaNode<'_>, builder: Option<&str>) -> js::Tokens {
     let (described, body, kept) = (&comment(node.description.unwrap_or_default()), context.bindings.resolve_definition(name).map(|typed| annotated(context, &typed)), &keyed_maps(context, name));
+    let scoped = node.schema_type.record().is_some_and(|fields| fields.values().any(|field| context.bindings.environment(field).is_some()));
     quote! {
         $described
         $(match builder {
@@ -153,8 +134,9 @@ fn type_declaration(context: RenderContext<'_, '_>, local: &str, name: &str, nod
         $(if !kept.is_empty() =>
             $['\n']
             $described
-            declare class $(local)With<$(for (key, row) in kept join (, ) => $(bound(context, key, row)))> extends $local {
+            declare class $(local)With<$(for (key, row) in kept join (, ) => $(bound(context, key, row)))$(if scoped { , Input extends Source = Source })> extends $local {
                 $(for (key, row) in kept join ($['\r']) => readonly $(property(key)): $(keyed(key, row, &annotated(context, row)));)
+                $(if scoped => readonly source: Input;)
             }
             export type { $(local)With };
         )
@@ -255,7 +237,7 @@ fn call_metadata(context: RenderContext<'_, '_>, built: &Builder<'_>) -> Value {
 fn builder_function<'description>(context: RenderContext<'_, 'description>, built: &Builder<'description>) -> js::Tokens {
     let (bindings, name, exported) = (context.bindings, &function_identifier(built), if context.module.is_none() { "export " } else { "" });
     let (own, arguments) = (keyed_maps(context, &built.record), built.arguments.as_slice());
-    let scoped = !own.is_empty() && built.options.iter().any(|option| matches!(&option.node.schema_type, SchemaType::Map(row) if is_program(context, row.schema_type.reference())));
+    let scoped = !own.is_empty() && built.options.iter().any(|option| bindings.environment(&option.node).is_some());
     let given = &arguments.iter().find_map(|argument| {
         let shape = bindings.bind_parameter(built, argument).0.schema_type.reference()?;
         Some((argument.key, shape, keyed_maps(context, shape))).filter(|(.., kept)| !kept.is_empty())
@@ -264,7 +246,7 @@ fn builder_function<'description>(context: RenderContext<'_, 'description>, buil
         let accepted = bindings.bind_parameter(built, option).0;
         let index: js::Tokens = quote!(Given[$(quoted(option.key))]);
         let value = match (&accepted.schema_type, own.get(option.key), given.as_ref().and_then(|(.., kept)| kept.get(option.key))) {
-            (SchemaType::Map(row), ..) if is_program(context, row.schema_type.reference()) => Some(quote!(ProgramEnvironment$(if scoped { <Resources, Settings, Input> }))),
+            _ if bindings.environment(&accepted).is_some() => Some(quote!(ProgramEnvironment$(if scoped { <Resources, Settings, Input> }))),
             (SchemaType::Map(row), Some(kept @ SchemaNode { schema_type: SchemaType::Handle(_), .. }), _) if scoped => {
                 let process = quote!(Omit<$(annotated(context, row)), "env"> & { readonly env?: ProgramEnvironment<Resources, Settings, Input> });
                 Some(keyed(option.key, kept, &process))
@@ -318,10 +300,12 @@ fn builder_function<'description>(context: RenderContext<'_, 'description>, buil
             }
         });
         let generics: Option<js::Tokens> = (!generics.is_empty()).then(|| quote!(<$(for generic in &generics join (, ) => $generic)>));
-        let result =
-            if own.is_empty() { returned(context, built, is_named) } else { quote!($(split_qualified(built.definition).1)With<$(for key in own.keys() join (, ) => $(generic_identifier(key)))>) };
+        let result = if own.is_empty() {
+            returned(context, built, is_named)
+        } else {
+            quote!($(split_qualified(built.definition).1)With<$(for key in own.keys() join (, ) => $(generic_identifier(key)))$(if scoped { , Input })>)
+        };
         let result = match built.tag {
-            _ if scoped => quote!($result & { readonly source: Input }),
             Some(tag) if !inferred.is_empty() => {
                 let fields: js::Tokens = quote!($(for argument in &inferred => readonly $(property(argument.key)): $(generic_identifier(argument.key));));
                 quote!($(if inferred.len() != built.fields.len() { $result & }) { readonly $(property(tag)): { $fields } })
@@ -338,20 +322,20 @@ fn builder_function<'description>(context: RenderContext<'_, 'description>, buil
             })
         });
         match built.tag {
-            Some(tag) if is_program(context, Some(built.definition)) && built.options.iter().any(|option| option.key == "app") => {
+            Some(tag) if let Some(ProgramInput::Owner(owner)) = built.program_input => {
                 let field = arguments.get(1);
                 let table = quoted(if field.is_some() { "resources" } else { "settings" });
                 let fields: js::Tokens = quote!(NonNullable<NoInfer<Given>[$table]>);
                 let selection: js::Tokens = quote!(key: Key$(if field.is_some() { , field: Field }));
-                let constraint: js::Tokens = quote!($(if field.is_some() { , Field extends Fields<Available<NoInfer<Given>["source"]>, $(&fields)[NoInfer<Key>], NoInfer<Given>["source"]> }));
+                let constraint: js::Tokens = quote!($(if field.is_some() { , Field extends Fields<ConnectionFields<NoInfer<Given>["source"]>, $(&fields)[NoInfer<Key>], NoInfer<Given>["source"]> }));
                 quote! {
                     $(documented(built, taken, is_composed))
                     $(exported)function $name<Key extends string$(if let Some(field) = field => , Field extends $(annotated(context, &field.node)))>($(&selection)): {
                         readonly $tag: { readonly key: Key; $(if field.is_some() { readonly field: Field; }) };
                     };
-                    $(exported)function $name<Given extends App, Key extends keyof $fields & string$constraint>($selection, options: { readonly app: Given }): {
+                    $(exported)function $name<Given extends App, Key extends keyof $fields & string$constraint>($selection, options: { readonly $(property(owner)): Given }): {
                         readonly [declaration]: Declaration;
-                        readonly $tag: { readonly app: Given; readonly key: Key; $(if field.is_some() { readonly field: Field; }) };
+                        readonly $tag: { readonly $(property(owner)): Given; readonly key: Key; $(if field.is_some() { readonly field: Field; }) };
                     };
                 }
             }

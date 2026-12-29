@@ -2,49 +2,62 @@
 
 `zirbana-deployment` plans, applies, rolls back and removes the backend that a Zirbana definition describes, on servers or on this computer. The `zirbana` command line and its MCP server are built on it. Use it to run the same operations inside a program of your own.
 
-This program plans the environment `production`, prints the plan and applies it at once:
+Use [nightly Rust](../../../rust-toolchain.toml) on Linux or macOS. Pin the Zirbana libraries to the revision of the `zirbana` executable.
+
+```toml
+[dependencies]
+jiff = "1"
+tokio = { version = "1", features = ["macros", "rt"] }
+zirbana = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
+zirbana-deployment = { git = "https://github.com/bsamiee/zirbana", rev = "<revision>" }
+```
+
+Run this program in the definition's folder with the executable path and a named environment. It prints the proposal and immediately applies it to the whole environment in this process. Use [a saved plan](#011-saved_plans) for a separate review.
 
 ```rust
 use std::env;
 use std::error::Error;
-use std::path::PathBuf;
 
 use jiff::Timestamp;
 use zirbana::names::Name;
 use zirbana_deployment::DeploymentError;
 use zirbana_deployment::host::{Engine, Host, Run};
 use zirbana_deployment::plan::{Apps, Proposal};
-use zirbana_deployment::requests::defined;
+use zirbana_deployment::requests::releases::Apply;
+use zirbana_deployment::requests::{Operation, defined};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
+    let mut arguments = env::args_os().skip(1);
+    let engine = Engine::read(arguments.next().ok_or("missing engine path")?.into())?;
+    let name = Name::try_new(arguments.next().ok_or("missing environment")?.into_string().map_err(|_| "invalid environment name")?)?;
     let host = Host {
         root: env::current_dir()?,
         secret_root: None,
         sql: None,
         home: env::home_dir().ok_or("no home directory")?,
         path: env::var_os("PATH").unwrap_or_default(),
-        engine: Engine::read(PathBuf::from("/usr/local/bin/zirbana"))?,
+        engine,
         started: Timestamp::now(),
     };
-    let run = Run::new("release", host.started).with_signals()?;
-    let released = defined(&run, &host, async |run, definition| {
-        let proposal = Proposal::prepare(run, definition.document(), &Name::try_new("production")?, &Apps::new(), &host).await?;
+    let run = Run::new(Apply::NAME, host.started).with_signals()?;
+    defined(&run, &host, async |run, definition| {
+        let proposal = Proposal::prepare(run, definition.document(), &name, &Apps::new(), &host).await?;
         println!("{}", proposal.report());
-        let outcome = proposal.apply(run, None).await?.outcome;
+        let outcome = proposal.apply(run).await?.outcome;
         outcome.released.iter().for_each(|app| println!("app {app} released"));
+        outcome.removed.iter().for_each(|app| println!("app {app} removed"));
         outcome.withheld.keys().for_each(|address| println!("{address} did not run"));
         DeploymentError::all(outcome.failures)
-    });
-    Ok(released.await?)
+    }).await?;
+    Ok(())
 }
 ```
 
-`defined` evaluates `backend.ts` or `backend.py` in `Host::root` and applies the `timeout` it declares. The package runs on Linux and macOS and needs a nightly Rust toolchain.
+`requests::defined` evaluates `backend.ts` or `backend.py` in `Host::root`. The closure receives a `Run` with the shortest time limit that the caller or the definition set.
 
-- `Host::engine` has to be the `zirbana` executable of the same release, and not your program
-- `Host::started` dates the release, and `timeout` counts from it. Set it again for each operation of a program that keeps running
-- `Host::path` has to hold `node` or `python3`, whichever the definition needs
+- Use a fresh `Host::started` for each operation. Pass it to `Run::new` so the deadline includes time spent loading the definition
+- Include `node` or `python3` in `Host::path` and install the [matching SDK](../../../README.md#01-start) for the definition
 - Leave `Host::sql` at `None` to read declared SQL folders under `Host::root`
 - Named runs retain schema and query files with the source archive, including Git-ignored files and files reached through symlinks
 - Application, supplier and state scopes use their declared source or the process environment. [Sources](../../../docs/design/security.md)
@@ -66,7 +79,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 |  [08]   | `continuity::backup`                                   | Archives databases, key-value stores, buckets and named volumes  |
 |  [09]   | `continuity::removal::plan`, then `apply`              | Removes one archive                                              |
 |  [10]   | `requests::backups::BackupTest`                        | Rehearses a restore in a temporary server, bucket or volume      |
-|  [11]   | `inspection::repair`                                   | Completes or undoes what a killed run left                       |
+|  [11]   | `inspection::repair`                                   | Resolves interrupted changes where evidence permits              |
 |  [12]   | `delivery::preview::list`, `delivery::preview::remove` | Lists and removes preview environments                           |
 |  [13]   | `rollback::resume`                                     | Lets delivery promote again after a rollback                     |
 |  [14]   | `metrics::collect`                                     | Samples the hosts, services, routes and declared endpoints       |
@@ -77,27 +90,33 @@ Read `Report::unread` alongside `Report::differences`. A missing observation lea
 
 In `drift::Inventory`, an object with no `address` has no confirmed declaration. A separate `related` address can identify a route sharing its hostname or a machine sharing a mesh peer's name. DNS records include their parent zone identity and the provider's native representation. A provider-specific routing policy can remain visible even when the engine cannot change it.
 
-Call `Collection::has_failures` to detect a partial sample. `Collection::batches` returns OpenTelemetry measurements, the outcome of each attempt and logs for failures. [Observability](../../../docs/design/observability.md) covers continuous collection, shared history and release comparisons.
+Call `metrics::Collection::has_failures` to detect a partial sample. Display or serialize the collection to read the results. Pass it to `observation::publish` to store the readings and optionally [export them over OTLP](../../../docs/design/observability.md).
 
 `requests::backups::BackupRestore` returns self-hosted data to an archive or a hosted database to a backup or time at its supplier. PostgreSQL and key-value restores compare the live and archived data, pause writers and relays during the exchange, and keep the former data until `BackupForget` removes it. Select a self-hosted bucket or named volume with `resource`. The restore saves its former contents in an archive before changing the live data. A retry resumes the recorded work. If a bucket changed in the meantime, review the remaining edits before applying them. [Recovery](../../../docs/design/backup-and-movement.md#05-recovery) describes selecting an archive and replacing a lost machine.
+
+On a verified supplier disk already mounted on its machine, `record::MountedDisk::open_volume` creates or reopens a [named volume](../../../docs/design/machines.md#051-volumes) and returns a `Retained` record whose `backing` includes the original archive address when the volume has archive coverage.
 
 Read the `outcome` of `Applied` to see which changes ran and what remains.
 
 - `released` and `removed` name the apps that changed or are gone
-- `failures` holds the errors, each with its address
-- `withheld` names the changes that did not run and what they waited for
+- `failures` includes errors by address and any interruption of the run itself
+- `withheld` maps skipped changes to unmet dependencies. An empty set means the run stopped first
 
 Read removal errors with `retirement::Applied::unresolved`. After an interruption, repeat the operation from its saved plan while the review still matches. A release with an empty app selection remains a valid rollback target.
 
 `delivery::preview::list` takes the production environment name. It returns the preview names, revisions, expiry times and URLs. Pass a preview name to `delivery::preview::remove` to retire its resources and mark its recorded GitHub deployments inactive. A preview stays listed until both operations finish. A subsequent pull request update can create it again with fresh data and the template's current state key.
 
-`Apps` limits a plan to the apps you name. An empty set covers the environment, and only then does `apply` remove what the definition no longer declares.
+`plan::Apps` selects apps and their dependencies. An empty set covers the environment. Only a complete deployment of the whole environment removes undeclared apps. Protected apps stay in place.
 
 ### [01.1]-[SAVED_PLANS]
 
-To review now and apply later, call `inspect` with `true` and serialize `Plan::executable`. This uploads the source of each app to the declared `registry`. There is no plan to save while `Plan::partial` is true, which means that something could not be read.
+To exchange deployment plans with a [release build](../../../.github/workflows/release.yml), set `ENGINE_BUILD_REVISION` to the same full commit ID when compiling your program. Without it, the library identifies the engine by executable digest. Both programs must use the same engine identity.
 
-Store the first saved plan of an environment like a secret, as it holds the key that hides secrets in plans. `Executable::apply` returns `DeploymentError::Stale` when something changed since the review.
+For a file that `apply --plan` can read, set `out` on `requests::releases::Plan` for a named environment. The request can stage app sources in a registry. It seals the file when the environment has state readers. The serialized report omits the executable plan.
+
+To store a plan yourself, pass `true` as the last argument of `plan::inspect`. Match `report.executable` on `Some(disclosure::Kept(executable))` to get a `Box<plan::Executable>`. Partial reports, local plans and plans awaiting operator access have no executable.
+
+Protect the executable plan as you would the state. On the first deployment it can contain the key used to hide secrets in future plans. Call `Executable::apply` with the current definition. A change that invalidates the review returns `DeploymentError::Stale`.
 
 ### [01.2]-[STOPPING_A_RUN]
 
@@ -105,17 +124,25 @@ For a direct library call, stop the work through its `Run` with a signal after `
 
 `requests::releases::Apply` records a run and follows its worker. `Progress::Run` identifies the run by environment and ID. `Progress::RunEvent` reports the stored event with its worker attempt, sequence and time. Detaching starts a worker and returns the run receipt. Handoff queues the run for a controller.
 
-Stopping a separate follower leaves the worker running. Cancel the token from `Run::with_cancellation` on an attached `apply` to request worker cancellation.
+While `apply` follows its worker, cancelling the token supplied to `Run::with_cancellation` requests worker cancellation. A signal or deadline can end the wait while the worker continues. Stopping a separate follower leaves the worker running.
 
-Use `runs::operate` with `requests::runs::Action` to follow, cancel or resume a recorded run. Read its outcome in `RunReport::status` and its final sequence in `end` once it finishes. Pass `cursor` as `after` for the next page, or use the last sequence you processed if you consume the progress stream.
+Pass the target and run ID to `runs::operate`. Choose a `requests::runs::Action`.
 
-`defined` closes the SSH connections of its work before it returns, also after a failure, and waits until commands that still run on a server got `TERM`. For calls outside `defined`, put them in `Run::connected`, which does the same, and pass on the `Run` that it gives you.
+- `Follow` waits for a terminal status. Read `RunReport::status` even when the call succeeds
+- `Cancel` requests cancellation and returns the observed status. Work can finish before the worker sees the request
+- `Resume` can requeue a failed, cancelled or interrupted run. [Review newer releases](../../../docs/design/releases.md#03-interruption) first
+
+`RunReport::events` holds at most one page. Pass `cursor` as `after` for the next page while `end.is_some_and(|last| cursor < last)`. Failed and cancelled runs can have an unknown final sequence. Read `status` for the outcome and follow the same run later to recover missing events. When consuming the progress stream, resume from the last sequence you processed.
+
+`defined` attempts to stop outstanding remote commands and close their SSH connections on success and failure. A disconnect deadline or another signal can interrupt cleanup. For work outside `defined`, call `Run::connected` and pass its `Run` to each operation.
 
 ### [01.3]-[CONTROLLERS]
 
 `controller::install` takes an evaluated `Definition` and a `controller::Install` request naming the environment and a declared Linux machine with systemd. Controllers require shared state. Use `credentials` for a systemd environment file and `workspace` for the folder holding relative sealed files on that machine. Set `memory`, `cpus` and `files` to limit the service's memory, processor time and open files.
 
 `controller::status` reports enrollment, leadership, engine versions and each machine's last report. One controller holds leadership through a renewable claim. Enroll another machine in the same environment for automatic takeover after the claim expires. `apply --handoff` returns a run identity for the controller to pick up. Controllers use the retained definition and source for that run.
+
+Use `requests::releases::Apply` for the whole environment to retain the [inputs the controller needs](../../../docs/design/releases.md#041-controllers) for schedules, drift reports and repair. The direct `Proposal` call above runs in the caller and leaves no worker to retain its input files.
 
 If the store rejects a credential, the controller reopens its configured source and continues under the same claim while it remains valid. When the systemd environment file changes, the controller restarts to load it.
 
@@ -126,6 +153,8 @@ After a state move, reinstall each controller using the definition of the destin
 ### [01.4]-[HOST_MAINTENANCE]
 
 Set `maintenance` on the environment and apply it. `requests::upkeep::Maintenance` and the controller dispatch distribution security updates and installed Docker updates in that window. The operation records each host before dispatch and waits for its workloads and ingress before taking the next one. It resumes the recorded host after interruption.
+
+Each host keeps package command results after systemd collects the unit. When a command starts but records no exit, `MaintenanceReport::uncertain` identifies the invocation. Inspect the package log on that machine. Pass the invocation ID in `completed` to record success or in `retry` to run it again during an open window.
 
 Maintenance skips hosts with running jobs. During updates and reboots the controller holds queued jobs for that host. Jobs on other hosts can run between maintenance steps. A reboot that missed its window waits for the next one, and the recovered host can run jobs while it waits.
 
@@ -141,11 +170,12 @@ Use `requests::workloads::StartWorkload` to start a deployed manual container or
 
 `Session::start` runs services and apps on this computer, and `rollout::apply` with `Target::Local` runs services, containers and daemons without the apps. [Development](../../../docs/design/development.md) says what stays afterwards.
 
-- Keep the `Session`. Its containers go 10 seconds after the last holder ended, and `follow` keeps it until the run is stopped
-- Call `sessions::Broker::connect` with your Docker client. Keep the lease from `Broker::hold` and label the objects with `Broker::owner`
-- `follow` hands your `Reply` the session, then its state after each edit
-- Read `Session::outcome`. `start` succeeds when one app serves, even if others failed
-- Call `Edits::open` before you load the definition, so that `follow` also sees edits made during the start. With `None`, it follows no edits
+- Keep the `Session` while using its containers. `follow` holds it for the run. Cleanup starts after the last lease ends and its grace period expires
+- For a separate lease, pass the home directory, engine and Docker client to `development::sessions::Broker::connect`
+- Keep the lease from `Broker::hold` and label the objects with `Broker::owner`
+- `follow` calls `Reply::send` with a `development::Followed` that borrows the session at startup and after each edit
+- Read `Session::outcome`. A session can start with some failures while a continuous process serves
+- Call `development::edits::Edits::open` before loading the definition to include startup edits. Pass `None` to `follow` to ignore edits
 - On Linux, Docker is installed if there is none, and your user joins the group `docker`. A plan names both and does neither
 - When `DeploymentError::needs_group` is true, start your program again with `zirbana_machine::docker::with_group`
 
@@ -170,4 +200,24 @@ Sessions run a `release` task again when it failed, was cut off, or one of these
 
 ## [04]-[OWN_INTERFACE]
 
-Use `requests::each` with a `Visitor` to discover the arguments and output type of every operation, as the command line and the [MCP server](../mcp/README.md) do. Implement `Reply<R>` to receive typed reports as a request runs, or use `requests::invoke` to collect its result or the partial result of a failure as JSON. Set `Run::with_progress` to receive changes, run IDs and updates to a local session. Wrap a value that can hold a secret in `Withheld`.
+Use `requests::each` with a `Visitor` to discover each operation's arguments, output type and effect, as the command line and the [MCP server](../mcp/README.md) do. Override `Visitor::run` to receive the handler for each retained run operation. Call `handler(request, &run, &host).await` to take ownership of its `RunReport`. Call `operation.project().resolve(directory).await` on the parsed operation to find the root for `Host`.
+
+### [04.1]-[REPORTS_AND_PROGRESS]
+
+Implement `Reply<R>` to receive typed reports from `Request::answer` as they arrive. Each `Reply::send` borrows the report for that call.
+
+For JSON, `requests::invoke` collects all reports for `Answers::Each` and keeps the latest for `Once` and `Held`. On failure, it returns the error and any partial result. After a successful `run follow` request, read `RunReport.status` to learn whether the deployment succeeded.
+
+Register a callback with `Run::with_progress` to receive changes and [run events](#012-stopping_a_run). For `Held` requests, `requests::invoke` sends each local update as `Progress::Session`. Warnings before a bucket restore or Slack retry reach the callback as `Progress::BucketRestore` or `Progress::SlackRetry`. Following a run replays only numbered events.
+
+Use `Failure::from_error` to keep the source positions and run identity if sending the reply also failed. When `failure.next` supplies a `SuggestedCall`, match the variant for the recovery arguments and optional project directory. Stale removals suggest a new review with the original selection.
+
+For a type that implements `disclosure::Disclose`, `disclosure::Withheld::from(value)` stores the redacted value returned by `value.disclosed()`. It cannot wrap an arbitrary secret.
+
+### [04.2]-[COMMANDS]
+
+For `exec`, `connect` and `logs`, import `requests::Command` and call `command.execute(&run, &host, None).await` to use the caller's streams. Pass `Some(Streams { stdout, stderr })` to supply writers and keep the deadline in effect during execution. With writers, `exec` and `connect` read input from the request's `stdin` field. The outer result reports engine errors. The inner result distinguishes `ExitStatus` from `Cancel`.
+
+Use `command.capture(&run, &host, Capture::default).await` to collect text. The factory creates a separate [`zirbana_terminal::capture::Capture`](../../hosts/terminal/capture.rs) for each stream. The default retains up to 512 KiB at each end of the stream. When `value` is `CapturedText::Ends`, read `omitted_bytes` for the size of the gap.
+
+`Ok(Execution)` sets one of `exit_code`, `signal` or `interruption`. Nonzero exit codes still return `Ok`. If the operation fails after writing output, `capture` returns the error and a partial `Execution` without an exit code, signal or interruption.

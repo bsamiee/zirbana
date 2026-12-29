@@ -67,18 +67,25 @@ impl<'model> Model<'model> {
         vacant.filter_map(|machine| Some((machine, self.evidence.machines.get(machine.name())?.cost.as_ref()))).collect()
     }
 
-    pub(super) fn room(&self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'model Limits, Resource, u64, bool)> {
+    fn invocations(&self, machine: &Id<{ Kind::Machine }>, resource: Resource) -> impl Iterator<Item = (&'model Demand, usize)> + Clone {
+        self.workloads.requested.values().map(move |demand| (demand, demand.active(machine, resource))).filter(|(_, copies)| *copies > 0)
+    }
+
+    pub(super) fn room(&self, machine: &Id<{ Kind::Machine }>) -> impl Iterator<Item = (&'model Limits, Resource, Option<u64>, bool)> {
         self.evidence.machines.get(machine.name()).into_iter().cartesian_product(Resource::VARIANTS).map(move |(limits, &resource)| {
-            let held = u64::try_from(required(limits, self.neighbors(machine), resource)).unwrap_or(u64::MAX);
+            let held = u64::try_from(required(machine, limits, self.neighbors(machine), resource)).unwrap_or(u64::MAX);
             let proxy = (resource == Resource::Memory && limits.memory_bytes.is_some()).then(|| self.neighbors(machine).map(|(demand, _)| demand.proxy_bytes).max().unwrap_or_default());
-            (limits, resource, limits.capacity(resource).unwrap_or_default().saturating_sub(held).saturating_sub(proxy.unwrap_or_default()), proxy == Some(0))
+            let room = limits.capacity(resource).unwrap_or_default().saturating_sub(held).saturating_sub(proxy.unwrap_or_default());
+            let active = required(machine, limits, self.invocations(machine, resource), resource);
+            (limits, resource, u64::try_from(active).ok().and_then(|busy| room.checked_sub(busy)), proxy == Some(0))
         })
     }
 
     pub(super) fn candidates(&self, workload: &Address) -> impl Iterator<Item = &'model Id<{ Kind::Machine }>> { self.workloads.get(workload).into_iter().flat_map(|demand| demand.machines.keys()) }
 
     pub(super) fn reached(&self, edge: &Prerequisite, source: &Id<{ Kind::Machine }>) -> impl Iterator<Item = &'model Id<{ Kind::Machine }>> {
-        self.candidates(&edge.target).filter(move |target| source == *target || edge.private && self.paths.is_reachable(source, target))
+        let available = self.evidence.is_available(source);
+        self.candidates(&edge.target).filter(move |target| available && self.evidence.is_available(target) && (source == *target || edge.private && self.paths.is_reachable(source, target)))
     }
 
     pub(super) fn placed(&self) -> impl Iterator<Item = (&'model Demand, &'model Id<{ Kind::Machine }>, usize)> {
@@ -86,17 +93,18 @@ impl<'model> Model<'model> {
     }
 
     pub(super) fn crowded(&self, machine: &Id<{ Kind::Machine }>, demands: &[(&Demand, usize)]) -> impl Iterator<Item = PlacementConflict> {
+        let additional = move |resource| demands.iter().copied().filter(move |(demand, _)| demand.active(machine, resource) == 0);
         let short = self.room(machine).filter(move |&(limits, resource, room, proxy)| {
             let added = demands.iter().filter(|_| proxy).map(|(demand, _)| demand.proxy_bytes).max().unwrap_or_default();
-            required(limits, demands.iter().copied(), resource) + u128::from(added) > room.into()
+            room.is_none_or(|left| required(machine, limits, additional(resource), resource) + u128::from(added) > left.into())
         });
         let resources = short.map(move |(limits, resource, _, proxy)| PlacementConflict::Capacity {
             machine: machine.name().clone(),
             resource,
-            needed: amounts(limits, demands.iter().copied(), resource, proxy.then_some(machine)),
-            held: amounts(limits, self.neighbors(machine), resource, (resource == Resource::Memory && limits.memory_bytes.is_some()).then_some(machine)),
+            needed: amounts(machine, limits, additional(resource), resource, proxy),
+            held: amounts(machine, limits, self.neighbors(machine).chain(self.invocations(machine, resource)), resource, resource == Resource::Memory && limits.memory_bytes.is_some()),
             observed: limits.capacity(resource),
-            others: Some(limits.reserved_bytes).filter(|bytes| resource == Resource::Memory && *bytes > 0),
+            others: Some(limits.occupied_bytes()).filter(|bytes| resource == Resource::Memory && *bytes > 0),
         });
         let stated = |demand: &Demand| Site::from(demand.workload.clone()).key("port");
         let wanted = demands.iter().flat_map(move |&(demand, _)| demand.ports.iter().map(move |&port| (port, stated(demand))));
@@ -158,13 +166,21 @@ impl<'model> Model<'model> {
     }
 
     pub(super) fn misplaced(&self) -> impl Iterator<Item = PlacementConflict> {
-        self.placed().flat_map(move |(demand, machine, _)| self.suitable(demand, machine).err().into_iter().chain(self.unreachable(demand, machine)))
+        let Workloads { requested, prerequisites, .. } = self.workloads;
+        let unsuitable = self.placed().filter_map(move |(demand, machine, _)| self.suitable(demand, machine).err());
+        let affected = prerequisites.iter().filter(move |edge| requested.contains_key(&edge.workload) || requested.contains_key(&edge.target));
+        let disconnected = affected.flat_map(move |edge| self.workloads.hosts(&edge.workload).filter_map(move |(source, _)| self.missing(edge, source)));
+        unsuitable.chain(disconnected)
     }
 
     fn parted(&self) -> impl Iterator<Item = PlacementConflict> {
-        let Workloads { held, prerequisites, .. } = self.workloads;
-        let joined = prerequisites.iter().filter(move |edge| edge.is_new && held.contains_key(&edge.workload) && held.contains_key(&edge.target));
-        joined.flat_map(move |edge| self.candidates(&edge.workload).filter_map(move |source| self.missing(edge, source)))
+        let Workloads { requested, held, prerequisites, .. } = self.workloads;
+        let joined = prerequisites.iter().filter(move |edge| edge.is_new && !requested.contains_key(&edge.workload) && held.contains_key(&edge.target));
+        joined.flat_map(move |edge| {
+            let absent = edge.target.kind() == Kind::Machine && !held.contains_key(&edge.workload);
+            let missing = absent.then(|| PlacementConflict::Count { workload: edge.workload.clone(), copies: 1, assigned: 0 });
+            missing.into_iter().chain(self.candidates(&edge.workload).filter_map(move |source| self.missing(edge, source)))
+        })
     }
 
     fn conflicts(&self) -> Vec<PlacementConflict> { self.overcommitted(self.placed()).into_iter().chain(self.misplaced()).chain(self.parted()).collect() }
@@ -173,7 +189,8 @@ impl<'model> Model<'model> {
 
     fn eligible(&self, demand: &'model Demand, machine: &'model Id<{ Kind::Machine }>, copies: &RangeInclusive<usize>) -> Result<RangeInclusive<usize>, PlacementConflict> {
         self.suitable(demand, machine)?;
-        let fits = self.room(machine).filter_map(|(limits, resource, room, proxy)| room.saturating_sub(u64::from(proxy) * demand.proxy_bytes).checked_div(demand.amount(limits, resource)));
+        let extra = self.room(machine).filter(|&(_, resource, ..)| demand.active(machine, resource) == 0);
+        let fits = extra.filter_map(|(limits, resource, room, proxy)| room?.saturating_sub(u64::from(proxy) * demand.proxy_bytes).checked_div(demand.amount(machine, limits, resource)));
         let most = fits.min().map_or(*copies.end(), |fits| usize::try_from(fits).unwrap_or(usize::MAX).min(*copies.end()));
         let conflict = self.unreachable(demand, machine).next().or_else(|| self.crowded(machine, &[(demand, (*copies.start()).max(1))]).next()).or_else(|| self.charged(iter::once(machine)).next());
         conflict.map_or_else(|| Ok(*copies.start()..=most), Err)
@@ -188,10 +205,10 @@ impl<'model> Model<'model> {
     }
 
     fn assigned(&self, placed: impl IntoIterator<Item = (&'model Demand, &'model Id<{ Kind::Machine }>, usize)>) -> Workloads {
-        let Workloads { requested, held, prerequisites } = self.workloads;
+        let Workloads { requested, held, prerequisites, .. } = self.workloads;
         let hosts = grouped::<_, _, Vec<_>>(placed.into_iter().map(|(demand, machine, copies)| (&demand.workload, [(machine.clone(), copies)])));
         let requested = requested.iter().map(|(workload, demand)| (workload.clone(), demand.clone().assigned(hosts.get(workload).into_iter().flatten().cloned())));
-        Workloads { requested: requested.collect(), held: held.clone(), prerequisites: prerequisites.clone() }
+        Workloads { requested: requested.collect(), held: held.clone(), prerequisites: prerequisites.clone(), ..Workloads::default() }
     }
 
     fn shortages(&self, choices: &[Eligible<'model>], options: &mut SolveOptions) -> Vec<PlacementConflict> {
@@ -219,16 +236,14 @@ impl<'model> Model<'model> {
 
 // --- [OPERATIONS] ----------------------------------------------------------------------
 
-fn required<'demand>(limits: &Limits, placed: impl IntoIterator<Item = (&'demand Demand, usize)>, resource: Resource) -> u128 {
-    placed.into_iter().map(|(demand, copies)| u128::from(demand.amount(limits, resource)) * copies as u128).sum()
+fn required<'demand>(machine: &Id<{ Kind::Machine }>, limits: &Limits, placed: impl IntoIterator<Item = (&'demand Demand, usize)>, resource: Resource) -> u128 {
+    placed.into_iter().map(|(demand, copies)| u128::from(demand.amount(machine, limits, resource)) * copies as u128).sum()
 }
 
-fn amounts<'demand>(limits: &Limits, placed: impl Iterator<Item = (&'demand Demand, usize)> + Clone, resource: Resource, proxy: Option<&Id<{ Kind::Machine }>>) -> BTreeMap<Address, u128> {
-    let shared = proxy.and_then(|machine| {
-        let bytes = placed.clone().map(|(demand, _)| demand.proxy_bytes).find(|&bytes| bytes > 0)?;
-        Some((reverse_proxy(Some(machine.name()), |engine| engine).address(), u128::from(bytes)))
-    });
-    let amounts = placed.map(|(demand, copies)| (demand.workload.clone(), required(limits, [(demand, copies)], resource)));
+fn amounts<'demand>(machine: &Id<{ Kind::Machine }>, limits: &Limits, placed: impl Iterator<Item = (&'demand Demand, usize)> + Clone, resource: Resource, proxy: bool) -> BTreeMap<Address, u128> {
+    let bytes = proxy.then(|| placed.clone().map(|(demand, _)| demand.proxy_bytes).max()).flatten().filter(|&bytes| bytes > 0);
+    let shared = bytes.map(|bytes| (reverse_proxy(Some(machine.name()), |engine| engine).address(), u128::from(bytes)));
+    let amounts = placed.map(|(demand, copies)| (demand.workload.clone(), required(machine, limits, [(demand, copies)], resource)));
     amounts.filter(|(_, amount)| *amount > 0).chain(shared).collect()
 }
 

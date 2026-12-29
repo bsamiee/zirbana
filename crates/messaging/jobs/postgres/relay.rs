@@ -1,17 +1,20 @@
 use core::{future::pending, time::Duration};
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Report;
 
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use futures::stream::{FuturesUnordered, StreamExt};
+use itertools::Itertools;
 use serde_json::value::RawValue;
 use sqlx::ConnectOptions;
-use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
+use sqlx::postgres::{PgBindIterExt, PgConnectOptions, PgListener, PgPoolOptions};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, timeout};
 use tokio_util::task::AbortOnDropHandle;
+use uuid::Uuid;
 
-use super::schema::{Contents, Schema};
+use super::schema::{Contents, QueueLocation, Schema};
 use super::{REQUEST_LIMIT, connect_listener, receive_notification, subscribe_channels, with_application_name, with_request_timeout};
 use crate::errors::{ErrorCode, JobsError};
 
@@ -35,9 +38,15 @@ pub struct RunningRelay {
     failures: watch::Receiver<BTreeMap<String, JobsError>>,
 }
 
+#[derive(PartialEq, Eq)]
+struct Route {
+    id: Uuid,
+    is_stream: bool,
+}
+
 struct ConnectionRetry<'relay> {
     relay: &'relay OutboxRelay,
-    database: String,
+    database: &'relay str,
     delays: [ExponentialBackoff; 2],
     connected: Option<Instant>,
 }
@@ -80,7 +89,8 @@ impl OutboxRelay {
     }
 
     pub async fn run(&self) -> ! {
-        let mut retry = ConnectionRetry::new(self, self.address());
+        let address = self.address();
+        let mut retry = ConnectionRetry::new(self, &address);
         loop {
             let Err(error) = Box::pin(self.serve_source(&mut retry)).await;
             retry.interrupted(error).await;
@@ -90,7 +100,7 @@ impl OutboxRelay {
     async fn serve_source(&self, retry: &mut ConnectionRetry<'_>) -> Result<!, JobsError> {
         let mut listener = connect_listener(&self.options).await?;
         while !with_request_timeout(sqlx::query_scalar::<_, bool>(self.schema.sql("SELECT pg_try_advisory_lock(hashtextextended('jobs.relay', 0))")).fetch_one(&mut listener)).await? {
-            self.record_failure(&retry.database, None);
+            self.record_failure(retry.database, None);
             sleep(RETRY_INTERVAL).await;
         }
         subscribe_channels(&self.schema, &mut listener, &[None, Some(String::new())]).await?;
@@ -108,19 +118,19 @@ impl OutboxRelay {
         }
     }
 
-    async fn routes(&self, listener: &mut PgListener) -> Result<BTreeMap<String, BTreeSet<String>>, JobsError> {
+    async fn routes(&self, listener: &mut PgListener) -> Result<HashMap<String, BTreeMap<String, Route>>, JobsError> {
         let stored = with_request_timeout(self.schema.queues(listener)).await?;
         let sent = stored.into_iter().filter_map(|(queue, held)| {
-            let destination = held.destination().filter(|database| !database.is_empty())?;
-            (held.is_publishing() || held.holds(Contents::Records) && self.destinations.contains_key(destination)).then(|| (destination.to_owned(), queue))
+            let publishing = held.is_publishing();
+            let retained = held.holds(Contents::Records);
+            let QueueLocation::Remote { app, database, is_stream } = held.definition.location else { return None };
+            let destination = database.unwrap_or(app);
+            (!destination.is_empty() && (publishing || retained && self.destinations.contains_key(&destination))).then_some((destination, (queue, Route { id: held.route, is_stream })))
         });
-        Ok(sent.fold(BTreeMap::new(), |mut routes, (destination, queue)| {
-            routes.entry(destination).or_default().insert(queue);
-            routes
-        }))
+        Ok(sent.into_grouping_map().collect())
     }
 
-    async fn follow_routes(&self, listener: &mut PgListener, stated: &BTreeMap<String, BTreeSet<String>>) -> Result<BTreeMap<String, BTreeSet<String>>, JobsError> {
+    async fn follow_routes(&self, listener: &mut PgListener, stated: &HashMap<String, BTreeMap<String, Route>>) -> Result<HashMap<String, BTreeMap<String, Route>>, JobsError> {
         let routes = stated.iter().map(|(database, queues)| {
             let (sent, sends) = watch::channel(());
             (self.relay_messages(database, queues, sends), (queues, sent))
@@ -133,7 +143,7 @@ impl OutboxRelay {
                         read if read != *stated => break Ok(read),
                         _ => {}
                     },
-                    queue => routes.iter().filter(|(queues, _)| queues.contains(queue)).for_each(|(_, sent)| sent.send_replace(())),
+                    queue => routes.iter().filter(|(queues, _)| queues.contains_key(queue)).for_each(|(_, sent)| sent.send_replace(())),
                 }
             }
         };
@@ -147,14 +157,14 @@ impl OutboxRelay {
 
     // --- [DESTINATION]
 
-    async fn relay_messages(&self, database: &str, queues: &BTreeSet<String>, mut sends: watch::Receiver<()>) -> JobsError {
+    async fn relay_messages(&self, database: &str, queues: &BTreeMap<String, Route>, mut sends: watch::Receiver<()>) -> JobsError {
         let Some(login) = self.destinations.get(database) else {
-            let error = JobsError::UnknownDestination { destination: database.to_owned(), queues: queues.iter().cloned().collect() };
+            let error = JobsError::UnknownDestination { destination: database.to_owned(), queues: queues.keys().cloned().collect() };
             tracing::warn!(database, error = %Report::new(&error), "Outbox messages wait for a login to their destination");
             self.record_failure(database, Some(error));
             return pending().await;
         };
-        let mut retry = ConnectionRetry::new(self, database.to_owned());
+        let mut retry = ConnectionRetry::new(self, database);
         loop {
             match self.transfer(login, queues, &mut sends, &mut retry).await {
                 Ok(()) => {}
@@ -164,13 +174,24 @@ impl OutboxRelay {
         }
     }
 
-    async fn transfer(&self, (options, schema): &(PgConnectOptions, Schema), queues: &BTreeSet<String>, sends: &mut watch::Receiver<()>, retry: &mut ConnectionRetry<'_>) -> Result<(), Interruption> {
-        let selected = queues.iter().map(String::as_str).collect::<Vec<_>>();
+    async fn transfer(
+        &self,
+        (options, schema): &(PgConnectOptions, Schema),
+        queues: &BTreeMap<String, Route>,
+        sends: &mut watch::Receiver<()>,
+        retry: &mut ConnectionRetry<'_>,
+    ) -> Result<(), Interruption> {
+        let selected = queues.keys().map(String::as_str);
         let mut target = connect_listener(options).await?;
         subscribe_channels(schema, &mut target, &[Some(String::new())]).await?;
-        let stored = sqlx::query_scalar::<_, Box<RawValue>>(schema.sql("SELECT jobs.local_queues($1)")).bind(selected.as_slice());
+        let stored = sqlx::query_scalar::<_, Box<RawValue>>(schema.sql("SELECT jobs.local_queues($1, $2, $3)"))
+            .bind(selected.clone().bind_iter())
+            .bind(queues.values().map(|route| route.id).bind_iter())
+            .bind(retry.database);
         let local = with_request_timeout(stored.fetch_one(&mut target)).await?;
-        let found = sqlx::query(schema.sql("SELECT count(jobs.require_local_queue(name, NULL)) FROM unnest($1::text[]) name")).bind(selected.as_slice());
+        let found = sqlx::query(schema.sql("SELECT count(jobs.require_local_queue(name, stream)) FROM unnest($1::text[], $2::boolean[]) q(name, stream)"))
+            .bind(selected.bind_iter())
+            .bind(queues.values().map(|route| route.is_stream).bind_iter());
         let absent = match with_request_timeout(found.execute(&mut target)).await {
             Err(error) if matches!(error.code(), Some(ErrorCode::UnknownQueue | ErrorCode::WrongQueueKind)) => {
                 tracing::warn!(database = retry.database, error = %Report::new(&error), "Outbox messages wait for their queue");
@@ -180,11 +201,11 @@ impl OutboxRelay {
         };
         let mut source = with_request_timeout(with_application_name(&self.options).connect()).await.map_err(Interruption::Source)?;
         retry.connected(absent);
-        let mut answers = None::<String>;
+        let mut answers = None::<Cow<'_, str>>;
         loop {
             let next = sqlx::query_as::<_, (Vec<String>, Option<Box<RawValue>>)>(self.schema.sql("SELECT conflicts, batch FROM jobs.next_batch($1::json, $2::json)"));
-            let (conflicts, batch) = with_request_timeout(next.bind(local.get()).bind(answers).fetch_one(&mut source)).await.map_err(Interruption::Source)?;
-            (!conflicts.is_empty()).then(|| tracing::error!(database = self.address(), ?conflicts, "Outbox messages conflict with earlier receipts or were refused"));
+            let (conflicts, batch) = with_request_timeout(next.bind(local.get()).bind(answers.as_deref()).fetch_one(&mut source)).await.map_err(Interruption::Source)?;
+            conflicts.iter().for_each(|conflict| tracing::error!(database = retry.database, conflict, "Outbox message conflicted with an earlier receipt or was refused"));
             let (idle, accepted) = match batch {
                 None => (REQUEST_LIMIT, None),
                 Some(batch) => {
@@ -193,7 +214,7 @@ impl OutboxRelay {
                     (accepted.as_ref().map_or(RETRY_INTERVAL, |_| Duration::ZERO), accepted)
                 }
             };
-            answers = accepted.or_else(|| Some("[]".to_owned()));
+            answers = Some(accepted.map_or(Cow::Borrowed("[]"), Cow::Owned));
             tokio::select! {
                 _ = timeout(idle, sends.changed()) => {}
                 redefined = receive_notification(&mut target) => return Ok(redefined.map(drop).map_err(JobsError::from)?),
@@ -218,26 +239,28 @@ impl OutboxRelay {
 }
 
 impl<'relay> ConnectionRetry<'relay> {
-    fn new(relay: &'relay OutboxRelay, database: String) -> Self { Self { relay, database, delays: reconnect_backoffs(), connected: None } }
+    fn new(relay: &'relay OutboxRelay, database: &'relay str) -> Self { Self { relay, database, delays: reconnect_backoffs(), connected: None } }
 
     fn connected(&mut self, failure: Option<JobsError>) {
-        self.relay.record_failure(&self.database, failure);
+        self.relay.record_failure(self.database, failure);
         self.connected = Some(Instant::now());
     }
 
     async fn interrupted(&mut self, error: JobsError) {
-        let Self { relay, database, delays: held, connected } = self;
-        connected.take().is_some_and(|since| since.elapsed() > REQUEST_LIMIT).then(|| *held = reconnect_backoffs());
-        let [transient, refused] = held;
-        let wait = if error.is_transient() {
+        let database = self.database;
+        if self.connected.take().is_some_and(|since| since.elapsed() > REQUEST_LIMIT) {
+            self.delays = reconnect_backoffs();
+        }
+        let [transient, refused] = &mut self.delays;
+        let backoff = if error.is_transient() {
             tracing::warn!(database, error = %Report::new(&error), "Outbox relay interrupted");
-            transient.next()
+            transient
         } else {
             tracing::error!(database, error = %Report::new(&error), "Outbox relay refused");
-            refused.next()
+            refused
         };
-        relay.record_failure(database, Some(error));
-        sleep(wait.unwrap_or(REQUEST_LIMIT)).await;
+        self.relay.record_failure(database, Some(error));
+        sleep(backoff.next().unwrap_or(REQUEST_LIMIT)).await;
     }
 }
 

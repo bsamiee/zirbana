@@ -13,7 +13,8 @@ use zirbana_registry::PinnedImage;
 
 use crate::client::Docker;
 use crate::containers::comparison::{Comparison, Difference};
-use crate::containers::{ContainerSpec, id_of, instant, is_active, is_completed, is_running, labels, name_of};
+use crate::containers::health::Check;
+use crate::containers::{ContainerSpec, has_restarted, id_of, instant, is_active, is_completed, is_running, labels, name_of};
 use crate::errors::{Conflict, ConflictOwner, DockerError, reject_conflicts};
 use crate::networks;
 use crate::projects::replacement::{Handover, Member, NamedContainer, Occupancy, Phase, Retention, Transaction, inherit_storage};
@@ -143,8 +144,10 @@ impl<'plan> Planner<'plan> {
             project.owns(labels) && (held.is_none() || held == home || home.is_none() && specs.is_empty())
         };
         let (networks, foreign) = observed.networks.iter().filter_map(|held| Some((held.name.as_deref()?, held))).partition(|(_, held)| covers(held.labels.as_ref()));
-        let ours = observed.containers.iter().filter(|held| covers(labels(held))).filter_map(|held| Some((name_of(held)?, held))).collect::<BTreeMap<_, _>>();
-        let known = named(observed).filter(|held| covers(held.labels)).filter_map(|held| held.id).chain(observed.helpers.iter().map(String::as_str)).collect();
+        let managed = |labels| covers(labels) && project.namespace.value(labels, Label::Invocation).is_none();
+        let ours = observed.containers.iter().filter(|held| managed(labels(held))).filter_map(|held| Some((name_of(held)?, held))).collect::<BTreeMap<_, _>>();
+        let endpoints = observed.helpers.iter().chain(&observed.invocations).map(String::as_str);
+        let known = named(observed).filter(|held| managed(held.labels)).filter_map(|held| held.id).chain(endpoints).collect();
         let mut transactions = Transaction::read(project, ours.values().copied().filter_map(NamedContainer::inspected));
         transactions.retain(|transaction| specs.iter().any(|spec| spec.names().any(|name| transaction.concerns(name))));
         let requests = networks::requested(project, specs.iter().copied());
@@ -162,7 +165,8 @@ impl<'plan> Planner<'plan> {
         let conflict = |spec: &ContainerSpec, held: &NamedContainer<'_>| {
             let managers = [spec.body.labels.as_ref(), held.labels].map(|labels| self.project.namespace.value(labels, Label::Manager));
             let foreign = || ConflictOwner::Container(held.id.map(str::to_owned));
-            spec.project.conflict(held.labels, foreign()).or_else(|| (!managers.iter().all_equal()).then(foreign))
+            let is_command = self.project.namespace.value(held.labels, Label::Invocation).is_some();
+            spec.project.conflict(held.labels, foreign()).or_else(|| (is_command || !managers.iter().all_equal()).then(foreign))
         };
         let taken = named(self.observed).filter_map(|held| Some((held.name, self.specs.iter().filter(|spec| spec.names().any(|name| name == held.name)).find_map(|spec| conflict(spec, &held))?)));
         taken.collect::<BTreeMap<_, _>>().into_iter().map(|(name, owner)| Conflict { name: name.to_owned(), owner })
@@ -283,25 +287,26 @@ impl<'plan> Planner<'plan> {
     }
 
     fn run(&self, spec: &ContainerSpec, held: &ContainerInspectResponse) -> Result<Option<Run>, DockerError> {
-        let is_unproven = match held.state.as_ref().and_then(|state| state.health.as_ref()?.status) {
-            Some(HealthStatusEnum::HEALTHY) => false,
-            Some(HealthStatusEnum::STARTING | HealthStatusEnum::UNHEALTHY) => true,
-            _ => (spec.probe.check.is_some() || spec.probe.port.is_some()) && !self.is_known_ready(spec, held)?,
-        };
         Ok(match status(held) {
             _ if !spec.started => None,
             Some(ContainerStateStatusEnum::CREATED | ContainerStateStatusEnum::STOPPED | ContainerStateStatusEnum::EXITED) => Some(Run::Start),
             Some(ContainerStateStatusEnum::RESTARTING | ContainerStateStatusEnum::PAUSED) => Some(Run::Probe),
-            Some(ContainerStateStatusEnum::RUNNING) => is_unproven.then_some(Run::Probe),
+            Some(ContainerStateStatusEnum::RUNNING) => {
+                let network_probe = matches!(spec.probe.check, Some(Check::Tcp(_) | Check::Http { .. }));
+                match held.state.as_ref().and_then(|state| state.health.as_ref()?.status).filter(|_| !network_probe) {
+                    Some(HealthStatusEnum::HEALTHY) => None,
+                    Some(HealthStatusEnum::STARTING | HealthStatusEnum::UNHEALTHY) => Some(Run::Probe),
+                    _ => ((spec.probe.check.is_some() || spec.probe.port.is_some()) && !self.is_known_ready(spec, held)?).then_some(Run::Probe),
+                }
+            }
             _ => None,
         })
     }
 
     fn is_known_ready(&self, spec: &ContainerSpec, held: &ContainerInspectResponse) -> Result<bool, DockerError> {
-        let started = instant("start of a container", held.state.as_ref().and_then(|state| state.started_at.as_deref()))?;
+        let Some(state) = held.state.as_ref().filter(|_| held.id.as_ref().is_some_and(|id| self.observed.ready.contains(id))) else { return Ok(false) };
         let is_past_starting = |at: Timestamp| Duration::try_from(self.observed.time.duration_since(at)).is_ok_and(|running| running > spec.probe.within);
-        let has_restarted = held.restart_count.is_some_and(|count| count > 0);
-        Ok(held.id.as_ref().is_some_and(|id| self.observed.ready.contains(id)) && (!has_restarted || started.is_some_and(is_past_starting)))
+        Ok(!has_restarted(held)? || instant("start of a container", state.started_at.as_deref())?.is_some_and(is_past_starting))
     }
 
     fn steps(&self, set: &[ContainerSpec], settlements: &[(&Transaction, Handover)]) -> Result<Vec<Step>, DockerError> {

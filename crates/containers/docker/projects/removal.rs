@@ -15,7 +15,7 @@ use zirbana_registry::sha256;
 use crate::containers::{id_of, labels, summary_id};
 use crate::errors::{Conflict, ConflictOwner, DockerError, combine_failures};
 use crate::projects::{Label, Namespace, Project, filters, run_bounded};
-use crate::{client::Docker, client::hosts::SYSTEM_SOCKET, containers::exec::Attached, containers::health::NotReady, containers::helpers::IMAGES};
+use crate::{client::Docker, client::hosts::SYSTEM_SOCKET, containers::exec::Attached, containers::health::NotReady, containers::temporary::IMAGES};
 
 // --- [TYPES] ---------------------------------------------------------------------------
 

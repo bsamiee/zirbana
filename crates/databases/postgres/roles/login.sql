@@ -7,7 +7,13 @@ with settings as materialized (
     union all select 0::oid, 'role', $1
 ), changes as (
     select format('GRANT %I TO %I WITH INHERIT TRUE, SET TRUE', $1, $2) as statement
-    where not (pg_has_role($2::name, $1::name, 'USAGE') and pg_has_role($2::name, $1::name, 'SET'))
+    where not exists (
+        select from pg_catalog.pg_auth_members
+        where member = to_regrole(quote_ident($2)) and roleid = to_regrole(quote_ident($1)) and inherit_option and set_option
+    )
+    union all select distinct format('REVOKE ALL ON DATABASE %I FROM %I GRANTED BY %I CASCADE', datname, $2, pg_get_userbyid(grantor))
+    from pg_catalog.pg_database cross join aclexplode(datacl)
+    where grantee = to_regrole(quote_ident($2)) and grantee <> datdba and pg_has_role(grantor, 'USAGE')
     union all select format('ALTER ROLE %I CONNECTION LIMIT %s', $2, $3::int) from pg_catalog.pg_roles where rolname::text = $2 and rolconnlimit <> $3
     union all select case
         when w.value is null then format('ALTER ROLE %I%s RESET %I', $2, scope, name)

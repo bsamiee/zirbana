@@ -9,6 +9,7 @@ use zirbana::{app::App, decoding::read};
 use zirbana_bindings::operations::{Operations, ResultParameter, Sources};
 use zirbana_bindings::{Bindings, Language};
 use zirbana_configuration::{Target, csharp, rust};
+use zirbana_deployment::requests::queues::{DatabaseReport, QueueReport};
 use zirbana_deployment::requests::{Command, Failure, OperationResult, PROGRESS_PREFIX, Progress, Request, Visitor, each};
 use zirbana_filesystem::existing;
 use zirbana_jobs::bindings::protocol;
@@ -41,7 +42,10 @@ pub(super) fn generate() -> Result<(), Box<dyn Error>> {
         remove_obsolete(language.header, &writes.collect::<io::Result<_>>()?)
     })?;
     let protocol_id = protocol();
-    let mut contracts = Contracts(Operations::new::<OperationResult<ResultParameter>, Failure<ResultParameter>, Progress>(PROGRESS_PREFIX));
+    let mut contracts = Contracts(Operations::new::<OperationResult<ResultParameter>, Progress>(PROGRESS_PREFIX));
+    contracts.0.template::<Failure<ResultParameter>>();
+    contracts.0.template::<DatabaseReport<ResultParameter>>();
+    contracts.0.template::<QueueReport<ResultParameter>>();
     each(&mut contracts);
     let Sources { typescript, python, dotnet } = contracts.0.render();
     let header = "Worker protocol of this package, written by `cargo xtask generate` from `crates/messaging/jobs/bindings.rs`.";

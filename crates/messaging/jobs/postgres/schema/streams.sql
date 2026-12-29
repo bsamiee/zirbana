@@ -58,6 +58,7 @@ create or replace function jobs.feed_group(stream text, group_name text, wanted 
 declare
     held jobs.consumer_group;
     unfinished bigint;
+    first bigint;
     batch int;
 begin
     insert into jobs.consumer_group (stream, name, position)
@@ -69,15 +70,19 @@ begin
     if not found then
         return;
     end if;
-    unfinished := jobs.finished_through(held);
+    unfinished := nullif(jobs.finished_through(held), held.position);
     perform jobs.append_records(h.name) from jobs.stream h where h.name = held.stream and held.position + feed_group.wanted > h.next_position;
-    batch := (select least(case when exists (select from jobs.job j join jobs.stream_record r on r.stream = held.stream and r.position = held.position
+    select greatest(held.position, least(unfinished + s.partition_size, coalesce(
+        (select min(p.first_position) from jobs.stream_partition p where p.stream = s.name and p.end_position > held.position), s.next_position)))
+        into first from jobs.stream s where s.name = held.stream;
+    unfinished := coalesce(unfinished, first);
+    batch := (select least(case when exists (select from jobs.job j join jobs.stream_record r on r.stream = held.stream and r.position = first
                                              where j.queue = held.stream and j.stream_group = held.name and j.ordering_key = r.key and j.finished_at is null)
-                                then greatest(feed_group.wanted, 1000) else feed_group.wanted * 10 end, s.partition_size - held.position + unfinished)
+                                then greatest(feed_group.wanted, 1000) else feed_group.wanted * 10 end, s.partition_size - first + unfinished)
               from jobs.stream s where s.name = held.stream);
     with unread as (
         select r.*, r.key is not null and r.position > min(r.position) over (partition by r.key) as is_behind
-        from (select * from jobs.stream_record r where r.stream = held.stream and r.position >= held.position order by r.position limit batch) r
+        from jobs.stream_record r where r.stream = held.stream and r.position >= first and r.position < first + batch
     ), blocking as (
         update jobs.job j set visible_at = j.visible_at where j.id = any(array(
             select latest.id from (select distinct u.key from unread u where u.key is not null) k cross join lateral (
@@ -86,14 +91,13 @@ begin
     ), fed as (
         insert into jobs.job (id, queue, message, headers, visible_at, enqueued_at, stream_group, stream_position, ordering_key)
             select md5(concat_ws('/', u.id, u.position, held.name))::uuid, u.stream, u.payload, u.headers,
-                   case when u.is_behind or u.key in (select b.ordering_key from blocking b) then 'infinity' else clock.at + (u.position - held.position) * interval '1 microsecond' end,
+                   case when u.is_behind or u.key in (select b.ordering_key from blocking b) then 'infinity' else clock.at + (u.position - first) * interval '1 microsecond' end,
                    u.sent_at, held.name, u.position, u.key
             from unread u cross join (select jobs.now() as at) clock order by u.position
     )
     update jobs.consumer_group g
         set position = advanced.position, unfinished_from = unfinished, dropped_records = g.dropped_records + (advanced.position - held.position - advanced.retained)
-        from (select coalesce(max(u.position) + 1, (select greatest(held.position, coalesce((select min(p.first_position) from jobs.stream_partition p where p.stream = s.name and p.end_position > held.position), s.next_position))
-                                                    from jobs.stream s where s.name = held.stream)) as position, count(*) as retained
+        from (select coalesce(max(u.position) + 1, first) as position, count(*) as retained
               from unread u) advanced
         where g.stream = held.stream and g.name = held.name;
 end $$;

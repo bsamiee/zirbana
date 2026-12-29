@@ -36,8 +36,6 @@ pub struct Edits {
     is_partial: bool,
 }
 
-// --- [OPERATIONS] ----------------------------------------------------------------------
-
 impl Edits {
     pub async fn open(root: &Path) -> Option<Self> {
         Language::detect(root).await.ok()?;
@@ -85,33 +83,36 @@ impl Edits {
 
     async fn captured(&mut self, schemas: &BTreeSet<PathBuf>) -> Captured {
         while self.events.try_recv().is_ok() {}
-        let folders = schemas.iter().map(|folder| self.root.join(folder)).collect::<Vec<_>>();
-        self.watch(&folders).await;
+        let folders = schemas.iter().map(|folder| self.root.join(folder)).collect();
+        self.watch(folders).await;
         let reading = join_all(schemas.iter().map(async |folder| (folder.clone(), Arc::new(schema::read(&self.root.join(folder)).await.unwrap_or_default()))));
         let (tree, read) = tokio::join!(WorkingTree::read(&self.root), reading);
         Captured { tree: tree.map_or_else(|failure| Report::new(failure).to_string(), |working| working.tree().to_string()), schemas: read.into_iter().collect() }
     }
 
-    async fn watch(&mut self, schemas: &[PathBuf]) {
-        let (root, named) = (self.root.clone(), schemas.to_vec());
+    async fn watch(&mut self, schemas: Vec<PathBuf>) {
+        let root = self.root.clone();
         let listing = spawn_blocking(move || {
             let stores = [".git", ".jj"];
             let is_versioned = root.ancestors().any(|folder| stores.iter().any(|store| fs_err::exists(folder.join(store)).unwrap_or(false)));
             let is_source = move |entry: &DirEntry| stores.iter().all(|store| entry.file_name() != *store);
             let own = WalkBuilder::new(&root).hidden(false).ignore(false).require_git(is_versioned).filter_entry(is_source).build();
-            let named = named.iter().map(|folder| WalkBuilder::new(folder).standard_filters(false).follow_links(true).build());
+            let named = schemas.iter().map(|folder| WalkBuilder::new(folder).standard_filters(false).follow_links(true).build());
             let entries = iter::chain([own], named).flatten().filter_map(Result::ok);
-            entries.filter(|entry| entry.file_type().is_some_and(|kind| kind.is_dir())).map(DirEntry::into_path).collect::<BTreeSet<_>>()
+            let folders = entries.filter(|entry| entry.file_type().is_some_and(|kind| kind.is_dir())).map(DirEntry::into_path).collect::<BTreeSet<_>>();
+            (folders, schemas)
         });
-        self.folders = listing.await.unwrap_or_default();
+        let listing = listing.await.unwrap_or_default();
+        self.folders = listing.0;
         let (watched, mode) = cfg_select! {
-            target_os = "macos" => (iter::chain([&self.root], schemas), RecursiveMode::Recursive),
+            target_os = "macos" => (iter::chain([&self.root], &listing.1), RecursiveMode::Recursive),
             _ => (self.folders.iter(), RecursiveMode::NonRecursive),
         };
-        let refused = watched.filter_map(|folder| self.watcher.watch(folder, mode).err()).filter(|failure| !matches!(failure.kind, ErrorKind::PathNotFound)).collect::<Vec<_>>();
-        if let Some(failure) = refused.first().filter(|_| !self.is_partial) {
+        let refused = watched.filter_map(|folder| self.watcher.watch(folder, mode).err()).filter(|failure| !matches!(failure.kind, ErrorKind::PathNotFound));
+        let first = refused.reduce(|first, _| first);
+        first.as_ref().filter(|_| !self.is_partial).into_iter().for_each(|failure| {
             tracing::warn!(error = %Report::new(failure), "could not watch every folder of the checkout, so some edits need another `up`");
-        }
-        self.is_partial = !refused.is_empty();
+        });
+        self.is_partial = first.is_some();
     }
 }

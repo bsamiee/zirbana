@@ -130,27 +130,55 @@ impl Endpoints<'_> {
     }
 
     pub(crate) async fn limit_pooler(self, expected: &PoolerLimits) -> Result<(), PostgresError> {
+        let applying = self.with_pooler(async |connection| {
+            let (held, _) = PoolerLimits::observe(connection).await?;
+            let retired = held.users.keys().filter(|name| !expected.users.contains_key(*name)).map(String::as_str).collect::<Vec<_>>();
+            self.reload_limits(connection, expected, &retired).await
+        });
+        Box::pin(applying).await.map(drop)
+    }
+
+    async fn reload_limits(self, connection: &mut PgConnection, expected: &PoolerLimits, retired: &[&str]) -> Result<(), PostgresError> {
         #[cfg(feature = "docker")]
         if let Some(container) = self.container {
-            container.write_limits(expected).await?;
+            let reset = retired.iter().filter(|user| !user.contains('\'')).format_with("", |user, write| write(&format_args!("'{user}' = pool_size=-1\n")));
+            container.write_limits(format!("{expected}{reset}")).await?;
         }
-        let reloaded = self.with_pooler(async |connection| {
+        let reloaded = async {
             execute(connection, "RELOAD".to_owned()).await?;
             let (active, _) = PoolerLimits::observe(connection).await?;
-            active.includes(expected).ok_or_else(|| PostgresError::refused("pooler", "still reports different client or server limits after a reload"))
-        });
-        reloaded.await.map(drop)
+            (active.includes(expected) && retired.iter().all(|user| !active.users.contains_key(*user)))
+                .ok_or_else(|| PostgresError::refused("pooler", "still reports different client or server limits after a reload"))
+        }
+        .await;
+        #[cfg(feature = "docker")]
+        if let Some(container) = self.container
+            && !retired.is_empty()
+        {
+            return PostgresError::cleaned(reloaded, container.write_limits(expected.to_string()).await);
+        }
+        reloaded
     }
 
     pub(crate) async fn login_limits(self, login: &str, principal: Option<&str>) -> Result<(), PostgresError> {
-        let Some((mut limits, _)) = self.with_pooler(PoolerLimits::observe).await? else { return Ok(()) };
-        let desired = principal.and_then(|user| limits.users.get(user)).copied();
-        if limits.users.get(login).copied() == desired {
-            return Ok(());
-        }
-        limits.users.remove(login);
-        limits.users.extend(desired.map(|allowed| (login.to_owned(), allowed)));
-        self.limit_pooler(&limits).await
+        let applying = self.with_pooler(async |connection| {
+            let (mut limits, _) = PoolerLimits::observe(connection).await?;
+            let desired = principal.and_then(|user| limits.users.get(user)).copied();
+            if limits.users.get(login).copied() == desired {
+                #[cfg(feature = "docker")]
+                if principal.is_none()
+                    && let Some(container) = self.container
+                {
+                    return container.write_limits(limits.to_string()).await;
+                }
+                return Ok(());
+            }
+            limits.users.remove(login);
+            limits.users.extend(desired.map(|allowed| (login.to_owned(), allowed)));
+            let retired = desired.is_none().then_some(login);
+            self.reload_limits(connection, &limits, retired.as_slice()).await
+        });
+        Box::pin(applying).await.map(drop)
     }
 
     pub async fn reconnect_pooler(self, database: Option<&str>, within: Duration) -> Result<bool, PostgresError> {
