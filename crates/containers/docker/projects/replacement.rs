@@ -244,7 +244,7 @@ impl Docker {
     async fn roll_back(&self, project: &Project, Replacement { id: transaction, successors, predecessors, .. }: &Replacement) -> Result<(), NEVec<DockerError>> {
         let installed = successors.iter().filter(|record| record.role == Role::Installed);
         self.rename_each(installed.map(|Record { id, position, name, .. }| (id, aside_name(project, transaction, Role::Incoming, *position, name)))).await?;
-        let reclaimed = future::join_all(predecessors.iter().map(|record| self.reclaim(record))).await;
+        let reclaimed = future::join_all(predecessors.iter().map(|record| self.reclaim(record).boxed())).await;
         combine_failures(reclaimed.into_iter().filter_map(Result::err).collect())?;
         for Record { id, aliases, .. } in predecessors {
             let former = self.rejoined(&project.namespace, id).await?;

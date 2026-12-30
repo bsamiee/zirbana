@@ -152,7 +152,7 @@ impl Builder {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         F: Future<Output = io::Result<S>> + Send + 'static,
     {
-        Self::over(limited(Endpoint::from_static("http://localhost")).connect_with_connector_lazy(service_fn(move |_: Uri| open().map_ok(TokioIo::new)))).await
+        Self::over(limited(Endpoint::from_static("http://localhost")).connect_with_connector_lazy(service_fn(move |_: Uri| open().map_ok(TokioIo::new).boxed()))).await
     }
 
     async fn over(channel: Channel) -> Result<Self, BuildError> {

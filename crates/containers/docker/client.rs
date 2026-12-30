@@ -3,7 +3,7 @@ use std::{collections::HashMap, error::Report, io, sync::Arc};
 
 use backon::{BackoffBuilder, ExponentialBuilder};
 use bollard::models::{NetworkInspect, SystemInfo};
-use futures::{Stream, StreamExt, future, future::BoxFuture, future::OptionFuture, stream};
+use futures::{FutureExt, Stream, StreamExt, future, future::BoxFuture, future::OptionFuture, stream};
 use itertools::Itertools;
 use nonempty_collections::NEVec;
 use oci_spec::image::Platform;
@@ -163,7 +163,7 @@ impl Docker {
             running.wait().await;
             let engine = docker.clone();
             tokio::select! {
-                () = release(docker) => (),
+                () = release(docker).boxed() => (),
                 silent = engine.silent() => tracing::warn!(error = %Report::new(&silent), "Docker fell silent while something was released in the background"),
             }
         };
