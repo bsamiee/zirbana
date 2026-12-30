@@ -423,6 +423,7 @@ async fn archive(instance: &Instance<'_>, image: PinnedImage, id: SecretString, 
 - Once `Policy::full` has passed since the last full backup, `back_up` copies the whole server, and otherwise what changed
 - To take a backup at once, state its `BackupKind`
 - On its first call, `back_up` creates the stanza. `prepare_archive` does that alone
+- Both wait up to 30 seconds while the archiver of the server holds the stanza
 - Until the stanza exists, the server keeps its WAL and logs that it cannot archive
 - When a new, empty server took the place of a lost one, the stanza goes on with it. Backups and WAL of the former cluster stay until they expire
 - On a standby `back_up` does nothing and returns `None`, so a timer can stand on every member

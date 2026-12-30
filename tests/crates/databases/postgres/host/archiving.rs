@@ -31,6 +31,14 @@ while [ $# -gt 0 ]; do printf %s "$2" >"$1"; shift 2; done
 exec gosu postgres pgbackrest --stanza=shop.main --io-timeout=100ms --output=json info
 "#;
 
+const ARCHIVER: &str = r#"
+mkdir --parents /tmp/pgbackrest
+exec 9>>"/tmp/pgbackrest/$1-archive-1.lock"
+flock 9
+touch /tmp/held
+sleep 2
+"#;
+
 // --- [FIXTURES] ------------------------------------------------------------------------
 
 async fn archive_with(pool: &PgPool, change: &str) -> Result<(), Box<dyn Error>> {
@@ -169,7 +177,7 @@ async fn a_store_holds_everything_a_server_wrote_and_outlives_it(#[case] start: 
 }
 
 #[tokio::test]
-async fn an_account_at_azure_takes_base_backups_and_wal() -> Result<(), Box<dyn Error>> {
+async fn an_account_at_azure_takes_base_backups_and_wal_once_the_archiver_lets_go_of_the_stanza() -> Result<(), Box<dyn Error>> {
     let (service, _blobs) = azurite("archives").await?;
     let login = AzureLogin::SharedKey(AZURITE_KEY.into());
     let store = Store::Azure { endpoint: format!("http://{}:{}", service.container, service.port).parse()?, account: AZURITE_ACCOUNT.to_owned(), container: "archives".to_owned(), login };
@@ -177,6 +185,8 @@ async fn an_account_at_azure_takes_base_backups_and_wal() -> Result<(), Box<dyn 
     let archiving = Archiving { stanza: "shop.main".to_owned().try_into()?, repository: Repository { store, path: "production".to_owned(), authority: None, passphrase: None }, policy, .. };
     let (own, folder) = (OwnServer::archived(&service, &archiving).await?, tempfile::tempdir()?);
     let (server, lock) = (own.server(), LocalLock::acquire(folder.path(), archiving.stanza.clone())?);
+    docker(&["exec", "--detach", "--user=postgres", &own.container(), "bash", "-c", ARCHIVER, "bash", &archiving.stanza.to_string()], "")?;
+    docker(&["exec", &own.container(), "timeout", "60", "sh", "-c", "until test -e /tmp/held; do sleep 0.1; done"], "")?;
     let backups = [server.back_up(&archiving, &lock, None).await?, server.back_up(&archiving, &lock, Some(BackupKind::Incremental)).await?];
     let archive = server.archive(&archiving.stanza, &Archive::default()).await?;
     let intervals = archive.intervals().map(|interval| (interval.is_current, interval.backups.into_iter().cloned().map(Some).collect::<Vec<_>>())).collect::<Vec<_>>();

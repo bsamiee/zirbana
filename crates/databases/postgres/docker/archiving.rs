@@ -1,6 +1,7 @@
 use core::{future::ready, iter, mem::DropGuard, num::NonZero, time::Duration};
 use std::collections::BTreeSet;
 
+use backon::{ExponentialBuilder, Retryable};
 use bollard::container::LogOutput;
 use bollard::models::{ContainerCreateBody, ExecConfig, HostConfig};
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -23,7 +24,7 @@ use super::containers::{DATA_DIRECTORY, upload};
 use super::programs::{Session, with_container};
 use crate::errors::PostgresError;
 use crate::installation::ADMINISTRATOR;
-use crate::pgbackrest::{Archive, ArchiveError, Archiving, BackupKind, BaseBackup, Cluster, Reader, ServerWal, Stanza, StanzaLock, Writer};
+use crate::pgbackrest::{Archive, ArchiveError, Archiving, BackupKind, BaseBackup, Cluster, Fault, Reader, ServerWal, Stanza, StanzaLock, Writer};
 use crate::replication;
 use crate::server::execute;
 
@@ -48,12 +49,15 @@ impl<'run> Program<'run> {
     // --- [STANZA]
 
     async fn prepare(self, source: &Source) -> Result<Vec<BaseBackup>, PostgresError> {
+        const PATIENCE: Duration = Duration::from_secs(30);
         let command = match self.clusters().await?.pop() {
             Some(Cluster { system, version, backups, .. }) if (system, &version) == (source.writer.system, &source.version) => return Ok(backups),
             Some(_) => "stanza-upgrade",
             None => "stanza-create",
         };
-        self.run(command, &[]).await?;
+        let pauses = ExponentialBuilder::default().with_min_delay(Duration::from_millis(100)).with_jitter().without_max_times().with_total_delay(Some(PATIENCE));
+        let is_locked = |failure: &PostgresError| matches!(failure, PostgresError::Archive(ArchiveError { fault: Fault::Locked, .. }));
+        (|| self.run(command, &[])).retry(pauses).when(is_locked).await?;
         Ok(Vec::new())
     }
 
