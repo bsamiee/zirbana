@@ -95,7 +95,7 @@ jobs:
                   sudo mkswap /var/swap
                   sudo swapon /var/swap
             - name: Build the engine wheel
-              shell: bash -c 'nix develop --no-update-lock-file .#engine --command bash --noprofile --norc -eo pipefail "$0"' {0}
+              shell: nix develop --no-update-lock-file .#engine --command bash --noprofile --norc -eo pipefail {0}
               env:
                   CARGO_RESOLVER_FEATURE_UNIFICATION: selected
                   ENGINE_BUILD_REVISION: ${{ github.sha }}
@@ -122,7 +122,7 @@ jobs:
             contents: read
         defaults: &release-shell
             run:
-                shell: bash -c 'nix develop --no-update-lock-file .#release --command bash --noprofile --norc -eo pipefail "$0"' {0}
+                shell: nix develop --no-update-lock-file .#release --command bash --noprofile --norc -eo pipefail {0}
         env:
             VERSION: ${{ needs.plan.outputs.version }}
         steps:

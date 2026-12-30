@@ -59,7 +59,7 @@ jobs:
                         permission-pull-requests: write
                         permission-workflows: write
             - name: Propose newer dependencies
-              shell: &pins bash -c 'nix develop --no-update-lock-file .#pins --command bash --noprofile --norc -eo pipefail "$0"' {0}
+              shell: &pins nix develop --no-update-lock-file .#pins --command bash --noprofile --norc -eo pipefail {0}
               timeout-minutes: 15
               env:
                   RENOVATE_BASE_DIR: ${{ runner.temp }}/renovate

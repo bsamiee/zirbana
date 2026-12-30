@@ -84,7 +84,7 @@ jobs:
                         TOKEN: ${{ steps.cache.outputs.auth-token-script }}
                     run: '"$NIKS3" push --auth-token-script "$TOKEN" "$(readlink "$RUNNER_TEMP/images")"'
                   - name: Push each image by digest
-                    shell: bash -c 'nix shell --no-update-lock-file --inputs-from . nixpkgs#regclient.regctl --command bash --noprofile --norc -eo pipefail "$0"' {0}
+                    shell: nix shell --no-update-lock-file --inputs-from . nixpkgs#regclient.regctl --command bash --noprofile --norc -eo pipefail {0}
                     run: |-
                         for image in "$RUNNER_TEMP"/images/*/*; do
                           variant="${image#"$RUNNER_TEMP/images/"}" layout="ocidir://$image:${image##*/}"
