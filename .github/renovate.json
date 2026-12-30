@@ -7,7 +7,7 @@
     {
       "customType": "regex",
       "managerFilePatterns": [
-        "crates/*/*/**/images.toml"
+        "crates/**/images.toml"
       ],
       "matchStrings": [
         "\"(?<depName>[^:\"\\s]+):(?<currentValue>[^@\"]+)@(?<currentDigest>sha256:[0-9a-f]+)\""
@@ -30,7 +30,7 @@
       "matchPackageNames": [
         "*"
       ],
-      "groupName": "images"
+      "groupName": "runtime dependencies"
     },
     {
       "matchPackageNames": [
@@ -45,11 +45,6 @@
     {
       "matchPackageNames": [
         "ghcr.io/bsamiee/zirbana-postgres"
-      ],
-      "matchUpdateTypes": [
-        "major",
-        "minor",
-        "patch"
       ],
       "enabled": false
     },

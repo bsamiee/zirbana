@@ -309,11 +309,11 @@
         "uv2nix": "uv2nix"
       },
       "locked": {
-        "lastModified": 1798451052,
-        "narHash": "sha256-8O0kW4Zup2w994dAD2JY7tYyORffadhaTRLS3YiW9IY=",
+        "lastModified": 1798594009,
+        "narHash": "sha256-IGTZo9Fr0wXKthjJrCDROnI9HD+fomBzkPsc2LBwn8o=",
         "owner": "bsamiee",
         "repo": "Parametric_Forge",
-        "rev": "40decd1a660492831d2f62eb72c76235945af872",
+        "rev": "fd612f3b0f467391553b63a2c0aafef6a398fe2e",
         "type": "github"
       },
       "original": {
@@ -364,11 +364,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797928851,
-        "narHash": "sha256-pXkQXqGyuZ4H110nYi+pavdaaCNVsfbCxShLK3Ay378=",
+        "lastModified": 1798535976,
+        "narHash": "sha256-s2Rb9doqtgLWQ9nxrZ62fyJp6yvMp1mOjMp8+hIFBgU=",
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "rev": "89ad41d86bb5421d52198948dcbaf30279c071cc",
+        "rev": "1f26bb4b0f4cecf7c26719a27b80a581808b037b",
         "type": "github"
       },
       "original": {

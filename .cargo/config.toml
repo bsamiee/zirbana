@@ -48,15 +48,28 @@ zirbana-deployment   = { rustflags = ["-Zunstable-options", "--jobs-frontend=1"]
 rustflags = ["-Cforce-unwind-tables=no", "-Zinline-mir=yes", "-Cllvm-args=-enable-machine-outliner=never"]
 
 [profile.dist.package]
-aws-sdk-costexplorer       = { hint-mostly-unused = true }
-aws-sdk-iam                = { hint-mostly-unused = true }
-aws-sdk-pricing            = { hint-mostly-unused = true }
-aws-sdk-route53            = { hint-mostly-unused = true }
-aws-sdk-servicequotas      = { hint-mostly-unused = true }
-google-cloud-compute-v1    = { hint-mostly-unused = true }
-google-cloud-dns-v1        = { hint-mostly-unused = true }
-google-cloud-monitoring-v3 = { hint-mostly-unused = true }
-google-cloud-sql-v1        = { hint-mostly-unused = true }
+aws-sdk-costexplorer          = { hint-mostly-unused = true }
+aws-sdk-ec2                   = { hint-mostly-unused = true }
+aws-sdk-efs                   = { hint-mostly-unused = true }
+aws-sdk-iam                   = { hint-mostly-unused = true }
+aws-sdk-pricing               = { hint-mostly-unused = true }
+aws-sdk-rds                   = { hint-mostly-unused = true }
+aws-sdk-route53               = { hint-mostly-unused = true }
+aws-sdk-s3                    = { hint-mostly-unused = true }
+aws-sdk-secretsmanager        = { hint-mostly-unused = true }
+aws-sdk-servicequotas         = { hint-mostly-unused = true }
+aws-sdk-signin                = { hint-mostly-unused = true }
+aws-sdk-sts                   = { hint-mostly-unused = true }
+azure_storage_blob            = { hint-mostly-unused = true }
+gateway-api                   = { hint-mostly-unused = true }
+google-cloud-bigquery-v2      = { hint-mostly-unused = true }
+google-cloud-compute-v1       = { hint-mostly-unused = true }
+google-cloud-dns-v1           = { hint-mostly-unused = true }
+google-cloud-monitoring-v3    = { hint-mostly-unused = true }
+google-cloud-secretmanager-v1 = { hint-mostly-unused = true }
+google-cloud-sql-v1           = { hint-mostly-unused = true }
+google-cloud-storage          = { hint-mostly-unused = true }
+k8s-openapi                   = { hint-mostly-unused = true }
 
 # --- [UNSTABLE] -------------------------------------------------------------------------
 

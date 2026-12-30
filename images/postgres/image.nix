@@ -126,12 +126,13 @@ let
     }
   );
   image =
-    variant: spatial:
+    key: suffix:
     let
+      spatial = suffix != "";
       inherit
         (pkgs.dockerTools.streamLayeredImage {
           name = "postgres";
-          tag = major + lib.optionalString spatial "-${variant}";
+          tag = major + suffix;
           contents = [
             pkgs.dockerTools.binSh
             pkgs.dockerTools.usrBinEnv
@@ -183,7 +184,7 @@ let
         ;
     in
     {
-      name = "${variant}/${imageTag}";
+      name = "${key}/${imageTag}";
       path =
         pkgs.runCommand "postgres-${imageTag}"
           {
@@ -218,8 +219,8 @@ in
 {
   postgres-images = pkgs.linkFarm "postgres-images" (
     lib.mapAttrsToList image {
-      standard = false;
-      spatial = true;
+      postgres = "";
+      postgres_spatial = "-spatial";
     }
   );
 }

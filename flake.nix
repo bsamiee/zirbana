@@ -36,23 +36,30 @@
 
           devEnvs = {
             release = sdk // {
-              rust.targets = [ ];
-              packages = [ pkgs.local.uv pkgs.unzip pkgs.gnutar pkgs.gzip ];
+              rust = {
+                components = [ ];
+                targets = [ ];
+              };
+              packages = [
+                pkgs.local.uv
+                pkgs.unzip
+                pkgs.gnutar
+                pkgs.gzip
+              ];
             };
             engine = {
               python.sync = false;
               rust = {
-                components = [ "rust-src" ];
+                components = [ ];
                 targets = lib.optional isLinux pkgs.pkgsMusl.stdenv.hostPlatform.rust.rustcTarget;
               };
               packages = lib.optional isLinux pkgs.zig;
             };
             pins.packages = [
               pkgs.gh-actions-lock
-              pkgs.jactionlint
+              pkgs.local.arbitre
               pkgs.renovate
             ];
-            regctl.packages = [ pkgs.regclient.regctl ];
             default = sdk // {
               rust.targets = [ ];
               python = { };

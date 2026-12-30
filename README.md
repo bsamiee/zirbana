@@ -12,7 +12,7 @@ Zirbana (زیربنا, infrastructure) runs a backend from one definition in Typ
 
 ## [01]-[START]
 
-Download the private bundle with GitHub CLI on Linux x64, Linux arm64 or an Apple silicon Mac. Choose a [Release workflow run](https://github.com/bsamiee/zirbana/actions/workflows/release.yml) and take the version from its `install-<version>` artifact. Manual runs on branches build packages without publishing them. Use one run for the engine and SDKs because different builds can share a version.
+Download the private bundle with GitHub CLI on Linux x64, Linux arm64 or an Apple silicon Mac. Choose a [Release workflow run](https://github.com/bsamiee/zirbana/actions/workflows/release.yml) and take the version from its `install-<version>` artifact. Manual runs build packages without publishing them. Use one run for the engine and SDKs because different builds can share a version.
 
 ```sh
 run='<run-id>'

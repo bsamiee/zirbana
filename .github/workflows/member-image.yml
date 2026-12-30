@@ -7,13 +7,11 @@ on:
         branches: [main]
         paths:
             - images/postgres/**
-            - flake.nix
             - flake.lock
     workflow_dispatch: {}
 
 concurrency:
     group: ${{ github.workflow }}
-    queue: max
 
 cache-mode: none
 
@@ -29,44 +27,9 @@ defaults:
 # --- [JOBS] -----------------------------------------------------------------------------
 
 jobs:
-
-    # --- [PLAN]
-
-    plan:
-        name: Plan
-        if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-        runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
-        timeout-minutes: 10
-        permissions:
-            contents: read
-        outputs:
-            recipe: ${{ steps.recipe.outputs.recipe }}
-        steps:
-            - parallel:
-                  - &checkout
-                    name: Check out repository
-                    uses: actions/checkout@v7.0.1
-                    timeout-minutes: &net 5
-                    with:
-                        persist-credentials: false
-                  - &nix
-                    id: nix
-                    name: Set up Nix
-                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@main
-                    timeout-minutes: *net
-            - id: recipe
-              name: Look for images of this recipe
-              run: |-
-                  recipe="recipe-$(nix eval --raw --no-update-lock-file .#packages --apply 'systems:
-                    builtins.substring 0 32 (builtins.hashString "sha256" (toString (map (system: systems.${system}.postgres-images) [ "x86_64-linux" "aarch64-linux" ])))')"
-                  docker manifest inspect "$NAME:$recipe" >/dev/null 2>&1 || printf 'recipe=%s\n' "$recipe" | tee -a "$GITHUB_OUTPUT"
-
-    # --- [BUILD]
-
     build:
         name: Build ${{ matrix.system }}
-        needs: plan
-        if: ${{ needs.plan.outputs.recipe != '' }}
+        if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         strategy:
             fail-fast: false
             matrix:
@@ -78,31 +41,41 @@ jobs:
             deployment: false
         permissions:
             contents: read
-            id-token: write # authenticates niks3 uploads
-            packages: write # pushes the platform image to GHCR by digest
+            id-token: write
+            packages: write
         env:
             SYSTEM: ${{ matrix.system }}
         steps:
             - parallel:
-                  - *checkout
-                  - *nix
+                  - &checkout
+                    name: Check out repository
+                    uses: actions/checkout@v7.0.1
+                    timeout-minutes: &net 5
+                    with:
+                        persist-credentials: false
+                  - id: nix
+                    name: Set up Nix
+                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@fd612f3b0f467391553b63a2c0aafef6a398fe2e # main
+                    timeout-minutes: *net
+                  - &login
+                    name: Log in to GHCR
+                    timeout-minutes: *net
+                    env:
+                        TOKEN: ${{ github.token }}
+                    run: docker login "${NAME%%/*}" --username "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
             - id: cache
               name: Connect the upload service
-              uses: Mic92/niks3-action@v1.12.0
+              background: true
+              uses: Mic92/niks3-action@v1.13.0
               timeout-minutes: *net
               env:
                   NODE_OPTIONS: --network-family-autoselection-attempt-timeout=10000
               with:
                   server-url: ${{ steps.nix.outputs.upload-url }}
                   skip-push: "true"
-            - &login
-              name: Log in to GHCR
-              timeout-minutes: *net
-              env:
-                  TOKEN: ${{ github.token }}
-              run: docker login "${NAME%%/*}" --username "$GITHUB_ACTOR" --password-stdin <<<"$TOKEN"
             - name: Build the standard and spatial images
               run: nix build --no-update-lock-file --out-link "$RUNNER_TEMP/images" ".#packages.$SYSTEM.postgres-images"
+            - wait: cache
             - parallel:
                   - name: Upload both images to the Nix cache
                     env:
@@ -111,7 +84,7 @@ jobs:
                         TOKEN: ${{ steps.cache.outputs.auth-token-script }}
                     run: '"$NIKS3" push --auth-token-script "$TOKEN" "$(readlink "$RUNNER_TEMP/images")"'
                   - name: Push each image by digest
-                    shell: nix develop --no-update-lock-file .#regctl --command bash --noprofile --norc -eo pipefail {0}
+                    shell: bash -c 'nix shell --no-update-lock-file --inputs-from . nixpkgs#regclient.regctl --command bash --noprofile --norc -eo pipefail "$0"' {0}
                     run: |-
                         for image in "$RUNNER_TEMP"/images/*/*; do
                           variant="${image#"$RUNNER_TEMP/images/"}" layout="ocidir://$image:${image##*/}"
@@ -130,46 +103,41 @@ jobs:
                   if-no-files-found: error
                   overwrite: true
 
-    # --- [PUBLISH]
-
     publish:
         name: Publish and pin
-        needs: [plan, build]
+        needs: build
         runs-on: ${{ fromJSON(vars.CI_RUNNERS)['x86_64-linux'].runner }}
         timeout-minutes: 10
         environment: *registry
         permissions:
-            contents: write # pushes the updated image pin
-            packages: write # pushes the index and its tags to GHCR
-            pull-requests: write # opens a pull request for the pin
+            contents: write
+            packages: write
+            pull-requests: write
         steps:
-            - *checkout
-            - *login
-            - name: Download platform digests
-              uses: actions/download-artifact@v8.0.2
-              timeout-minutes: *net
-              with:
-                  pattern: digest-*
-                  merge-multiple: true
-                  path: ${{ runner.temp }}/digests
+            - parallel:
+                  - *checkout
+                  - *login
+                  - name: Download platform digests
+                    uses: actions/download-artifact@v8.0.2
+                    timeout-minutes: *net
+                    with:
+                        pattern: digest-*
+                        merge-multiple: true
+                        path: ${{ runner.temp }}/digests
             - name: Tag an index of both platforms and pin it
               timeout-minutes: *net
-              env:
-                  RECIPE: ${{ needs.plan.outputs.recipe }}
               run: |-
                   for platforms in "$RUNNER_TEMP"/digests/*/*; do
-                    tag="${platforms##*/}" variant="${platforms%/*}"
+                    tag="${platforms##*/}" key="${platforms%/*}" key="${key##*/}"
                     mapfile -t digests < <(cat "$platforms"/*)
                     docker buildx imagetools create --tag "$NAME:$tag" "${digests[@]/#/$NAME@}" \
                       --annotation "index:org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
                     digest="$(docker buildx imagetools inspect "$NAME:$tag" --format '{{.Manifest.Digest}}')"
-                    key="postgres${variant##*/}" key="${key/%standard}" key="${key/%spatial/_spatial}"
                     KEY="$key" PIN="$NAME:$tag@$digest" yq -p toml -o toml -i '.[strenv(KEY)] = strenv(PIN)' crates/infrastructure/placement/images.toml
                     printf '%s:%s • %s\n\n' "$NAME" "$tag" "$digest" >>"$GITHUB_STEP_SUMMARY"
                   done
-                  docker buildx imagetools create --tag "$NAME:$RECIPE" "$NAME@$digest"
             - name: Open or update the pin pull request
-              uses: peter-evans/create-pull-request@v8.1.4
+              uses: peter-evans/create-pull-request@v8.1.5
               timeout-minutes: *net
               with:
                   branch: member-image-pins

@@ -45,40 +45,44 @@ jobs:
                     with:
                         persist-credentials: false
                   - name: Set up Nix
-                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@main
+                    uses: bsamiee/Parametric_Forge/.github/actions/nix-env@fd612f3b0f467391553b63a2c0aafef6a398fe2e # main
                     timeout-minutes: *net
-            - name: Update flake inputs and actions
-              shell: nix develop --no-update-lock-file .#pins --command bash --noprofile --norc -eo pipefail {0}
+                  - id: app-token
+                    name: Create pins App token
+                    if: ${{ inputs.dry-run != true }}
+                    uses: actions/create-github-app-token@v3.5.0
+                    timeout-minutes: *net
+                    with:
+                        client-id: ${{ secrets.PINS_APP_CLIENT_ID }}
+                        private-key: ${{ secrets.PINS_APP_PRIVATE_KEY }}
+                        permission-contents: write
+                        permission-pull-requests: write
+                        permission-workflows: write
+            - name: Propose newer dependencies
+              shell: &pins bash -c 'nix develop --no-update-lock-file .#pins --command bash --noprofile --norc -eo pipefail "$0"' {0}
               timeout-minutes: 15
               env:
-                  GH_TOKEN: ${{ github.token }}
-              run: |-
-                  nix flake update
-                  rm .github/workflows/actions.lock
-                  jactionlint update --apply
-                  gh-actions-lock
-                  git diff
-            - id: app-token
-              name: Create pins App token
-              if: ${{ !inputs.dry-run }}
-              uses: actions/create-github-app-token@v3.5.0
-              timeout-minutes: *net
-              with:
-                  client-id: ${{ secrets.PINS_APP_CLIENT_ID }}
-                  private-key: ${{ secrets.PINS_APP_PRIVATE_KEY }}
-                  permission-contents: write
-                  permission-pull-requests: write
-                  permission-workflows: write
-            - name: Propose newer images
-              shell: nix develop --no-update-lock-file .#pins --command bash --noprofile --norc -eo pipefail {0}
-              timeout-minutes: 15
-              env:
+                  RENOVATE_BASE_DIR: ${{ runner.temp }}/renovate
                   RENOVATE_DRY_RUN: ${{ case(inputs.dry-run == true, 'full', '') }}
                   RENOVATE_TOKEN: ${{ steps.app-token.outputs.token || github.token }}
               run: renovate "$GITHUB_REPOSITORY"
+            - name: Update flake inputs and actions
+              shell: *pins
+              timeout-minutes: 15
+              env:
+                  GH_TOKEN: ${{ github.token }}
+                  GITHUB_TOKEN: ${{ github.token }}
+              run: |-
+                  nix flake update
+                  rm -f .github/workflows/actions.lock
+                  arbitre update --apply --exclude-action '^bsamiee/Parametric_Forge/'
+                  rev="$(jq -r '.nodes.platform.locked.rev' flake.lock)"
+                  sed -i -E "s|(bsamiee/Parametric_Forge/\.github/actions/nix-env@)[0-9a-f]{40}|\1$rev|g" .github/workflows/*.yml
+                  gh-actions-lock --no-narrow --no-interactive
+                  git diff
             - name: Refresh the pins pull request
-              if: ${{ !inputs.dry-run }}
-              uses: peter-evans/create-pull-request@v8.1.4
+              if: ${{ inputs.dry-run != true }}
+              uses: peter-evans/create-pull-request@v8.1.5
               timeout-minutes: *net
               with:
                   token: ${{ steps.app-token.outputs.token }}
