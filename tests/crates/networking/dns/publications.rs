@@ -99,13 +99,16 @@ impl InMemoryProvider {
         sets.iter().try_for_each(|set| self.put(None::<Uuid>, set))
     }
 
-    pub(crate) fn set_aliases(&self, keys: impl IntoIterator<Item = RecordKey>) { *self.aliases.lock() = keys.into_iter().collect(); }
-
-    pub(crate) fn set_deleted(&self, is_deleted: bool) { self.is_deleted.store(is_deleted, Ordering::Relaxed); }
-
     pub(crate) fn fail(&self, fault: Fault) { self.faults.lock().push_back(fault); }
 
     pub(crate) fn contents(&self) -> BTreeSet<(RecordKey, Ttl, RData)> { values(self.rows.lock().iter().map(|row| &row.set)) }
+}
+
+#[cfg(target_os = "linux")]
+impl InMemoryProvider {
+    pub(crate) fn set_aliases(&self, keys: impl IntoIterator<Item = RecordKey>) { *self.aliases.lock() = keys.into_iter().collect(); }
+
+    pub(crate) fn set_deleted(&self, is_deleted: bool) { self.is_deleted.store(is_deleted, Ordering::Relaxed); }
 
     pub(crate) fn zone_file(&self) -> String {
         let lines = |set: &RecordSet| {

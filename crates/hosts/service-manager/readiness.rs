@@ -1,6 +1,7 @@
 use core::future::pending;
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::{num::NonZero, time::Duration};
+#[cfg(target_os = "linux")]
 use std::io;
 
 use backon::{BackoffBuilder, ExponentialBuilder};
